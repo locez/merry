@@ -126,47 +126,146 @@ enum TerminalSizeSource {
     Virtual { size: VirtualSize, cursor: Position },
 }
 
-/// Ratatui backend wrapper around [`CrosstermBackend`] that quantizes 24-bit
-/// `Color::Rgb` cells to xterm-256 palette indices when the terminal does not
-/// advertise TrueColor support, and supports virtual dimensions without
-/// querying process stdio file descriptors.
-pub(crate) struct TerminalBackend<W: Write> {
-    inner: CrosstermBackend<W>,
-    color_support: ColorSupport,
-    size_source: TerminalSizeSource,
-    quantized_scratch: Vec<(u16, u16, Cell)>,
+/// Staged writer backing [`TerminalBackend`], routing writes either directly to
+/// `output` or into an in-memory synchronized-update buffer with static dispatch
+/// and split-borrow compatibility alongside `quantized_scratch`.
+struct FrameWriter<W: Write> {
+    output: W,
+    staging: Vec<u8>,
+    /// `Some(prefix_len)` while a synchronized frame is actively staged.
+    sync_prefix_len: Option<usize>,
 }
 
-impl<W: Write> TerminalBackend<W> {
-    pub(crate) fn new(writer: W, color_support: ColorSupport) -> Self {
+impl<W: Write> FrameWriter<W> {
+    fn new(output: W) -> Self {
         Self {
-            inner: CrosstermBackend::new(writer),
-            color_support,
-            size_source: TerminalSizeSource::System,
-            quantized_scratch: Vec::new(),
+            output,
+            staging: Vec::new(),
+            sync_prefix_len: None,
         }
     }
 
-    pub(crate) fn new_virtual(writer: W, color_support: ColorSupport, size: VirtualSize) -> Self {
+    fn begin_sync_frame(&mut self) {
+        self.staging.clear();
+        let _ = queue!(&mut self.staging, BeginSynchronizedUpdate);
+        self.sync_prefix_len = Some(self.staging.len());
+    }
+
+    fn finish_sync_frame(&mut self) -> io::Result<()> {
+        let Some(prefix_len) = self.sync_prefix_len.take() else {
+            return Ok(());
+        };
+        if self.staging.len() <= prefix_len {
+            self.staging.clear();
+            return Ok(());
+        }
+        let result = queue!(&mut self.staging, EndSynchronizedUpdate)
+            .and_then(|()| self.output.write_all(&self.staging))
+            .and_then(|()| self.output.flush());
+        self.staging.clear();
+        result
+    }
+
+    fn abort_sync_frame(&mut self) {
+        self.sync_prefix_len = None;
+        self.staging.clear();
+    }
+}
+
+impl<W: Write> Write for FrameWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.sync_prefix_len.is_some() {
+            self.staging.extend_from_slice(buf);
+            Ok(buf.len())
+        } else {
+            self.output.write(buf)
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.sync_prefix_len.is_some() {
+            Ok(())
+        } else {
+            self.output.flush()
+        }
+    }
+}
+
+/// Ratatui backend wrapper around [`CrosstermBackend`] that quantizes 24-bit
+/// `Color::Rgb` cells to xterm-256 palette indices when the terminal does not
+/// advertise TrueColor support, buffers synchronized frames into a single atomic
+/// write, suppresses redundant cursor visibility/position churn, and supports
+/// virtual dimensions without querying process stdio file descriptors.
+pub(crate) struct TerminalBackend<W: Write> {
+    writer: FrameWriter<W>,
+    color_support: ColorSupport,
+    size_source: TerminalSizeSource,
+    quantized_scratch: Vec<(u16, u16, Cell)>,
+    cursor_visible: Option<bool>,
+    last_cursor_pos: Option<Position>,
+}
+
+impl<W: Write> TerminalBackend<W> {
+    fn new_with_size_source(
+        output: W,
+        color_support: ColorSupport,
+        size_source: TerminalSizeSource,
+    ) -> Self {
         Self {
-            inner: CrosstermBackend::new(writer),
+            writer: FrameWriter::new(output),
             color_support,
-            size_source: TerminalSizeSource::Virtual {
+            size_source,
+            quantized_scratch: Vec::new(),
+            cursor_visible: None,
+            last_cursor_pos: None,
+        }
+    }
+
+    pub(crate) fn new(output: W, color_support: ColorSupport) -> Self {
+        Self::new_with_size_source(output, color_support, TerminalSizeSource::System)
+    }
+
+    pub(crate) fn new_virtual(output: W, color_support: ColorSupport, size: VirtualSize) -> Self {
+        Self::new_with_size_source(
+            output,
+            color_support,
+            TerminalSizeSource::Virtual {
                 size,
                 cursor: Position::ORIGIN,
             },
-            quantized_scratch: Vec::new(),
+        )
+    }
+
+    fn begin_synchronized_frame(&mut self) {
+        self.writer.begin_sync_frame();
+    }
+
+    fn invalidate_cursor_cache(&mut self) {
+        self.cursor_visible = None;
+        self.last_cursor_pos = None;
+    }
+
+    fn finish_synchronized_frame(&mut self) -> io::Result<()> {
+        let result = self.writer.finish_sync_frame();
+        if result.is_err() {
+            self.invalidate_cursor_cache();
         }
+        result
+    }
+
+    fn abort_synchronized_frame(&mut self) {
+        self.writer.abort_sync_frame();
+        self.invalidate_cursor_cache();
     }
 }
 
 impl<W: Write> Write for TerminalBackend<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.write(buf)
+        self.writer.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Write::flush(&mut self.inner)
+        self.writer.flush()
     }
 }
 
@@ -178,7 +277,14 @@ impl<W: Write> Backend for TerminalBackend<W> {
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
         match self.color_support {
-            ColorSupport::TrueColor => self.inner.draw(content),
+            ColorSupport::TrueColor => {
+                let mut content = content.peekable();
+                if content.peek().is_none() {
+                    return Ok(());
+                }
+                self.last_cursor_pos = None;
+                CrosstermBackend::new(&mut self.writer).draw(content)
+            }
             ColorSupport::Ansi256 => {
                 self.quantized_scratch.clear();
                 self.quantized_scratch.extend(content.map(|(x, y, cell)| {
@@ -187,7 +293,11 @@ impl<W: Write> Backend for TerminalBackend<W> {
                     quantized.bg = quantize_for_256(quantized.bg);
                     (x, y, quantized)
                 }));
-                let result = self.inner.draw(
+                if self.quantized_scratch.is_empty() {
+                    return Ok(());
+                }
+                self.last_cursor_pos = None;
+                let result = CrosstermBackend::new(&mut self.writer).draw(
                     self.quantized_scratch
                         .iter()
                         .map(|(x, y, cell)| (*x, *y, cell)),
@@ -199,20 +309,33 @@ impl<W: Write> Backend for TerminalBackend<W> {
     }
 
     fn append_lines(&mut self, n: u16) -> io::Result<()> {
-        self.inner.append_lines(n)
+        self.last_cursor_pos = None;
+        CrosstermBackend::new(&mut self.writer).append_lines(n)
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
-        self.inner.hide_cursor()
+        if self.cursor_visible == Some(false) {
+            return Ok(());
+        }
+        CrosstermBackend::new(&mut self.writer).hide_cursor()?;
+        self.cursor_visible = Some(false);
+        Ok(())
     }
 
     fn show_cursor(&mut self) -> io::Result<()> {
-        self.inner.show_cursor()
+        if self.cursor_visible == Some(true) {
+            return Ok(());
+        }
+        CrosstermBackend::new(&mut self.writer).show_cursor()?;
+        self.cursor_visible = Some(true);
+        Ok(())
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
         match &self.size_source {
-            TerminalSizeSource::System => self.inner.get_cursor_position(),
+            TerminalSizeSource::System => crossterm::cursor::position()
+                .map(|(x, y)| Position { x, y })
+                .map_err(io::Error::other),
             TerminalSizeSource::Virtual { cursor, .. } => Ok(*cursor),
         }
     }
@@ -222,27 +345,54 @@ impl<W: Write> Backend for TerminalBackend<W> {
         if let TerminalSizeSource::Virtual { cursor, .. } = &mut self.size_source {
             *cursor = position;
         }
-        self.inner.set_cursor_position(position)
+        if self.last_cursor_pos == Some(position) {
+            return Ok(());
+        }
+        CrosstermBackend::new(&mut self.writer).set_cursor_position(position)?;
+        self.last_cursor_pos = Some(position);
+        Ok(())
     }
 
     fn clear(&mut self) -> io::Result<()> {
-        self.inner.clear()
+        self.clear_region(ClearType::All)
     }
 
     fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
-        self.inner.clear_region(clear_type)
+        if clear_type == ClearType::All {
+            self.invalidate_cursor_cache();
+        } else {
+            self.last_cursor_pos = None;
+        }
+        CrosstermBackend::new(&mut self.writer).clear_region(clear_type)
     }
 
     fn size(&self) -> io::Result<Size> {
         match &self.size_source {
-            TerminalSizeSource::System => self.inner.size(),
+            TerminalSizeSource::System => {
+                let (width, height) = crossterm::terminal::size()?;
+                Ok(Size { width, height })
+            }
             TerminalSizeSource::Virtual { size, .. } => Ok(size.get()),
         }
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
         match &self.size_source {
-            TerminalSizeSource::System => self.inner.window_size(),
+            TerminalSizeSource::System => {
+                let crossterm::terminal::WindowSize {
+                    columns,
+                    rows,
+                    width,
+                    height,
+                } = crossterm::terminal::window_size()?;
+                Ok(WindowSize {
+                    columns_rows: Size {
+                        width: columns,
+                        height: rows,
+                    },
+                    pixels: Size { width, height },
+                })
+            }
             TerminalSizeSource::Virtual { size, .. } => Ok(WindowSize {
                 columns_rows: size.get(),
                 pixels: Size::new(0, 0),
@@ -251,7 +401,7 @@ impl<W: Write> Backend for TerminalBackend<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Backend::flush(&mut self.inner)
+        Write::flush(self)
     }
 }
 
@@ -569,17 +719,49 @@ pub(crate) fn write_leave_sequences(
     let _ = execute!(writer, EndSynchronizedUpdate, Show, LeaveAlternateScreen);
 }
 
-/// Wraps a ratatui frame in DECSET/DECRST 2026 synchronized update markers so
-/// terminals present the whole frame atomically without mid-draw tearing.
+/// RAII guard ensuring synchronized frame staging is always aborted, cursor
+/// tracking invalidated, and any half-rendered front buffer cleared if
+/// `terminal.draw` returns an error or unwinds (or commit unwinds).
+struct SyncFrameGuard<'a, W: Write> {
+    terminal: &'a mut Terminal<TerminalBackend<W>>,
+    active: bool,
+}
+
+impl<'a, W: Write> SyncFrameGuard<'a, W> {
+    fn new(terminal: &'a mut Terminal<TerminalBackend<W>>) -> Self {
+        terminal.backend_mut().begin_synchronized_frame();
+        Self {
+            terminal,
+            active: true,
+        }
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        let result = self.terminal.backend_mut().finish_synchronized_frame();
+        self.active = false;
+        result
+    }
+}
+
+impl<W: Write> Drop for SyncFrameGuard<'_, W> {
+    fn drop(&mut self) {
+        if self.active {
+            self.terminal.backend_mut().abort_synchronized_frame();
+            self.terminal.current_buffer_mut().reset();
+        }
+    }
+}
+
+/// Wraps a ratatui frame in DECSET/DECRST 2026 synchronized update markers and
+/// commits the whole frame in a single atomic write + flush without mid-frame
+/// flushes or redundant cursor-visibility churn.
 pub(crate) fn draw_synchronized<W: Write>(
     terminal: &mut Terminal<TerminalBackend<W>>,
     draw: impl FnOnce(&mut Frame<'_>),
 ) -> io::Result<()> {
-    queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
-    let draw_result = terminal.draw(draw).map(|_| ());
-    let end_result = queue!(terminal.backend_mut(), EndSynchronizedUpdate)
-        .and_then(|()| Write::flush(terminal.backend_mut()));
-    draw_result.and(end_result)
+    let guard = SyncFrameGuard::new(terminal);
+    guard.terminal.draw(draw)?;
+    guard.finish()
 }
 
 fn poll_next_crossterm_event() -> io::Result<Option<TerminalEvent>> {
@@ -665,312 +847,4 @@ pub(crate) fn map_mouse_event(mouse: MouseEvent) -> Option<TerminalEvent> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{ColorSupport, TerminalBackend, TerminalEvent, draw_synchronized, map_mouse_event};
-    use crate::tui::text_interaction::MouseInput;
-    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-    use ratatui::{
-        Terminal,
-        layout::{Position, Rect},
-        style::{Color, Style},
-        widgets::Paragraph,
-    };
-
-    #[derive(Clone, Default)]
-    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for SharedBuf {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("lock").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl SharedBuf {
-        fn take_utf8(&self) -> String {
-            let mut bytes = self.0.lock().expect("lock");
-            let taken = std::mem::take(&mut *bytes);
-            String::from_utf8(taken).expect("utf-8")
-        }
-    }
-
-    fn mouse(kind: MouseEventKind) -> MouseEvent {
-        MouseEvent {
-            kind,
-            column: 7,
-            row: 9,
-            modifiers: KeyModifiers::NONE,
-        }
-    }
-
-    #[test]
-    fn maps_mouse_wheel_to_timeline_scroll_events() {
-        assert_eq!(
-            map_mouse_event(mouse(MouseEventKind::ScrollUp)),
-            Some(TerminalEvent::MouseScrollUp(Position::new(7, 9)))
-        );
-        assert_eq!(
-            map_mouse_event(mouse(MouseEventKind::ScrollDown)),
-            Some(TerminalEvent::MouseScrollDown(Position::new(7, 9)))
-        );
-        assert_eq!(map_mouse_event(mouse(MouseEventKind::ScrollLeft)), None);
-        assert_eq!(map_mouse_event(mouse(MouseEventKind::ScrollRight)), None);
-    }
-
-    #[test]
-    fn maps_left_button_presses_to_click_actions() {
-        assert_eq!(
-            map_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left))),
-            Some(TerminalEvent::Mouse(MouseInput::Down(Position::new(7, 9))))
-        );
-        assert_eq!(
-            map_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left))),
-            Some(TerminalEvent::Mouse(MouseInput::Drag(Position::new(7, 9))))
-        );
-        assert_eq!(
-            map_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left))),
-            Some(TerminalEvent::Mouse(MouseInput::Up(Position::new(7, 9))))
-        );
-    }
-
-    #[test]
-    fn maps_pointer_motion_for_hover_and_ignores_non_left_drag_events() {
-        assert_eq!(
-            map_mouse_event(mouse(MouseEventKind::Moved)),
-            Some(TerminalEvent::Mouse(MouseInput::Move(Position::new(7, 9))))
-        );
-        assert_eq!(
-            map_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Right))),
-            None
-        );
-    }
-
-    #[test]
-    fn modified_and_non_left_mouse_events_do_not_start_application_actions() {
-        for modifiers in [
-            KeyModifiers::SHIFT,
-            KeyModifiers::ALT,
-            KeyModifiers::CONTROL,
-        ] {
-            for kind in [
-                MouseEventKind::Down(MouseButton::Left),
-                MouseEventKind::Drag(MouseButton::Left),
-                MouseEventKind::Up(MouseButton::Left),
-            ] {
-                let mut event = mouse(kind);
-                event.modifiers = modifiers;
-                assert_eq!(map_mouse_event(event), None);
-            }
-        }
-        for kind in [
-            MouseEventKind::Down(MouseButton::Right),
-            MouseEventKind::Down(MouseButton::Middle),
-        ] {
-            assert_eq!(map_mouse_event(mouse(kind)), None);
-        }
-    }
-
-    #[test]
-    fn synchronized_draw_wraps_frame_output_in_decset_2026_markers() {
-        let shared = SharedBuf::default();
-        let backend = TerminalBackend::new(shared.clone(), ColorSupport::TrueColor);
-        let options = ratatui::TerminalOptions {
-            viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 20, 4)),
-        };
-        let mut terminal = Terminal::with_options(backend, options).expect("terminal");
-        draw_synchronized(&mut terminal, |frame| {
-            frame.render_widget(Paragraph::new("merry"), frame.area());
-        })
-        .expect("synchronized draw");
-
-        let written = shared.take_utf8();
-        assert!(
-            written.starts_with("\x1b[?2026h"),
-            "expected BeginSynchronizedUpdate prefix, got {written:?}"
-        );
-        assert!(
-            written.ends_with("\x1b[?2026l"),
-            "expected EndSynchronizedUpdate suffix, got {written:?}"
-        );
-        assert!(written.contains("merry"), "expected frame text in output");
-    }
-
-    #[test]
-    fn detects_apple_terminal_as_ansi256_and_truecolor_terminals_accurately() {
-        // Legacy Apple Terminal (pre-Tahoe) sets TERM_PROGRAM=Apple_Terminal without COLORTERM.
-        assert_eq!(
-            ColorSupport::from_env_vars(
-                None,
-                Some("Apple_Terminal"),
-                Some("xterm-256color"),
-                None,
-                None
-            ),
-            ColorSupport::Ansi256
-        );
-        // Newer Apple Terminal advertising COLORTERM=truecolor keeps 24-bit color.
-        assert_eq!(
-            ColorSupport::from_env_vars(
-                Some("truecolor"),
-                Some("Apple_Terminal"),
-                Some("xterm-256color"),
-                None,
-                None
-            ),
-            ColorSupport::TrueColor
-        );
-        assert_eq!(
-            ColorSupport::from_env_vars(Some("24bit"), None, Some("xterm-256color"), None, None),
-            ColorSupport::TrueColor
-        );
-        assert_eq!(
-            ColorSupport::from_env_vars(
-                None,
-                Some("iTerm.app"),
-                Some("xterm-256color"),
-                None,
-                None
-            ),
-            ColorSupport::TrueColor
-        );
-        assert_eq!(
-            ColorSupport::from_env_vars(None, Some("ghostty"), Some("xterm-256color"), None, None),
-            ColorSupport::TrueColor
-        );
-        assert_eq!(
-            ColorSupport::from_env_vars(None, None, Some("xterm-direct"), None, None),
-            ColorSupport::TrueColor
-        );
-        assert_eq!(
-            ColorSupport::from_env_vars(None, None, Some("xterm-256color"), Some("1"), None),
-            ColorSupport::TrueColor
-        );
-        assert_eq!(
-            ColorSupport::from_env_vars(None, None, Some("xterm-256color"), None, Some("wt-1")),
-            ColorSupport::TrueColor
-        );
-        // Plain 256-color terminals and SSH sessions without COLORTERM safely degrade to 256-color.
-        assert_eq!(
-            ColorSupport::from_env_vars(None, None, Some("xterm-256color"), None, None),
-            ColorSupport::Ansi256
-        );
-        assert_eq!(
-            ColorSupport::from_env_vars(None, Some("tmux"), Some("tmux-256color"), None, None),
-            ColorSupport::Ansi256
-        );
-    }
-
-    #[test]
-    fn ansi256_backend_quantizes_rgb_cells_and_never_emits_truecolor_sgr() {
-        let shared = SharedBuf::default();
-        let backend = TerminalBackend::new(shared.clone(), ColorSupport::Ansi256);
-        let options = ratatui::TerminalOptions {
-            viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 20, 2)),
-        };
-        let mut terminal = Terminal::with_options(backend, options).expect("terminal");
-
-        let style = Style::default()
-            .fg(Color::Rgb(255, 122, 200))
-            .bg(Color::Rgb(35, 38, 39));
-        draw_synchronized(&mut terminal, |frame| {
-            frame.render_widget(Paragraph::new("merry").style(style), frame.area());
-        })
-        .expect("ansi256 draw");
-
-        let frame1 = shared.take_utf8();
-        assert!(
-            !frame1.contains("38;2;") && !frame1.contains("48;2;"),
-            "Ansi256 backend must never emit 24-bit RGB SGR codes: {frame1:?}"
-        );
-        assert!(
-            frame1.contains("38;5;") && frame1.contains("48;5;235"),
-            "expected quantized 256-color foreground and background SGR codes, got {frame1:?}"
-        );
-
-        // Second diff frame with updated RGB colors also emits only 256-color SGR codes.
-        let style2 = Style::default()
-            .fg(Color::Rgb(216, 180, 255))
-            .bg(Color::Rgb(54, 30, 48));
-        draw_synchronized(&mut terminal, |frame| {
-            frame.render_widget(Paragraph::new("hello").style(style2), frame.area());
-        })
-        .expect("second ansi256 draw");
-
-        let frame2 = shared.take_utf8();
-        assert!(
-            !frame2.contains("38;2;") && !frame2.contains("48;2;"),
-            "Ansi256 diff frame must never emit 24-bit RGB SGR codes: {frame2:?}"
-        );
-        assert!(
-            frame2.contains("hello"),
-            "expected updated text in diff frame"
-        );
-    }
-
-    #[test]
-    fn truecolor_backend_preserves_24bit_rgb_sgr_sequences() {
-        let shared = SharedBuf::default();
-        let backend = TerminalBackend::new(shared.clone(), ColorSupport::TrueColor);
-        let options = ratatui::TerminalOptions {
-            viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 20, 2)),
-        };
-        let mut terminal = Terminal::with_options(backend, options).expect("terminal");
-
-        let style = Style::default()
-            .fg(Color::Rgb(255, 122, 200))
-            .bg(Color::Rgb(35, 38, 39));
-        draw_synchronized(&mut terminal, |frame| {
-            frame.render_widget(Paragraph::new("merry").style(style), frame.area());
-        })
-        .expect("truecolor draw");
-
-        let written = shared.take_utf8();
-        assert!(
-            written.contains("38;2;255;122;200") && written.contains("48;2;35;38;39"),
-            "TrueColor backend should preserve 24-bit RGB SGR sequences, got {written:?}"
-        );
-    }
-
-    #[test]
-    fn full_sakura_tui_frame_under_ansi256_emits_zero_truecolor_sequences() {
-        let mut state = crate::tui::state::TuiState::new(
-            "/Users/demo/ask".into(),
-            "deepseek-flash".to_owned(),
-            crate::tui::keymap::Keymap::default(),
-            crate::tui::theme::TuiTheme::default(),
-        );
-        state.push_timeline_item(crate::tui::state::TimelineItem::User {
-            text: "merry resume".to_owned(),
-        });
-        state.push_timeline_item(crate::tui::state::TimelineItem::Assistant {
-            text: "Use `merry resume`:\n```rust\nfn main() { println!(\"ok\"); }\n```".to_owned(),
-        });
-
-        let shared = SharedBuf::default();
-        let backend = TerminalBackend::new(shared.clone(), ColorSupport::Ansi256);
-        let options = ratatui::TerminalOptions {
-            viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 80, 24)),
-        };
-        let mut terminal = Terminal::with_options(backend, options).expect("terminal");
-        draw_synchronized(&mut terminal, |frame| {
-            crate::tui::render::render(frame, &state);
-        })
-        .expect("full TUI ansi256 draw");
-
-        let written = shared.take_utf8();
-        assert!(
-            !written.contains("38;2;") && !written.contains("48;2;"),
-            "full TUI frame under Ansi256 must not emit any 24-bit RGB SGR codes"
-        );
-        assert!(
-            written.contains("38;5;") && written.contains("48;5;"),
-            "expected quantized 256-color SGR codes in full TUI frame"
-        );
-        assert!(written.contains("deepseek-flash"));
-        assert!(written.contains("merry resume"));
-    }
-}
+mod tests;

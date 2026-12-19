@@ -15,7 +15,9 @@ use crate::tui::{
 #[cfg(test)]
 pub(crate) use command_style::command_spans;
 pub(crate) use comment_marks::{comment_mark_at, quote_occurrence};
-pub(crate) use composer::{composer_text_rect, pane_heights_for_area, styled_input_lines};
+pub(crate) use composer::{
+    composer_side_pad_str, composer_text_rect, pane_heights_for_area, styled_input_lines,
+};
 #[cfg(test)]
 use ratatui::layout::Position;
 use ratatui::{

@@ -16,7 +16,9 @@ use super::tool_editorial::{
     push_meta_sep, split_double_space_meta,
 };
 use crate::tui::{
-    copy_controls::{ChromeCopyEdge, CopyContent, CopyTarget, reply_chrome},
+    copy_controls::{
+        ChromeCopyEdge, CopyContent, CopyTarget, reply_chrome, reply_chrome_bar_count,
+    },
     layout::ViewportProfile,
     links::{LinkTarget, push_text_with_bare_urls, render_link_tooltip},
     markdown::{RenderedMarkdown, markdown_lines},
@@ -70,6 +72,7 @@ pub(crate) fn render_timeline_pane(
         resolved.body_scroll,
     );
     paint_sticky_header(frame, header, &split);
+    paint_sticky_user_band_bleed(frame, state, region, content_region, header, &split);
     render_activity_docks(frame, state, docks, profile);
     let body = docks.body;
     if body.is_empty() {
@@ -93,6 +96,15 @@ pub(crate) fn render_timeline_pane(
         let comments = comment_overlay(state, selection_timeline, content_region.width);
         let folds = command_fold_marks(selection_timeline, body, selection_scroll);
         selection.render_rows(frame.buffer_mut());
+        paint_body_user_band_bleed(
+            frame,
+            state,
+            region,
+            content_region,
+            body,
+            selection_timeline,
+            selection_scroll,
+        );
         paint_activity(frame, state, body, selection_timeline, selection_scroll);
         paint_command_folds(frame, state, body, &folds);
         paint_comment_overlay(
@@ -116,6 +128,15 @@ pub(crate) fn render_timeline_pane(
             .scroll((viewport.scroll, 0)),
         body,
     );
+    paint_body_user_band_bleed(
+        frame,
+        state,
+        region,
+        content_region,
+        body,
+        &timeline,
+        body_scroll,
+    );
     paint_activity(frame, state, body, &timeline, body_scroll);
     paint_command_folds(frame, state, body, &folds);
     paint_comment_overlay(frame, state, &comments, &split, body_scroll, header, body);
@@ -132,6 +153,15 @@ pub(crate) fn render_timeline_pane(
     }
 }
 
+/// Each enabled reply chrome edge adds 1 bar row + 1 blank breathing row.
+const REPLY_CHROME_EDGE_ROWS: usize = 2;
+
+/// Nominal vertical chrome overhead for an assistant reply, shared with
+/// `WidthProfile` height estimation in `timeline_layout`.
+pub(super) fn assistant_chrome_overhead_rows(state: &TuiState) -> usize {
+    reply_chrome_bar_count(state).saturating_mul(REPLY_CHROME_EDGE_ROWS)
+}
+
 pub(super) fn assistant_lines(
     state: &TuiState,
     text: &str,
@@ -140,19 +170,33 @@ pub(super) fn assistant_lines(
 ) -> RenderedMarkdown {
     let mut rendered = markdown_lines(state, text, region_width);
     let chrome = reply_chrome(state, region_width);
+    let has_body = !rendered.rows.is_empty();
     let top_line_index = chrome.top_bar.map(|top_bar| {
         rendered
             .rows
             .insert(0, TranscriptRow::new(top_bar, SelectionPolicy::Skip));
+        let shift = if has_body {
+            rendered
+                .rows
+                .insert(1, TranscriptRow::new(Line::from(""), SelectionPolicy::Skip));
+            2
+        } else {
+            1
+        };
         for target in &mut rendered.copy_targets {
-            target.line_index += 1;
+            target.line_index += shift;
         }
         for target in &mut rendered.link_targets {
-            target.line_index += 1;
+            target.line_index += shift;
         }
         0
     });
     let bottom_line_index = chrome.bottom_bar.map(|bar| {
+        if has_body {
+            rendered
+                .rows
+                .push(TranscriptRow::new(Line::from(""), SelectionPolicy::Skip));
+        }
         let line_index = rendered.rows.len();
         rendered
             .rows
@@ -635,15 +679,14 @@ pub(super) fn tool_keyword_title_line(
     )
 }
 
-/// Shared 3-column prefix width (`" ❯ "` / `"   "`) across every theme,
+/// Shared 2-column prefix width (`"❯ "` / `"  "`) across every theme,
 /// driving `user_lines`, `WidthProfile`, `shift_links`, and `StripPrefix`.
-pub(super) const USER_PREFIX_COLS: usize = 3;
-const USER_LEFT_PAD: &str = " ";
+pub(super) const USER_PREFIX_COLS: usize = 2;
 const USER_PROMPT_MARK: &str = "\u{276F} ";
 const USER_PROMPT_CONT: &str = "  ";
 
-/// Compact user-turn anchor band with a clean 3-column ` ❯ ` prefix
-/// (continuations `   `) and full-width `UserBackground` tint.
+/// Compact user-turn anchor band with a 2-column `❯ ` prefix
+/// (continuations `  `) and full-width `UserBackground` tint.
 pub(super) fn user_lines(
     state: &TuiState,
     text: &str,
@@ -683,8 +726,7 @@ pub(super) fn user_lines(
                 USER_PROMPT_CONT
             };
             wrapped_line.shift_links(USER_PREFIX_COLS);
-            let mut spans = Vec::with_capacity(wrapped_line.line.spans.len() + 2);
-            spans.push(Span::styled(USER_LEFT_PAD.to_owned(), bg_style));
+            let mut spans = Vec::with_capacity(wrapped_line.line.spans.len() + 1);
             spans.push(Span::styled(prompt.to_owned(), mark_style));
             spans.extend(wrapped_line.line.spans);
             let line_index = rows.len();
@@ -715,6 +757,82 @@ fn pad_row_bg(line: &mut Line<'static>, width: u16, bg_style: Style) {
     let current = line.width();
     if columns > current {
         line.push_span(Span::styled(" ".repeat(columns - current), bg_style));
+    }
+}
+
+fn paint_user_band_row_margins(
+    buffer: &mut ratatui::buffer::Buffer,
+    region: Rect,
+    content_region: Rect,
+    y: u16,
+    user_bg: ratatui::style::Color,
+) {
+    for x in region.x..content_region.x {
+        buffer[(x, y)].set_bg(user_bg);
+    }
+    for x in content_region.right()..region.right() {
+        buffer[(x, y)].set_bg(user_bg);
+    }
+}
+
+fn paint_sticky_user_band_bleed(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    region: Rect,
+    content_region: Rect,
+    header: Rect,
+    split: &super::sticky::TimelineScrollSplit,
+) {
+    let Some(user_bg) = state.theme().bg_color(SemanticColor::UserBackground) else {
+        return;
+    };
+    let height = split.content_rows.min(header.height);
+    if height == 0 || split.lines.is_empty() {
+        return;
+    }
+    let buffer = frame.buffer_mut();
+    for dy in 0..height {
+        paint_user_band_row_margins(buffer, region, content_region, header.y + dy, user_bg);
+    }
+}
+
+fn paint_body_user_band_bleed(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    region: Rect,
+    content_region: Rect,
+    body: Rect,
+    timeline: &super::timeline_cache::TimelineLayoutSnapshot,
+    scroll: usize,
+) {
+    let Some(user_bg) = state.theme().bg_color(SemanticColor::UserBackground) else {
+        return;
+    };
+    if body.is_empty() || timeline.user_prompts.is_empty() {
+        return;
+    }
+    let visible_end = scroll.saturating_add(usize::from(body.height));
+    let first = timeline
+        .user_prompts
+        .partition_point(|prompt| prompt.y.saturating_add(prompt.content_height) <= scroll);
+    let buffer = frame.buffer_mut();
+    for prompt in &timeline.user_prompts[first..] {
+        if prompt.y >= visible_end {
+            break;
+        }
+        let start = prompt.y.max(scroll);
+        let end = prompt
+            .y
+            .saturating_add(prompt.content_height)
+            .min(visible_end);
+        for doc_row in start..end {
+            let y = body
+                .y
+                .saturating_add(u16::try_from(doc_row - scroll).unwrap_or(0));
+            if y < body.bottom() {
+                paint_user_band_row_margins(buffer, region, content_region, y, user_bg);
+            }
+        }
     }
 }
 

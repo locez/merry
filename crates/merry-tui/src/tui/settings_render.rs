@@ -3,8 +3,8 @@
 mod compact;
 
 use compact::{
-    render_choice_menu, render_compact_back_bar, render_compact_categories,
-    split_compact_back_header,
+    COMPACT_CATEGORY_SUMMARY_MIN_WIDTH, render_choice_menu, render_compact_back_bar,
+    render_compact_categories, split_compact_back_header,
 };
 
 use super::{
@@ -12,8 +12,10 @@ use super::{
     keymap::alt_modifier_name,
     layout::ViewportProfile,
     modal_frame::{
-        ModalRects, master_detail::split_master_detail, modal_rects, modal_selection_style,
-        modal_surface_style, render_divider, render_modal_frame, render_vertical_divider,
+        ModalRects,
+        master_detail::{MasterDetailSplit, split_master_detail},
+        modal_rects, modal_selection_style, modal_surface_style, render_divider,
+        render_modal_frame, render_vertical_divider,
     },
     overlay_render::semantic_style,
     settings_overlay::{SettingItem, SettingsCategory, SettingsFocus, SettingsOverlay},
@@ -30,7 +32,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 const WORKBENCH_WIDTH: u16 = 104;
-const WORKBENCH_HEIGHT: u16 = 24;
+const WORKBENCH_HEIGHT: u16 = 26;
 const TWO_COLUMN_MIN_INNER: u16 = 64;
 const STACKED_ITEM_MAX_WIDTH: u16 = 52;
 
@@ -46,8 +48,32 @@ pub(crate) enum SettingsPointer {
     RevokeSelectedPermission,
 }
 
+fn split_settings_columns(area: Rect, rect: Rect) -> MasterDetailSplit {
+    split_master_detail(
+        rect,
+        ViewportProfile::for_area(area),
+        TWO_COLUMN_MIN_INNER,
+        18,
+        24,
+        4,
+    )
+}
+
 pub(crate) fn settings_uses_compact_layout(area: Rect) -> bool {
-    !settings_layout(area).two_column
+    let inner = modal_rects(area, WORKBENCH_WIDTH, WORKBENCH_HEIGHT).inner;
+    !split_settings_columns(area, inner).two_column
+}
+
+fn shows_compact_category_summary(settings: &SettingsOverlay, width: u16) -> bool {
+    settings.focus() == SettingsFocus::Categories && width < COMPACT_CATEGORY_SUMMARY_MIN_WIDTH
+}
+
+fn footer_has_info(settings: &SettingsOverlay, inner_width: u16) -> bool {
+    settings.is_capturing_shortcut()
+        || settings.notice().is_some()
+        || settings.choice_menu().is_some()
+        || settings.focus() == SettingsFocus::Items
+        || shows_compact_category_summary(settings, inner_width)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +87,7 @@ struct SettingsLayout {
     footer: Rect,
 }
 
-fn settings_layout(area: Rect) -> SettingsLayout {
+fn settings_layout(area: Rect, settings: &SettingsOverlay) -> SettingsLayout {
     let modal = modal_rects(area, WORKBENCH_WIDTH, WORKBENCH_HEIGHT);
     let inner = modal.inner;
     if inner.width == 0 || inner.height == 0 {
@@ -76,23 +102,38 @@ fn settings_layout(area: Rect) -> SettingsLayout {
         };
     }
 
-    let has_footer_divider = inner.height >= 8;
-    let footer_height: u16 = if inner.height >= 7 { 2 } else { 1 };
+    let show_footer_info = footer_has_info(settings, inner.width);
+
+    let v_pad = u16::from(inner.height >= 12);
+    let padded = Rect::new(
+        inner.x,
+        inner.y.saturating_add(v_pad),
+        inner.width,
+        inner.height.saturating_sub(v_pad.saturating_mul(2)).max(1),
+    );
+
+    let has_footer_divider = padded.height >= 8;
+    let footer_height: u16 = if show_footer_info && padded.height >= 7 {
+        2
+    } else {
+        1
+    };
+    let footer_gap = u16::from(has_footer_divider && padded.height >= 11);
     let v_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(1),
+            Constraint::Length(footer_gap),
             Constraint::Length(u16::from(has_footer_divider)),
             Constraint::Length(footer_height),
         ])
-        .split(inner);
+        .split(padded);
 
     let main = v_chunks[0];
-    let footer_divider = v_chunks[1];
-    let footer = v_chunks[2];
+    let footer_divider = v_chunks[2];
+    let footer = v_chunks[3];
 
-    let profile = ViewportProfile::for_area(area);
-    let split = split_master_detail(main, profile, TWO_COLUMN_MIN_INNER, 18, 24, 4);
+    let split = split_settings_columns(area, main);
     SettingsLayout {
         modal,
         two_column: split.two_column,
@@ -105,7 +146,7 @@ fn settings_layout(area: Rect) -> SettingsLayout {
 }
 
 pub(super) fn render_settings(frame: &mut Frame<'_>, state: &TuiState, settings: &SettingsOverlay) {
-    let layout = settings_layout(frame.area());
+    let layout = settings_layout(frame.area(), settings);
     render_modal_frame(
         frame,
         state,
@@ -214,6 +255,41 @@ fn item_row_height(two_column: bool, area: Rect) -> usize {
     }
 }
 
+/// Formats the aligned right-pane heading (`  Title · Subtitle`) shared across
+/// standard Settings categories and `Settings → Permissions`.
+pub(crate) fn settings_detail_header_line(
+    state: &TuiState,
+    title: &str,
+    subtitle: &str,
+    width: usize,
+    surface: ratatui::style::Style,
+) -> Line<'static> {
+    const HEADER_INDENT: &str = "  ";
+    const SEP: &str = " · ";
+    let used = HEADER_INDENT.len() + UnicodeWidthStr::width(title) + UnicodeWidthStr::width(SEP);
+    let subtitle_budget = width.saturating_sub(used);
+    let mut header_spans = vec![
+        Span::styled(HEADER_INDENT, surface),
+        Span::styled(
+            title.to_owned(),
+            semantic_style(state, SemanticColor::Heading)
+                .add_modifier(Modifier::BOLD)
+                .patch(surface),
+        ),
+    ];
+    if subtitle_budget >= 8 && !subtitle.is_empty() {
+        header_spans.push(Span::styled(
+            SEP,
+            semantic_style(state, SemanticColor::Border).patch(surface),
+        ));
+        header_spans.push(Span::styled(
+            truncate_columns(subtitle, subtitle_budget),
+            semantic_style(state, SemanticColor::Muted).patch(surface),
+        ));
+    }
+    Line::from(header_spans)
+}
+
 fn render_items_pane(
     frame: &mut Frame<'_>,
     state: &TuiState,
@@ -249,35 +325,29 @@ fn render_items_pane(
         .saturating_sub(label_width + 4)
         .max(1);
 
+    let has_scrollbar = items.len() > visible_slots;
+    let content_width = area.width.saturating_sub(u16::from(has_scrollbar));
+
     let mut lines = Vec::with_capacity(usize::from(area.height));
     if has_header {
-        if settings.category() == SettingsCategory::Shortcuts {
-            let title = "Keyboard shortcuts";
-            let subtitle_budget =
-                usize::from(area.width).saturating_sub(UnicodeWidthStr::width(title) + 3);
-            let mut header_spans = vec![Span::styled(
-                title,
-                semantic_style(state, SemanticColor::Heading)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            )];
-            if subtitle_budget >= 12 {
-                let subtitle = format!("(Command palette: {}+X fixed)", alt_modifier_name());
-                header_spans.push(Span::styled("   ", surface));
-                header_spans.push(Span::styled(
-                    truncate_columns(&subtitle, subtitle_budget),
-                    semantic_style(state, SemanticColor::Muted).patch(surface),
-                ));
-            }
-            lines.push(Line::from(header_spans));
+        let (title, subtitle) = if settings.category() == SettingsCategory::Shortcuts {
+            (
+                "Keyboard shortcuts",
+                format!("Command palette: {}+X fixed", alt_modifier_name()),
+            )
         } else {
-            lines.push(Line::from(Span::styled(
+            (
                 settings.category().label(),
-                semantic_style(state, SemanticColor::Heading)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            )));
-        }
+                settings.category().summary().to_owned(),
+            )
+        };
+        lines.push(settings_detail_header_line(
+            state,
+            title,
+            &subtitle,
+            usize::from(content_width),
+            surface,
+        ));
         lines.push(Line::styled("", surface));
     }
 
@@ -405,19 +475,12 @@ fn render_items_pane(
 
         lines.push(crate::tui::modal_frame::pad_spans_to_width(
             spans,
-            area.width
-                .saturating_sub(u16::from(items.len() > visible_slots)),
+            content_width,
             base,
         ));
     }
 
-    let has_scrollbar = items.len() > visible_slots;
-    let content_area = Rect::new(
-        area.x,
-        area.y,
-        area.width.saturating_sub(u16::from(has_scrollbar)),
-        area.height,
-    );
+    let content_area = Rect::new(area.x, area.y, content_width, area.height);
     frame.render_widget(Paragraph::new(lines).style(surface), content_area);
     if has_scrollbar {
         let bar_area = Rect::new(
@@ -553,7 +616,7 @@ fn render_footer(
                 truncate_columns(notice, usize::from(area.width)),
                 semantic_style(state, SemanticColor::Status).patch(surface),
             ))
-        } else if settings.focus() == SettingsFocus::Categories {
+        } else if shows_compact_category_summary(settings, area.width) {
             Line::from(Span::styled(
                 truncate_columns(settings.category().summary(), usize::from(area.width)),
                 semantic_style(state, SemanticColor::Muted).patch(surface),
@@ -661,7 +724,7 @@ pub(crate) fn settings_pointer(
     area: Rect,
     position: Position,
 ) -> Option<SettingsPointer> {
-    let layout = settings_layout(area);
+    let layout = settings_layout(area, settings);
     if layout.modal.close_hit(position) || layout.modal.backdrop_hit(position) {
         return Some(SettingsPointer::Close);
     }

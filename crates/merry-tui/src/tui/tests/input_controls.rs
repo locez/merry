@@ -280,7 +280,7 @@ fn ctrl_r_searches_history_and_enter_keeps_the_line() {
     assert!(state.interaction_status_text().contains("Ctrl+R select"));
     let open_view = render_to_text(&state, 90, 14);
     assert!(open_view.contains("Search history · 1/2"), "{open_view}");
-    assert!(open_view.contains("> newer cargo test"), "{open_view}");
+    assert!(open_view.contains("❯ newer cargo test"), "{open_view}");
     assert!(open_view.contains("older cargo"), "{open_view}");
     assert!(open_view.contains("Type to filter history"), "{open_view}");
 

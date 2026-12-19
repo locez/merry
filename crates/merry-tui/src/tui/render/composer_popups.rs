@@ -1,5 +1,6 @@
 //! Completion menu and history search popup rows above the main composer.
 
+use super::composer::{COMPOSER_SELECTED_MARKER, composer_side_pad_str, composer_side_padding};
 use crate::tui::{
     state::TuiState,
     text_wrap::{semantic_style, truncate_columns},
@@ -42,9 +43,10 @@ pub(super) fn completion_lines(state: &TuiState, region: Rect) -> Vec<Line<'stat
     let (start, end) = menu.visible_window(usize::from(region.height));
     let total_items = menu.items().len();
     let show_counter = total_items > (end - start);
-    let pad = if region.width >= 40 { "  " } else { "" };
-    let label_width = UnicodeWidthStr::width(pad) + 2;
-    let content_width = usize::from(region.width).saturating_sub(label_width);
+    let side_pad = usize::from(composer_side_padding(region.width));
+    let pad = composer_side_pad_str(region.width);
+    let label_width = side_pad + 2;
+    let content_width = usize::from(region.width).saturating_sub(label_width + side_pad);
     let has_any_detail = menu
         .items()
         .iter()
@@ -82,7 +84,11 @@ pub(super) fn completion_lines(state: &TuiState, region: Rect) -> Vec<Line<'stat
                 with_bg(semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD));
             let suffix_style = with_bg(semantic_style(state, SemanticColor::Muted));
             let detail_style = with_bg(semantic_style(state, SemanticColor::Muted));
-            let marker = if selected { "> " } else { "  " };
+            let marker = if selected {
+                COMPOSER_SELECTED_MARKER
+            } else {
+                "  "
+            };
             let label_text = format!("{pad}{marker}");
 
             let counter_text = if selected && show_counter {
@@ -132,7 +138,8 @@ pub(super) fn completion_lines(state: &TuiState, region: Rect) -> Vec<Line<'stat
             let used = UnicodeWidthStr::width(label_text.as_str())
                 + col1_used
                 + UnicodeWidthStr::width(detail_text.as_str())
-                + counter_width;
+                + counter_width
+                + side_pad;
             let trailing = " ".repeat(usize::from(region.width).saturating_sub(used));
 
             let mut spans = vec![Span::styled(label_text, highlight_style)];
@@ -150,6 +157,9 @@ pub(super) fn completion_lines(state: &TuiState, region: Rect) -> Vec<Line<'stat
             if !counter_text.is_empty() {
                 spans.push(Span::styled(counter_text, detail_style));
             }
+            if side_pad > 0 {
+                spans.push(Span::styled(pad, detail_style));
+            }
             Line::from(spans)
         })
         .collect()
@@ -161,7 +171,8 @@ fn history_search_lines(state: &TuiState, region: Rect) -> Vec<Line<'static>> {
     };
     let surface_bg = state.theme().bg_color(SemanticColor::SurfaceSubtle);
     let selected_bg = state.theme().bg_color(SemanticColor::SelectionBackground);
-    let pad = if region.width >= 40 { "  " } else { "" };
+    let side_pad = usize::from(composer_side_padding(region.width));
+    let pad = composer_side_pad_str(region.width);
     let total_width = usize::from(region.width);
 
     if search.matches().is_empty() {
@@ -173,7 +184,10 @@ fn history_search_lines(state: &TuiState, region: Rect) -> Vec<Line<'static>> {
                     .bg(bg)
             },
         );
-        let text = truncate_columns(&format!("{pad}  No matching history entries"), total_width);
+        let text = truncate_columns(
+            &format!("{pad}  No matching history entries"),
+            total_width.saturating_sub(side_pad),
+        );
         let trailing =
             " ".repeat(total_width.saturating_sub(UnicodeWidthStr::width(text.as_str())));
         return vec![Line::from(vec![
@@ -205,9 +219,14 @@ fn history_search_lines(state: &TuiState, region: Rect) -> Vec<Line<'static>> {
             let highlight_style =
                 with_bg(semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD));
 
-            let marker = if selected { "> " } else { "  " };
+            let marker = if selected {
+                COMPOSER_SELECTED_MARKER
+            } else {
+                "  "
+            };
             let prefix = format!("{pad}{marker}");
-            let content_width = total_width.saturating_sub(UnicodeWidthStr::width(prefix.as_str()));
+            let content_width =
+                total_width.saturating_sub(UnicodeWidthStr::width(prefix.as_str()) + side_pad);
             let raw = entries
                 .get(search.matches()[match_pos])
                 .map(String::as_str)

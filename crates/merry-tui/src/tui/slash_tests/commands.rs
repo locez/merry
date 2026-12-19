@@ -557,13 +557,18 @@ fn skills_slash_command_opens_fuzzy_picker_and_inserts_skill_token() {
 
 #[test]
 fn slash_completion_aligns_description_column_across_commands() {
+    use unicode_width::UnicodeWidthStr;
+
     let mut s = state();
     s.insert_input_str("/");
     let rendered = render::render_to_text(&s, 110, 20);
     let col_of = |needle: &str| {
         rendered
             .lines()
-            .find_map(|line| line.find(needle))
+            .find_map(|line| {
+                line.find(needle)
+                    .map(|idx| UnicodeWidthStr::width(&line[..idx]))
+            })
             .unwrap_or_else(|| panic!("{needle:?} not found in rendered completion:\n{rendered}"))
     };
     let review_col = col_of("Review recent changes");
@@ -573,6 +578,9 @@ fn slash_completion_aligns_description_column_across_commands() {
     let help_col = col_of("List slash commands");
     let model_col = col_of("Switch model or provider");
 
+    assert_eq!(col_of("❯ /code-review"), 1);
+    assert_eq!(col_of("/code-review"), 3);
+    assert_eq!(col_of("/compact"), 3);
     assert_eq!(compact_col, review_col);
     assert_eq!(quit_col, review_col);
     assert_eq!(handoff_col, review_col);

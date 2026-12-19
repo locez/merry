@@ -6,9 +6,9 @@ use super::{
     sticky::pinned_user_index_for_scroll,
     subagent_crew::{subagent_crew_has_active, subagent_crew_lines, subagent_crew_width_profile},
     timeline::{
-        USER_PREFIX_COLS, assistant_lines, command_lines, diagnostic_lines, expanded_tool_lines,
-        local_command_lines, muted_lines, patch_lines, read_tool_lines, subagent_lines,
-        tool_running_lines, user_lines,
+        USER_PREFIX_COLS, assistant_chrome_overhead_rows, assistant_lines, command_lines,
+        diagnostic_lines, expanded_tool_lines, local_command_lines, muted_lines, patch_lines,
+        read_tool_lines, subagent_lines, tool_running_lines, user_lines,
     },
     timeline_cache::{
         CachedItemLayout, NextItemKind, TimelineCacheContext, TimelineItemChrome, TimelineItemMeta,
@@ -19,7 +19,6 @@ use super::{
     tool_batch::{tool_batch_lines, tool_batch_width_profile},
 };
 use crate::tui::{
-    layout::WidthClass,
     state::{CommandView, TimelineItem, TimelineReviewTarget, TuiState},
     transcript::{SelectionPolicy, TranscriptRow},
 };
@@ -88,7 +87,7 @@ fn build_item_width_profile(state: &TuiState, index: usize) -> WidthProfile {
             WidthProfile::from_text(text, 0, USER_PREFIX_COLS as u16, false)
         }
         TimelineItem::Assistant { text } => {
-            WidthProfile::from_text(text, usize::from(state.reply_chrome_enabled()), 0, true)
+            WidthProfile::from_text(text, assistant_chrome_overhead_rows(state), 0, true)
         }
         TimelineItem::Thinking {
             text,
@@ -610,13 +609,8 @@ pub(crate) fn prepare_timeline_viewport(state: &mut TuiState, region: Rect) {
 pub(super) fn timeline_padding(region: Rect) -> Padding {
     let top = u16::from(region.height >= 6);
     let bottom = u16::from(region.height >= 12);
-    match WidthClass::from_width(region.width) {
-        WidthClass::Compact if region.width >= 48 => Padding::new(1, 1, top, bottom),
-        WidthClass::Compact => Padding::new(1, 0, top, bottom),
-        WidthClass::Medium | WidthClass::Expanded | WidthClass::UltraWide => {
-            Padding::new(2, 2, top, bottom)
-        }
-    }
+    let right = u16::from(region.width >= 48);
+    Padding::new(1, right, top, bottom)
 }
 
 pub(crate) fn timeline_content_region(region: Rect) -> Rect {
@@ -713,4 +707,56 @@ pub(super) fn spaced_timeline_item(
         rows.push(TranscriptRow::new(Line::from(""), SelectionPolicy::Keep));
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timeline_layout;
+    use crate::{
+        config::CopyButtonPosition,
+        tui::{
+            keymap::Keymap,
+            state::{TimelineItem, TuiState},
+            theme::TuiTheme,
+        },
+    };
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn live_copy_button_position_switch_invalidates_offscreen_assistant_width_profiles() {
+        const REPLY_COUNT: usize = 80;
+        let mut state = TuiState::new(
+            "/work".into(),
+            "gpt-5".to_owned(),
+            Keymap::default(),
+            TuiTheme::default(),
+        );
+        for idx in 0..REPLY_COUNT {
+            state.push_timeline_item(TimelineItem::Assistant {
+                text: format!("reply {idx}"),
+            });
+        }
+
+        let content = Rect::new(0, 0, 78, 12);
+        let top_snapshot = timeline_layout(&state, content);
+        assert!(
+            top_snapshot.items[0].is_none(),
+            "earliest reply should stay unmaterialized (cold) in a long transcript"
+        );
+
+        let mut prefs = state.preferences().clone();
+        prefs.copy_button_position = Some(CopyButtonPosition::BottomRight);
+        state.replace_preferences(prefs);
+
+        let bottom_snapshot = timeline_layout(&state, content);
+        assert!(
+            bottom_snapshot.items[0].is_none(),
+            "earliest reply should still be estimated via refreshed WidthProfile"
+        );
+        assert_eq!(
+            bottom_snapshot.total_rows(),
+            top_snapshot.total_rows() + REPLY_COUNT * 2,
+            "switching copy button from Top to Bottom must refresh cold WidthProfile overhead rows"
+        );
+    }
 }

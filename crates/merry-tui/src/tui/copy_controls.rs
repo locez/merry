@@ -193,6 +193,18 @@ fn push_trailing_rule(
     }
 }
 
+/// Number of chrome bar rows (`top_bar` / `bottom_bar`) configured for an
+/// assistant reply at normal widths.
+pub(crate) fn reply_chrome_bar_count(state: &TuiState) -> usize {
+    if !state.reply_chrome_enabled() {
+        return 0;
+    }
+    match state.copy_button_position() {
+        CopyButtonPosition::TopLeft | CopyButtonPosition::TopRight => 1,
+        CopyButtonPosition::BottomLeft | CopyButtonPosition::BottomRight => 2,
+    }
+}
+
 /// Renders the brand anchor header (`🎀 Merry ┄┄┄`) and clickable copy button
 /// for an assistant reply according to the active [`CopyButtonPosition`].
 pub(crate) fn reply_chrome(state: &TuiState, width: u16) -> BlockChrome {

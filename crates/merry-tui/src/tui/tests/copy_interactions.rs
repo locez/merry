@@ -625,3 +625,114 @@ fn mouse_down_and_drag_selection_preserve_timeline_canvas_background() {
         ControllerEffect::CopyText("alpha".into())
     );
 }
+
+#[test]
+fn chat_timeline_adds_reply_chrome_breathing_room_and_skips_gap_on_copy() {
+    use crate::tui::state::TimelineItem;
+    use std::time::Duration;
+
+    let mut state = TuiState::new(
+        std::path::PathBuf::from("/work"),
+        "gpt-5".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    state.push_timeline_item(TimelineItem::User {
+        text: "first question".to_owned(),
+    });
+    state.push_timeline_item(TimelineItem::Thinking {
+        text: "pondering".to_owned(),
+        started_at: tokio::time::Instant::now(),
+        elapsed: Some(Duration::from_millis(800)),
+        expanded: false,
+    });
+    state.push_timeline_item(TimelineItem::Assistant {
+        text: "first answer".to_owned(),
+    });
+    state.push_timeline_item(TimelineItem::User {
+        text: "second question".to_owned(),
+    });
+    state.push_timeline_item(TimelineItem::Muted {
+        title: "Read a.rs".to_owned(),
+        detail: String::new(),
+    });
+    state.push_timeline_item(TimelineItem::Muted {
+        title: "Read b.rs".to_owned(),
+        detail: String::new(),
+    });
+    state.push_timeline_item(TimelineItem::Assistant {
+        text: "second answer".to_owned(),
+    });
+
+    state.scroll_timeline_up_by(usize::MAX / 2);
+
+    let size = Size::new(80, 32);
+    let buffer = draw(&mut state, size);
+
+    let user1 = point(&buffer, "first question");
+    let thought = point(&buffer, "Thought for 0.8s");
+    let merry1 = point(&buffer, "Merry");
+    let answer1 = point(&buffer, "first answer");
+    let user2 = point(&buffer, "second question");
+    let read_a = point(&buffer, "a.rs");
+    let read_b = point(&buffer, "b.rs");
+
+    assert_eq!(thought.y - user1.y - 1, 1);
+    assert_eq!(merry1.y - thought.y - 1, 1);
+    assert_eq!(answer1.y - merry1.y - 1, 1);
+    assert_eq!(user2.y - answer1.y - 1, 1);
+    assert_eq!(read_b.y - read_a.y - 1, 0);
+
+    let user_bg = TuiTheme::default()
+        .bg_color(crate::tui::theme::SemanticColor::UserBackground)
+        .expect("default theme should define UserBackground");
+    let canvas_bg = TuiTheme::default()
+        .bg_color(crate::tui::theme::SemanticColor::Background)
+        .expect("default theme should define Background");
+
+    let drag_start = Position::new(merry1.x, merry1.y);
+    let drag_end = Position::new(answer1.x + 11, answer1.y);
+    assert_eq!(
+        handle_mouse_input(MouseInput::Down(drag_start), size, &mut state),
+        ControllerEffect::None
+    );
+    assert_eq!(
+        handle_mouse_input(MouseInput::Drag(drag_end), size, &mut state),
+        ControllerEffect::None
+    );
+    let selection_buf = draw(&mut state, size);
+    assert_eq!(selection_buf[(0, user1.y)].bg, user_bg);
+    assert_eq!(selection_buf[(size.width - 1, user1.y)].bg, user_bg);
+    assert_eq!(
+        handle_mouse_input(MouseInput::Up(drag_end), size, &mut state),
+        ControllerEffect::CopyText("first answer".into())
+    );
+
+    let mut bottom_state = state.with_copy_button_position(CopyButtonPosition::BottomRight);
+    let bottom_buf = draw(&mut bottom_state, size);
+    let bottom_answer = point(&bottom_buf, "first answer");
+    let bottom_copy = buttons(&bottom_buf, "⧉ Copy")[0];
+    assert_eq!(bottom_copy.y - bottom_answer.y - 1, 1);
+    assert_eq!(
+        click(&bottom_state, size, bottom_copy),
+        ControllerEffect::CopyText("first answer".into())
+    );
+
+    assert_eq!(answer1.x, 1);
+    assert_eq!(user1.x, 3);
+    assert_eq!(thought.x, 3);
+    assert_eq!(buffer[(1, user1.y)].symbol(), "❯");
+    assert_eq!(buffer[(0, user1.y)].bg, user_bg);
+    assert_eq!(buffer[(size.width - 1, user1.y)].bg, user_bg);
+    assert_eq!(buffer[(0, answer1.y)].bg, canvas_bg);
+    assert_eq!(buffer[(size.width - 1, answer1.y)].bg, canvas_bg);
+    let top_rule_y = size.height - 4;
+    let composer_y = size.height - 3;
+    let bottom_rule_y = size.height - 2;
+    assert_eq!(buffer[(1, composer_y)].symbol(), "❯");
+    assert_eq!(point(&buffer, "Message Merry…").x, 3);
+    assert_eq!(buffer[(0, top_rule_y)].symbol(), "─");
+    assert_eq!(buffer[(size.width - 1, top_rule_y)].symbol(), "─");
+    assert_eq!(buffer[(0, bottom_rule_y)].symbol(), "─");
+    assert_eq!(buffer[(size.width - 1, bottom_rule_y)].symbol(), "─");
+}
