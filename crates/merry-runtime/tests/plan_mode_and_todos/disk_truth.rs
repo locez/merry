@@ -50,7 +50,6 @@ fn resolved_diagnostic_code(events: &[merry_core::RuntimeJournalEvent]) -> Optio
 #[tokio::test(flavor = "current_thread")]
 async fn exit_plan_mode_rejects_invalid_disallowed_symlink_and_oversized_paths() {
     let workspace = tempdir().expect("workspace tempdir");
-    let outside = tempdir().expect("outside tempdir");
 
     // Seed workspace files and an oversized plan file (> 256 KiB).
     fs::write(workspace.path().join("AGENTS.md"), "# Rules\n").expect("AGENTS.md");
@@ -66,11 +65,12 @@ async fn exit_plan_mode_rejects_invalid_disallowed_symlink_and_oversized_paths()
     )
     .expect("oversized plan");
 
-    let outside_file = outside.path().join("outside-plan.md");
-    fs::write(&outside_file, "# Outside Secret\n").expect("outside plan");
     #[cfg(unix)]
-    {
+    let _outside = {
         use std::os::unix::fs::symlink;
+        let outside = tempdir().expect("outside tempdir");
+        let outside_file = outside.path().join("outside-plan.md");
+        fs::write(&outside_file, "# Outside Secret\n").expect("outside plan");
         symlink(
             &outside_file,
             workspace.path().join(".merry/plans/escape-outside.md"),
@@ -81,9 +81,10 @@ async fn exit_plan_mode_rejects_invalid_disallowed_symlink_and_oversized_paths()
             workspace.path().join(".merry/plans/escape-env.md"),
         )
         .expect("in-workspace symlink to .env");
-    }
+        outside
+    };
 
-    let mut cases: Vec<(&str, &str)> = vec![
+    let cases: Vec<(&str, &str)> = vec![
         ("/tmp/outside.md", "plan_invalid_file_path"),
         (".merry/plans/../../src/lib.rs", "plan_invalid_file_path"),
         ("AGENTS.md", "plan_invalid_file_path"),
@@ -93,12 +94,11 @@ async fn exit_plan_mode_rejects_invalid_disallowed_symlink_and_oversized_paths()
         (".merry/roles/coder.toml", "plan_invalid_file_path"),
         (".merry/config.toml", "plan_invalid_file_path"),
         (".merry/plans/huge.md", "plan_content_too_large"),
+        #[cfg(unix)]
+        (".merry/plans/escape-outside.md", "plan_symlink_escape"),
+        #[cfg(unix)]
+        (".merry/plans/escape-env.md", "plan_symlink_escape"),
     ];
-    #[cfg(unix)]
-    {
-        cases.push((".merry/plans/escape-outside.md", "plan_symlink_escape"));
-        cases.push((".merry/plans/escape-env.md", "plan_symlink_escape"));
-    }
 
     let responses = cases
         .iter()

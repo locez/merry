@@ -393,7 +393,6 @@ mod tests {
             read_workspace_doc_file_blocking(root, rel, scope, true)
         };
         let workspace = tempdir().expect("workspace tempdir");
-        let outside = tempdir().expect("outside tempdir");
         let plans_dir = workspace.path().join(".merry/plans");
         let handoffs_dir = workspace.path().join(".merry/handoffs");
         fs::create_dir_all(plans_dir.join("dir.md")).expect("directory named dir.md");
@@ -463,6 +462,7 @@ mod tests {
         {
             use std::os::unix::fs::symlink;
 
+            let outside = tempdir().expect("outside tempdir");
             let secret = outside.path().join("secret.md");
             fs::write(&secret, "# Outside secret").expect("write secret");
             for (dir, dir_name, scope) in [
