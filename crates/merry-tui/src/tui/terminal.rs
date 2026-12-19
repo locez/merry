@@ -145,17 +145,10 @@ impl<W: Write> FrameWriter<W> {
         }
     }
 
-    fn begin_sync_frame(&mut self, clear_screen: bool) {
+    fn begin_sync_frame(&mut self) {
         self.staging.clear();
         let _ = queue!(&mut self.staging, BeginSynchronizedUpdate);
-        let prefix_len = self.staging.len();
-        if clear_screen {
-            let _ = queue!(
-                &mut self.staging,
-                crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
-            );
-        }
-        self.sync_prefix_len = Some(prefix_len);
+        self.sync_prefix_len = Some(self.staging.len());
     }
 
     fn finish_sync_frame(&mut self) -> io::Result<()> {
@@ -210,9 +203,6 @@ pub(crate) struct TerminalBackend<W: Write> {
     quantized_scratch: Vec<(u16, u16, Cell)>,
     cursor_visible: Option<bool>,
     last_cursor_pos: Option<Position>,
-    /// Set after a failed synchronized commit so the next frame clears stale
-    /// terminal cells before redrawing the full viewport.
-    needs_full_redraw: bool,
 }
 
 impl<W: Write> TerminalBackend<W> {
@@ -228,7 +218,6 @@ impl<W: Write> TerminalBackend<W> {
             quantized_scratch: Vec::new(),
             cursor_visible: None,
             last_cursor_pos: None,
-            needs_full_redraw: false,
         }
     }
 
@@ -248,11 +237,7 @@ impl<W: Write> TerminalBackend<W> {
     }
 
     fn begin_synchronized_frame(&mut self) {
-        let clear_screen = self.needs_full_redraw;
-        if clear_screen {
-            self.invalidate_cursor_cache();
-        }
-        self.writer.begin_sync_frame(clear_screen);
+        self.writer.begin_sync_frame();
     }
 
     fn invalidate_cursor_cache(&mut self) {
@@ -262,11 +247,8 @@ impl<W: Write> TerminalBackend<W> {
 
     fn finish_synchronized_frame(&mut self) -> io::Result<()> {
         let result = self.writer.finish_sync_frame();
-        if result.is_ok() {
-            self.needs_full_redraw = false;
-        } else {
+        if result.is_err() {
             self.invalidate_cursor_cache();
-            self.needs_full_redraw = true;
         }
         result
     }
@@ -718,8 +700,9 @@ pub(crate) fn write_leave_sequences(
     let _ = execute!(writer, EndSynchronizedUpdate, Show, LeaveAlternateScreen);
 }
 
-/// RAII guard ensuring `TerminalBackend::buffering` is always cleared and
-/// cursor tracking invalidated if `terminal.draw` returns an error or unwinds.
+/// RAII guard ensuring synchronized frame staging is always aborted, cursor
+/// tracking invalidated, and any half-rendered front buffer cleared if
+/// `terminal.draw` or the commit writer returns an error or unwinds.
 struct SyncFrameGuard<'a, W: Write> {
     terminal: &'a mut Terminal<TerminalBackend<W>>,
     active: bool,
@@ -735,14 +718,8 @@ impl<'a, W: Write> SyncFrameGuard<'a, W> {
     }
 
     fn finish(mut self) -> io::Result<()> {
-        self.active = false;
         let result = self.terminal.backend_mut().finish_synchronized_frame();
-        if result.is_err() {
-            // `Terminal::draw` already swapped buffers before commit; reset the
-            // backbuffer to blank so the next frame (paired with `Clear(All)`)
-            // redraws all cells instead of diffing empty against the lost frame.
-            self.terminal.swap_buffers();
-        }
+        self.active = false;
         result
     }
 }
@@ -751,6 +728,7 @@ impl<W: Write> Drop for SyncFrameGuard<'_, W> {
     fn drop(&mut self) {
         if self.active {
             self.terminal.backend_mut().abort_synchronized_frame();
+            self.terminal.current_buffer_mut().reset();
         }
     }
 }

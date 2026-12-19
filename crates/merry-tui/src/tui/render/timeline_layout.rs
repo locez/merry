@@ -708,3 +708,55 @@ pub(super) fn spaced_timeline_item(
     }
     rows
 }
+
+#[cfg(test)]
+mod tests {
+    use super::timeline_layout;
+    use crate::{
+        config::CopyButtonPosition,
+        tui::{
+            keymap::Keymap,
+            state::{TimelineItem, TuiState},
+            theme::TuiTheme,
+        },
+    };
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn live_copy_button_position_switch_invalidates_offscreen_assistant_width_profiles() {
+        const REPLY_COUNT: usize = 80;
+        let mut state = TuiState::new(
+            "/work".into(),
+            "gpt-5".to_owned(),
+            Keymap::default(),
+            TuiTheme::default(),
+        );
+        for idx in 0..REPLY_COUNT {
+            state.push_timeline_item(TimelineItem::Assistant {
+                text: format!("reply {idx}"),
+            });
+        }
+
+        let content = Rect::new(0, 0, 78, 12);
+        let top_snapshot = timeline_layout(&state, content);
+        assert!(
+            top_snapshot.items[0].is_none(),
+            "earliest reply should stay unmaterialized (cold) in a long transcript"
+        );
+
+        let mut prefs = state.preferences().clone();
+        prefs.copy_button_position = Some(CopyButtonPosition::BottomRight);
+        state.replace_preferences(prefs);
+
+        let bottom_snapshot = timeline_layout(&state, content);
+        assert!(
+            bottom_snapshot.items[0].is_none(),
+            "earliest reply should still be estimated via refreshed WidthProfile"
+        );
+        assert_eq!(
+            bottom_snapshot.total_rows(),
+            top_snapshot.total_rows() + REPLY_COUNT * 2,
+            "switching copy button from Top to Bottom must refresh cold WidthProfile overhead rows"
+        );
+    }
+}

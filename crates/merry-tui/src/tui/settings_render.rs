@@ -47,7 +47,20 @@ pub(crate) enum SettingsPointer {
 }
 
 pub(crate) fn settings_uses_compact_layout(area: Rect) -> bool {
-    !settings_layout(area, None).two_column
+    let inner = modal_rects(area, WORKBENCH_WIDTH, WORKBENCH_HEIGHT).inner;
+    !split_master_detail(
+        inner,
+        ViewportProfile::for_area(area),
+        TWO_COLUMN_MIN_INNER,
+        18,
+        24,
+        4,
+    )
+    .two_column
+}
+
+fn shows_compact_category_summary(settings: &SettingsOverlay, width: u16) -> bool {
+    settings.focus() == SettingsFocus::Categories && width < COMPACT_CATEGORY_SUMMARY_MIN_WIDTH
 }
 
 fn footer_has_info(settings: &SettingsOverlay, inner_width: u16) -> bool {
@@ -55,8 +68,7 @@ fn footer_has_info(settings: &SettingsOverlay, inner_width: u16) -> bool {
         || settings.notice().is_some()
         || settings.choice_menu().is_some()
         || settings.focus() == SettingsFocus::Items
-        || (settings.focus() == SettingsFocus::Categories
-            && inner_width < COMPACT_CATEGORY_SUMMARY_MIN_WIDTH)
+        || shows_compact_category_summary(settings, inner_width)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -70,7 +82,7 @@ struct SettingsLayout {
     footer: Rect,
 }
 
-fn settings_layout(area: Rect, settings: Option<&SettingsOverlay>) -> SettingsLayout {
+fn settings_layout(area: Rect, settings: &SettingsOverlay) -> SettingsLayout {
     let modal = modal_rects(area, WORKBENCH_WIDTH, WORKBENCH_HEIGHT);
     let inner = modal.inner;
     if inner.width == 0 || inner.height == 0 {
@@ -85,7 +97,7 @@ fn settings_layout(area: Rect, settings: Option<&SettingsOverlay>) -> SettingsLa
         };
     }
 
-    let show_footer_info = settings.is_some_and(|s| footer_has_info(s, inner.width));
+    let show_footer_info = footer_has_info(settings, inner.width);
 
     let v_pad = u16::from(inner.height >= 12);
     let padded = Rect::new(
@@ -130,7 +142,7 @@ fn settings_layout(area: Rect, settings: Option<&SettingsOverlay>) -> SettingsLa
 }
 
 pub(super) fn render_settings(frame: &mut Frame<'_>, state: &TuiState, settings: &SettingsOverlay) {
-    let layout = settings_layout(frame.area(), Some(settings));
+    let layout = settings_layout(frame.area(), settings);
     render_modal_frame(
         frame,
         state,
@@ -309,6 +321,9 @@ fn render_items_pane(
         .saturating_sub(label_width + 4)
         .max(1);
 
+    let has_scrollbar = items.len() > visible_slots;
+    let content_width = area.width.saturating_sub(u16::from(has_scrollbar));
+
     let mut lines = Vec::with_capacity(usize::from(area.height));
     if has_header {
         let (title, subtitle) = if settings.category() == SettingsCategory::Shortcuts {
@@ -326,7 +341,7 @@ fn render_items_pane(
             state,
             title,
             &subtitle,
-            usize::from(area.width),
+            usize::from(content_width),
             surface,
         ));
         lines.push(Line::styled("", surface));
@@ -456,19 +471,12 @@ fn render_items_pane(
 
         lines.push(crate::tui::modal_frame::pad_spans_to_width(
             spans,
-            area.width
-                .saturating_sub(u16::from(items.len() > visible_slots)),
+            content_width,
             base,
         ));
     }
 
-    let has_scrollbar = items.len() > visible_slots;
-    let content_area = Rect::new(
-        area.x,
-        area.y,
-        area.width.saturating_sub(u16::from(has_scrollbar)),
-        area.height,
-    );
+    let content_area = Rect::new(area.x, area.y, content_width, area.height);
     frame.render_widget(Paragraph::new(lines).style(surface), content_area);
     if has_scrollbar {
         let bar_area = Rect::new(
@@ -604,10 +612,7 @@ fn render_footer(
                 truncate_columns(notice, usize::from(area.width)),
                 semantic_style(state, SemanticColor::Status).patch(surface),
             ))
-        } else if settings.focus() == SettingsFocus::Categories
-            && !two_column
-            && area.width < COMPACT_CATEGORY_SUMMARY_MIN_WIDTH
-        {
+        } else if shows_compact_category_summary(settings, area.width) {
             Line::from(Span::styled(
                 truncate_columns(settings.category().summary(), usize::from(area.width)),
                 semantic_style(state, SemanticColor::Muted).patch(surface),
@@ -715,7 +720,7 @@ pub(crate) fn settings_pointer(
     area: Rect,
     position: Position,
 ) -> Option<SettingsPointer> {
-    let layout = settings_layout(area, Some(settings));
+    let layout = settings_layout(area, settings);
     if layout.modal.close_hit(position) || layout.modal.backdrop_hit(position) {
         return Some(SettingsPointer::Close);
     }

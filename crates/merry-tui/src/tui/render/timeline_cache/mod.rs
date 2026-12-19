@@ -186,8 +186,15 @@ impl TimelineRenderCache {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard.context.as_ref() != Some(&request.context) {
+                let chrome_changed = guard.context.as_ref().is_some_and(|prev| {
+                    prev.copy_button_position != request.context.copy_button_position
+                        || prev.reply_chrome != request.context.reply_chrome
+                });
                 guard.context = Some(request.context.clone());
                 guard.slots.clear();
+                if chrome_changed {
+                    guard.width_profiles.clear();
+                }
             }
             if guard.width_profiles.len() > len {
                 guard.width_profiles.truncate(len);

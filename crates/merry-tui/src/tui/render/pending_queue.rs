@@ -6,7 +6,9 @@
 //! auto-dispatch is paused.
 
 use crate::tui::{
-    render::composer::{set_input_cursor, styled_input_line},
+    render::composer::{
+        COMPOSER_SELECTED_MARKER, composer_side_padding, set_input_cursor, styled_input_line,
+    },
     state::TuiState,
     text_wrap::{semantic_style, truncate_columns},
     theme::SemanticColor,
@@ -90,7 +92,7 @@ pub(crate) fn render_pending_queue(frame: &mut Frame<'_>, state: &TuiState, regi
     if hidden > 0 {
         let overflow_y = region.y.saturating_add(1 + shown_count as u16);
         if overflow_y < region.bottom() {
-            let pad = left_pad_str(region.width);
+            let pad = side_pad_str(region.width);
             let text = format!("{pad}… +{hidden} more pending");
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
@@ -154,7 +156,7 @@ pub(crate) fn pending_queue_pointer_at(
 fn render_header_row(frame: &mut Frame<'_>, state: &TuiState, row: Rect, surface_style: Style) {
     let queue = state.queue_preview();
     let count = queue.items.len();
-    let pad = left_pad_str(row.width);
+    let pad = side_pad_str(row.width);
     let editing_position = state.editing_pending_id().and_then(|id| {
         queue
             .items
@@ -184,7 +186,7 @@ fn render_header_row(frame: &mut Frame<'_>, state: &TuiState, row: Rect, surface
         };
     let status_style = semantic_style(state, status_color).patch(surface_style);
 
-    let right_pad = right_pad_cols(row.width);
+    let right_pad = usize::from(composer_side_padding(row.width));
     let send_rect = send_chip_rect(state, row);
 
     let right_hint: Option<&'static str> = if send_rect.is_some() {
@@ -262,7 +264,7 @@ fn render_item_row(
     surface_style: Style,
 ) {
     let is_editing = state.editing_pending_id() == Some(item_id);
-    let pad = left_pad_str(row.width);
+    let pad = side_pad_str(row.width);
     let (primary_chip, remove_chip) = row_action_rects(row);
     let right_edge = primary_chip
         .or(remove_chip)
@@ -279,7 +281,7 @@ fn render_item_row(
     let row_style = row_bg.map_or(surface_style, |bg| Style::default().bg(bg));
 
     let prefix = if is_editing {
-        format!("{pad}{display_index}. ❯ ")
+        format!("{pad}{display_index}. {COMPOSER_SELECTED_MARKER}")
     } else {
         format!("{pad}{display_index}. ")
     };
@@ -379,7 +381,7 @@ fn send_chip_rect(state: &TuiState, region: Rect) -> Option<Rect> {
         return None;
     }
     let chip_w = u16::try_from(UnicodeWidthStr::width(SEND_CHIP_TEXT)).ok()?;
-    let right_pad = u16::try_from(right_pad_cols(region.width)).ok()?;
+    let right_pad = composer_side_padding(region.width);
     if region.width < chip_w.saturating_add(right_pad).saturating_add(14) {
         return None;
     }
@@ -391,7 +393,7 @@ fn send_chip_rect(state: &TuiState, region: Rect) -> Option<Rect> {
 }
 
 fn row_action_rects(row: Rect) -> (Option<Rect>, Option<Rect>) {
-    let right_pad = u16::try_from(right_pad_cols(row.width)).unwrap_or(0);
+    let right_pad = composer_side_padding(row.width);
     let remove_w = u16::try_from(UnicodeWidthStr::width(REMOVE_CHIP_TEXT)).unwrap_or(3);
     let primary_w = u16::try_from(UnicodeWidthStr::width(EDIT_CHIP_TEXT)).unwrap_or(6);
     if row.width < primary_w + 1 + remove_w + right_pad + 12 {
@@ -419,10 +421,6 @@ fn visible_item_count(total: usize, region_height: u16) -> usize {
     }
 }
 
-fn left_pad_str(width: u16) -> &'static str {
-    if width >= 40 { "  " } else { "" }
-}
-
-fn right_pad_cols(width: u16) -> usize {
-    if width >= 40 { 1 } else { 0 }
+fn side_pad_str(width: u16) -> String {
+    " ".repeat(usize::from(composer_side_padding(width)))
 }

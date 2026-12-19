@@ -44,7 +44,7 @@ pub(super) fn completion_lines(state: &TuiState, region: Rect) -> Vec<Line<'stat
     let total_items = menu.items().len();
     let show_counter = total_items > (end - start);
     let side_pad = usize::from(composer_side_padding(region.width));
-    let pad = if side_pad > 0 { " " } else { "" };
+    let pad = " ".repeat(side_pad);
     let label_width = side_pad + 2;
     let content_width = usize::from(region.width).saturating_sub(label_width + side_pad);
     let has_any_detail = menu
@@ -158,7 +158,7 @@ pub(super) fn completion_lines(state: &TuiState, region: Rect) -> Vec<Line<'stat
                 spans.push(Span::styled(counter_text, detail_style));
             }
             if side_pad > 0 {
-                spans.push(Span::styled(pad, detail_style));
+                spans.push(Span::styled(pad.clone(), detail_style));
             }
             Line::from(spans)
         })
@@ -172,7 +172,7 @@ fn history_search_lines(state: &TuiState, region: Rect) -> Vec<Line<'static>> {
     let surface_bg = state.theme().bg_color(SemanticColor::SurfaceSubtle);
     let selected_bg = state.theme().bg_color(SemanticColor::SelectionBackground);
     let side_pad = usize::from(composer_side_padding(region.width));
-    let pad = if side_pad > 0 { " " } else { "" };
+    let pad = " ".repeat(side_pad);
     let total_width = usize::from(region.width);
 
     if search.matches().is_empty() {

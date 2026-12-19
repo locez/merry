@@ -648,3 +648,32 @@ fn wide_settings_places_category_summary_in_detail_header_with_symmetric_padding
     assert_eq!(buf[(cats_x, top_border_y + 1)].symbol(), " ");
     assert_eq!(buf[(top_border_x + 3, bottom_border_y - 1)].symbol(), " ");
 }
+
+#[test]
+fn scrolled_narrow_two_column_settings_header_does_not_clip_ellipsis_under_scrollbar() {
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    // Narrow two-column viewport (inner width >= 64) with short height so
+    // Shortcuts (12+ items) shows a scrollbar and truncates its subtitle.
+    let size = Size::new(72, 16);
+    prepare_viewport(&mut state, size);
+    state.open_settings();
+    for _ in 0..6 {
+        handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut state);
+    }
+
+    let buf = render_to_buffer(&state, size.width, size.height);
+    let (_, header_y) = find_text_position(&buf, "Keyboard shortcuts")
+        .expect("Shortcuts detail header should render");
+    let header_row: String = (0..size.width)
+        .map(|x| buf[(x, header_y)].symbol())
+        .collect();
+    assert!(
+        header_row.contains("Command palette:") && header_row.contains('…'),
+        "truncated header subtitle should keep its trailing ellipsis inside content_area, got: {header_row:?}"
+    );
+}

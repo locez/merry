@@ -23,13 +23,13 @@ pub(super) const MIN_TIMELINE_HEIGHT: u16 = 3;
 
 pub(super) const MIN_INPUT_HEIGHT: u16 = 3;
 
-pub(super) const COMPOSER_PROMPT_GLYPH: &str = "\u{276F}";
 pub(super) const COMPOSER_SELECTED_MARKER: &str = "\u{276F} ";
 
-/// Shared horizontal side padding for the composer and its stacked popups.
-/// At standard widths (`>= 16`), `❯` aligns at col 1 and text starts at col 3 —
+/// Shared horizontal side padding for the composer and its stacked panels
+/// (completion/history popups, pending queue, and plan banner).
+/// At standard widths (`>= 16`), markers align at col 1 and text starts at col 3 —
 /// vertically aligned with `🎀` on the top hairline (`── 🎀 ───`).
-pub(super) const fn composer_side_padding(width: u16) -> u16 {
+pub(crate) const fn composer_side_padding(width: u16) -> u16 {
     if width >= 16 { 1 } else { 0 }
 }
 
@@ -123,7 +123,7 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
             if prefix_width >= 2 && text_rect.x >= 2 {
                 let prompt_x = text_rect.x.saturating_sub(2);
                 let cell = &mut frame.buffer_mut()[(prompt_x, text_rect.y)];
-                cell.set_symbol(COMPOSER_PROMPT_GLYPH);
+                cell.set_symbol("❯");
                 cell.set_style(prompt_style);
             }
 
