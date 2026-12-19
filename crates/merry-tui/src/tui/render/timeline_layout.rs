@@ -627,10 +627,9 @@ pub(super) fn timeline_padding(region: Rect) -> Padding {
     let top = u16::from(region.height >= 6);
     let bottom = u16::from(region.height >= 12);
     match WidthClass::from_width(region.width) {
-        WidthClass::Compact if region.width >= 48 => Padding::new(1, 1, top, bottom),
-        WidthClass::Compact => Padding::new(1, 0, top, bottom),
-        WidthClass::Medium | WidthClass::Expanded | WidthClass::UltraWide => {
-            Padding::new(2, 2, top, bottom)
+        WidthClass::Compact if region.width < 48 => Padding::new(1, 0, top, bottom),
+        WidthClass::Compact | WidthClass::Medium | WidthClass::Expanded | WidthClass::UltraWide => {
+            Padding::new(1, 1, top, bottom)
         }
     }
 }

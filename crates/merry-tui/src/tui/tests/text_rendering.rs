@@ -600,10 +600,10 @@ fn composer_renders_horizontal_padding_surface_and_prompt() {
     let buffer = render_to_buffer(&state, 80, 24);
     let (text_x, text_y) =
         find_text_position(&buffer, "hello world").expect("composer text should render");
-    // Insets: cols 0..2 indent, cols 2..4 "❯ ", col 4 text (aligned with 🎀).
-    assert_eq!(text_x, 4);
-    assert_eq!(buffer[(2, text_y)].symbol(), "❯");
-    assert_ne!(buffer[(1, text_y)].symbol(), "┃");
+    // Insets: col 0 indent, cols 1..3 "❯ ", col 3 text (aligned with 🎀).
+    assert_eq!(text_x, 3);
+    assert_eq!(buffer[(1, text_y)].symbol(), "❯");
+    assert_ne!(buffer[(0, text_y)].symbol(), "┃");
     assert_eq!(
         buffer[(text_x, text_y)].style().bg,
         TuiTheme::default().bg_color(SemanticColor::SurfaceSubtle)

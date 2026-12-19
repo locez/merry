@@ -154,8 +154,8 @@ fn renderer_places_terminal_cursor_inside_input() {
 
     let (_buffer, cursor) = render_to_buffer_and_cursor(&state, 80, 16);
 
-    // Composer insets: 2-space indent + "❯ " = col 4 (aligned with 🎀), plus "a你" (3 cols) = 7.
-    assert_eq!(cursor.x, 7);
+    // Composer insets: 1-space indent + "❯ " = col 3 (aligned with 🎀), plus "a你" (3 cols) = 6.
+    assert_eq!(cursor.x, 6);
     assert_eq!(cursor.y, 13);
 }
 
@@ -175,8 +175,8 @@ fn renderer_places_terminal_cursor_on_multiline_input_row() {
 
     assert!(rendered_buffer_text(&buffer).contains("first"));
     assert!(rendered_buffer_text(&buffer).contains("second"));
-    // Col 4 text start + "second" (6 cols) = 10.
-    assert_eq!(cursor.x, 10);
+    // Col 3 text start + "second" (6 cols) = 9.
+    assert_eq!(cursor.x, 9);
     assert_eq!(cursor.y, 21);
 }
 

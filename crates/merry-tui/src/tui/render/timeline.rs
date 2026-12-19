@@ -649,15 +649,14 @@ pub(super) fn tool_keyword_title_line(
     )
 }
 
-/// Shared 3-column prefix width (`" ❯ "` / `"   "`) across every theme,
+/// Shared 2-column prefix width (`"❯ "` / `"  "`) across every theme,
 /// driving `user_lines`, `WidthProfile`, `shift_links`, and `StripPrefix`.
-pub(super) const USER_PREFIX_COLS: usize = 3;
-const USER_LEFT_PAD: &str = " ";
+pub(super) const USER_PREFIX_COLS: usize = 2;
 const USER_PROMPT_MARK: &str = "\u{276F} ";
 const USER_PROMPT_CONT: &str = "  ";
 
-/// Compact user-turn anchor band with a clean 3-column ` ❯ ` prefix
-/// (continuations `   `) and full-width `UserBackground` tint.
+/// Compact user-turn anchor band with a 2-column `❯ ` prefix
+/// (continuations `  `) and full-width `UserBackground` tint.
 pub(super) fn user_lines(
     state: &TuiState,
     text: &str,
@@ -697,8 +696,7 @@ pub(super) fn user_lines(
                 USER_PROMPT_CONT
             };
             wrapped_line.shift_links(USER_PREFIX_COLS);
-            let mut spans = Vec::with_capacity(wrapped_line.line.spans.len() + 2);
-            spans.push(Span::styled(USER_LEFT_PAD.to_owned(), bg_style));
+            let mut spans = Vec::with_capacity(wrapped_line.line.spans.len() + 1);
             spans.push(Span::styled(prompt.to_owned(), mark_style));
             spans.extend(wrapped_line.line.spans);
             let line_index = rows.len();

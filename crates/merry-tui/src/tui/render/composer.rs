@@ -24,14 +24,11 @@ pub(super) const MIN_TIMELINE_HEIGHT: u16 = 3;
 pub(super) const MIN_INPUT_HEIGHT: u16 = 3;
 
 /// Left indent + prompt (`❯ `) prefix width + right padding.
-/// At standard widths (`>= 40`), text starts at col 4 — vertically aligned with
-/// the `🎀` mark on the top hairline (` ── 🎀 ───`).
+/// At standard widths (`>= 16`), `❯` aligns at col 1 and text starts at col 3 —
+/// vertically aligned with `🎀` on the top hairline (`── 🎀 ───`).
 fn composer_horizontal_insets(width: u16) -> (u16, u16, u16) {
     // Returns (left_indent, prompt_width, right_pad).
-    if width >= 40 {
-        // cols 0..2: 2-space indent, cols 2..4: "❯ ", col 4: text start
-        (2, 2, 2)
-    } else if width >= 16 {
+    if width >= 16 {
         // col 0: 1-space indent, cols 1..3: "❯ ", col 3: text start
         (1, 2, 1)
     } else {
@@ -202,12 +199,10 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
     // 3. Bottom hairline separating composer from the status bar.
     if region.height >= 2 {
         let bottom_y = region.bottom().saturating_sub(1);
-        let margin = usize::from(if region.width >= 40 { 1u16 } else { 0u16 });
-        let rule_len = usize::from(region.width).saturating_sub(margin.saturating_mul(2));
-        let line = Line::from(vec![
-            Span::raw(" ".repeat(margin)),
-            Span::styled("─".repeat(rule_len), border_style),
-        ]);
+        let line = Line::from(Span::styled(
+            "─".repeat(usize::from(region.width)),
+            border_style,
+        ));
         frame.render_widget(
             Paragraph::new(line),
             Rect::new(region.x, bottom_y, region.width, 1),
@@ -244,7 +239,6 @@ fn render_top_hairline(frame: &mut Frame<'_>, state: &TuiState, area: Rect, bord
         return;
     }
     let width = usize::from(area.width);
-    let margin = usize::from(if area.width >= 40 { 1u16 } else { 0u16 });
     let title = state.composer_title(area.width);
     let trimmed = title.trim();
     let title_style = semantic_style(state, SemanticColor::Status).add_modifier(Modifier::BOLD);
@@ -277,21 +271,19 @@ fn render_top_hairline(frame: &mut Frame<'_>, state: &TuiState, area: Rect, bord
 
     let mut spans = Vec::new();
     let mut used = 0usize;
-    if margin > 0 && width > margin * 2 {
-        spans.push(Span::raw(" ".repeat(margin)));
-        used += margin;
-    }
-    if width >= used + 4 + UnicodeWidthStr::width(trimmed) + margin {
-        spans.push(Span::styled("── ", border_style));
+    let lead = "── ";
+    let lead_w = UnicodeWidthStr::width(lead);
+    if width > lead_w + UnicodeWidthStr::width(trimmed) {
+        spans.push(Span::styled(lead, border_style));
         spans.push(Span::styled(trimmed.to_owned(), title_style));
         spans.push(Span::styled(" ", border_style));
-        used += 4 + UnicodeWidthStr::width(trimmed);
-    } else if !trimmed.is_empty() && width >= used + UnicodeWidthStr::width(trimmed) {
+        used += lead_w + UnicodeWidthStr::width(trimmed) + 1;
+    } else if !trimmed.is_empty() && width >= UnicodeWidthStr::width(trimmed) {
         spans.push(Span::styled(trimmed.to_owned(), title_style));
         used += UnicodeWidthStr::width(trimmed);
     }
 
-    let tail = width.saturating_sub(used.saturating_add(margin));
+    let tail = width.saturating_sub(used);
     let history_hint = state
         .history_search_active()
         .then_some("↑↓ select · Enter use · Esc cancel".to_owned());

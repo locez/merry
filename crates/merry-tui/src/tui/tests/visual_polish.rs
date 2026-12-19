@@ -424,7 +424,7 @@ fn running_command_sheen_preserves_syntax_hues_and_ansi_safe_uses_modifiers() {
 }
 
 #[test]
-fn user_prompt_uses_three_cols_without_rail_strips_prefix_on_copy_and_sticky_never_duplicates() {
+fn user_prompt_uses_two_cols_without_rail_strips_prefix_on_copy_and_sticky_never_duplicates() {
     for (expect_user_bg, theme) in [
         (true, TuiTheme::from_preset(ThemePreset::Sakura)),
         (
@@ -447,8 +447,8 @@ fn user_prompt_uses_three_cols_without_rail_strips_prefix_on_copy_and_sticky_nev
         // Regular height (24) shows 2 sticky rows on Compact width 60; Cramped (18) collapses to 1.
         let size = Size::new(60, 24);
         let text = render_to_text(&state, size.width, size.height);
-        assert!(text.contains(" ❯ line-1"), "{text}");
-        assert!(text.contains("   line-2"), "{text}");
+        assert!(text.contains("❯ line-1"), "{text}");
+        assert!(text.contains("  line-2"), "{text}");
         assert!(!text.contains("┃ ❯"), "{text}");
         assert!(!text.contains("┃   "), "{text}");
         // Clipped sticky header must NOT duplicate the last body line (`line-6`).
@@ -457,7 +457,7 @@ fn user_prompt_uses_three_cols_without_rail_strips_prefix_on_copy_and_sticky_nev
             "sticky truncation must drop trailing lines cleanly instead of duplicating last line:\n{text}"
         );
 
-        // Scroll to top and drag-copy the first two user lines; 3-col ` ❯ ` / `   ` must strip cleanly.
+        // Scroll to top and drag-copy the first two user lines; 2-col `❯ ` / `  ` must strip cleanly.
         state.scroll_timeline_up_by(usize::MAX);
         let buf = draw(&mut state, size);
         let start = point(&buf, "line-1");
@@ -470,7 +470,7 @@ fn user_prompt_uses_three_cols_without_rail_strips_prefix_on_copy_and_sticky_nev
         let copied = drag(
             &mut state,
             size,
-            Position::new(start.x.saturating_sub(3), start.y),
+            Position::new(start.x.saturating_sub(2), start.y),
             Position::new(end_pos.x + 5, end_pos.y),
         );
         assert_eq!(
@@ -514,13 +514,13 @@ fn inline_command_fold_ignores_outer_padding_and_supports_safe_mouse_up_collapse
     assert_eq!(verb_x, 3);
     assert_eq!(direct_buf[(verb_x - 2, verb_y)].symbol(), "▸");
 
-    // 2. On standard 80x20 cockpit (content.x == 2):
-    //    - outer padding at content.x - 1 (col 1) is NOT a fold hit target.
+    // 2. On standard 80x20 cockpit (content.x == 1):
+    //    - outer padding at content.x - 1 (col 0) is NOT a fold hit target.
     //    - both columns of inline chevron (content.x and content.x + 1) toggle immediately on MouseDown.
     let size = Size::new(80, 20);
     let buf = draw(&mut state, size);
     let (chev_x, chev_y) = find_text_position(&buf, "▸").expect("inline chevron");
-    assert_eq!(chev_x, 2, "width 80 has content.x == 2");
+    assert_eq!(chev_x, 1, "width 80 has content.x == 1");
     assert_eq!(
         handle_mouse_input(
             MouseInput::Down(Position::new(chev_x - 1, chev_y)),

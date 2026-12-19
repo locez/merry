@@ -707,4 +707,18 @@ fn chat_timeline_adds_reply_chrome_breathing_room_and_skips_gap_on_copy() {
         click(&bottom_state, size, bottom_copy),
         ControllerEffect::CopyText("first answer".into())
     );
+
+    assert_eq!(answer1.x, 1);
+    assert_eq!(user1.x, 3);
+    assert_eq!(thought.x, 3);
+    assert_eq!(buffer[(1, user1.y)].symbol(), "❯");
+    let top_rule_y = size.height - 4;
+    let composer_y = size.height - 3;
+    let bottom_rule_y = size.height - 2;
+    assert_eq!(buffer[(1, composer_y)].symbol(), "❯");
+    assert_eq!(point(&buffer, "Message Merry…").x, 3);
+    assert_eq!(buffer[(0, top_rule_y)].symbol(), "─");
+    assert_eq!(buffer[(size.width - 1, top_rule_y)].symbol(), "─");
+    assert_eq!(buffer[(0, bottom_rule_y)].symbol(), "─");
+    assert_eq!(buffer[(size.width - 1, bottom_rule_y)].symbol(), "─");
 }
