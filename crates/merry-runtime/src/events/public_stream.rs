@@ -6,6 +6,7 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use merry_core::RuntimeEvent;
 use std::{
+    future::Future,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -80,7 +81,12 @@ impl Stream for RuntimeEventStream {
             return Poll::Ready(Some(event));
         }
         if self.inner.is_none() && self.rate_updates_closed {
-            self.producer_handle.take();
+            if let Some(handle) = self.producer_handle.as_mut() {
+                if Pin::new(handle).poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.producer_handle = None;
+            }
             return Poll::Ready(None);
         }
         Poll::Pending
@@ -117,5 +123,68 @@ async fn project_journal_stream(
         } else if sender.send(public_event).await.is_err() {
             break;
         }
+    }
+    journal_stream.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::runtime_rate_update_channel;
+    use merry_core::SessionId;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn eof_waits_for_projection_and_underlying_step_producer_permit_release() {
+        let runtime = Runtime::builder(SessionId::new("public-stream-eof").expect("session id"))
+            .build()
+            .expect("runtime builds");
+        let permit = runtime
+            .acquire_active_step_permit()
+            .expect("permit acquired");
+        let (rate_sender, rate_receiver) = runtime_rate_update_channel();
+        let (event_sender, event_receiver) = mpsc::channel(1);
+        let senders_dropped = Arc::new(Notify::new());
+        let release_permit = Arc::new(Notify::new());
+
+        let producer_handle = tokio::spawn({
+            let senders_dropped = Arc::clone(&senders_dropped);
+            let release_permit = Arc::clone(&release_permit);
+            async move {
+                let _permit = permit;
+                drop(event_sender);
+                drop(rate_sender);
+                senders_dropped.notify_one();
+                release_permit.notified().await;
+            }
+        });
+
+        let journal_stream = RuntimeJournalEventStream::new(
+            ReceiverStream::new(event_receiver),
+            rate_receiver,
+            CancellationToken::new(),
+            producer_handle,
+        );
+        let mut public_stream = RuntimeEventStream::new(journal_stream, runtime.clone(), 4);
+
+        senders_dropped.notified().await;
+        let next_fut = public_stream.next();
+        tokio::pin!(next_fut);
+        assert!(
+            futures_util::poll!(&mut next_fut).is_pending(),
+            "RuntimeEventStream must not return EOF before underlying step producer releases permit"
+        );
+        assert!(
+            runtime.acquire_active_step_permit().is_err(),
+            "permit must remain held while producer has not exited"
+        );
+
+        release_permit.notify_one();
+        assert!(next_fut.await.is_none());
+        let _next_permit = runtime
+            .acquire_active_step_permit()
+            .expect("ActiveStepPermit must be released once RuntimeEventStream reaches EOF");
     }
 }

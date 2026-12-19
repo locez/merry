@@ -129,6 +129,40 @@ async fn session_close_during_running_model_reaches_closed_event() {
     })
     .await
     .expect("close while running reaches closed event");
+    stream
+        .wait_until_closed()
+        .await
+        .expect("closed stream joins producer cleanly");
+    agent
+        .close()
+        .await
+        .expect("agent.close must succeed immediately after closing a running session");
+}
+
+#[tokio::test]
+async fn session_cancel_during_running_model_releases_permit_for_immediate_agent_close() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let agent = simple_agent(
+        "session-cancel-running-close",
+        ScriptedProvider::gated_first(Arc::clone(&started), Arc::clone(&release), "first", &[]),
+    );
+    let (mut stream, input, _control) = start_session_waiting(&agent).await;
+
+    input.submit("initial").await.expect("queued");
+    await_notified(&started, "provider step starts").await;
+
+    timeout(
+        Duration::from_secs(2),
+        stream.cancel_and_wait_until_closed(),
+    )
+    .await
+    .expect("cancel during running model completes")
+    .expect("cancel_and_wait_until_closed succeeds");
+    agent
+        .close()
+        .await
+        .expect("agent.close must succeed immediately without StepAlreadyActive");
 }
 
 #[tokio::test]

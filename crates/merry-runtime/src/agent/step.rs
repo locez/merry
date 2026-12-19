@@ -201,7 +201,7 @@ pub(crate) async fn run_model_step_phase(
     if let Some(resolved) = actor.resolved_final_output.clone() {
         step_context = step_context.with_resolved_final_output(resolved);
     }
-    let stream = actor
+    let mut stream = actor
         .runtime
         .step_with_active_permit(input, step_context, actor.loop_permit.clone())
         .map_err(|source| {
@@ -211,8 +211,7 @@ pub(crate) async fn run_model_step_phase(
     actor.model_turns_run = actor.model_turns_run.saturating_add(1);
 
     let mut step_events = Vec::new();
-    tokio::pin!(stream);
-    loop {
+    let loop_result: Result<(), AgentError> = loop {
         let clock_armed = actor.budget_trip.is_none();
         tokio::select! {
             biased;
@@ -222,21 +221,27 @@ pub(crate) async fn run_model_step_phase(
             }
             event = stream.next() => {
                 let Some(event) = event else {
-                    break;
+                    break Ok(());
                 };
                 if !event.payload.is_transient() {
                     step_events.push(event.clone());
                 }
-                actor.project_and_send_event(event).await?;
+                if let Err(error) = actor.project_and_send_event(event).await {
+                    break Err(error);
+                }
             }
             bg = actor.background.next_running(), if actor.background.is_open() => {
-                if let Some(bg) = bg {
-                    actor.handle_background_running(bg).await?;
+                if let Some(bg) = bg
+                    && let Err(error) = actor.handle_background_running(bg).await
+                {
+                    break Err(error);
                 }
             }
         }
-    }
+    };
+    stream.shutdown().await;
     actor.phase_token = None;
+    loop_result?;
     Ok(ModelPhaseOutcome::StepEvents(step_events))
 }
 

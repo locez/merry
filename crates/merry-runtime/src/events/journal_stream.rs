@@ -10,6 +10,7 @@
 use futures_core::Stream;
 use merry_core::RuntimeJournalEvent;
 use std::{
+    future::Future,
     pin::Pin,
     sync::{
         Arc,
@@ -154,6 +155,21 @@ impl RuntimeJournalEventStream {
             producer_handle: Some(producer_handle),
         }
     }
+
+    /// Cancels the step producer, drops the event receiver to unblock pending
+    /// sends, and awaits producer exit so its [`ActiveStepPermit`] is released
+    /// before returning.
+    ///
+    /// Keeps `producer_handle` in place across `.await` so dropping this future
+    /// mid-shutdown still triggers [`Drop`] to abort a stalled producer.
+    pub(crate) async fn shutdown(mut self) {
+        self.inner.take();
+        self.cancellation_token.cancel();
+        if let Some(handle) = self.producer_handle.as_mut() {
+            let _ = handle.await;
+            self.producer_handle = None;
+        }
+    }
 }
 
 impl Stream for RuntimeJournalEventStream {
@@ -213,7 +229,12 @@ impl Stream for RuntimeJournalEventStream {
             }
 
             if self.inner.is_none() && self.rate_updates_closed {
-                self.producer_handle.take();
+                if let Some(handle) = self.producer_handle.as_mut() {
+                    if Pin::new(handle).poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    self.producer_handle = None;
+                }
                 return Poll::Ready(None);
             }
             return Poll::Pending;
@@ -387,5 +408,167 @@ mod tests {
         assert_eq!(stream.next().await.expect("latest rate event").sequence, 4);
         drop(rate_sender);
         assert!(stream.next().await.is_none());
+    }
+
+    fn test_permit() -> (Arc<AtomicBool>, Arc<tokio::sync::Notify>, ActiveStepPermit) {
+        let active = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(tokio::sync::Notify::new());
+        let permit =
+            ActiveStepPermit::acquire(Arc::clone(&active), Arc::clone(&released)).expect("permit");
+        (active, released, permit)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn eof_waits_for_producer_exit_and_permit_release_after_senders_drop() {
+        let (active, released, permit) = test_permit();
+        let (rate_sender, rate_receiver) = runtime_rate_update_channel();
+        let (event_sender, event_receiver) = mpsc::channel(1);
+        let senders_dropped = Arc::new(tokio::sync::Notify::new());
+        let release_permit = Arc::new(tokio::sync::Notify::new());
+
+        let producer_handle = tokio::spawn({
+            let senders_dropped = Arc::clone(&senders_dropped);
+            let release_permit = Arc::clone(&release_permit);
+            async move {
+                let _permit = permit;
+                drop(event_sender);
+                drop(rate_sender);
+                senders_dropped.notify_one();
+                release_permit.notified().await;
+            }
+        });
+
+        let mut stream = RuntimeJournalEventStream::new(
+            ReceiverStream::new(event_receiver),
+            rate_receiver,
+            CancellationToken::new(),
+            producer_handle,
+        );
+
+        senders_dropped.notified().await;
+        let next_fut = stream.next();
+        tokio::pin!(next_fut);
+        assert!(
+            futures_util::poll!(&mut next_fut).is_pending(),
+            "stream must not report EOF while producer still holds ActiveStepPermit"
+        );
+        assert!(
+            active.load(Ordering::Acquire),
+            "permit should still be active before producer exits"
+        );
+
+        release_permit.notify_one();
+        assert!(next_fut.await.is_none());
+        assert!(
+            !active.load(Ordering::Acquire),
+            "ActiveStepPermit must be released before stream EOF returns"
+        );
+        assert!(
+            ActiveStepPermit::acquire(Arc::clone(&active), Arc::clone(&released)).is_some(),
+            "immediate re-acquire must succeed after stream EOF"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_cancels_and_awaits_producer_permit_release() {
+        let (active, released, permit) = test_permit();
+        let (rate_sender, rate_receiver) = runtime_rate_update_channel();
+        let (event_sender, event_receiver) = mpsc::channel(1);
+        let token = CancellationToken::new();
+        let cancelled_seen = Arc::new(tokio::sync::Notify::new());
+        let finish_cleanup = Arc::new(tokio::sync::Notify::new());
+
+        let producer_handle = tokio::spawn({
+            let token = token.clone();
+            let cancelled_seen = Arc::clone(&cancelled_seen);
+            let finish_cleanup = Arc::clone(&finish_cleanup);
+            async move {
+                let _permit = permit;
+                let _keep_senders = (event_sender, rate_sender);
+                token.cancelled().await;
+                cancelled_seen.notify_one();
+                finish_cleanup.notified().await;
+            }
+        });
+
+        let stream = RuntimeJournalEventStream::new(
+            ReceiverStream::new(event_receiver),
+            rate_receiver,
+            token,
+            producer_handle,
+        );
+
+        let shutdown_fut = stream.shutdown();
+        tokio::pin!(shutdown_fut);
+        assert!(
+            futures_util::poll!(&mut shutdown_fut).is_pending(),
+            "shutdown must wait while producer finishes cancellation cleanup"
+        );
+        cancelled_seen.notified().await;
+        assert!(
+            active.load(Ordering::Acquire),
+            "permit should remain held until producer exits"
+        );
+
+        finish_cleanup.notify_one();
+        shutdown_fut.await;
+        assert!(
+            !active.load(Ordering::Acquire),
+            "ActiveStepPermit must be released before shutdown returns"
+        );
+        assert!(
+            ActiveStepPermit::acquire(Arc::clone(&active), Arc::clone(&released)).is_some(),
+            "immediate re-acquire must succeed after shutdown"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_cancelled_mid_await_still_aborts_stalled_producer_and_releases_permit() {
+        let (active, released, permit) = test_permit();
+        let (rate_sender, rate_receiver) = runtime_rate_update_channel();
+        let (event_sender, event_receiver) = mpsc::channel(1);
+        let producer_started = Arc::new(tokio::sync::Notify::new());
+
+        let producer_handle = tokio::spawn({
+            let producer_started = Arc::clone(&producer_started);
+            async move {
+                let _permit = permit;
+                let _keep_senders = (event_sender, rate_sender);
+                producer_started.notify_one();
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let stream = RuntimeJournalEventStream::new(
+            ReceiverStream::new(event_receiver),
+            rate_receiver,
+            CancellationToken::new(),
+            producer_handle,
+        );
+
+        producer_started.notified().await;
+        let released_wait = released.notified();
+        tokio::pin!(released_wait);
+        released_wait.as_mut().enable();
+
+        {
+            let shutdown_fut = stream.shutdown();
+            tokio::pin!(shutdown_fut);
+            assert!(
+                futures_util::poll!(&mut shutdown_fut).is_pending(),
+                "shutdown must remain pending while stalled producer ignores cancellation"
+            );
+            // Dropping `shutdown_fut` here cancels `shutdown()` mid-await and drops `stream`.
+        }
+
+        released_wait.await;
+        assert!(
+            !active.load(Ordering::Acquire),
+            "dropping a cancelled shutdown future must abort the producer and release its permit"
+        );
+        assert!(
+            ActiveStepPermit::acquire(Arc::clone(&active), Arc::clone(&released)).is_some(),
+            "immediate re-acquire must succeed once aborted producer drops its permit"
+        );
     }
 }
