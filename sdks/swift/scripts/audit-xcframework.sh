@@ -124,7 +124,7 @@ echo "==> Auditing ${FRAMEWORK_PATH} (${#SLICE_IDS[@]} slices)..."
 
 SMOKE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/merryffi-module-audit.XXXXXX")"
 trap 'rm -rf "${SMOKE_ROOT}"' EXIT
-printf '%s\n' '#include "CMerryFFI.h"' 'int main(void) { return (int)ffi_merry_uniffi_uniffi_contract_version(); }' > "${SMOKE_ROOT}/module-smoke.c"
+printf '%s\n' '#include "CMerryFFI/CMerryFFI.h"' 'int main(void) { return (int)ffi_merry_uniffi_uniffi_contract_version(); }' > "${SMOKE_ROOT}/module-smoke.c"
 printf '%s\n' 'import CMerryFFI' 'let _ = ffi_merry_uniffi_uniffi_contract_version()' > "${SMOKE_ROOT}/importer-smoke.swift"
 
 smoke_test_slice() {
@@ -242,11 +242,14 @@ for slice_id in "${SLICE_IDS[@]}"; do
   slice_path="${FRAMEWORK_PATH}/${slice_id}"
   library="${slice_path}/libmerry_uniffi.a"
   headers_dir="${slice_path}/Headers"
+  module_headers_dir="${headers_dir}/CMerryFFI"
 
   [[ -d "${slice_path}" ]] || die "missing slice directory ${slice_id}"
   [[ -f "${library}" ]] || die "missing static library ${library}"
-  [[ -f "${headers_dir}/CMerryFFI.h" ]] || die "missing CMerryFFI.h in ${slice_id}"
-  [[ -f "${headers_dir}/module.modulemap" ]] || die "missing module.modulemap in ${slice_id}"
+  [[ -f "${module_headers_dir}/CMerryFFI.h" ]] || die "missing CMerryFFI/CMerryFFI.h in ${slice_id}"
+  [[ -f "${module_headers_dir}/module.modulemap" ]] || die "missing CMerryFFI/module.modulemap in ${slice_id}"
+  [[ ! -e "${headers_dir}/CMerryFFI.h" ]] || die "top-level Headers/CMerryFFI.h must live under Headers/CMerryFFI/ in ${slice_id}"
+  [[ ! -e "${headers_dir}/module.modulemap" ]] || die "top-level Headers/module.modulemap collides with sibling static XCFrameworks in ${slice_id}; must live under Headers/CMerryFFI/"
   [[ ! -d "${slice_path}/MerryFFI.framework" ]] || die "static library must not be wrapped in a .framework in ${slice_id}"
 
   record_index=""

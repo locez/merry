@@ -502,10 +502,14 @@ cargo \
   --out-dir "${BINDGEN_OUT}" \
   "${BINDGEN_SOURCE}"
 
+# Namespace headers and module.modulemap under `Headers/CMerryFFI/` so Xcode's
+# ProcessXCFramework step does not collide on a top-level `include/module.modulemap`
+# when an app links multiple static-library XCFrameworks.
 HEADERS_DIR="${WORK_DIR}/headers"
-mkdir -p "${HEADERS_DIR}"
-cp "${BINDGEN_OUT}/CMerryFFI.h" "${HEADERS_DIR}/CMerryFFI.h"
-cp "${BINDGEN_OUT}/CMerryFFI.modulemap" "${HEADERS_DIR}/module.modulemap"
+MODULE_HEADERS_DIR="${HEADERS_DIR}/CMerryFFI"
+mkdir -p "${MODULE_HEADERS_DIR}"
+cp "${BINDGEN_OUT}/CMerryFFI.h" "${MODULE_HEADERS_DIR}/CMerryFFI.h"
+cp "${BINDGEN_OUT}/CMerryFFI.modulemap" "${MODULE_HEADERS_DIR}/module.modulemap"
 
 if [[ "${UPDATE_BINDINGS}" == "1" ]]; then
   cp "${BINDGEN_OUT}/MerryFFI.swift" "${SWIFT_SDK_DIR}/Sources/MerryFFI/MerryFFI.swift"
