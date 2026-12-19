@@ -446,7 +446,7 @@ fn queue_summary_extracts_compact_labels_and_high_risk_flags() {
     let rm_req = capture_review_request(
         serde_json::json!({
             "requested": { "paths": [{ "path": "/tmp", "access": "rw" }] },
-            "for_action": { "command": "FOO=1 /usr/bin/rm -rf ../tmp-cache", "cwd": "." }
+            "for_action": { "command": "/usr/bin/rm -rf ../tmp-cache", "cwd": "." }
         }),
         None,
     );
@@ -468,9 +468,11 @@ fn queue_summary_extracts_compact_labels_and_high_risk_flags() {
     let view = PermissionReviewView::from_request(&rm_req, 3).with_queue_previews(vec![s1]);
     assert_eq!(view.queue_total, 1);
 
-    // Windows shell wrappers (`pwsh`, `powershell.exe`, `cmd.exe`, Git `bash.exe`) unwrap
-    // to the inner command token rather than reporting the shell executable name.
+    // POSIX and Windows shell wrappers (`sh`, `pwsh`, `powershell.exe`, `cmd.exe`,
+    // Git `bash.exe`) unwrap to the inner command token rather than the shell name,
+    // skipping leading `KEY=VAL` env assignments and path prefixes.
     for (argv, expected) in [
+        (vec!["sh", "-c", "FOO=1 /usr/bin/rm -rf ../tmp-cache"], "rm"),
         (
             vec![
                 "pwsh",
