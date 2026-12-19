@@ -472,12 +472,12 @@ fn handle_mouse_input_inner(
                                 .set_expanded(tab == ActivityDockTab::Tasks);
                             state
                                 .todo_dock_mut()
-                                .set_expanded(tab == ActivityDockTab::Todos);
+                                .set_expanded_for(rects.profile, tab == ActivityDockTab::Todos);
                             return ControllerEffect::None;
                         }
                         TaskDockPointer::CollapseActivity => {
                             state.task_dock_mut().set_expanded(false);
-                            state.todo_dock_mut().set_expanded(false);
+                            state.todo_dock_mut().set_expanded_for(rects.profile, false);
                             return ControllerEffect::None;
                         }
                     }
@@ -485,7 +485,7 @@ fn handle_mouse_input_inner(
                 crate::tui::render::TimelineMouseDown::TodoDock(todo_pointer) => {
                     match todo_pointer {
                         crate::tui::todo_dock::TodoDockPointer::ToggleExpanded => {
-                            state.todo_dock_mut().toggle_expanded();
+                            state.todo_dock_mut().toggle_expanded_for(rects.profile);
                         }
                     }
                     return ControllerEffect::None;

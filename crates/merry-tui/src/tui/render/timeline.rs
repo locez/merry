@@ -70,7 +70,7 @@ pub(crate) fn render_timeline_pane(
         resolved.body_scroll,
     );
     paint_sticky_header(frame, header, &split);
-    render_activity_docks(frame, state, docks);
+    render_activity_docks(frame, state, docks, profile);
     let body = docks.body;
     if body.is_empty() {
         let comments = comment_overlay(state, &timeline, content_region.width);

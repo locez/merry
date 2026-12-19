@@ -215,12 +215,16 @@ fn cramped_dock_wheel_and_filtered_merged_strip_behave_safely() {
         compact,
         &mut state,
     );
-    assert!(!state.task_dock().is_expanded() && !state.todo_dock().is_expanded());
+    let compact_profile = cockpit_rects(compact, &state).profile;
+    assert!(
+        !state.task_dock().is_expanded() && !state.todo_dock().is_expanded_for(compact_profile)
+    );
 
     // 2. In Cramped (48x19), forced 1-row dock ignores clicks and passes mouse wheel to timeline.
     state.task_dock_mut().set_expanded(true);
     let _ = draw(&mut state, cramped);
     let rects = cockpit_rects(cramped, &state);
+    assert!(!state.todo_dock().is_expanded_for(rects.profile));
     let dock_rect = timeline_task_dock_rect(&state, rects.timeline, rects.profile);
     assert_eq!(dock_rect.height, 1);
     let before_scroll = state.timeline_scroll_offset();

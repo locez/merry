@@ -29,7 +29,11 @@ impl TuiState {
     }
 
     pub(crate) fn sync_viewport_size(&mut self, size: ratatui::layout::Size) {
+        let prev_compact = self.viewport_profile().uses_compact_activity_strip();
         self.viewport_size = size;
+        let next_compact = self.viewport_profile().uses_compact_activity_strip();
+        self.todo_dock
+            .on_compact_strip_mode_changed(prev_compact, next_compact);
         let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
         let settings_compact = crate::tui::settings_render::settings_uses_compact_layout(area);
         let provider_compact =

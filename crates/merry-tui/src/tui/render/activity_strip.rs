@@ -14,6 +14,7 @@ use crate::tui::{
     theme::SemanticColor,
     todo_dock::{
         MAX_TODO_VISIBLE_ROWS, render_todo_dock, render_todo_drawer_body, split_todo_dock_region,
+        todo_in_progress_glyph,
     },
 };
 use ratatui::{
@@ -40,8 +41,8 @@ pub(crate) struct ActivityDockLayout {
     pub(crate) body: Rect,
 }
 
-pub(crate) fn merged_active_tab(state: &TuiState) -> ActivityDockTab {
-    if state.todo_dock().is_expanded() && !state.task_dock().is_expanded() {
+pub(crate) fn merged_active_tab(state: &TuiState, profile: ViewportProfile) -> ActivityDockTab {
+    if state.todo_dock().is_expanded_for(profile) && !state.task_dock().is_expanded() {
         ActivityDockTab::Todos
     } else {
         ActivityDockTab::Tasks
@@ -95,13 +96,13 @@ pub(crate) fn split_activity_docks(
     if merged || cramped {
         let expanded = merged
             && !cramped
-            && (state.task_dock().is_expanded() || state.todo_dock().is_expanded());
+            && (state.task_dock().is_expanded() || state.todo_dock().is_expanded_for(profile));
         let height = if available.width == 0 || available.height < 2 || (!has_tasks && !has_todos) {
             0
         } else if !expanded {
             1
         } else {
-            let (count, cap) = match merged_active_tab(state) {
+            let (count, cap) = match merged_active_tab(state, profile) {
                 ActivityDockTab::Tasks => (task_total, MAX_DOCK_VISIBLE_ROWS),
                 ActivityDockTab::Todos => (state.todo_dock().items().len(), MAX_TODO_VISIBLE_ROWS),
             };
@@ -124,7 +125,7 @@ pub(crate) fn split_activity_docks(
         };
     }
     let (task_rect, after_task) = split_dock_region(state, available, show_task_dock);
-    let (todo_rect, body) = split_todo_dock_region(state, after_task);
+    let (todo_rect, body) = split_todo_dock_region(state, after_task, profile);
     ActivityDockLayout {
         merged: false,
         task_rect,
@@ -137,12 +138,13 @@ pub(crate) fn render_activity_docks(
     frame: &mut Frame<'_>,
     state: &TuiState,
     layout: ActivityDockLayout,
+    profile: ViewportProfile,
 ) {
     if layout.merged {
-        render_merged_activity_dock(frame, state, layout.task_rect);
+        render_merged_activity_dock(frame, state, layout.task_rect, profile);
     } else {
         render_task_dock(frame, state, layout.task_rect);
-        render_todo_dock(frame, state, layout.todo_rect);
+        render_todo_dock(frame, state, layout.todo_rect, profile);
     }
 }
 
@@ -156,10 +158,11 @@ pub(crate) fn merged_dock_mouse_down(
     {
         return None;
     }
-    let (expanded, active) = (area.height > 1, merged_active_tab(state));
+    let (expanded, active) = (area.height > 1, merged_active_tab(state, profile));
     if position.y == area.y {
         let rel_x = usize::from(position.x - area.x);
-        let (_, _, tasks_r, todos_r) = merged_tab_geometry(state, expanded, active, area.width);
+        let (_, _, tasks_r, todos_r) =
+            merged_tab_geometry(state, expanded, active, MotionClock::now(), area.width);
         let hit = tasks_r
             .contains(&rel_x)
             .then_some(ActivityDockTab::Tasks)
@@ -183,6 +186,7 @@ fn merged_tab_geometry(
     state: &TuiState,
     expanded: bool,
     active: ActivityDockTab,
+    clock: MotionClock,
     width: u16,
 ) -> (String, String, Range<usize>, Range<usize>) {
     let mark = |tab| {
@@ -197,9 +201,15 @@ fn merged_tab_geometry(
         mark(ActivityDockTab::Tasks),
         state.task_dock().counts(state.subagents()).total
     );
+    let todo_indicator = if state.todo_dock().has_in_progress() {
+        format!("{} ", todo_in_progress_glyph(state, clock))
+    } else {
+        String::new()
+    };
     let todos = format!(
-        "[{}Todos {}/{}]",
+        "[{}{}Todos {}/{}]",
         mark(ActivityDockTab::Todos),
+        todo_indicator,
         state.todo_dock().completed_count(),
         state.todo_dock().items().len()
     );
@@ -217,16 +227,21 @@ fn merged_tab_geometry(
     )
 }
 
-fn render_merged_activity_dock(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
+fn render_merged_activity_dock(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    area: Rect,
+    profile: ViewportProfile,
+) {
     if area.is_empty() {
         return;
     }
     let clock = MotionClock::now();
     let focus = semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD);
     let muted = semantic_style(state, SemanticColor::Muted);
-    let (expanded, active) = (area.height > 1, merged_active_tab(state));
+    let (expanded, active) = (area.height > 1, merged_active_tab(state, profile));
     let (tasks_lbl, todos_lbl, tasks_r, _) =
-        merged_tab_geometry(state, expanded, active, area.width);
+        merged_tab_geometry(state, expanded, active, clock, area.width);
     let (ts, ds) = match (expanded, active) {
         (true, ActivityDockTab::Tasks) => (focus, muted),
         (true, ActivityDockTab::Todos) => (muted, focus),
@@ -291,7 +306,7 @@ fn render_merged_activity_dock(frame: &mut Frame<'_>, state: &TuiState, area: Re
             let dock = state.todo_dock();
             let limit = rows.min(MAX_TODO_VISIBLE_ROWS);
             let scroll = dock.scroll().min(dock.items().len().saturating_sub(limit));
-            render_todo_drawer_body(frame, state, scroll, limit, area);
+            render_todo_drawer_body(frame, state, scroll, limit, clock, area);
         }
     }
 }

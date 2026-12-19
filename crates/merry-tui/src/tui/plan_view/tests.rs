@@ -4,6 +4,7 @@ use crate::tui::{
         handle_mouse_scroll_down_by, handle_mouse_scroll_up_by,
     },
     keymap::{KeyAction, Keymap},
+    layout::ViewportProfile,
     overlay::Overlay,
     plan_controller::PlanEffect,
     projector::TuiProjector,
@@ -17,7 +18,7 @@ use merry::events::{
     PlanDocument, PlanDocumentStatus, PlanDocumentSummary, PlanId, PlanModeState, RuntimeEvent,
     RuntimeEventSource, SessionId, TodoItem, TodoStatus,
 };
-use ratatui::layout::{Position, Size};
+use ratatui::layout::{Position, Rect, Size};
 
 fn test_state() -> TuiState {
     TuiState::new(
@@ -236,6 +237,7 @@ fn todo_dock_collapses_expands_and_scrolls_above_timeline() {
     });
 
     let size = Size::new(100, 24);
+    let profile = ViewportProfile::for_area(Rect::new(0, 0, size.width, size.height));
     assert!(!render_to_text(&state, size.width, size.height).contains("[Todos"));
 
     let mut projector = TuiProjector::default();
@@ -258,11 +260,32 @@ fn todo_dock_collapses_expands_and_scrolls_above_timeline() {
         &mut state,
     );
 
+    // Desktop auto-expands when incomplete todos arrive.
+    assert!(state.todo_dock().is_expanded_for(profile));
+    let initial_buf = render_to_buffer(&state, size.width, size.height);
+    let initial_text = render_to_text(&state, size.width, size.height);
+    assert!(initial_text.contains("1–5/7"), "{initial_text}");
+    assert!(initial_text.contains("[Collapse]"), "{initial_text}");
+    assert!(initial_text.contains("Task item 01"), "{initial_text}");
+    assert!(initial_text.contains("Task item 05"), "{initial_text}");
+
+    // Clicking [Collapse] collapses to the 1-row bar.
+    let (col_x, col_y) = find_text_position(&initial_buf, "[Collapse]").expect("collapse chip");
+    assert_eq!(
+        handle_mouse_input(
+            MouseInput::Down(Position::new(col_x, col_y)),
+            size,
+            &mut state
+        ),
+        ControllerEffect::None
+    );
+    assert!(!state.todo_dock().is_expanded_for(profile));
     let collapsed_buf = render_to_buffer(&state, size.width, size.height);
     let collapsed_text = render_to_text(&state, size.width, size.height);
     assert!(collapsed_text.contains("[Todos 2/7 ▸]"), "{collapsed_text}");
     assert!(collapsed_text.contains("Task item 03"), "{collapsed_text}");
 
+    // Clicking the collapsed bar expands it again, and wheel scrolling advances rows.
     let (dock_x, dock_y) = find_text_position(&collapsed_buf, "Task item 03").expect("todo dock");
     assert_eq!(
         handle_mouse_input(
@@ -272,13 +295,8 @@ fn todo_dock_collapses_expands_and_scrolls_above_timeline() {
         ),
         ControllerEffect::None
     );
-    assert!(state.todo_dock().is_expanded());
+    assert!(state.todo_dock().is_expanded_for(profile));
     let expanded_buf = render_to_buffer(&state, size.width, size.height);
-    let expanded_text = render_to_text(&state, size.width, size.height);
-    assert!(expanded_text.contains("1–5/7"), "{expanded_text}");
-    assert!(expanded_text.contains("Task item 01"), "{expanded_text}");
-    assert!(expanded_text.contains("Task item 05"), "{expanded_text}");
-
     let (row_x, row_y) = find_text_position(&expanded_buf, "Task item 01").expect("todo row");
     handle_mouse_scroll_down_by(Position::new(row_x, row_y), size, 1, &mut state);
     assert_eq!(state.todo_dock().scroll(), 1);

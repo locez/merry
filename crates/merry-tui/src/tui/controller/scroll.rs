@@ -2,6 +2,7 @@
 
 use crate::tui::{
     controller::ControllerEffect,
+    layout::ViewportProfile,
     overlay::{Overlay, OverlayKeyResult},
     permission_dock::PermissionDockMode,
     render::cockpit_rects,
@@ -204,11 +205,17 @@ fn scroll_activity_dock_at(
     state: &mut TuiState,
     delta: isize,
 ) -> bool {
-    if !state.task_dock().is_expanded() && !state.todo_dock().is_expanded() {
+    let profile =
+        ViewportProfile::for_area(Rect::new(0, 0, terminal_size.width, terminal_size.height));
+    let (task_expanded, todo_expanded) = (
+        state.task_dock().is_expanded(),
+        state.todo_dock().is_expanded_for(profile),
+    );
+    if !task_expanded && !todo_expanded {
         return false;
     }
     let rects = cockpit_rects(terminal_size, state);
-    if state.task_dock().is_expanded() {
+    if task_expanded {
         let dock_rect =
             crate::tui::render::timeline_task_dock_rect(state, rects.timeline, rects.profile);
         if dock_rect.height > 1 && dock_rect.contains(position) {
@@ -224,7 +231,7 @@ fn scroll_activity_dock_at(
             return true;
         }
     }
-    if state.todo_dock().is_expanded() {
+    if todo_expanded {
         let dock_rect =
             crate::tui::render::timeline_todo_dock_rect(state, rects.timeline, rects.profile);
         if dock_rect.height > 1 && dock_rect.contains(position) {

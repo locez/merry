@@ -574,6 +574,7 @@ fn compact_and_cramped_activity_strip_merges_task_and_todo_docks() {
     let rects = cockpit_rects(compact, &state);
     let task_rect = timeline_task_dock_rect(&state, rects.timeline, rects.profile);
     let todo_rect = timeline_todo_dock_rect(&state, rects.timeline, rects.profile);
+    assert!(!state.todo_dock().is_expanded_for(rects.profile));
     assert_eq!(
         task_rect.height, 1,
         "merged compact capsule must occupy 1 row"
@@ -583,12 +584,12 @@ fn compact_and_cramped_activity_strip_merges_task_and_todo_docks() {
         "TodoDock merges into the single Activity Strip"
     );
     assert!(
-        text.contains("[Tasks 1]") && text.contains("[Todos 1/2]"),
+        text.contains("[Tasks 1]") && text.contains("[◈ Todos 1/2]"),
         "{text}"
     );
 
-    // Clicking [Todos 1/2] opens the tabbed drawer on the Todos tab.
-    let (todos_x, todos_y) = find_text_position(&buf, "[Todos 1/2]").expect("Todos tab chip");
+    // Clicking [◈ Todos 1/2] opens the tabbed drawer on the Todos tab.
+    let (todos_x, todos_y) = find_text_position(&buf, "[◈ Todos 1/2]").expect("Todos tab chip");
     handle_mouse_input(
         MouseInput::Down(Position::new(todos_x + 1, todos_y)),
         compact,
@@ -596,7 +597,7 @@ fn compact_and_cramped_activity_strip_merges_task_and_todo_docks() {
     );
     let todos_open = draw(&mut state, compact);
     let todos_text = rendered_buffer_text(&todos_open);
-    assert!(todos_text.contains("[▌ Todos 1/2]"), "{todos_text}");
+    assert!(todos_text.contains("[▌ ◈ Todos 1/2]"), "{todos_text}");
     assert!(
         todos_text.contains("Merge compact activity strip"),
         "{todos_text}"
@@ -624,18 +625,19 @@ fn compact_and_cramped_activity_strip_merges_task_and_todo_docks() {
     let cramped = Size::new(48, 19);
     let _ = draw(&mut state, cramped);
     let cramped_rects = cockpit_rects(cramped, &state);
+    assert!(!state.todo_dock().is_expanded_for(cramped_rects.profile));
     assert_eq!(
         timeline_task_dock_rect(&state, cramped_rects.timeline, cramped_rects.profile).height,
         1,
         "Cramped viewport must force the merged activity strip to 1 row"
     );
 
-    // 3. Medium (96x32): docks stay separate (not merged).
+    // 3. Medium (96x32): docks stay separate (not merged) and TodoDock still auto-expands.
     let medium = Size::new(96, 32);
     let _ = draw(&mut state, medium);
     let med_rects = cockpit_rects(medium, &state);
     assert!(!timeline_task_dock_rect(&state, med_rects.timeline, med_rects.profile).is_empty());
-    assert!(!timeline_todo_dock_rect(&state, med_rects.timeline, med_rects.profile).is_empty());
+    assert!(timeline_todo_dock_rect(&state, med_rects.timeline, med_rects.profile).height > 1);
 }
 
 #[test]

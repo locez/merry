@@ -70,7 +70,12 @@ pub(crate) fn timeline_mouse_down(
         if docks.todo_rect.contains(position) {
             return (!cramped)
                 .then(|| {
-                    crate::tui::todo_dock::todo_dock_mouse_down(state, docks.todo_rect, position)
+                    crate::tui::todo_dock::todo_dock_mouse_down(
+                        state,
+                        docks.todo_rect,
+                        profile,
+                        position,
+                    )
                 })
                 .flatten()
                 .map_or(TimelineMouseDown::None, TimelineMouseDown::TodoDock);
@@ -207,7 +212,7 @@ fn active_dock_rect(
 ) -> Rect {
     resolve_timeline_docks(state, region, profile).map_or_else(Rect::default, |r| {
         match (r.docks.merged, tab) {
-            (true, t) if merged_active_tab(state) == t => r.docks.task_rect,
+            (true, t) if merged_active_tab(state, profile) == t => r.docks.task_rect,
             (true, _) => Rect::default(),
             (false, ActivityDockTab::Tasks) => r.docks.task_rect,
             (false, ActivityDockTab::Todos) => r.docks.todo_rect,
