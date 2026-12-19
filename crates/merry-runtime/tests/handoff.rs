@@ -652,6 +652,7 @@ async fn distill_handoff_uses_compaction_role_is_read_only_writes_file_and_handl
         vec![
             text_response(&sample_distilled_markdown("Auth Refactor")),
             text_response(&sample_distilled_markdown("Auth Refactor")),
+            text_response(&sample_distilled_markdown("认证模块重构")),
         ],
     ));
 
@@ -684,7 +685,17 @@ async fn distill_handoff_uses_compaction_role_is_read_only_writes_file_and_handl
         .expect("first distillation succeeds");
 
     assert_eq!(primary.recorded_requests().len(), 1);
-    assert_eq!(compactor.recorded_requests().len(), 1);
+    let compactor_requests = compactor.recorded_requests();
+    assert_eq!(compactor_requests.len(), 1);
+    let distill_req_json = serde_json::to_string(&compactor_requests[0]).expect("request json");
+    assert!(
+        distill_req_json.contains("Use the user's language"),
+        "handoff system prompt should instruct using the user's language: {distill_req_json}"
+    );
+    assert!(
+        distill_req_json.contains("using the user's language for the title and prose"),
+        "handoff user prompt should reinforce using the user's language: {distill_req_json}"
+    );
     assert_eq!(
         runtime.session_transcript().await.expect("t"),
         transcript_before
@@ -730,6 +741,19 @@ async fn distill_handoff_uses_compaction_role_is_read_only_writes_file_and_handl
         .expect("second distillation succeeds");
     assert_ne!(first.relative_path, second.relative_path);
     assert!(workspace.path().join(&second.relative_path).is_file());
+
+    // Localized title is preserved for display/topic while `.md` filename stays ASCII-only.
+    let localized = runtime
+        .distill_handoff(Some("只整理认证模块".to_owned()), CancellationToken::new())
+        .await
+        .expect("localized distillation succeeds");
+    assert_eq!(localized.title, "认证模块重构");
+    assert!(
+        localized.relative_path.is_ascii() && localized.relative_path.ends_with("-handoff.md"),
+        "expected ASCII English handoff filename, got {}",
+        localized.relative_path
+    );
+    assert!(workspace.path().join(&localized.relative_path).is_file());
 
     // Fallback to Primary when ContextCompaction role is omitted.
     let primary_only = Arc::new(RecordingProvider::new(

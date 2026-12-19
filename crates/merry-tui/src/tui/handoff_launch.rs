@@ -71,6 +71,9 @@ The previous session handed off this task so you can execute from a clean contex
             message.push_str("Proceed with implementing and verifying the handoff above.");
         }
     }
+    message.push_str(
+        "\n\nFor your answer, progress updates, and visible reasoning, use the language of `<user_note>` when it contains natural-language instructions; otherwise use the primary language of `<handoff_document>` (not this English wrapper), unless explicitly requested otherwise.",
+    );
     message
 }
 
@@ -379,6 +382,29 @@ mod tests {
         assert!(
             other_msg.contains("Disk file `docs/design.md` is the single source of truth"),
             "{other_msg}"
+        );
+        assert!(
+            other_msg.contains(
+                "use the language of `<user_note>` when it contains natural-language instructions; otherwise use the primary language of `<handoff_document>`"
+            ),
+            "{other_msg}"
+        );
+
+        let direct_spec = HandoffLaunchSpec {
+            launch_mode: HandoffLaunchMode::Direct,
+            ..distilled_spec
+        };
+        let direct_msg = build_handoff_user_message(&direct_spec, "# Handoff: 认证重构");
+        assert!(
+            direct_msg.contains("Proceed with implementing and verifying the handoff above.")
+                && direct_msg.contains(
+                    "use the language of `<user_note>` when it contains natural-language instructions; otherwise use the primary language of `<handoff_document>`"
+                ),
+            "{direct_msg}"
+        );
+        assert_eq!(
+            format_handoff_timeline_card(&direct_msg).as_deref(),
+            Some("Handoff · .merry/handoffs/20261217-distilled.md (direct)")
         );
     }
 }
