@@ -1,11 +1,60 @@
 //! Overlay pointer-to-effect translation for the TUI controller.
 
-use super::input::press_overlay;
+use super::overlay_input::press_overlay;
 use crate::tui::{
     click_target::OverlayPointer, command_details::CommandNavigation, controller::ControllerEffect,
-    overlay::Overlay, state::TuiState,
+    overlay::Overlay, permission_render::PermissionDockPointer, state::TuiState,
 };
 use crossterm::event::KeyCode;
+
+pub(super) fn permission_dock_pointer_effect(
+    pointer: PermissionDockPointer,
+    state: &mut TuiState,
+) -> ControllerEffect {
+    let Some(dock) = state.permission_dock_mut() else {
+        return ControllerEffect::None;
+    };
+    match pointer {
+        PermissionDockPointer::Expand => {
+            dock.expand();
+            ControllerEffect::None
+        }
+        PermissionDockPointer::Option(index) => {
+            // Single-click selects only (never auto-submits); submission requires Enter or [ Confirm ].
+            dock.set_note_focused(false);
+            dock.select_option(index);
+            ControllerEffect::None
+        }
+        PermissionDockPointer::NoteInput => {
+            dock.set_note_focused(true);
+            ControllerEffect::None
+        }
+        PermissionDockPointer::Confirm => match dock.begin_submit() {
+            Some((approval_id, action, note)) => ControllerEffect::ResolvePermission {
+                approval_id,
+                action,
+                note,
+            },
+            None => ControllerEffect::None,
+        },
+        PermissionDockPointer::ToggleFullScreen => {
+            dock.toggle_fullscreen();
+            ControllerEffect::None
+        }
+        PermissionDockPointer::Minimize => {
+            dock.minimize();
+            ControllerEffect::None
+        }
+        PermissionDockPointer::ScrollCommandUp => {
+            dock.scroll_command_up(3);
+            ControllerEffect::None
+        }
+        PermissionDockPointer::ScrollCommandDown => {
+            dock.scroll_command_down(3);
+            ControllerEffect::None
+        }
+    }
+}
 
 pub(super) fn overlay_pointer_effect(
     pointer: OverlayPointer,
@@ -56,7 +105,7 @@ pub(super) fn overlay_pointer_effect(
             } else {
                 crate::tui::session_picker::SessionPickerCommand::None
             };
-            super::input::session_picker_command_effect(command, state)
+            super::overlay_input::session_picker_command_effect(command, state)
         }
         OverlayPointer::Settings(pointer) => {
             use crate::tui::settings_render::SettingsPointer;
@@ -110,30 +159,6 @@ pub(super) fn overlay_pointer_effect(
             }
         }
         OverlayPointer::DialogClose => press_overlay(state, KeyCode::Enter),
-        OverlayPointer::Permission(pointer) => {
-            use crate::tui::permission_render::PermissionReviewPointer;
-            match pointer {
-                PermissionReviewPointer::Option(index) => {
-                    if let Some(Overlay::PermissionReview(review)) = state.overlay_mut() {
-                        review.set_note_focused(false);
-                        review.select_option(index);
-                    }
-                    press_overlay(state, KeyCode::Enter)
-                }
-                PermissionReviewPointer::NoteInput => {
-                    if let Some(Overlay::PermissionReview(review)) = state.overlay_mut() {
-                        review.set_note_focused(true);
-                    }
-                    ControllerEffect::None
-                }
-                PermissionReviewPointer::ToggleCommandExpand => {
-                    if let Some(Overlay::PermissionReview(review)) = state.overlay_mut() {
-                        review.toggle_command_expanded();
-                    }
-                    ControllerEffect::None
-                }
-            }
-        }
         OverlayPointer::PlanView(pointer) => plan_view_pointer_effect(pointer, state),
         OverlayPointer::HandoffPreview(pointer) => handoff_preview_pointer_effect(pointer, state),
         OverlayPointer::ProviderWorkbench(action) => {

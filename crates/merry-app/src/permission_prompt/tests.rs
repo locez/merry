@@ -440,3 +440,31 @@ fn session_handoff_view_defaults_to_allow_once_and_flips_to_deny_on_ai_fallback(
         PermissionOptionAction::Deny
     );
 }
+
+#[test]
+fn queue_summary_extracts_compact_labels_and_high_risk_flags() {
+    let rm_req = capture_review_request(
+        serde_json::json!({
+            "requested": { "paths": [{ "path": "/tmp", "access": "rw" }] },
+            "for_action": { "command": "FOO=1 /usr/bin/rm -rf ../tmp-cache", "cwd": "." }
+        }),
+        None,
+    );
+    let curl_req = capture_review_request(
+        serde_json::json!({
+            "requested": { "network": true },
+            "for_action": { "command": "curl https://example.com", "cwd": "." }
+        }),
+        None,
+    );
+    let s1 = PermissionQueueSummary::from_request(&rm_req);
+    let s2 = PermissionQueueSummary::from_request(&curl_req);
+    assert_eq!(s1.label, "rm");
+    assert!(s1.is_high_risk);
+    assert_eq!(s2.label, "curl");
+    assert!(!s2.is_high_risk);
+
+    // `with_queue_previews` synchronizes `queue_total` downward when the queue shrinks.
+    let view = PermissionReviewView::from_request(&rm_req, 3).with_queue_previews(vec![s1]);
+    assert_eq!(view.queue_total, 1);
+}

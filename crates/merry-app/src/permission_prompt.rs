@@ -210,6 +210,24 @@ impl PermissionFallbackNotice {
     }
 }
 
+/// Compact read-only FIFO preview entry for one queued permission request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionQueueSummary {
+    pub label: String,
+    pub is_high_risk: bool,
+}
+
+impl PermissionQueueSummary {
+    /// Builds a compact FIFO preview entry from a pending review request.
+    #[must_use]
+    pub fn from_request(request: &PermissionReviewRequest) -> Self {
+        Self {
+            label: compact_queue_label(request.request().action()),
+            is_high_risk: request_is_high_risk(request),
+        }
+    }
+}
+
 /// Structured view model for one permission review dialog or CLI prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionReviewView {
@@ -232,6 +250,7 @@ pub struct PermissionReviewView {
     pub options: Vec<PermissionOption>,
     pub ai_reviewer_active: bool,
     pub queue_total: usize,
+    pub queue_previews: Vec<PermissionQueueSummary>,
     pub plain_body: Option<String>,
 }
 
@@ -308,14 +327,7 @@ impl PermissionReviewView {
                 PermissionFallbackNotice::ReviewModelUnavailable
             }
         });
-        let is_high_risk = permission_request.is_high_risk()
-            || matches!(
-                fallback,
-                Some(PermissionFallbackNotice::ModelDenied {
-                    risk: PermissionReviewRisk::High | PermissionReviewRisk::Critical,
-                    ..
-                })
-            );
+        let is_high_risk = request_is_high_risk(request);
         // Any high-risk request OR any AI-held request defaults to Deny to prevent
         // accidental Enter confirmation on risky or intercepted operations.
         let default_deny =
@@ -360,8 +372,19 @@ impl PermissionReviewView {
             options,
             ai_reviewer_active: presentation.ai_reviewer_active,
             queue_total: queue_total.max(1),
+            queue_previews: Vec::new(),
             plain_body: None,
         }
+    }
+
+    /// Replaces the FIFO queue preview pills and synchronizes `queue_total`.
+    #[must_use]
+    pub fn with_queue_previews(mut self, queue_previews: Vec<PermissionQueueSummary>) -> Self {
+        if !queue_previews.is_empty() {
+            self.queue_total = queue_previews.len();
+        }
+        self.queue_previews = queue_previews;
+        self
     }
 
     /// Returns the index of the option selected by default.
@@ -439,6 +462,7 @@ impl PermissionReviewView {
             options: build_permission_options(&[], false, false),
             ai_reviewer_active: false,
             queue_total: 1,
+            queue_previews: Vec::new(),
             plain_body: Some(body),
         }
     }
@@ -820,6 +844,56 @@ fn format_permission_actor(actor: &PermissionActor) -> Option<String> {
             Some(label)
         }
     }
+}
+
+fn request_is_high_risk(request: &PermissionReviewRequest) -> bool {
+    request.request().is_high_risk()
+        || matches!(
+            request.host_fallback_reason(),
+            Some(HostFallbackReason::ModelDenied(r))
+                if matches!(r.risk(), PermissionReviewRisk::High | PermissionReviewRisk::Critical)
+        )
+}
+
+fn compact_queue_label(action: &PermissionedAction) -> String {
+    let raw = match action {
+        PermissionedAction::Process(intent) => compact_process_label(intent.argv()),
+        PermissionedAction::FileRead { .. } => "read",
+        PermissionedAction::FileWrite { .. } => "patch",
+        PermissionedAction::NetworkUrl { tool, .. } if tool.contains("fetch") => "fetch",
+        PermissionedAction::NetworkUrl { tool, .. } => tool.as_str(),
+        PermissionedAction::SessionHandoff { .. } => "handoff",
+    };
+    let label: String = raw.chars().take(12).collect();
+    if label.is_empty() {
+        "cmd".into()
+    } else {
+        label
+    }
+}
+
+fn compact_process_label(argv: &[String]) -> &str {
+    let Some(base) = argv.first().and_then(|s| s.rsplit(['/', '\\']).next()) else {
+        return "cmd";
+    };
+    let shell = matches!(base, "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh");
+    let script = shell.then(|| {
+        argv.iter()
+            .position(|a| matches!(a.as_str(), "-c" | "-lc" | "-cl"))
+            .and_then(|i| argv.get(i + 1))
+    });
+    let tok = script.flatten().and_then(|s| {
+        s.split_whitespace()
+            .map(|t| t.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ';')))
+            .find(|t| {
+                !t.is_empty()
+                    && !t.split_once('=').is_some_and(|(k, _)| {
+                        !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+            })
+    });
+    tok.and_then(|t| t.rsplit(['/', '\\']).next())
+        .unwrap_or(base)
 }
 
 fn capability_badge(capability: &RequestedCapability) -> PermissionCapabilityBadge {

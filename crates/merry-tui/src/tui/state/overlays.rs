@@ -532,54 +532,6 @@ impl TuiState {
         self.overlays.stack.push(Overlay::PlanView(view));
     }
 
-    #[cfg(test)]
-    pub(crate) fn open_permission_review(&mut self, approval_id: String, body: String) {
-        self.completion_menu = None;
-        if matches!(
-            self.overlays.stack.last(),
-            Some(Overlay::PermissionReview(_))
-        ) {
-            self.overlays.stack.pop();
-        }
-        self.overlays
-            .stack
-            .push(Overlay::permission_review(approval_id, body));
-    }
-
-    pub(crate) fn open_permission_review_view(
-        &mut self,
-        view: crate::permission_prompt::PermissionReviewView,
-    ) {
-        self.completion_menu = None;
-        if matches!(
-            self.overlays.stack.last(),
-            Some(Overlay::PermissionReview(_))
-        ) {
-            self.overlays.stack.pop();
-        }
-        self.overlays
-            .stack
-            .push(Overlay::permission_review_view(view));
-    }
-
-    /// Dismisses the top-most `PermissionReview` overlay while preserving any
-    /// underlying overlay (such as `PlanView`, `Settings`, or `ProviderManager`)
-    /// that was interrupted by the permission prompt.
-    pub(crate) fn dismiss_permission_review(&mut self) {
-        if matches!(
-            self.overlays.stack.last(),
-            Some(Overlay::PermissionReview(_))
-        ) {
-            self.overlays.stack.pop();
-        }
-    }
-
-    pub(crate) fn set_permission_review_queue_total(&mut self, total: usize) {
-        if let Some(Overlay::PermissionReview(review)) = self.overlays.stack.last_mut() {
-            review.set_queue_total(total);
-        }
-    }
-
     pub(crate) fn show_error_dialog(&mut self, title: &str, message: String) {
         self.show_dialog(MessageDialogKind::Error, title, message);
     }

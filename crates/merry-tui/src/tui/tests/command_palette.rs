@@ -540,15 +540,21 @@ fn permission_review_preserves_and_restores_interrupted_overlay() {
     state.open_settings_item(SettingItem::MouseScrollLines);
     assert!(matches!(state.overlay(), Some(Overlay::Settings(_))));
 
-    // An incoming permission prompt stacks above Settings instead of clobbering it.
+    // An incoming permission prompt lives in its dedicated dock slot without clobbering Settings.
     state.open_permission_review("approval-1".to_owned(), "action: cargo test".to_owned());
-    assert!(matches!(
-        state.overlay(),
-        Some(Overlay::PermissionReview(_))
-    ));
+    assert!(state.permission_dock().is_some());
+    assert!(matches!(state.overlay(), Some(Overlay::Settings(_))));
 
-    // Dismissing the permission review restores the interrupted Settings overlay intact.
+    // Closing the modal overlay never clears the dedicated permission dock.
+    state.close_overlay();
+    assert!(state.overlay().is_none());
+    assert!(state.permission_dock().is_some());
+
+    // Re-opening Settings still preserves the pending permission dock, and dismissing
+    // the permission dock leaves Settings intact.
+    state.open_settings_item(SettingItem::MouseScrollLines);
     state.dismiss_permission_review();
+    assert!(state.permission_dock().is_none());
     assert!(matches!(
         state.overlay(),
         Some(Overlay::Settings(settings))

@@ -572,14 +572,16 @@ pub(crate) fn session_context_window_tokens(
 
 pub(super) fn permission_review_view(
     request: &PermissionReviewRequest,
-    queue_total: usize,
+    queue_previews: Vec<crate::permission_prompt::PermissionQueueSummary>,
     presentation: crate::permission_prompt::PermissionReviewPresentation,
 ) -> crate::permission_prompt::PermissionReviewView {
+    let queue_total = queue_previews.len().max(1);
     crate::permission_prompt::PermissionReviewView::from_request_with_presentation(
         request,
         queue_total,
         presentation,
     )
+    .with_queue_previews(queue_previews)
 }
 
 pub(super) fn session_start(

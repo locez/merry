@@ -187,7 +187,7 @@ fn permission_options_note_fold_and_dialog_close_are_clickable() {
         title: "Network access".to_owned(),
         sandbox_badge: Some("Sandbox: workspace (rw)".to_owned()),
         actor_label: None,
-        command: "line1\nline2\nline3\nline4\nline5".to_owned(),
+        command: "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8".to_owned(),
         is_file_action: false,
         is_session_handoff: false,
         cwd: ".".to_owned(),
@@ -206,38 +206,55 @@ fn permission_options_note_fold_and_dialog_close_are_clickable() {
         ),
         ai_reviewer_active: true,
         queue_total: 1,
+        queue_previews: Vec::new(),
         plain_body: None,
     });
     let size = Size::new(86, 26);
     let buffer = draw(&mut state, size);
 
-    // Clicking the fold cue expands the command without resolving the modal.
+    // Clicking [Full] expands the dock to FullScreen so the full command is visible.
     assert_eq!(
-        click(&mut state, size, point(&buffer, "press v to expand")),
+        click(&mut state, size, point(&buffer, "[Full]")),
         ControllerEffect::None
     );
     let expanded = draw(&mut state, size);
-    assert!(rendered_buffer_text(&expanded).contains("line5"));
+    assert!(rendered_buffer_text(&expanded).contains("line8"));
+    assert!(rendered_buffer_text(&expanded).contains("[Dock]"));
 
-    // Clicking the Note input focuses it without resolving the modal.
+    // Clicking the Note input focuses it without submitting.
     assert_eq!(
-        click(&mut state, size, point(&expanded, "Note [Tab]:")),
+        click(&mut state, size, point(&expanded, "Note (Tab/n):")),
         ControllerEffect::None
     );
-    assert!(matches!(
-        state.overlay(),
-        Some(crate::tui::overlay::Overlay::PermissionReview(review)) if review.is_note_focused()
-    ));
+    assert!(
+        state
+            .permission_dock()
+            .is_some_and(|dock| dock.is_note_focused())
+    );
 
-    // Clicking option 2 resolves AllowSession.
+    // Single-clicking option 2 only moves focus (no accidental single-click submit!)
+    // and updates the Confirm button label.
     assert_eq!(
         click(&mut state, size, point(&expanded, "2. Allow for session")),
+        ControllerEffect::None
+    );
+    assert_eq!(
+        state.permission_dock().map(|dock| dock.selected_option()),
+        Some(1)
+    );
+    let selected = draw(&mut state, size);
+    assert!(rendered_buffer_text(&selected).contains("[ Confirm: Allow session ↵ ]"));
+
+    // Clicking [ Confirm: Allow session ↵ ] submits AllowSession.
+    assert_eq!(
+        click(&mut state, size, point(&selected, "Confirm: Allow session")),
         ControllerEffect::ResolvePermission {
             approval_id: "approval-9".to_owned(),
             action: PermissionOptionAction::AllowSession,
             note: None,
         }
     );
+    state.dismiss_permission_review();
 
     state.show_info_dialog("Notice", "Saved the provider".to_owned());
     let buffer = draw(&mut state, size);

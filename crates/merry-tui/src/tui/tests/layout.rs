@@ -660,6 +660,7 @@ fn layout_bottom() -> crate::tui::layout::BottomPaneHeights {
         queue: 0,
         completion: 0,
         plan_banner: 0,
+        permission_dock: 0,
         input: 3,
         status: 1,
     }

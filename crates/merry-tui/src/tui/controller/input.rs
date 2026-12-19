@@ -1,11 +1,15 @@
 //! Synchronous keyboard and paste input-to-effect translation; pointer routing lives in `pointer.rs`.
 
+use super::overlay_input::{
+    handle_plan_view_key, overlay_key_effect, session_picker_command_effect,
+};
 use crate::tui::{
     command_details::CommandNavigation,
     controller::ControllerEffect,
     input::{DraftImage, TuiSubmission},
-    keymap::KeyAction,
-    overlay::{Overlay, OverlayKeyResult},
+    keymap::{KeyAction, command_key_from_option_glyph, normalize_command_key},
+    overlay::Overlay,
+    permission_dock::{PermissionDockKeyResult, PermissionDockMode},
     preferences::TuiPreferences,
     state::{PendingEditCommit, TuiState},
 };
@@ -243,22 +247,15 @@ pub(crate) fn handle_key_event(key: KeyEvent, state: &mut TuiState) -> Controlle
 
 fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffect {
     state.clear_all_hovered_links();
-    if state.overlay().is_none() && state.clear_text_selection() && key.code == KeyCode::Esc {
-        return ControllerEffect::None;
-    }
-    if state.overlay().is_none() && state.history_search_active() {
-        return history_search_key(key, state);
-    }
-    if state.overlay().is_none() && state.is_editing_pending() {
-        return pending_edit_key(key, state);
-    }
+
+    // Priority 1: Modal `OverlayState.stack` top always takes precedence over the approval dock.
     if matches!(state.overlay(), Some(Overlay::CommandDetails(_)))
-        && state.keymap().action_for(key.into()) == Some(KeyAction::OpenCommandDetails)
+        && resolve_command_action(state, key) == Some(KeyAction::OpenCommandDetails)
     {
         return handle_key_action(KeyAction::OpenCommandDetails, state);
     }
     if matches!(state.overlay(), Some(Overlay::PlanView(_))) {
-        if state.keymap().action_for(key.into()) == Some(KeyAction::TogglePlan) {
+        if resolve_command_action(state, key) == Some(KeyAction::TogglePlan) {
             state.close_overlay();
             return ControllerEffect::None;
         }
@@ -268,6 +265,28 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
     if let Some(overlay) = state.overlay_mut() {
         let result = overlay.handle_key_with_permission_count(key, extra_permission_items);
         return overlay_key_effect(result, state);
+    }
+
+    if state.clear_text_selection() && key.code == KeyCode::Esc {
+        return ControllerEffect::None;
+    }
+
+    // Priority 2 (`Docked | FullScreen`) and Priority 3 (`MinimizedPeek`):
+    // dedicated permission dock takes precedence over Composer, history search, and pending edits.
+    if let Some(mode) = state.permission_dock().map(|dock| dock.mode()) {
+        return match mode {
+            PermissionDockMode::Docked | PermissionDockMode::FullScreen => {
+                handle_expanded_permission_key(key, state)
+            }
+            PermissionDockMode::MinimizedPeek => handle_minimized_permission_key(key, state),
+        };
+    }
+
+    if state.history_search_active() {
+        return history_search_key(key, state);
+    }
+    if state.is_editing_pending() {
+        return pending_edit_key(key, state);
     }
 
     if state.completion_menu().is_some() {
@@ -410,330 +429,92 @@ pub(super) fn input_is_auto_submittable_slash(state: &TuiState) -> bool {
     })
 }
 
-fn handle_plan_view_key(key: KeyEvent, state: &mut TuiState) -> ControllerEffect {
-    use crate::tui::plan_view::PlanViewAction;
-    let (can_review, plan_content) = match state.overlay() {
-        Some(Overlay::PlanView(view)) => {
-            let doc = state.plan().plan_by_id(view.selected_plan_id());
-            let can_review = doc.is_some_and(|d| {
-                matches!(
-                    d.summary.status,
-                    merry::events::PlanDocumentStatus::AwaitingApproval
-                        | merry::events::PlanDocumentStatus::Draft
-                )
-            });
-            let content = doc.map(|d| d.content.clone());
-            (can_review, content)
-        }
-        _ => return ControllerEffect::None,
+fn handle_expanded_permission_key(key: KeyEvent, state: &mut TuiState) -> ControllerEffect {
+    let Some(dock) = state.permission_dock_mut() else {
+        return ControllerEffect::None;
     };
-    let action = match state.overlay_mut() {
-        Some(Overlay::PlanView(view)) => view.handle_key(key, can_review, plan_content.as_deref()),
-        _ => return ControllerEffect::None,
-    };
-    match action {
-        PlanViewAction::Consumed => ControllerEffect::None,
-        PlanViewAction::Close => {
-            state.close_overlay();
-            ControllerEffect::None
-        }
-        PlanViewAction::StepPlan(delta) => {
-            state.step_plan_view(delta);
-            ControllerEffect::None
-        }
-        PlanViewAction::CopyText(text) => ControllerEffect::CopyText(text),
-        PlanViewAction::Approve {
-            plan_id,
-            note,
-            handoff,
-            launch_mode,
-        } => {
-            state.close_overlay();
-            ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::Approve {
-                plan_id,
-                note,
-                handoff,
-                launch_mode,
-            })
-        }
-        PlanViewAction::RequestChanges { plan_id, feedback } => {
-            state.close_overlay();
-            ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::RequestChanges {
-                plan_id,
-                feedback,
-            })
-        }
-        PlanViewAction::Abandon(plan_id) => {
-            state.close_overlay();
-            ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::Abandon(plan_id))
-        }
-    }
-}
-
-fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> ControllerEffect {
-    match result {
-        OverlayKeyResult::Consumed => ControllerEffect::None,
-        OverlayKeyResult::PreviousCommand => {
-            crate::tui::command_details::inspect_command(state, CommandNavigation::Previous)
-        }
-        OverlayKeyResult::NextCommand => {
-            crate::tui::command_details::inspect_command(state, CommandNavigation::Next)
-        }
-        OverlayKeyResult::CopyText(text) => ControllerEffect::CopyText(text),
-        OverlayKeyResult::Close => {
-            state.close_overlay();
-            ControllerEffect::None
-        }
-        OverlayKeyResult::Back => {
-            state.back_overlay();
-            ControllerEffect::None
-        }
-        OverlayKeyResult::Run(command) => {
-            crate::tui::command_controller::run_palette_command(command, state)
-        }
-        OverlayKeyResult::SwitchProvider(alias) => {
-            state.close_overlay();
-            ControllerEffect::Provider(
-                crate::tui::provider_overlay::ProviderOverlayAction::SelectProvider(alias),
-            )
-        }
-        OverlayKeyResult::SetReasoning(effort) => {
-            state.close_overlay();
-            if let Some(alias) = state.active_or_first_provider_alias() {
-                let model = state
-                    .preferences()
-                    .model_for_provider(&alias)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| state.model_label().to_owned());
-                let parsed = effort
-                    .as_deref()
-                    .and_then(|v| merry::providers::ReasoningEffort::new(v).ok());
-                ControllerEffect::Provider(
-                    crate::tui::provider_overlay::ProviderOverlayAction::SelectReasoning {
-                        alias,
-                        model,
-                        reasoning_effort: parsed,
-                        target: crate::tui::provider_selection::ModelPickerTarget::QuickReasoning,
-                    },
-                )
-            } else {
-                ControllerEffect::Provider(
-                    crate::tui::provider_overlay::ProviderOverlayAction::OpenProviderManager,
-                )
-            }
-        }
-        OverlayKeyResult::OpenSetting(item) => {
-            state.open_settings_item(item);
-            if item.category() == crate::tui::settings_overlay::SettingsCategory::Permissions {
-                ControllerEffect::RefreshPermissions
-            } else {
-                ControllerEffect::None
-            }
-        }
-        OverlayKeyResult::AdjustSetting(item, direction) => {
-            if state.adjust_setting(item, direction) {
-                preferences_effect(item, state.preferences().clone())
-            } else {
-                ControllerEffect::None
-            }
-        }
-        OverlayKeyResult::ToggleSetting(item) => {
-            if state.toggle_setting(item) {
-                preferences_effect(item, state.preferences().clone())
-            } else {
-                ControllerEffect::None
-            }
-        }
-        OverlayKeyResult::ResetSetting(item) => {
-            if state.reset_setting(item) {
-                preferences_effect(item, state.preferences().clone())
-            } else {
-                ControllerEffect::None
-            }
-        }
-        OverlayKeyResult::BeginSettingEdit(item) => {
-            state.begin_settings_inline_edit(item);
-            ControllerEffect::None
-        }
-        OverlayKeyResult::CommitSettingEdit { item, value } => {
-            if state.commit_settings_inline_edit(item, value) {
-                preferences_effect(item, state.preferences().clone())
-            } else {
-                ControllerEffect::None
-            }
-        }
-        OverlayKeyResult::PickSettingModel(item) => match state.settings_model_picker_request(item)
-        {
-            Some((alias, target)) => ControllerEffect::Provider(
-                crate::tui::provider_overlay::ProviderOverlayAction::OpenModelPicker {
-                    alias,
-                    target,
-                },
-            ),
-            None => {
-                state.set_settings_notice(Some(
-                    "Add or select a provider first before picking a model".to_owned(),
-                ));
-                ControllerEffect::None
-            }
-        },
-        OverlayKeyResult::PickSettingReasoning(item) => {
-            if !state.open_settings_reasoning_picker(item) {
-                state.set_settings_notice(Some(
-                    "Add or select a provider first before picking a thinking mode".to_owned(),
-                ));
-            }
-            ControllerEffect::None
-        }
-        OverlayKeyResult::OpenSettingChoices(item) => {
-            if !state.open_settings_choice_menu(item)
-                && state.adjust_setting(item, crate::tui::overlay::SettingDirection::Next)
-            {
-                preferences_effect(item, state.preferences().clone())
-            } else {
-                ControllerEffect::None
-            }
-        }
-        OverlayKeyResult::PreviewSettingChoice { item, index } => {
-            state.preview_setting_choice(item, index);
-            ControllerEffect::None
-        }
-        OverlayKeyResult::CommitSettingChoice => match state.commit_settings_choice() {
-            Some(item) => preferences_effect(item, state.preferences().clone()),
-            None => ControllerEffect::None,
-        },
-        OverlayKeyResult::CancelSettingChoice => {
-            state.cancel_settings_choice();
-            ControllerEffect::None
-        }
-        OverlayKeyResult::CaptureShortcut { action, key } => {
-            if state.apply_shortcut_capture(action, key) {
-                ControllerEffect::PersistPreferences(state.preferences().clone())
-            } else {
-                ControllerEffect::None
-            }
-        }
-        OverlayKeyResult::RevokePermissionEntry(index) => {
-            revoke_permission_entry_effect(index, state)
-        }
-        OverlayKeyResult::ActivatePermissionEntry(index) => {
-            use crate::tui::settings_permissions::PermissionManagedItem;
-            match state.managed_permission_items().get(index) {
-                Some(PermissionManagedItem::TrustWorkspaceReadWrite) => {
-                    ControllerEffect::TrustWorkspaceReadWrite
-                }
-                Some(PermissionManagedItem::ClearAllSessionGrants { .. }) => {
-                    ControllerEffect::ClearSessionGrants
-                }
-                Some(PermissionManagedItem::SavedWorkspace(_)) => {
-                    state.set_settings_notice(Some(
-                        "Press Backspace or Delete to remove this saved rule".to_owned(),
-                    ));
-                    ControllerEffect::None
-                }
-                Some(_) => {
-                    state.set_settings_notice(Some(
-                        "Press Backspace or Delete to revoke this entry".to_owned(),
-                    ));
-                    ControllerEffect::None
-                }
-                None => ControllerEffect::None,
-            }
-        }
-        OverlayKeyResult::ResolvePermission {
+    match dock.handle_key(key) {
+        PermissionDockKeyResult::Consumed => ControllerEffect::None,
+        PermissionDockKeyResult::Submit {
             approval_id,
             action,
             note,
-        } => {
-            state.dismiss_permission_review();
-            ControllerEffect::ResolvePermission {
-                approval_id,
-                action,
-                note,
+        } => ControllerEffect::ResolvePermission {
+            approval_id,
+            action,
+            note,
+        },
+    }
+}
+
+fn handle_minimized_permission_key(key: KeyEvent, state: &mut TuiState) -> ControllerEffect {
+    let plain_key = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+    if key.code == KeyCode::Enter && plain_key {
+        state.clear_pending_quit_arm();
+        if let Some(dock) = state.permission_dock_mut() {
+            dock.expand();
+        }
+        return ControllerEffect::None;
+    }
+    if key.code == KeyCode::Up && plain_key {
+        state.clear_pending_quit_arm();
+        return match state.scroll_timeline_up_and_maybe_load_archive(1) {
+            Some(segment) => ControllerEffect::LoadArchiveSegment(segment),
+            None => ControllerEffect::None,
+        };
+    }
+    if key.code == KeyCode::Down && plain_key {
+        state.clear_pending_quit_arm();
+        state.scroll_timeline_down_by(1);
+        return ControllerEffect::None;
+    }
+
+    match resolve_command_action(state, key) {
+        Some(KeyAction::CancelInputOrQuit) => {
+            if state.arm_or_confirm_quit_preserving_input() {
+                ControllerEffect::Quit
+            } else {
+                ControllerEffect::None
             }
         }
-        OverlayKeyResult::InsertSkill(name) => {
-            state.close_overlay();
-            state.insert_skill_token(&name);
+        Some(KeyAction::Quit) => {
+            state.clear_pending_quit_arm();
+            ControllerEffect::Quit
+        }
+        Some(
+            allowed @ (KeyAction::OpenCommandPanel
+            | KeyAction::OpenCommandDetails
+            | KeyAction::TogglePlan
+            | KeyAction::ScrollUp
+            | KeyAction::ScrollDown
+            | KeyAction::ReviewPreviousUserInput
+            | KeyAction::JumpToLatestResponse),
+        ) => {
+            state.clear_pending_quit_arm();
+            handle_key_action(allowed, state)
+        }
+        #[cfg(feature = "web")]
+        Some(KeyAction::OpenSessionInBrowser) => {
+            state.clear_pending_quit_arm();
+            handle_key_action(KeyAction::OpenSessionInBrowser, state)
+        }
+        // `Esc` (`Interrupt`), `History*`, plain text, `Backspace`, `Delete`, and other
+        // composer-mutating actions are safely swallowed while approval is pending.
+        _ => {
+            state.clear_pending_quit_arm();
             ControllerEffect::None
         }
-        OverlayKeyResult::ConfirmHandoff(spec) => {
-            state.close_overlay();
-            ControllerEffect::ConfirmHandoff(spec)
-        }
-        OverlayKeyResult::SessionPicker(command) => session_picker_command_effect(command, state),
-        OverlayKeyResult::Provider(
-            crate::tui::provider_overlay::ProviderOverlayAction::Consumed
-            | crate::tui::provider_overlay::ProviderOverlayAction::Back,
-        ) => ControllerEffect::None,
-        OverlayKeyResult::Provider(action) => ControllerEffect::Provider(action),
-        OverlayKeyResult::SubagentPrevious => {
-            state.step_subagent_inspect(-1);
-            ControllerEffect::RefreshSubagents
-        }
-        OverlayKeyResult::SubagentNext => {
-            state.step_subagent_inspect(1);
-            ControllerEffect::RefreshSubagents
-        }
-        OverlayKeyResult::SubagentRefresh => ControllerEffect::RefreshSubagents,
-        OverlayKeyResult::SubagentStop(agent_id) => ControllerEffect::CancelSubagent(agent_id),
-        OverlayKeyResult::SubagentSendMessage { agent_id, message } => {
-            ControllerEffect::SendSubagentMessage { agent_id, message }
-        }
-        OverlayKeyResult::RefreshBackgroundTask(id) => {
-            ControllerEffect::InspectBackgroundProcess(id)
-        }
-        OverlayKeyResult::StopBackgroundTask(id) => ControllerEffect::StopBackgroundProcess(id),
     }
 }
 
-fn revoke_permission_entry_effect(index: usize, state: &TuiState) -> ControllerEffect {
-    use crate::tui::settings_permissions::PermissionManagedItem;
-    match state.managed_permission_items().into_iter().nth(index) {
-        Some(PermissionManagedItem::TrustWorkspaceReadWrite) => {
-            ControllerEffect::TrustWorkspaceReadWrite
-        }
-        Some(PermissionManagedItem::ActiveSessionGrant { id, .. }) => {
-            ControllerEffect::RevokeSessionGrant(id)
-        }
-        Some(PermissionManagedItem::ClearAllSessionGrants { .. }) => {
-            ControllerEffect::ClearSessionGrants
-        }
-        Some(PermissionManagedItem::SessionReviewNote { id, .. }) => {
-            ControllerEffect::RevokeReviewGuidance(id)
-        }
-        Some(PermissionManagedItem::SavedWorkspace(item)) => {
-            ControllerEffect::DeleteSavedWorkspacePermission(item)
-        }
-        None => ControllerEffect::None,
-    }
-}
-
-pub(super) fn press_overlay(state: &mut TuiState, code: KeyCode) -> ControllerEffect {
-    let extra_permission_items = state.managed_permission_item_count();
-    let Some(overlay) = state.overlay_mut() else {
-        return ControllerEffect::None;
-    };
-    let result = overlay.handle_key_with_permission_count(
-        KeyEvent::new(code, KeyModifiers::NONE),
-        extra_permission_items,
-    );
-    overlay_key_effect(result, state)
-}
-
-pub(super) fn session_picker_command_effect(
-    command: crate::tui::session_picker::SessionPickerCommand,
-    state: &mut TuiState,
-) -> ControllerEffect {
-    use crate::tui::session_picker::SessionPickerCommand;
-    match command {
-        SessionPickerCommand::None => ControllerEffect::None,
-        SessionPickerCommand::Close => {
-            state.close_overlay();
-            ControllerEffect::None
-        }
-        other => ControllerEffect::SessionPickerAction(other),
-    }
+fn resolve_command_action(state: &TuiState, key: KeyEvent) -> Option<KeyAction> {
+    let normalized = normalize_command_key(key);
+    state.keymap().action_for(normalized.into()).or_else(|| {
+        command_key_from_option_glyph(key)
+            .and_then(|glyph_key| state.keymap().action_for(glyph_key.into()))
+    })
 }
 
 pub(crate) fn handle_paste_event(text: &str, state: &mut TuiState) -> ControllerEffect {
@@ -741,10 +522,14 @@ pub(crate) fn handle_paste_event(text: &str, state: &mut TuiState) -> Controller
     let effect = if let Some(Overlay::SessionPicker(picker)) = state.overlay_mut() {
         let command = picker.handle_paste(text);
         session_picker_command_effect(command, state)
+    } else if state.insert_overlay_paste(text) {
+        ControllerEffect::None
+    } else if let Some(dock) = state.permission_dock_mut() {
+        dock.insert_paste(text);
+        ControllerEffect::None
     } else {
-        let handled = state.overlay().is_none()
-            && (state.history_search_paste(text) || state.paste_into_pending_edit(text));
-        if !handled && !state.insert_overlay_paste(text) {
+        let handled = state.history_search_paste(text) || state.paste_into_pending_edit(text);
+        if !handled {
             state.insert_input_paste(text);
         }
         ControllerEffect::None

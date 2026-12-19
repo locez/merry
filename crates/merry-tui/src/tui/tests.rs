@@ -209,6 +209,7 @@ mod output_preview;
 mod output_rate;
 
 mod patch_projection;
+mod permission_dock;
 
 mod process_projection;
 

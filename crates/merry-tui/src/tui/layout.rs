@@ -103,6 +103,7 @@ pub(crate) struct BottomPaneHeights {
     pub(crate) queue: u16,
     pub(crate) completion: u16,
     pub(crate) plan_banner: u16,
+    pub(crate) permission_dock: u16,
     pub(crate) input: u16,
     pub(crate) status: u16,
 }
@@ -115,6 +116,7 @@ pub(crate) struct TimelineRects {
     pub(crate) queue: Option<Rect>,
     pub(crate) completion: Rect,
     pub(crate) plan_banner: Option<Rect>,
+    pub(crate) permission_dock: Option<Rect>,
     pub(crate) input: Rect,
     pub(crate) status: Rect,
 }
@@ -134,14 +136,22 @@ pub(crate) fn cockpit_layout(
     profile: ViewportProfile,
     bottom: BottomPaneHeights,
 ) -> TimelineRects {
+    let min_timeline = if bottom.permission_dock >= area.height.saturating_sub(1 + bottom.status)
+        && bottom.permission_dock > 0
+    {
+        0
+    } else {
+        1
+    };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
-            Constraint::Min(1),
+            Constraint::Min(min_timeline),
             Constraint::Length(bottom.queue),
             Constraint::Length(bottom.completion),
             Constraint::Length(bottom.plan_banner),
+            Constraint::Length(bottom.permission_dock),
             Constraint::Length(bottom.input),
             Constraint::Length(bottom.status),
         ])
@@ -155,7 +165,8 @@ pub(crate) fn cockpit_layout(
         queue: (bottom.queue > 0).then(|| constrain_to_spine(rows[2], spine)),
         completion: constrain_to_spine(rows[3], spine),
         plan_banner: (bottom.plan_banner > 0).then(|| constrain_to_spine(rows[4], spine)),
-        input: constrain_to_spine(rows[5], spine),
-        status: rows[6],
+        permission_dock: (bottom.permission_dock > 0).then(|| constrain_to_spine(rows[5], spine)),
+        input: constrain_to_spine(rows[6], spine),
+        status: rows[7],
     }
 }

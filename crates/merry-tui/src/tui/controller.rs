@@ -28,6 +28,8 @@ pub(in crate::tui) use completions::{ControllerCompletion, apply_controller_comp
 pub(crate) use effect_types::{ControllerEffect, ControllerExit};
 pub(super) use effects::apply_preferences_and_sync_model;
 #[cfg(test)]
+pub(in crate::tui) use effects::apply_resolve_permission_effect;
+#[cfg(test)]
 use effects::drain_background_tasks;
 #[cfg(test)]
 pub(super) use effects::{apply_provider_tier_effect, persist_submitted_input_history};
@@ -50,6 +52,7 @@ mod completions;
 mod effect_types;
 mod effects;
 mod input;
+mod overlay_input;
 mod pointer;
 mod pointer_overlay;
 mod scroll;
@@ -97,10 +100,10 @@ pub(super) struct ModelDiscoveryCompletion {
 }
 
 pub(crate) fn derive_tui_program_status(state: &TuiState) -> ProgramStatusReport {
-    if let Some(crate::tui::overlay::Overlay::PermissionReview(review)) = state.overlay() {
+    if let Some(dock) = state.permission_dock() {
         return ProgramStatusReport::blocked(
             ProgramStatusKind::Permission,
-            &format_permission_blocked_message(&review.view().command),
+            &format_permission_blocked_message(&dock.view().command),
         );
     }
     if state.is_active_run() || state.is_distilling_handoff() {
@@ -397,10 +400,18 @@ pub(crate) async fn run_controller(
                                 handoff_cancel: &mut handoff_cancel,
                                 subagent_live_stream: &mut subagent_live_stream,
                             };
+                            let resolves_permission =
+                                matches!(effect, ControllerEffect::ResolvePermission { .. });
                             if let Some(exit) =
                                 dispatch_effect(effect, &mut session, &mut state, services).await?
                             {
                                 pending_exit = Some(exit);
+                                break;
+                            }
+                            if resolves_permission {
+                                // Stop consuming this drained batch so a rapid double-Enter or
+                                // double-click on `[ Confirm ]` cannot submit 2/2 or a revealed
+                                // Composer draft before the updated frame renders.
                                 break;
                             }
                         }
@@ -504,10 +515,6 @@ pub(crate) async fn run_controller(
                     };
                     if let Some(view) = session.enqueue_permission_review(request) {
                         state.open_permission_review_view(view);
-                    } else {
-                        state.set_permission_review_queue_total(
-                            session.pending_permission_review_count(),
-                        );
                     }
                     sync_tui_status(terminal, &session, &state);
                     render_once(terminal, &mut state)?;
@@ -743,6 +750,7 @@ fn needs_refresh(state: &TuiState) -> bool {
     state.is_active_run()
         || state.is_distilling_handoff()
         || state.has_active_subagents()
+        || state.permission_dock().is_some()
         || state.has_running_background_processes()
         || state.inspected_background_process_id().is_some()
         || state.has_active_timeline_scroll_animation()

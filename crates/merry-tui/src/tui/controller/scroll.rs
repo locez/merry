@@ -3,6 +3,7 @@
 use crate::tui::{
     controller::ControllerEffect,
     overlay::{Overlay, OverlayKeyResult},
+    permission_dock::PermissionDockMode,
     render::cockpit_rects,
     state::TuiState,
 };
@@ -99,12 +100,31 @@ fn handle_mouse_scroll_by_inner(
         } else {
             picker.scroll_down()
         };
-        return super::input::session_picker_command_effect(command, state);
+        return super::overlay_input::session_picker_command_effect(command, state);
     }
     if scroll_active_overlay(state, up, lines) || state.overlay().is_some() {
         return ControllerEffect::None;
     }
-    if state.history_search_active() {
+    if let Some(mode) = state.permission_dock().map(|dock| dock.mode()) {
+        match mode {
+            PermissionDockMode::FullScreen => {
+                scroll_permission_dock(state, up, lines);
+                return ControllerEffect::None;
+            }
+            PermissionDockMode::Docked => {
+                let rects = cockpit_rects(terminal_size, state);
+                if rects
+                    .permission_dock
+                    .is_some_and(|rect| rect.contains(position))
+                {
+                    scroll_permission_dock(state, up, lines);
+                    return ControllerEffect::None;
+                }
+            }
+            PermissionDockMode::MinimizedPeek => {}
+        }
+    }
+    if state.permission_dock().is_none() && state.history_search_active() {
         if up {
             state.newer_history_search();
         } else {
@@ -127,21 +147,22 @@ fn handle_mouse_scroll_by_inner(
     }
 }
 
+fn scroll_permission_dock(state: &mut TuiState, up: bool, lines: usize) {
+    if let Some(dock) = state.permission_dock_mut() {
+        if up {
+            dock.scroll_command_up(lines);
+        } else {
+            dock.scroll_command_down(lines);
+        }
+    }
+}
+
 fn scroll_active_overlay(state: &mut TuiState, up: bool, lines: usize) -> bool {
     let extra_permission_items = state.managed_permission_item_count();
     let Some(overlay) = state.overlay_mut() else {
         return false;
     };
     match overlay {
-        Overlay::PermissionReview(review) => {
-            let step = u16::try_from(lines).unwrap_or(u16::MAX).max(1);
-            if up {
-                review.scroll_up(step);
-            } else {
-                review.scroll_down(step);
-            }
-            true
-        }
         Overlay::SubagentInspect(takeover) => {
             let step = lines.max(1);
             if up {

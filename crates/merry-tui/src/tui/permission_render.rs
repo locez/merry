@@ -1,731 +1,724 @@
-//! Structured renderer and pointer hit-testing for the permission review modal.
+//! Elastic bottom Approval Dock renderer, shared lightweight geometry, and pointer hit-testing.
+
+mod content;
 
 use super::{
-    click_target::OverlayPointer,
-    modal_frame::{modal_selection_style, render_modal_container},
-    overlay::PermissionReviewOverlay,
-    overlay_render::{centered_rect, code_surface_style, inset, semantic_style},
+    layout::{HeightClass, ViewportProfile, WidthClass},
+    modal_frame::{modal_selection_style, modal_surface_style},
+    overlay_render::{code_surface_style, semantic_style},
+    permission_dock::{PermissionDockMode, PermissionDockState},
     state::TuiState,
+    text_wrap::truncate_columns,
     theme::SemanticColor,
 };
-use crate::permission_prompt::{
-    PermissionCapabilityBadge, PermissionFallbackNotice, PermissionOptionAction,
-    PermissionReviewView, human_trigger_label,
+use crate::permission_prompt::PermissionOptionAction;
+use content::{
+    build_command_lines, build_cramped_meta_line, build_meta_lines, build_queue_pills_spans,
+    count_command_lines, count_meta_lines,
 };
-use merry::permissions::{PathAccess, PermissionReviewRisk};
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
+    layout::{Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
-const MAX_PERMISSION_OVERLAY_WIDTH: u16 = 86;
-const COMMAND_COLLAPSE_MAX_LINES: usize = 3;
-const NOTE_PREFIX: &str = "Note [Tab]: ";
+const HIDE_BTN: &str = "[↓ Hide]";
+const CRAMPED_SCROLL_RESERVE: u16 = 7;
 
-/// Clickable regions inside the permission review modal.
+/// Clickable regions inside the dedicated permission approval dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PermissionReviewPointer {
-    /// Clicked one of the vertical radio options (`0..options.len()`).
+pub(crate) enum PermissionDockPointer {
+    Expand,
     Option(usize),
-    /// Clicked the single-line Note input row.
     NoteInput,
-    /// Clicked the `… (+N lines, press v to expand)` / collapse cue.
-    ToggleCommandExpand,
+    Confirm,
+    ToggleFullScreen,
+    Minimize,
+    ScrollCommandUp,
+    ScrollCommandDown,
 }
 
-struct BodyRender {
-    lines: Vec<Line<'static>>,
-    expand_toggle_line: Option<usize>,
-    command_collapsible: bool,
-}
-
-struct PermissionLayout {
-    region: Rect,
-    body: Rect,
-    divider: Option<Rect>,
+struct DockGeometry {
+    is_cramped: bool,
+    full_btn: Rect,
+    hide_btn: Rect,
+    pills_row: Option<Rect>,
+    meta: Option<Rect>,
+    cmd_box: Rect,
+    cmd_text: Rect,
+    cmd_scroll: Option<(Rect, Rect)>,
     options: Rect,
+    divider: Option<Rect>,
     note: Rect,
-    hint: Option<Rect>,
-    body_render: BodyRender,
+    confirm: Rect,
+    confirm_label: String,
+    cmd_total_lines: usize,
+    cmd_max_scroll: usize,
 }
 
-pub(crate) fn render_permission_review(
+fn layout_inputs(
+    dock: &PermissionDockState,
+    width: u16,
+    profile: ViewportProfile,
+) -> (bool, bool, bool, u16, u16, u16, u16, usize, usize) {
+    let view = dock.view();
+    let full = dock.mode() == PermissionDockMode::FullScreen;
+    let cramped = !full && matches!(profile.height, HeightClass::Cramped);
+    let compact = matches!(profile.width, WidthClass::Compact);
+    let h_pad = u16::from(width >= 60);
+    let inner_w = width.saturating_sub(2 + h_pad * 2).max(1);
+    let w = usize::from(inner_w);
+    let opt_rows = u16::try_from(view.options.len()).unwrap_or(4).max(1);
+    let pills = u16::from(!cramped && view.queue_previews.len() > 1 && width < 84);
+    let meta_n = count_meta_lines(view, w, cramped);
+    let cmd_n = count_command_lines(
+        view,
+        if cramped {
+            w
+        } else {
+            w.saturating_sub(2).max(1)
+        },
+    );
+    (
+        full, cramped, compact, h_pad, inner_w, opt_rows, pills, meta_n, cmd_n,
+    )
+}
+
+/// Computes the desired vertical height for the elastic bottom approval dock in `Docked` mode.
+pub(crate) fn desired_permission_dock_height(
+    dock: &PermissionDockState,
+    profile: ViewportProfile,
+    total_height: u16,
+) -> u16 {
+    let (_, cramped, compact, _, _, opt_rows, pills, meta_n, cmd_n) =
+        layout_inputs(dock, profile.spine.width, profile);
+    if cramped {
+        // Strict Cramped budget (<= 10 rows on 48x19): top 1 + meta <=1 + borderless cmd <=2
+        // + options <=4 + divider 0 + merged note/confirm 1 + bottom 1 <= 10 rows.
+        let desired =
+            3 + u16::from(meta_n > 0) + u16::try_from(cmd_n.clamp(1, 2)).unwrap_or(2) + opt_rows;
+        return desired
+            .min(10u16.min(total_height.saturating_sub(5).max(4)))
+            .max(1);
+    }
+    let fixed = 3 + pills + opt_rows + if compact { 2 } else { 1 };
+    let max_dock = ((u32::from(total_height) * 60).div_ceil(100) as u16)
+        .min(total_height.saturating_sub(6))
+        .max(fixed.saturating_add(3).min(total_height.saturating_sub(2)));
+    let desired = fixed
+        .saturating_add(u16::try_from(meta_n).unwrap_or(u16::MAX))
+        .saturating_add(u16::try_from(cmd_n.max(1) + 2).unwrap_or(u16::MAX));
+    desired.min(max_dock).max(1)
+}
+
+pub(crate) fn render_permission_dock(
     frame: &mut Frame<'_>,
     state: &TuiState,
-    review: &PermissionReviewOverlay,
+    dock: &PermissionDockState,
+    area: Rect,
 ) {
-    let area = frame.area();
-    let view = review.view();
-    let layout = permission_layout(area, state, review);
-
-    let border_slot = border_color_for_view(view);
-    let mut block = Block::default()
-        .title(Line::from(vec![
-            Span::styled(
-                state.primary_brand_badge(),
-                semantic_style(state, SemanticColor::Status).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" {} ", view.title),
-                semantic_style(state, border_slot).add_modifier(Modifier::BOLD),
-            ),
-        ]))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(semantic_style(state, border_slot).add_modifier(Modifier::BOLD));
-
-    if let Some(right_title) = title_badges_line(state, view) {
-        block = block.title(right_title.alignment(Alignment::Right));
+    if area.is_empty() {
+        return;
     }
-    render_modal_container(frame, state.theme(), layout.region, block);
+    if dock.mode() == PermissionDockMode::MinimizedPeek {
+        render_minimized_peek(frame, state, dock, area);
+        return;
+    }
+    let profile = ViewportProfile::for_area(frame.area(), state.max_reading_width());
+    let geo = dock_geometry(dock, area, profile);
+    let view = dock.view();
+    let slot = risk_slot(view.is_critical() || view.is_high_risk);
+    let bg = modal_surface_style(state);
 
-    let total_lines = layout.body_render.lines.len();
-    let visible_lines = usize::from(layout.body.height).max(1);
-    let max_scroll = total_lines.saturating_sub(visible_lines);
-    let max_scroll_u16 = u16::try_from(max_scroll).unwrap_or(u16::MAX);
-    review.set_max_scroll(max_scroll_u16);
-    let scroll = usize::from(review.scroll()).min(max_scroll);
-    let has_scrollbar = max_scroll > 0 && layout.body.width >= 4;
-    let body_text_area = Rect::new(
-        layout.body.x,
-        layout.body.y,
-        layout.body.width.saturating_sub(u16::from(has_scrollbar)),
-        layout.body.height,
-    );
-
+    frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(layout.body_render.lines)
-            .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
-        body_text_area,
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Thick)
+            .border_style(bold_style(state, slot, Style::default()))
+            .style(bg),
+        area,
     );
-    if has_scrollbar {
-        crate::tui::modal_frame::render_scrollbar(
-            frame,
-            state,
-            layout.body,
-            total_lines,
-            visible_lines,
-            scroll,
-            true,
-        );
+    render_top_bar(frame, state, dock, area, &geo, slot, bg);
+    if let Some(r) = geo.pills_row {
+        let spans = build_queue_pills_spans(state, &view.queue_previews, usize::from(r.width));
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(bg), r);
     }
-
-    if let Some(divider) = layout.divider {
-        let line = "─".repeat(usize::from(divider.width));
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                line,
-                semantic_style(state, SemanticColor::Border),
-            ))),
-            divider,
-        );
-    }
-
-    render_options(frame, state, review, layout.options);
-    render_note_row(frame, state, review, layout.note);
-    if let Some(hint_rect) = layout.hint {
-        render_hint_row(
-            frame,
-            state,
-            review,
-            hint_rect,
-            layout.body_render.command_collapsible,
-            max_scroll > 0,
-        );
-    }
-}
-
-pub(crate) fn permission_review_pointer(
-    state: &TuiState,
-    area: Rect,
-    review: &PermissionReviewOverlay,
-    position: Position,
-) -> Option<OverlayPointer> {
-    let layout = permission_layout(area, state, review);
-    if !layout.region.contains(position) {
-        return None;
-    }
-    if layout.options.contains(position) {
-        let row = usize::from(position.y.saturating_sub(layout.options.y));
-        if row < review.view().options.len() {
-            return Some(OverlayPointer::Permission(PermissionReviewPointer::Option(
-                row,
-            )));
-        }
-    }
-    if layout.note.contains(position) {
-        return Some(OverlayPointer::Permission(
-            PermissionReviewPointer::NoteInput,
-        ));
-    }
-    if layout.body.contains(position)
-        && let Some(toggle_line) = layout.body_render.expand_toggle_line
-    {
-        let total_lines = layout.body_render.lines.len();
-        let visible_lines = usize::from(layout.body.height).max(1);
-        let max_scroll = total_lines.saturating_sub(visible_lines);
-        let scroll = usize::from(review.scroll()).min(max_scroll);
-        let clicked_line = scroll.saturating_add(usize::from(position.y - layout.body.y));
-        if clicked_line == toggle_line {
-            return Some(OverlayPointer::Permission(
-                PermissionReviewPointer::ToggleCommandExpand,
-            ));
-        }
-    }
-    None
-}
-
-fn permission_layout(
-    area: Rect,
-    state: &TuiState,
-    review: &PermissionReviewOverlay,
-) -> PermissionLayout {
-    let view = review.view();
-    let desired_width = area
-        .width
-        .saturating_sub(4)
-        .min(MAX_PERMISSION_OVERLAY_WIDTH)
-        .max(area.width.min(28));
-    let content_width = usize::from(desired_width.saturating_sub(4)).max(1);
-    let body_render = build_body_lines(state, review, content_width);
-
-    let option_rows = u16::try_from(view.options.len()).unwrap_or(3).max(1);
-    let available_height = area.height.saturating_sub(2).max(8);
-    let show_divider = available_height >= option_rows.saturating_add(7);
-    let show_hint = available_height >= option_rows.saturating_add(6);
-    let bottom_rows = option_rows
-        .saturating_add(1) // note row
-        .saturating_add(u16::from(show_divider))
-        .saturating_add(u16::from(show_hint));
-
-    let max_height = available_height.min(34);
-    let min_height = available_height.min(bottom_rows.saturating_add(4));
-    let desired_height = u16::try_from(
-        body_render
-            .lines
-            .len()
-            .saturating_add(usize::from(bottom_rows) + 4),
-    )
-    .unwrap_or(max_height)
-    .clamp(min_height, max_height);
-
-    let region = centered_rect(area, desired_width, desired_height);
-    let inner = inset(region, 2, 1);
-
-    let mut constraints = vec![Constraint::Min(1)];
-    if show_divider {
-        constraints.push(Constraint::Length(1));
-    }
-    constraints.push(Constraint::Length(option_rows));
-    constraints.push(Constraint::Length(1)); // note
-    if show_hint {
-        constraints.push(Constraint::Length(1));
-    }
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(inner);
-
-    let mut cursor = 0usize;
-    let body = chunks[cursor];
-    cursor += 1;
-    let divider = if show_divider {
-        let rect = chunks[cursor];
-        cursor += 1;
-        Some(rect)
-    } else {
-        None
-    };
-    let options = chunks[cursor];
-    cursor += 1;
-    let note = chunks[cursor];
-    cursor += 1;
-    let hint = show_hint.then(|| chunks[cursor]);
-
-    PermissionLayout {
-        region,
-        body,
-        divider,
-        options,
-        note,
-        hint,
-        body_render,
-    }
-}
-
-fn border_color_for_view(view: &PermissionReviewView) -> SemanticColor {
-    if view.is_critical() || view.is_high_risk {
-        SemanticColor::Error
-    } else {
-        SemanticColor::Warning
-    }
-}
-
-fn title_badges_line(state: &TuiState, view: &PermissionReviewView) -> Option<Line<'static>> {
-    let mut spans = Vec::new();
-    let sep = |spans: &mut Vec<Span<'static>>| {
-        if !spans.is_empty() {
-            spans.push(Span::styled(
-                " · ",
-                semantic_style(state, SemanticColor::Muted),
-            ));
+    if let Some(r) = geo.meta {
+        let lines = if geo.is_cramped {
+            build_cramped_meta_line(state, view, usize::from(r.width))
+                .into_iter()
+                .collect()
         } else {
-            spans.push(Span::raw(" "));
-        }
-    };
-
-    if let Some(sandbox) = &view.sandbox_badge {
-        sep(&mut spans);
-        let slot = if sandbox.contains("off") {
-            SemanticColor::Warning
-        } else {
-            SemanticColor::Muted
+            build_meta_lines(state, view, usize::from(r.width))
         };
-        spans.push(Span::styled(
-            format!("[{sandbox}]"),
-            semantic_style(state, slot).add_modifier(Modifier::BOLD),
-        ));
+        frame.render_widget(Paragraph::new(lines).style(bg), r);
     }
-
-    if let Some(PermissionFallbackNotice::ModelDenied { risk, .. }) = &view.fallback {
-        let (label, slot) = risk_badge(*risk);
-        sep(&mut spans);
-        spans.push(Span::styled(
-            format!("[{label}]"),
-            semantic_style(state, slot).add_modifier(Modifier::BOLD),
-        ));
-    } else if view.is_high_risk {
-        sep(&mut spans);
-        spans.push(Span::styled(
-            "[HIGH RISK]",
-            semantic_style(state, SemanticColor::Error).add_modifier(Modifier::BOLD),
-        ));
+    dock.set_command_max_scroll(geo.cmd_max_scroll);
+    let cmd_lines = build_command_lines(state, view, usize::from(geo.cmd_text.width));
+    render_command_section(frame, state, dock, &geo, cmd_lines, bg);
+    render_options(frame, state, dock, geo.options, bg);
+    if let Some(r) = geo.divider {
+        render_span(
+            frame,
+            r,
+            "─".repeat(usize::from(r.width)),
+            semantic_style(state, SemanticColor::Border).patch(bg),
+        );
     }
+    render_note_and_confirm(frame, state, dock, &geo, bg);
+}
 
-    if view.queue_total > 1 {
-        sep(&mut spans);
-        spans.push(Span::styled(
-            format!("1/{}", view.queue_total),
-            semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    if spans.is_empty() {
+pub(crate) fn permission_dock_pointer(
+    profile: ViewportProfile,
+    area: Rect,
+    dock: &PermissionDockState,
+    pos: Position,
+) -> Option<PermissionDockPointer> {
+    if !area.contains(pos) {
         return None;
     }
-    spans.push(Span::raw(" "));
-    Some(Line::from(spans))
+    if dock.mode() == PermissionDockMode::MinimizedPeek {
+        return Some(PermissionDockPointer::Expand);
+    }
+    let geo = dock_geometry(dock, area, profile);
+    let hits = [
+        (geo.full_btn, PermissionDockPointer::ToggleFullScreen),
+        (geo.hide_btn, PermissionDockPointer::Minimize),
+    ];
+    if let Some((_, ptr)) = hits.into_iter().find(|(r, _)| r.contains(pos)) {
+        return Some(ptr);
+    }
+    if let Some((up, down)) = geo.cmd_scroll {
+        if up.contains(pos) {
+            return Some(PermissionDockPointer::ScrollCommandUp);
+        }
+        if down.contains(pos) {
+            return Some(PermissionDockPointer::ScrollCommandDown);
+        }
+    }
+    if geo.options.contains(pos) {
+        let row = usize::from(pos.y.saturating_sub(geo.options.y));
+        if row < dock.view().options.len() {
+            return Some(PermissionDockPointer::Option(row));
+        }
+    }
+    if geo.confirm.contains(pos) {
+        return Some(PermissionDockPointer::Confirm);
+    }
+    geo.note
+        .contains(pos)
+        .then_some(PermissionDockPointer::NoteInput)
+}
+
+fn queue_count_suffix(total: usize) -> String {
+    if total > 1 {
+        format!(" (1/{total})")
+    } else {
+        String::new()
+    }
+}
+
+fn render_minimized_peek(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    dock: &PermissionDockState,
+    area: Rect,
+) {
+    let view = dock.view();
+    let bg = chip_bg(state, modal_surface_style(state));
+    let badge = state.primary_brand_badge().trim();
+    let count = queue_count_suffix(view.queue_total);
+    let full = format!("{badge} ▲ Permission pending{count} · Click or Enter to review");
+    let w = usize::from(area.width);
+    let text = if UnicodeWidthStr::width(full.as_str()) <= w.saturating_sub(2) {
+        full
+    } else {
+        format!("{badge} ▲ Permission{count} · Enter to review")
+    };
+    let style = bold_style(
+        state,
+        risk_slot(view.is_critical() || view.is_high_risk),
+        bg,
+    );
+    render_span(
+        frame,
+        area,
+        format!(" {}", truncate_columns(&text, w.saturating_sub(1).max(1))),
+        style,
+    );
+}
+
+fn dock_geometry(dock: &PermissionDockState, area: Rect, profile: ViewportProfile) -> DockGeometry {
+    let (full, cramped, compact, h_pad, inner_w, opt_rows, pills_rows, meta_n, mut cmd_n) =
+        layout_inputs(dock, area.width, profile);
+    let inner_x = area.x + 1 + h_pad;
+    let inner_h = area.height.saturating_sub(2);
+    let inner_bottom = area.bottom().saturating_sub(1);
+
+    let hide_w = u16::try_from(UnicodeWidthStr::width(HIDE_BTN)).unwrap_or(8);
+    let hide_x = area.right().saturating_sub(2 + hide_w).max(area.x);
+    let full_x = hide_x.saturating_sub(7).max(area.x);
+    let hide_btn = Rect::new(
+        hide_x,
+        area.y,
+        hide_w.min(area.right().saturating_sub(hide_x)),
+        1,
+    );
+    let full_btn = Rect::new(full_x, area.y, 6u16.min(hide_x.saturating_sub(full_x)), 1);
+
+    let stacked = !cramped && compact && inner_h >= opt_rows + 2;
+    let nc_rows: u16 = if stacked { 2 } else { 1 };
+    let div_rows = u16::from(!cramped && inner_h >= opt_rows + nc_rows + 4);
+    let upper = inner_h.saturating_sub(opt_rows + div_rows + nc_rows + pills_rows);
+
+    let (meta_h, cmd_box_h) = if cramped {
+        let mh = u16::from(meta_n > 0).min(upper.saturating_sub(1));
+        (mh, upper.saturating_sub(mh).min(2))
+    } else {
+        let min_cmd = 3u16.min(upper);
+        let mh = u16::try_from(meta_n)
+            .unwrap_or(u16::MAX)
+            .min(upper.saturating_sub(min_cmd));
+        let cb = upper.saturating_sub(mh);
+        let want = u16::try_from(cmd_n.max(1) + 2).unwrap_or(u16::MAX);
+        (mh, if full { cb } else { want.min(cb).max(min_cmd) })
+    };
+
+    let mut y = area.y + 1;
+    let mut take = |h: u16| -> Option<Rect> {
+        let c = h.min(inner_bottom.saturating_sub(y));
+        (c > 0).then(|| {
+            let r = Rect::new(inner_x, y, inner_w, c);
+            y += c;
+            r
+        })
+    };
+    let pills_row = take(pills_rows);
+    let mut meta = take(meta_h);
+    let cmd_box = take(cmd_box_h).unwrap_or_else(|| Rect::new(inner_x, y, inner_w, 0));
+    let mut cmd_text = if cramped || cmd_box.height < 3 {
+        cmd_box
+    } else {
+        Rect::new(
+            cmd_box.x + 1,
+            cmd_box.y + 1,
+            cmd_box.width.saturating_sub(2).max(1),
+            cmd_box.height - 2,
+        )
+    };
+
+    let vis = usize::from(cmd_text.height);
+    let mut max_scroll = if vis == 0 {
+        0
+    } else {
+        cmd_n.saturating_sub(vis)
+    };
+    let cmd_scroll = (max_scroll > 0 && inner_w >= 14).then(|| {
+        let btn_y = if cramped {
+            if let Some(m) = meta.as_mut() {
+                m.width = m.width.saturating_sub(CRAMPED_SCROLL_RESERVE).max(1);
+                m.y
+            } else {
+                cmd_text.width = cmd_text.width.saturating_sub(CRAMPED_SCROLL_RESERVE).max(1);
+                cmd_n = count_command_lines(dock.view(), usize::from(cmd_text.width));
+                max_scroll = cmd_n.saturating_sub(vis);
+                cmd_box.y
+            }
+        } else {
+            cmd_box.y
+        };
+        let right = if cramped {
+            inner_x + inner_w
+        } else {
+            cmd_box.right().saturating_sub(2)
+        };
+        let dx = right.saturating_sub(3);
+        let ux = dx.saturating_sub(if cramped { 3 } else { 4 });
+        (Rect::new(ux, btn_y, 3, 1), Rect::new(dx, btn_y, 3, 1))
+    });
+
+    let options = Rect::new(
+        inner_x,
+        y,
+        inner_w,
+        opt_rows.min(inner_bottom.saturating_sub(y + nc_rows)),
+    );
+    y += options.height;
+    let divider = (div_rows > 0 && y + nc_rows < inner_bottom).then(|| {
+        let r = Rect::new(inner_x, y, inner_w, 1);
+        y += 1;
+        r
+    });
+
+    let confirm_label = confirm_button_label(dock, inner_w, stacked);
+    let (note, confirm) = if y >= inner_bottom {
+        (Rect::default(), Rect::default())
+    } else if stacked && y + 1 < inner_bottom {
+        (
+            Rect::new(inner_x, y, inner_w, 1),
+            Rect::new(inner_x, y + 1, inner_w, 1),
+        )
+    } else {
+        let bw = u16::try_from(UnicodeWidthStr::width(confirm_label.as_str()))
+            .unwrap_or(14)
+            .min(inner_w);
+        let cx = inner_x + inner_w.saturating_sub(bw);
+        (
+            Rect::new(inner_x, y, cx.saturating_sub(inner_x).saturating_sub(1), 1),
+            Rect::new(cx, y, bw, 1),
+        )
+    };
+
+    DockGeometry {
+        is_cramped: cramped,
+        full_btn,
+        hide_btn,
+        pills_row,
+        meta,
+        cmd_box,
+        cmd_text,
+        cmd_scroll,
+        options,
+        divider,
+        note,
+        confirm,
+        confirm_label,
+        cmd_total_lines: cmd_n,
+        cmd_max_scroll: max_scroll,
+    }
+}
+
+fn render_top_bar(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    dock: &PermissionDockState,
+    area: Rect,
+    geo: &DockGeometry,
+    slot: SemanticColor,
+    bg: Style,
+) {
+    let view = dock.view();
+    let badge = state.primary_brand_badge().trim();
+    let count = queue_count_suffix(view.queue_total);
+    let left_x = area.x + 2;
+    let left_max = usize::from(geo.full_btn.x.saturating_sub(left_x).saturating_sub(1));
+
+    let prefix_w = 4 + UnicodeWidthStr::width(badge);
+    let pills = (!geo.is_cramped && geo.pills_row.is_none() && view.queue_previews.len() > 1)
+        .then(|| left_max.saturating_sub(prefix_w + 18))
+        .filter(|&b| b >= 12)
+        .map(|b| build_queue_pills_spans(state, &view.queue_previews, b))
+        .filter(|s| !s.is_empty());
+    let pills_w: usize = pills.as_ref().map_or(0, |s| {
+        s.iter()
+            .map(|sp| UnicodeWidthStr::width(sp.content.as_ref()))
+            .sum::<usize>()
+            + 3
+    });
+    let title = truncate_columns(
+        &format!("{}{count}", view.title),
+        left_max.saturating_sub(prefix_w + pills_w + 1),
+    );
+    let mut spans = vec![
+        Span::styled(" ", bg),
+        Span::styled(badge, bold_style(state, SemanticColor::Status, bg)),
+        Span::styled(" ▲ ", bold_style(state, slot, bg)),
+        Span::styled(title, bold_style(state, slot, bg)),
+    ];
+    if let Some(p) = pills {
+        spans.push(Span::styled(" ━ ", semantic_style(state, slot).patch(bg)));
+        spans.extend(p);
+    }
+    spans.push(Span::styled(" ", bg));
+    if left_max > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(left_x, area.y, left_max as u16, 1),
+        );
+    }
+    let btn_style = bold_style(state, SemanticColor::Focus, chip_bg(state, bg));
+    let full = if dock.mode() == PermissionDockMode::FullScreen {
+        "[Dock]"
+    } else {
+        "[Full]"
+    };
+    render_span(frame, geo.full_btn, full, btn_style);
+    render_span(frame, geo.hide_btn, HIDE_BTN, btn_style);
+}
+
+fn render_command_section(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    dock: &PermissionDockState,
+    geo: &DockGeometry,
+    cmd_lines: Vec<Line<'static>>,
+    bg: Style,
+) {
+    if geo.cmd_box.is_empty() {
+        return;
+    }
+    let view = dock.view();
+    let scroll = dock.command_scroll().min(geo.cmd_max_scroll);
+    let cmd_bg = code_surface_style(state);
+
+    if geo.is_cramped || geo.cmd_box.height < 3 {
+        frame.render_widget(Block::default().style(cmd_bg), geo.cmd_box);
+    } else {
+        let heading = if view.is_file_action {
+            "TARGET"
+        } else {
+            "COMMAND"
+        };
+        let total = geo.cmd_total_lines.max(1);
+        let vis = usize::from(geo.cmd_text.height).max(1);
+        let range = if geo.cmd_max_scroll > 0 {
+            format!(" ({}-{}/{total})", scroll + 1, (scroll + vis).min(total))
+        } else {
+            String::new()
+        };
+        let cwd = if !view.is_file_action && view.plain_body.is_none() {
+            format!(" · cwd {}", view.cwd)
+        } else {
+            String::new()
+        };
+        let budget = usize::from(geo.cmd_box.width).saturating_sub(if geo.cmd_max_scroll > 0 {
+            14
+        } else {
+            4
+        });
+        let title = truncate_columns(&format!(" {heading}{range}{cwd} "), budget);
+        frame.render_widget(
+            Block::default()
+                .title(Line::from(Span::styled(
+                    title,
+                    bold_style(state, SemanticColor::Muted, bg),
+                )))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(semantic_style(state, SemanticColor::Border))
+                .style(cmd_bg),
+            geo.cmd_box,
+        );
+    }
+    if !geo.cmd_text.is_empty() {
+        frame.render_widget(
+            Paragraph::new(cmd_lines)
+                .style(cmd_bg)
+                .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
+            geo.cmd_text,
+        );
+    }
+    if let Some((up, down)) = geo.cmd_scroll {
+        let style = bold_style(state, SemanticColor::Focus, bg);
+        render_span(frame, up, "[▲]", style);
+        render_span(frame, down, "[▼]", style);
+    }
 }
 
 fn render_options(
     frame: &mut Frame<'_>,
     state: &TuiState,
-    review: &PermissionReviewOverlay,
+    dock: &PermissionDockState,
     rect: Rect,
+    bg: Style,
 ) {
-    if rect.width == 0 || rect.height == 0 {
+    if rect.is_empty() {
         return;
     }
-    let view = review.view();
-    let selected_idx = review.selected_option();
-    let width = usize::from(rect.width);
-    let note_focused = review.is_note_focused();
-
-    let mut lines = Vec::with_capacity(view.options.len());
-    for (index, option) in view.options.iter().enumerate() {
-        let is_selected = index == selected_idx;
-        let pointer = if is_selected { "› " } else { "  " };
-        let label = format!("{pointer}{}. {}", index + 1, option.label);
-        let base_style = if is_selected && !note_focused {
-            modal_selection_style(state, true)
-        } else {
-            code_surface_style(state)
-        };
-        let accent_slot = match option.action {
-            PermissionOptionAction::Deny => SemanticColor::Error,
-            PermissionOptionAction::AllowOnce
-            | PermissionOptionAction::AllowSession
-            | PermissionOptionAction::AllowWorkspace => SemanticColor::Success,
-        };
-        let label_style = if is_selected {
-            base_style
-                .patch(semantic_style(state, accent_slot))
-                .add_modifier(Modifier::BOLD)
-        } else {
-            base_style.patch(semantic_style(state, SemanticColor::Assistant))
-        };
-        let hint_style = base_style.patch(semantic_style(state, SemanticColor::Muted));
-
-        let label_width = UnicodeWidthStr::width(label.as_str());
-        let hint_width = UnicodeWidthStr::width(option.scope_hint.as_str());
-        let mut spans = vec![Span::styled(label, label_style)];
-        if width > label_width + 3 && hint_width > 0 {
-            let max_hint = width.saturating_sub(label_width + 2);
-            let hint_text = truncate_text(&option.scope_hint, max_hint);
-            let pad =
-                width.saturating_sub(label_width + UnicodeWidthStr::width(hint_text.as_str()));
-            spans.push(Span::styled(" ".repeat(pad.max(2)), base_style));
-            spans.push(Span::styled(hint_text, hint_style));
-        } else if width > label_width {
-            spans.push(Span::styled(
-                " ".repeat(width.saturating_sub(label_width)),
-                base_style,
-            ));
-        }
-        lines.push(Line::from(spans));
-    }
-
+    let (sel, width, nf) = (
+        dock.selected_option(),
+        usize::from(rect.width),
+        dock.is_note_focused(),
+    );
+    let lines: Vec<Line<'static>> = dock
+        .view()
+        .options
+        .iter()
+        .enumerate()
+        .map(|(i, opt)| {
+            let is_sel = i == sel;
+            let base = if is_sel && !nf {
+                modal_selection_style(state, true)
+            } else {
+                bg
+            };
+            let accent = if opt.action == PermissionOptionAction::Deny {
+                SemanticColor::Error
+            } else {
+                SemanticColor::Success
+            };
+            let l_style = if is_sel {
+                bold_style(state, accent, base)
+            } else {
+                base.patch(semantic_style(state, SemanticColor::Assistant))
+            };
+            let label = truncate_columns(
+                &format!(
+                    "{}{}. {}",
+                    if is_sel { "▌ " } else { "  " },
+                    i + 1,
+                    opt.label
+                ),
+                width,
+            );
+            let lw = UnicodeWidthStr::width(label.as_str());
+            let mut spans = vec![Span::styled(label, l_style)];
+            if width >= 48 && width > lw + 4 && !opt.scope_hint.is_empty() {
+                let hint = truncate_columns(&opt.scope_hint, width.saturating_sub(lw + 2));
+                let pad = width.saturating_sub(lw + UnicodeWidthStr::width(hint.as_str()));
+                spans.push(Span::styled(" ".repeat(pad.max(2)), base));
+                spans.push(Span::styled(
+                    hint,
+                    base.patch(semantic_style(state, SemanticColor::Muted)),
+                ));
+            } else if width > lw {
+                spans.push(Span::styled(" ".repeat(width - lw), base));
+            }
+            Line::from(spans)
+        })
+        .collect();
     frame.render_widget(Paragraph::new(lines), rect);
 }
 
-fn render_note_row(
+fn render_note_and_confirm(
     frame: &mut Frame<'_>,
     state: &TuiState,
-    review: &PermissionReviewOverlay,
-    rect: Rect,
+    dock: &PermissionDockState,
+    geo: &DockGeometry,
+    bg: Style,
 ) {
-    if rect.width == 0 || rect.height == 0 {
-        return;
-    }
-    let view = review.view();
-    let focused = review.is_note_focused();
-    let prefix_width = UnicodeWidthStr::width(NOTE_PREFIX);
-    let input_width = usize::from(rect.width).saturating_sub(prefix_width).max(1);
-    let prefix_style = if focused {
-        semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD)
+    let focused = dock.is_note_focused();
+    let prefix = if geo.note.width >= 34 {
+        "Note (Tab/n): "
     } else {
-        semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::BOLD)
+        "Note: "
     };
-
-    let (value_span, cursor_offset) = if focused || !review.note_text().is_empty() {
-        let (visible_text, cursor_column) = review.note_viewport(input_width);
-        let style = semantic_style(state, SemanticColor::Assistant);
-        (Span::styled(visible_text, style), Some(cursor_column))
-    } else {
-        let placeholder =
-            truncate_text(view.note_placeholder(review.selected_action()), input_width);
+    let pw = UnicodeWidthStr::width(prefix);
+    let iw = usize::from(geo.note.width).saturating_sub(pw).max(1);
+    let (val_span, cursor_col) = if focused || !dock.note_text().is_empty() {
+        let (visible, col) = dock.note_viewport(iw);
         (
             Span::styled(
-                placeholder,
-                semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::DIM),
+                visible,
+                semantic_style(state, SemanticColor::Assistant).patch(bg),
+            ),
+            Some(col),
+        )
+    } else {
+        let ph = truncate_columns(dock.view().note_placeholder(dock.selected_action()), iw);
+        (
+            Span::styled(
+                ph,
+                semantic_style(state, SemanticColor::Muted)
+                    .add_modifier(Modifier::DIM)
+                    .patch(bg),
             ),
             None,
         )
     };
-
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(NOTE_PREFIX, prefix_style),
-            value_span,
-        ])),
-        rect,
-    );
-
-    if focused && let Some(cursor_col) = cursor_offset {
-        let cursor_x = rect
-            .x
-            .saturating_add(u16::try_from(prefix_width.saturating_add(cursor_col)).unwrap_or(0))
-            .min(rect.right().saturating_sub(1));
-        frame.set_cursor_position(Position::new(cursor_x, rect.y));
-    }
-}
-
-fn render_hint_row(
-    frame: &mut Frame<'_>,
-    state: &TuiState,
-    review: &PermissionReviewOverlay,
-    rect: Rect,
-    command_collapsible: bool,
-    scrollable: bool,
-) {
-    if rect.width == 0 || rect.height == 0 {
-        return;
-    }
-    let hint = if review.is_note_focused() {
-        "Enter submit with note · Tab/Esc back to options".to_owned()
-    } else {
-        let max_num = review.view().options.len().max(2);
-        let mut parts = vec![
-            format!("↑↓/1-{max_num} pick"),
-            "Enter confirm".to_owned(),
-            "Tab note".to_owned(),
-        ];
-        if command_collapsible {
-            parts.push(if review.is_command_expanded() {
-                "v collapse".to_owned()
-            } else {
-                "v expand".to_owned()
-            });
-        }
-        if scrollable {
-            parts.push("PgUp/PgDn scroll".to_owned());
-        }
-        parts.push("Esc deny".to_owned());
-        parts.join(" · ")
-    };
-
-    let text = truncate_text(&hint, usize::from(rect.width));
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            text,
-            semantic_style(state, SemanticColor::Muted),
-        ))),
-        rect,
-    );
-}
-
-fn build_body_lines(
-    state: &TuiState,
-    review: &PermissionReviewOverlay,
-    width: usize,
-) -> BodyRender {
-    let view = review.view();
-    if let Some(plain_body) = &view.plain_body {
-        let text_style = semantic_style(state, SemanticColor::Assistant);
-        let lines = wrap_plain_text(plain_body, width)
-            .into_iter()
-            .map(|line| Line::from(Span::styled(line, text_style)))
-            .collect();
-        return BodyRender {
-            lines,
-            expand_toggle_line: None,
-            command_collapsible: false,
-        };
-    }
-
-    let mut lines = Vec::new();
-    let label_style = semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::BOLD);
-    let muted_style = semantic_style(state, SemanticColor::Muted);
-    let text_style = semantic_style(state, SemanticColor::Assistant);
-    let cmd_style = semantic_style(state, SemanticColor::Command).add_modifier(Modifier::BOLD);
-    let prompt_style =
-        semantic_style(state, SemanticColor::ToolKeyword).add_modifier(Modifier::BOLD);
-
-    // 1. TRIGGER / ACCESS (top priority: immediately visible without scrolling)
-    let has_access_section =
-        view.protected_target || !view.capabilities.is_empty() || !view.triggers.is_empty();
-    if has_access_section {
-        lines.push(Line::from(Span::styled("TRIGGER / ACCESS", label_style)));
-        if view.protected_target {
-            let style = semantic_style(state, SemanticColor::Error).add_modifier(Modifier::BOLD);
-            for wrapped in wrap_plain_text("! Protected Merry path (once-only)", width) {
-                lines.push(Line::from(Span::styled(wrapped, style)));
-            }
-        }
-        for cap in &view.capabilities {
-            let style = capability_style(state, cap);
-            for wrapped in wrap_plain_text(&cap.human_label(), width) {
-                lines.push(Line::from(Span::styled(wrapped, style)));
-            }
-        }
-        for trigger in &view.triggers {
-            let slot = if trigger.is_high_risk() {
-                SemanticColor::Error
-            } else {
-                SemanticColor::Warning
-            };
-            let style = semantic_style(state, slot).add_modifier(Modifier::BOLD);
-            for wrapped in wrap_plain_text(&format!("! {}", human_trigger_label(trigger)), width) {
-                lines.push(Line::from(Span::styled(wrapped, style)));
-            }
-        }
-    }
-
-    // 2. AI HOLD (pinned right below TRIGGER / ACCESS so long commands never push it down)
-    if let Some(fallback) = &view.fallback {
-        if !lines.is_empty() {
-            lines.push(Line::default());
-        }
-        let heading_slot = match fallback {
-            PermissionFallbackNotice::ModelDenied {
-                risk: PermissionReviewRisk::Critical | PermissionReviewRisk::High,
-                ..
-            } => SemanticColor::Error,
-            _ => SemanticColor::Warning,
-        };
-        let heading_label = match fallback {
-            PermissionFallbackNotice::ModelDenied { .. } => "AI HOLD",
-            PermissionFallbackNotice::ReviewFailed { .. }
-            | PermissionFallbackNotice::ReviewModelUnavailable => "AI REVIEWER",
-        };
-        lines.push(Line::from(vec![
-            Span::styled(
-                heading_label,
-                semantic_style(state, heading_slot).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                fallback.headline(),
-                semantic_style(state, heading_slot).add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        for line in wrap_plain_text(fallback.detail(), width) {
-            lines.push(Line::from(Span::styled(line, text_style)));
-        }
-    }
-
-    // 3. COMMAND / TARGET (collapsible above 3 lines) + cwd + actor
-    if !lines.is_empty() {
-        lines.push(Line::default());
-    }
-    let command_heading = if view.is_file_action {
-        "TARGET"
-    } else {
-        "COMMAND"
-    };
-    lines.push(Line::from(Span::styled(command_heading, label_style)));
-    let cmd_width = if view.is_file_action {
-        width
-    } else {
-        width.saturating_sub(2).max(1)
-    };
-    let wrapped_command = wrap_plain_text(&view.command, cmd_width);
-    let command_collapsible = wrapped_command.len() > COMMAND_COLLAPSE_MAX_LINES;
-    let visible_count = if command_collapsible && !review.is_command_expanded() {
-        COMMAND_COLLAPSE_MAX_LINES
-    } else {
-        wrapped_command.len()
-    };
-    for (index, wrapped) in wrapped_command.iter().take(visible_count).enumerate() {
-        if view.is_file_action {
-            lines.push(Line::from(Span::styled(wrapped.clone(), cmd_style)));
-        } else if index == 0 {
-            lines.push(Line::from(vec![
-                Span::styled("$ ", prompt_style),
-                Span::styled(wrapped.clone(), cmd_style),
-            ]));
+    if !geo.note.is_empty() {
+        let slot = if focused {
+            SemanticColor::Focus
         } else {
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(wrapped.clone(), cmd_style),
-            ]));
-        }
-    }
-    let expand_toggle_line = if command_collapsible {
-        let line_idx = lines.len();
-        let cue = if review.is_command_expanded() {
-            "(press v to collapse)".to_owned()
-        } else {
-            let hidden = wrapped_command.len().saturating_sub(visible_count);
-            let unit = if hidden == 1 { "line" } else { "lines" };
-            format!("… (+{hidden} {unit}, press v to expand)")
+            SemanticColor::Muted
         };
-        lines.push(Line::from(Span::styled(
-            cue,
-            semantic_style(state, SemanticColor::Focus),
-        )));
-        Some(line_idx)
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(prefix, bold_style(state, slot, bg)),
+                val_span,
+            ]))
+            .style(bg),
+            geo.note,
+        );
+    }
+    if !geo.confirm.is_empty() {
+        let slot = if dock.is_submitting() {
+            SemanticColor::Muted
+        } else if dock.selected_action() == PermissionOptionAction::Deny {
+            SemanticColor::Error
+        } else {
+            SemanticColor::Success
+        };
+        let (cw, lw) = (
+            usize::from(geo.confirm.width),
+            UnicodeWidthStr::width(geo.confirm_label.as_str()),
+        );
+        let label = if cw > lw {
+            let l = (cw - lw) / 2;
+            format!(
+                "{}{}{}",
+                " ".repeat(l),
+                geo.confirm_label,
+                " ".repeat(cw - lw - l)
+            )
+        } else {
+            truncate_columns(&geo.confirm_label, cw)
+        };
+        render_span(
+            frame,
+            geo.confirm,
+            label,
+            bold_style(state, slot, chip_bg(state, bg)),
+        );
+    }
+    if focused
+        && state.overlay().is_none()
+        && !geo.note.is_empty()
+        && let Some(col) = cursor_col
+    {
+        let cx = (geo.note.x + u16::try_from(pw + col).unwrap_or(0))
+            .min(geo.note.right().saturating_sub(1));
+        frame.set_cursor_position(Position::new(cx, geo.note.y));
+    }
+}
+
+fn confirm_button_label(dock: &PermissionDockState, inner_w: u16, stacked: bool) -> String {
+    if dock.is_submitting() {
+        return "[ Submitting… ]".to_owned();
+    }
+    let short = match dock.selected_action() {
+        PermissionOptionAction::AllowOnce => "Allow once",
+        PermissionOptionAction::AllowSession => "Allow session",
+        PermissionOptionAction::AllowWorkspace => "Allow workspace",
+        PermissionOptionAction::Deny => "Deny",
+    };
+    let full = format!("[ Confirm: {short} ↵ ]");
+    if stacked || usize::from(inner_w) >= UnicodeWidthStr::width(full.as_str()) + 18 {
+        full
     } else {
-        None
-    };
-
-    if !view.is_file_action {
-        lines.push(Line::from(vec![
-            Span::styled("cwd    ", muted_style),
-            Span::styled(view.cwd.clone(), text_style),
-        ]));
-    }
-    if let Some(actor) = &view.actor_label {
-        lines.push(Line::from(vec![
-            Span::styled("actor  ", muted_style),
-            Span::styled(actor.clone(), prompt_style),
-        ]));
-    }
-
-    // 4. WHY (agent reason)
-    if let Some(reason) = &view.agent_reason {
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled("WHY", label_style)));
-        for line in wrap_plain_text(reason, width) {
-            lines.push(Line::from(Span::styled(line, text_style)));
-        }
-    }
-
-    BodyRender {
-        lines,
-        expand_toggle_line,
-        command_collapsible,
+        "[ Confirm ↵ ]".to_owned()
     }
 }
 
-fn capability_style(state: &TuiState, cap: &PermissionCapabilityBadge) -> Style {
-    let slot = match cap {
-        PermissionCapabilityBadge::Network | PermissionCapabilityBadge::NetworkDomain(_) => {
-            SemanticColor::Warning
-        }
-        PermissionCapabilityBadge::Path {
-            access: PathAccess::ReadOnly,
-            ..
-        } => SemanticColor::ToolKeyword,
-        PermissionCapabilityBadge::Path { .. } => SemanticColor::Warning,
-        PermissionCapabilityBadge::HostIntegration(_) => SemanticColor::Risk,
-    };
-    semantic_style(state, slot).add_modifier(Modifier::BOLD)
-}
-
-fn risk_badge(risk: PermissionReviewRisk) -> (&'static str, SemanticColor) {
-    match risk {
-        PermissionReviewRisk::Low => ("LOW RISK", SemanticColor::Success),
-        PermissionReviewRisk::Medium => ("MEDIUM RISK", SemanticColor::Warning),
-        PermissionReviewRisk::High => ("HIGH RISK", SemanticColor::Error),
-        PermissionReviewRisk::Critical => ("CRITICAL", SemanticColor::Error),
-        PermissionReviewRisk::Unknown => ("UNKNOWN RISK", SemanticColor::Muted),
+fn render_span(frame: &mut Frame<'_>, rect: Rect, text: impl Into<String>, style: Style) {
+    if !rect.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(text.into(), style))).style(style),
+            rect,
+        );
     }
 }
 
-fn truncate_text(text: &str, max_width: usize) -> String {
-    if UnicodeWidthStr::width(text) <= max_width {
-        return text.to_owned();
-    }
-    if max_width == 0 {
-        return String::new();
-    }
-    let limit = max_width.saturating_sub(1);
-    let mut width = 0usize;
-    let mut end = 0usize;
-    for (idx, ch) in text.char_indices() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + ch_width > limit {
-            break;
-        }
-        width += ch_width;
-        end = idx + ch.len_utf8();
-    }
-    let mut out = text[..end].to_owned();
-    out.push('…');
-    out
+fn bold_style(state: &TuiState, slot: SemanticColor, base: Style) -> Style {
+    base.patch(semantic_style(state, slot))
+        .add_modifier(Modifier::BOLD)
 }
 
-fn wrap_plain_text(text: &str, max_width: usize) -> Vec<String> {
-    let max_width = max_width.max(1);
-    let mut output = Vec::new();
-    for raw_line in text.split('\n') {
-        if raw_line.is_empty() {
-            output.push(String::new());
-            continue;
-        }
-        let mut current = String::new();
-        let mut current_width = 0usize;
-        for ch in raw_line.chars() {
-            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if current_width > 0 && current_width + ch_width > max_width {
-                output.push(std::mem::take(&mut current));
-                current_width = 0;
-            }
-            current.push(ch);
-            current_width += ch_width;
-        }
-        if !current.is_empty() {
-            output.push(current);
-        }
+fn chip_bg(state: &TuiState, fallback: Style) -> Style {
+    state
+        .theme()
+        .bg_color(SemanticColor::ChipBackground)
+        .map_or(fallback, |bg| Style::default().bg(bg))
+}
+
+const fn risk_slot(high_risk: bool) -> SemanticColor {
+    if high_risk {
+        SemanticColor::Error
+    } else {
+        SemanticColor::Warning
     }
-    if output.is_empty() {
-        output.push(String::new());
-    }
-    output
 }

@@ -147,7 +147,10 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
                         ),
                         text_rect,
                     );
-                    if state.overlay().is_none() && !state.is_editing_pending() {
+                    if state.overlay().is_none()
+                        && state.permission_dock().is_none()
+                        && !state.is_editing_pending()
+                    {
                         set_input_cursor(
                             frame,
                             text_rect,
@@ -181,7 +184,10 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
                     ),
                     text_rect,
                 );
-                if state.overlay().is_none() && !state.is_editing_pending() {
+                if state.overlay().is_none()
+                    && state.permission_dock().is_none()
+                    && !state.is_editing_pending()
+                {
                     set_input_cursor(
                         frame,
                         text_rect,
@@ -227,7 +233,8 @@ fn render_composer_placeholder(
         .style(surface_style),
         text_rect,
     );
-    if state.overlay().is_none() && !state.is_editing_pending() {
+    if state.overlay().is_none() && state.permission_dock().is_none() && !state.is_editing_pending()
+    {
         set_input_cursor(frame, text_rect, 0, 0);
     }
 }
@@ -468,11 +475,12 @@ pub(super) fn set_input_cursor(
     });
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PaneHeights {
     pub(crate) queue: u16,
     pub(crate) completion: u16,
     pub(crate) plan_banner: u16,
+    pub(crate) permission_dock: u16,
     pub(crate) input: u16,
 }
 
@@ -481,6 +489,37 @@ pub(super) fn pane_heights(
     total_height: u16,
     profile: ViewportProfile,
 ) -> PaneHeights {
+    if let Some(dock) = state.permission_dock() {
+        use crate::tui::permission_dock::PermissionDockMode;
+        let chrome = HEADER_HEIGHT.saturating_add(STATUS_HEIGHT);
+        return match dock.mode() {
+            PermissionDockMode::FullScreen => PaneHeights {
+                permission_dock: total_height.saturating_sub(chrome),
+                ..PaneHeights::default()
+            },
+            PermissionDockMode::Docked => PaneHeights {
+                permission_dock: crate::tui::permission_render::desired_permission_dock_height(
+                    dock,
+                    profile,
+                    total_height,
+                ),
+                ..PaneHeights::default()
+            },
+            PermissionDockMode::MinimizedPeek => {
+                let remaining =
+                    total_height.saturating_sub(chrome.saturating_add(MIN_TIMELINE_HEIGHT));
+                let permission_dock = 1u16.min(remaining.max(u16::from(total_height > chrome)));
+                let plan_banner = crate::tui::plan_view::desired_plan_banner_height(state)
+                    .min(remaining.saturating_sub(permission_dock));
+                PaneHeights {
+                    plan_banner,
+                    permission_dock,
+                    ..PaneHeights::default()
+                }
+            }
+        };
+    }
+
     let desired_queue = desired_queue_preview_height(state);
     let desired_completion = desired_completion_preview_height(state);
     let desired_plan_banner = crate::tui::plan_view::desired_plan_banner_height(state);
@@ -499,6 +538,7 @@ pub(super) fn pane_heights(
             queue: desired_queue,
             completion: desired_completion,
             plan_banner: desired_plan_banner,
+            permission_dock: 0,
             input: desired_input,
         };
     }
@@ -524,6 +564,7 @@ pub(super) fn pane_heights(
         queue,
         completion,
         plan_banner,
+        permission_dock: 0,
         input,
     }
 }

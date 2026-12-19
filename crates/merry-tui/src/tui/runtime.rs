@@ -2,6 +2,7 @@
 mod configured;
 #[path = "runtime_helpers.rs"]
 mod helpers;
+mod permissions;
 
 use crate::cli_error::{CliError, unexpected, usage_error};
 use crate::coding::{
@@ -26,9 +27,7 @@ pub(crate) use configured::start_tui_runtime_session_with_config;
 #[cfg(test)]
 pub(crate) use helpers::configured_primary_provider_with_preferences;
 pub(crate) use helpers::tier_kind_for_param;
-use helpers::{
-    MemoryRootMode, PreparedSessionStart, open_tui_runtime_session, permission_review_view,
-};
+use helpers::{MemoryRootMode, PreparedSessionStart, open_tui_runtime_session};
 use merry::coding::{
     AgentControl, AgentEventStream, AgentInput, CodingSession, CodingSessionHandle,
     CodingSessionResumeFailure, InputDelivery, RuntimeAgentError,
@@ -350,41 +349,6 @@ impl TuiRuntimeSession {
         self.session.handle()
     }
 
-    pub(crate) fn pending_permission_review_count(&self) -> usize {
-        self.pending_permission_reviews.len()
-    }
-
-    pub(crate) fn permission_review_presentation(
-        &self,
-    ) -> crate::permission_prompt::PermissionReviewPresentation {
-        let sandbox_mode = match self.local_process.as_ref() {
-            Some(
-                LocalProcessController::CliConfig { active_sandbox, .. }
-                | LocalProcessController::Direct { active_sandbox, .. },
-            ) => active_sandbox.sandbox_mode,
-            None => crate::tui::resolve_effective_sandbox(
-                self.flag_overrides,
-                &self.last_applied_preferences,
-                self.configured_sandbox_mode,
-            ),
-        };
-        let effective_permission_mode = crate::tui::resolve_effective_permission_mode(
-            self.flag_overrides,
-            &self.last_applied_preferences,
-            self.configured_permission_mode,
-        );
-        crate::permission_prompt::PermissionReviewPresentation::new(
-            Some(
-                crate::permission_prompt::PermissionSandboxSummary::from_mode(
-                    sandbox_mode,
-                    self.workspace_writable,
-                ),
-            ),
-            matches!(effective_permission_mode, PermissionMode::Auto),
-        )
-        .with_workspace_persistence(self.local_process.is_some())
-    }
-
     pub(crate) fn is_workspace_read_only_sandbox(&self) -> bool {
         let sandbox_mode = match self.local_process.as_ref() {
             Some(
@@ -477,139 +441,6 @@ impl TuiRuntimeSession {
             .set_workspace_review_notes(updated.review_notes.clone());
         self.workspace_permissions = updated;
         Ok(())
-    }
-
-    pub(crate) fn enqueue_permission_review(
-        &mut self,
-        request: PermissionReviewRequest,
-    ) -> Option<crate::permission_prompt::PermissionReviewView> {
-        if request.is_cancelled() {
-            return None;
-        }
-        let presentation = self.permission_review_presentation();
-        let should_open = self.pending_permission_reviews.is_empty();
-        self.pending_permission_reviews.push_back(request);
-        let total = self.pending_permission_reviews.len();
-        should_open
-            .then(|| {
-                self.pending_permission_reviews
-                    .front()
-                    .map(|front| permission_review_view(front, total, presentation))
-            })
-            .flatten()
-    }
-
-    pub(crate) fn prune_cancelled_permission_reviews(
-        &mut self,
-    ) -> Option<Option<crate::permission_prompt::PermissionReviewView>> {
-        let mut pruned = false;
-        while self
-            .pending_permission_reviews
-            .front()
-            .is_some_and(PermissionReviewRequest::is_cancelled)
-        {
-            self.pending_permission_reviews.pop_front();
-            pruned = true;
-        }
-        pruned.then(|| {
-            let presentation = self.permission_review_presentation();
-            let total = self.pending_permission_reviews.len();
-            self.pending_permission_reviews
-                .front()
-                .map(|front| permission_review_view(front, total, presentation))
-        })
-    }
-
-    pub(crate) async fn resolve_permission_review(
-        &mut self,
-        approval_id: &str,
-        action: crate::permission_prompt::PermissionOptionAction,
-        note: Option<String>,
-    ) -> Result<PermissionResolutionOutcome, CliError> {
-        let Some(request) = self.pending_permission_reviews.pop_front() else {
-            return Ok(PermissionResolutionOutcome {
-                next_view: None,
-                warning: None,
-            });
-        };
-        if request.approval_id() != approval_id {
-            self.pending_permission_reviews.push_front(request);
-            return Err(unexpected(
-                "permission review overlay did not match pending request",
-            ));
-        }
-        let mut warning = None;
-        let result = match action {
-            crate::permission_prompt::PermissionOptionAction::AllowOnce => request
-                .approve_with_scope_and_note(
-                    merry::permissions::ApprovalScope::Once,
-                    "Approved once by the Merry permission review UI.",
-                    note,
-                ),
-            crate::permission_prompt::PermissionOptionAction::AllowSession => request
-                .approve_with_scope_and_note(
-                    merry::permissions::ApprovalScope::Session,
-                    "Approved for session by the Merry permission review UI.",
-                    note,
-                ),
-            crate::permission_prompt::PermissionOptionAction::AllowWorkspace => {
-                match self
-                    .workspace_permissions_store
-                    .record_approved_request_async(
-                        self.workspace_root.clone(),
-                        request.request().clone(),
-                        request.host_fallback_reason().cloned(),
-                        note.clone(),
-                        self.host_path_policy.clone(),
-                    )
-                    .await
-                {
-                    Ok(updated) => match self.reload_workspace_permissions(updated).await {
-                        Ok(true) => request.approve_with_scope_and_note(
-                            merry::permissions::ApprovalScope::Once,
-                            "Approved and saved for this workspace by the Merry permission review UI.",
-                            None,
-                        ),
-                        Ok(false) => request.approve_with_scope_and_note(
-                            merry::permissions::ApprovalScope::Session,
-                            "Approved and saved for this workspace by the Merry permission review UI.",
-                            None,
-                        ),
-                        Err(error) => {
-                            warning = Some(format!(
-                                "Saved to workspace-permissions.json, but live sandbox reload failed (falling back to session grant): {error}"
-                            ));
-                            request.approve_with_scope_and_note(
-                                merry::permissions::ApprovalScope::Session,
-                                "Approved for session by the Merry permission review UI.",
-                                note,
-                            )
-                        }
-                    },
-                    Err(error) => {
-                        warning = Some(format!(
-                            "Could not save workspace permission (approved for this session only): {error}"
-                        ));
-                        request.approve_with_scope_and_note(
-                            merry::permissions::ApprovalScope::Session,
-                            "Approved for session by the Merry permission review UI.",
-                            note,
-                        )
-                    }
-                }
-            }
-            crate::permission_prompt::PermissionOptionAction::Deny => {
-                request.deny_with_note("Rejected by the Merry permission review UI.", note)
-            }
-        };
-        result.map_err(unexpected)?;
-        let presentation = self.permission_review_presentation();
-        let total = self.pending_permission_reviews.len();
-        let next_view = self
-            .pending_permission_reviews
-            .front()
-            .map(|front| permission_review_view(front, total, presentation));
-        Ok(PermissionResolutionOutcome { next_view, warning })
     }
 
     pub(crate) fn replace_config(&mut self, config: MerryConfig) {

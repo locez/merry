@@ -43,7 +43,6 @@ pub(crate) enum OverlayPointer {
     Settings(crate::tui::settings_render::SettingsPointer),
     PlanView(crate::tui::plan_view::PlanViewPointer),
     HandoffPreview(crate::tui::handoff_view::HandoffPreviewPointer),
-    Permission(crate::tui::permission_render::PermissionReviewPointer),
     DialogClose,
     ProviderWorkbench(crate::tui::provider_render::ProviderWorkbenchPointer),
     Model(usize),
@@ -74,6 +73,7 @@ pub(crate) enum PointerTarget {
     PlanBanner,
     PendingQueue(crate::tui::render::PendingQueuePointer),
     Completion(usize),
+    PermissionDock(crate::tui::permission_render::PermissionDockPointer),
     Overlay(OverlayPointer),
 }
 
@@ -87,6 +87,29 @@ pub(crate) fn pointer_target(state: &TuiState, size: Size, position: Position) -
     }
 
     let rects = cockpit_rects(size, state);
+    if let Some(dock) = state.permission_dock() {
+        use crate::tui::permission_dock::PermissionDockMode;
+        if dock.mode() != PermissionDockMode::MinimizedPeek {
+            let dock_rect = rects
+                .permission_dock
+                .unwrap_or_else(|| Rect::new(0, 0, size.width, size.height));
+            if dock.mode() == PermissionDockMode::FullScreen || dock_rect.contains(position) {
+                return crate::tui::permission_render::permission_dock_pointer(
+                    rects.profile,
+                    dock_rect,
+                    dock,
+                    position,
+                )
+                .map_or(PointerTarget::Consumed, PointerTarget::PermissionDock);
+            }
+            return if rects.timeline.contains(position) {
+                PointerTarget::Passthrough
+            } else {
+                PointerTarget::Consumed
+            };
+        }
+    }
+
     if let Some(action) = status_action_at(state, rects.status, position) {
         return PointerTarget::Status(action);
     }
@@ -97,6 +120,22 @@ pub(crate) fn pointer_target(state: &TuiState, size: Size, position: Position) -
     }
     if header_model_rect(rects.header, state).is_some_and(|model| model.contains(position)) {
         return PointerTarget::Model;
+    }
+    if state.permission_dock().is_some() {
+        if rects
+            .permission_dock
+            .is_some_and(|dock_rect| dock_rect.contains(position))
+        {
+            return PointerTarget::PermissionDock(
+                crate::tui::permission_render::PermissionDockPointer::Expand,
+            );
+        }
+        if let Some(banner) = rects.plan_banner
+            && banner.contains(position)
+        {
+            return PointerTarget::PlanBanner;
+        }
+        return PointerTarget::Passthrough;
     }
     if let Some(queue) = rects.queue
         && queue.contains(position)
@@ -122,14 +161,18 @@ pub(crate) fn pointer_target(state: &TuiState, size: Size, position: Position) -
 }
 
 pub(crate) fn status_actions(state: &TuiState) -> Vec<StatusAction> {
-    let mut actions = vec![StatusAction::Commands, StatusAction::Comment];
+    let permission_pending = state.permission_dock().is_some();
+    let mut actions = vec![StatusAction::Commands];
+    if !permission_pending {
+        actions.push(StatusAction::Comment);
+    }
     if state.elevated_permission_badge_label().is_some() {
         actions.push(StatusAction::Permissions);
     }
     if !state.subagents().is_empty() {
         actions.push(StatusAction::Agents);
     }
-    if state.plan().mode() != merry::events::PlanModeState::Inactive {
+    if !permission_pending && state.plan().mode() != merry::events::PlanModeState::Inactive {
         actions.push(StatusAction::PlanMode);
     }
     if state.plan().has_plans() {
@@ -141,10 +184,10 @@ pub(crate) fn status_actions(state: &TuiState) -> Vec<StatusAction> {
     if state.is_timeline_detached() {
         actions.push(StatusAction::Follow);
     }
-    if state.can_interrupt_run() || state.is_distilling_handoff() {
+    if !permission_pending && (state.can_interrupt_run() || state.is_distilling_handoff()) {
         actions.push(StatusAction::Stop);
     }
-    if state.can_send_comments() {
+    if !permission_pending && state.can_send_comments() {
         actions.push(StatusAction::SendComments);
     }
     actions

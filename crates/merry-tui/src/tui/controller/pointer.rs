@@ -2,7 +2,7 @@
 
 use super::{
     input::{commit_pending_edit_effect, handle_key_action, input_is_auto_submittable_slash},
-    pointer_overlay::overlay_pointer_effect,
+    pointer_overlay::{overlay_pointer_effect, permission_dock_pointer_effect},
 };
 use crate::tui::{
     click_target::{PointerTarget, StatusAction, pointer_target},
@@ -39,6 +39,17 @@ fn open_reasoning_from_header(state: &mut TuiState) -> ControllerEffect {
 }
 
 fn status_click(action: StatusAction, state: &mut TuiState) -> ControllerEffect {
+    if state.permission_dock().is_some()
+        && matches!(
+            action,
+            StatusAction::Comment
+                | StatusAction::SendComments
+                | StatusAction::PlanMode
+                | StatusAction::Stop
+        )
+    {
+        return ControllerEffect::None;
+    }
     if action == StatusAction::Permissions {
         state.close_overlay();
         state.open_settings_category(crate::tui::settings_overlay::SettingsCategory::Permissions);
@@ -399,6 +410,9 @@ fn handle_mouse_input_inner(
                         usize::from(rects.completion.height).max(1),
                     );
                 }
+                PointerTarget::PermissionDock(pointer) => {
+                    return permission_dock_pointer_effect(pointer, state);
+                }
                 PointerTarget::Overlay(pointer) => return overlay_pointer_effect(pointer, state),
             }
             match crate::tui::render::timeline_mouse_down(
@@ -491,7 +505,9 @@ fn handle_mouse_input_inner(
             let fold_origin = zero_drag_command_fold_origin(state, position);
             let had_selection = state.text_selection().is_some();
             match state.finish_text_selection(position) {
-                Ok(Some(captured)) if state.is_commenting() => {
+                Ok(Some(captured))
+                    if state.permission_dock().is_none() && state.is_commenting() =>
+                {
                     let occurrence = crate::tui::render::quote_occurrence(
                         state,
                         rects.timeline,
@@ -505,8 +521,9 @@ fn handle_mouse_input_inner(
                 }
                 Ok(Some(captured)) => ControllerEffect::CopyText(captured.text),
                 Ok(None) => {
-                    if let Some(hit) =
-                        crate::tui::render::comment_mark_at(state, rects.timeline, position)
+                    if state.permission_dock().is_none()
+                        && let Some(hit) =
+                            crate::tui::render::comment_mark_at(state, rects.timeline, position)
                         && (had_selection || hit.in_sticky_header)
                     {
                         state.edit_comment(hit.index);

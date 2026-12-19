@@ -37,6 +37,7 @@ mod input;
 mod lifecycle;
 mod overlays;
 mod pending_queue;
+mod permission_dock;
 mod status;
 pub(crate) use status::format_retry_countdown;
 mod subagents;
@@ -138,6 +139,7 @@ pub(crate) struct TuiState {
     usage: Option<SessionUsage>,
     output_rate: OutputRate,
     overlays: OverlayState,
+    permission_dock: Option<crate::tui::permission_dock::PermissionDockState>,
     preferences: TuiPreferences,
     settings_defaults: TuiSettingsDefaults,
     active_permission_grants: merry::permissions::ActivePermissionGrants,
@@ -254,6 +256,7 @@ impl TuiState {
             usage: None,
             output_rate: OutputRate::default(),
             overlays: OverlayState::default(),
+            permission_dock: None,
             preferences: TuiPreferences::default(),
             settings_defaults: TuiSettingsDefaults::default(),
             active_permission_grants: merry::permissions::ActivePermissionGrants::default(),

@@ -22,6 +22,39 @@ use merry::QueuedInputId;
 use merry::coding::{InterruptReason, RuntimeAgentError};
 use tokio::{sync::mpsc, task::JoinSet};
 
+pub(in crate::tui) async fn apply_resolve_permission_effect(
+    session: &mut TuiRuntimeSession,
+    state: &mut TuiState,
+    approval_id: &str,
+    action: crate::permission_prompt::PermissionOptionAction,
+    note: Option<String>,
+) -> Result<(), CliError> {
+    let outcome = match session
+        .resolve_permission_review(approval_id, action, note)
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            state.clear_permission_submitting();
+            return Err(error);
+        }
+    };
+    state.clear_permission_submitting();
+    if let Some(warning) = outcome.warning {
+        state.push_timeline_item(TimelineItem::Diagnostic {
+            title: "Workspace permissions".to_owned(),
+            body: warning,
+        });
+    }
+    state.sync_active_permission_grants(session.active_permission_grants());
+    state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
+    match outcome.next_view {
+        Some(next) => state.open_permission_review_view(next),
+        None => state.dismiss_permission_review(),
+    }
+    Ok(())
+}
+
 pub(super) struct InputHistoryController<'a> {
     pub(super) store: &'a InputHistoryStore,
     pub(super) warning_shown: &'a mut bool,
@@ -279,19 +312,17 @@ pub(super) async fn dispatch_effect(
             action,
             note,
         } => {
-            let outcome = session
-                .resolve_permission_review(&approval_id, action, note)
-                .await?;
-            if let Some(warning) = outcome.warning {
+            if let Err(error) =
+                apply_resolve_permission_effect(session, state, &approval_id, action, note).await
+            {
                 state.push_timeline_item(TimelineItem::Diagnostic {
-                    title: "Workspace permissions".to_owned(),
-                    body: warning,
+                    title: "Permission review".to_owned(),
+                    body: error.to_string(),
                 });
-            }
-            state.sync_active_permission_grants(session.active_permission_grants());
-            state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
-            if let Some(next) = outcome.next_view {
-                state.open_permission_review_view(next);
+                match session.current_permission_review_view() {
+                    Some(view) => state.open_permission_review_view(view),
+                    None => state.dismiss_permission_review(),
+                }
             }
             Ok(None)
         }

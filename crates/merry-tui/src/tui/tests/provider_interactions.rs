@@ -14,57 +14,6 @@ use crate::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[test]
-fn permission_review_overlay_exposes_default_enter_esc_and_blocks_alt_x() {
-    use crate::permission_prompt::PermissionOptionAction;
-
-    let mut state = TuiState::new(
-        "/repo".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
-    state.open_permission_review(
-        "approval-1".to_owned(),
-        "action: cargo test\nAI review fallback: provider unavailable".to_owned(),
-    );
-
-    let allow = handle_key_event(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &mut state,
-    );
-    assert_eq!(
-        allow,
-        ControllerEffect::ResolvePermission {
-            approval_id: "approval-1".to_owned(),
-            action: PermissionOptionAction::AllowOnce,
-            note: None,
-        }
-    );
-
-    state.open_permission_review("approval-2".to_owned(), "action: cargo test".to_owned());
-    let reject = handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state);
-    assert_eq!(
-        reject,
-        ControllerEffect::ResolvePermission {
-            approval_id: "approval-2".to_owned(),
-            action: PermissionOptionAction::Deny,
-            note: None,
-        }
-    );
-
-    state.open_permission_review("approval-3".to_owned(), "action: cargo test".to_owned());
-    assert_eq!(
-        handle_key_event(
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
-            &mut state,
-        ),
-        ControllerEffect::None
-    );
-    let rendered = render_to_text(&state, 80, 14);
-    assert!(rendered.contains("Permission review"), "{rendered}");
-}
-
-#[test]
 fn structured_permission_review_renders_hierarchy_badges_defaults_and_blocks_accidental_enter() {
     use crate::permission_prompt::{
         PermissionCapabilityBadge, PermissionFallbackNotice, PermissionOptionAction,
@@ -112,6 +61,7 @@ fn structured_permission_review_renders_hierarchy_badges_defaults_and_blocks_acc
         options,
         ai_reviewer_active: true,
         queue_total: 3,
+        queue_previews: Vec::new(),
         plain_body: None,
     });
 
@@ -164,7 +114,7 @@ fn structured_permission_review_renders_hierarchy_badges_defaults_and_blocks_acc
         !rendered.contains("Allow for session"),
         "once-only high-risk request must hide Allow for session:\n{rendered}"
     );
-    assert!(rendered.contains("› 2. Deny"), "{rendered}");
+    assert!(rendered.contains("▌ 2. Deny"), "{rendered}");
 
     // Verify top-to-bottom visual hierarchy: TRIGGER / ACCESS -> AI HOLD -> COMMAND.
     let trigger_pos = rendered.find("TRIGGER / ACCESS").expect("trigger section");
@@ -245,7 +195,7 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
     state.open_permission_review_view(net_view);
     let rendered = render_to_text(&state, 90, 26);
     assert!(rendered.contains("Network access"), "{rendered}");
-    assert!(rendered.contains("› 1. Allow once"), "{rendered}");
+    assert!(rendered.contains("▌ 1. Allow once"), "{rendered}");
     assert!(rendered.contains("2. Allow for session"), "{rendered}");
     assert!(rendered.contains("3. Deny"), "{rendered}");
     assert!(
@@ -267,7 +217,7 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
         ControllerEffect::None
     );
     let (buffer_when_focused, cursor_when_focused) = render_to_buffer_and_cursor(&state, 90, 26);
-    let note_pos = crate::tui::tests::find_text_position(&buffer_when_focused, "Note [Tab]:")
+    let note_pos = crate::tui::tests::find_text_position(&buffer_when_focused, "Note (Tab/n):")
         .expect("Note row should render");
     assert_eq!(
         cursor_when_focused.y, note_pos.1,
@@ -286,15 +236,17 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
             ControllerEffect::None
         );
     }
-    // Esc inside Note exits Note focus without denying or closing the overlay.
+    // Esc inside Note exits Note focus without denying or closing the dock.
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state),
         ControllerEffect::None
     );
-    assert!(matches!(
-        state.overlay(),
-        Some(Overlay::PermissionReview(_))
-    ));
+    assert!(state.permission_dock().is_some());
+    assert!(
+        state
+            .permission_dock()
+            .is_some_and(|dock| !dock.is_note_focused())
+    );
     let effect = handle_key_event(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &mut state,
@@ -307,6 +259,7 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
             note: Some("allow crates.io".to_owned()),
         }
     );
+    state.dismiss_permission_review();
 
     // 2. Ask mode hides AI reviewer guidance phrasing for Allow, keeps agent hint for Deny.
     let ask_view = PermissionReviewView::from_request_with_presentation(
@@ -334,14 +287,17 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
         "Deny placeholder should prompt for agent feedback:\n{rendered_ask_deny}"
     );
 
-    // 3. Protected Merry path defaults to Deny and hides Allow for session; long command folds & expands on 'v'.
-    let long_cmd = "line_one_command\nline_two_command\nline_three_command\nline_four_command\nline_five_command";
+    // 3. Protected Merry path defaults to Deny and hides Allow for session; long command toggles FullScreen on 'f'/'v'.
+    let long_cmd = (1..=12)
+        .map(|i| format!("line_{i:02}_command"))
+        .collect::<Vec<_>>()
+        .join("\n");
     state.open_permission_review_view(PermissionReviewView {
         approval_id: "approval-protected".to_owned(),
         title: "Protected Merry path".to_owned(),
         sandbox_badge: Some("Sandbox: workspace (ro)".to_owned()),
         actor_label: None,
-        command: long_cmd.to_owned(),
+        command: long_cmd,
         is_file_action: false,
         is_session_handoff: false,
         cwd: ".".to_owned(),
@@ -359,6 +315,7 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
         options: build_permission_options(&[], false, true),
         ai_reviewer_active: true,
         queue_total: 1,
+        queue_previews: Vec::new(),
         plain_body: None,
     });
     let folded = render_to_text(&state, 90, 28);
@@ -368,14 +325,14 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
         "{folded}"
     );
     assert!(folded.contains("[Sandbox: workspace (ro)]"), "{folded}");
-    assert!(folded.contains("› 2. Deny"), "{folded}");
+    assert!(folded.contains("▌ 2. Deny"), "{folded}");
     assert!(!folded.contains("Allow for session"), "{folded}");
-    assert!(folded.contains("(+2 lines, press v to expand)"), "{folded}");
-    assert!(!folded.contains("line_five_command"), "{folded}");
+    assert!(folded.contains("[Full]"), "{folded}");
+    assert!(!folded.contains("line_12_command"), "{folded}");
 
-    // Modifier combos (Ctrl+V / Alt+1) must not trigger plain shortcuts.
+    // Modifier combos (Ctrl+F / Alt+1) must not trigger plain shortcuts.
     handle_key_event(
-        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
         &mut state,
     );
     handle_key_event(
@@ -383,28 +340,25 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
         &mut state,
     );
     let still_folded = render_to_text(&state, 90, 28);
-    assert!(
-        !still_folded.contains("line_five_command"),
-        "{still_folded}"
-    );
-    assert!(still_folded.contains("› 2. Deny"), "{still_folded}");
+    assert!(!still_folded.contains("line_12_command"), "{still_folded}");
+    assert!(still_folded.contains("▌ 2. Deny"), "{still_folded}");
 
-    // Press 'v' to expand long command.
+    // Press 'f' to expand to FullScreen and see the full command.
     handle_key_event(
-        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
         &mut state,
     );
     let expanded = render_to_text(&state, 90, 28);
-    assert!(expanded.contains("line_five_command"), "{expanded}");
-    assert!(expanded.contains("(press v to collapse)"), "{expanded}");
+    assert!(expanded.contains("line_12_command"), "{expanded}");
+    assert!(expanded.contains("[Dock]"), "{expanded}");
 
-    // Press 'v' again to collapse.
+    // Press 'f' again to return to Docked.
     handle_key_event(
-        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
         &mut state,
     );
     let refolded = render_to_text(&state, 90, 28);
-    assert!(!refolded.contains("line_five_command"), "{refolded}");
+    assert!(!refolded.contains("line_12_command"), "{refolded}");
 
     // 4. External file read uses TARGET heading, defaults to Allow once, and exposes Allow for session.
     state.open_permission_review_view(PermissionReviewView {
@@ -437,6 +391,7 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
         ),
         ai_reviewer_active: true,
         queue_total: 1,
+        queue_previews: Vec::new(),
         plain_body: None,
     });
     let file_rendered = render_to_text(&state, 90, 26);
@@ -453,7 +408,7 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
         file_rendered.contains("read_file /etc/hosts"),
         "{file_rendered}"
     );
-    assert!(file_rendered.contains("› 1. Allow once"), "{file_rendered}");
+    assert!(file_rendered.contains("▌ 1. Allow once"), "{file_rendered}");
     assert!(
         file_rendered.contains("2. Allow for session"),
         "{file_rendered}"
@@ -486,6 +441,7 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
         options: build_permission_options(&[PermissionCapabilityBadge::Network], false, true),
         ai_reviewer_active: true,
         queue_total: 1,
+        queue_previews: Vec::new(),
         plain_body: None,
     });
     let crit_rendered = render_to_text(&state, 90, 26);
@@ -497,7 +453,7 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
         crit_rendered.contains("Blocked by AI reviewer (CRITICAL)"),
         "{crit_rendered}"
     );
-    assert!(crit_rendered.contains("› 2. Deny"), "{crit_rendered}");
+    assert!(crit_rendered.contains("▌ 2. Deny"), "{crit_rendered}");
     handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut state);
     let long_note = format!(
         "{} TAIL_MARKER",

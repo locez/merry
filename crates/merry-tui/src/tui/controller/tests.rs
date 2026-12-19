@@ -172,7 +172,17 @@ fn derives_osc7501_program_status_across_run_lifecycle_and_acknowledgement() {
         )
     );
 
+    // Closing modal overlays never clears the dedicated permission dock or OSC 7501 status.
     state.close_overlay();
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::blocked(
+            ProgramStatusKind::Permission,
+            "Approval needed: cargo test --workspace",
+        )
+    );
+
+    state.dismiss_permission_review();
     assert_eq!(
         derive_tui_program_status(&state),
         ProgramStatusReport::working()

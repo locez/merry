@@ -33,7 +33,6 @@ pub(crate) enum Overlay {
     ReasoningPicker(ReasoningPickerOverlay),
     PlanView(super::plan_view::PlanViewOverlay),
     HandoffPreview(super::handoff_view::HandoffPreviewOverlay),
-    PermissionReview(PermissionReviewOverlay),
     Dialog(MessageDialogOverlay),
     CommandDetails(super::command_details::CommandDetails),
     SubagentInspect(super::subagent_view::SubagentTakeoverOverlay),
@@ -71,205 +70,6 @@ pub(crate) struct MessageDialogOverlay {
     title: String,
     message: String,
     kind: MessageDialogKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PermissionReviewOverlay {
-    view: crate::permission_prompt::PermissionReviewView,
-    selected_option: usize,
-    note_input: TextInput,
-    note_focused: bool,
-    command_expanded: bool,
-    scroll: u16,
-    max_scroll: super::modal_frame::ScrollLimit,
-}
-
-impl PermissionReviewOverlay {
-    #[cfg(test)]
-    pub(crate) fn new(approval_id: String, body: String) -> Self {
-        Self::from_view(
-            crate::permission_prompt::PermissionReviewView::from_plain_text(approval_id, body),
-        )
-    }
-
-    pub(crate) fn from_view(view: crate::permission_prompt::PermissionReviewView) -> Self {
-        let selected_option = view.default_option_index();
-        Self {
-            view,
-            selected_option,
-            note_input: TextInput::default(),
-            note_focused: false,
-            command_expanded: false,
-            scroll: 0,
-            max_scroll: super::modal_frame::ScrollLimit::new(usize::from(u16::MAX)),
-        }
-    }
-
-    pub(crate) fn approval_id(&self) -> &str {
-        &self.view.approval_id
-    }
-
-    pub(crate) fn view(&self) -> &crate::permission_prompt::PermissionReviewView {
-        &self.view
-    }
-
-    pub(crate) const fn selected_option(&self) -> usize {
-        self.selected_option
-    }
-
-    pub(crate) fn selected_action(&self) -> crate::permission_prompt::PermissionOptionAction {
-        self.view.options.get(self.selected_option).map_or(
-            crate::permission_prompt::PermissionOptionAction::Deny,
-            |o| o.action,
-        )
-    }
-
-    pub(crate) fn select_option(&mut self, index: usize) {
-        if index < self.view.options.len() {
-            self.selected_option = index;
-        }
-    }
-
-    pub(crate) const fn is_note_focused(&self) -> bool {
-        self.note_focused
-    }
-
-    pub(crate) fn set_note_focused(&mut self, focused: bool) {
-        self.note_focused = focused;
-    }
-
-    pub(crate) fn note_text(&self) -> &str {
-        self.note_input.text()
-    }
-
-    pub(crate) fn note_viewport(&self, max_width: usize) -> (String, usize) {
-        let vp = self.note_input.viewport_single_line(max_width.max(1));
-        (vp.text, vp.cursor_column)
-    }
-
-    pub(crate) fn trimmed_note(&self) -> Option<String> {
-        crate::permission_prompt::sanitize_tui_user_note(self.note_input.text())
-    }
-
-    pub(crate) const fn is_command_expanded(&self) -> bool {
-        self.command_expanded
-    }
-
-    pub(crate) fn toggle_command_expanded(&mut self) {
-        self.command_expanded = !self.command_expanded;
-    }
-
-    pub(crate) const fn scroll(&self) -> u16 {
-        self.scroll
-    }
-
-    pub(crate) fn set_max_scroll(&self, max_scroll: u16) {
-        self.max_scroll.set(usize::from(max_scroll));
-    }
-
-    pub(crate) fn scroll_up(&mut self, lines: u16) {
-        let cap = u16::try_from(self.max_scroll.get()).unwrap_or(u16::MAX);
-        self.scroll = self.scroll.min(cap).saturating_sub(lines);
-    }
-
-    pub(crate) fn scroll_down(&mut self, lines: u16) {
-        let cap = u16::try_from(self.max_scroll.get()).unwrap_or(u16::MAX);
-        self.scroll = self.scroll.saturating_add(lines).min(cap);
-    }
-
-    pub(crate) fn set_queue_total(&mut self, total: usize) {
-        self.view.queue_total = total.max(1);
-    }
-
-    pub(crate) fn insert_paste(&mut self, text: &str) {
-        if !self.note_focused {
-            return;
-        }
-        let single_line = crate::text::single_line_paste_collapsed(text);
-        self.note_input.insert_str(&single_line);
-    }
-
-    fn resolve_selected(&self) -> OverlayKeyResult {
-        OverlayKeyResult::ResolvePermission {
-            approval_id: self.approval_id().to_owned(),
-            action: self.selected_action(),
-            note: self.trimmed_note(),
-        }
-    }
-
-    fn handle_key(&mut self, key: KeyEvent) -> OverlayKeyResult {
-        if self.note_focused {
-            return match key.code {
-                KeyCode::Tab | KeyCode::BackTab | KeyCode::Esc => {
-                    self.note_focused = false;
-                    OverlayKeyResult::Consumed
-                }
-                KeyCode::Enter => self.resolve_selected(),
-                KeyCode::Up | KeyCode::Down => OverlayKeyResult::Consumed,
-                _ => {
-                    self.note_input.handle_key(key);
-                    OverlayKeyResult::Consumed
-                }
-            };
-        }
-
-        let option_count = self.view.options.len();
-        let plain_key = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
-        match key.code {
-            KeyCode::Up if plain_key => {
-                self.selected_option = self.selected_option.saturating_sub(1);
-                OverlayKeyResult::Consumed
-            }
-            KeyCode::Char('k') if plain_key => {
-                self.selected_option = self.selected_option.saturating_sub(1);
-                OverlayKeyResult::Consumed
-            }
-            KeyCode::Down if plain_key => {
-                if option_count > 0 {
-                    self.selected_option = (self.selected_option + 1).min(option_count - 1);
-                }
-                OverlayKeyResult::Consumed
-            }
-            KeyCode::Char('j') if plain_key => {
-                if option_count > 0 {
-                    self.selected_option = (self.selected_option + 1).min(option_count - 1);
-                }
-                OverlayKeyResult::Consumed
-            }
-            KeyCode::Char(digit @ '1'..='4') if plain_key => {
-                let index = (digit as u8 - b'1') as usize;
-                if index < option_count {
-                    self.selected_option = index;
-                }
-                OverlayKeyResult::Consumed
-            }
-            KeyCode::Tab | KeyCode::BackTab if plain_key => {
-                self.note_focused = true;
-                OverlayKeyResult::Consumed
-            }
-            KeyCode::Char('v' | 'V') if plain_key => {
-                self.toggle_command_expanded();
-                OverlayKeyResult::Consumed
-            }
-            KeyCode::Enter if plain_key => self.resolve_selected(),
-            KeyCode::Esc if plain_key => OverlayKeyResult::ResolvePermission {
-                approval_id: self.approval_id().to_owned(),
-                action: crate::permission_prompt::PermissionOptionAction::Deny,
-                note: self.trimmed_note(),
-            },
-            KeyCode::PageUp if plain_key => {
-                self.scroll_up(5);
-                OverlayKeyResult::Consumed
-            }
-            KeyCode::PageDown if plain_key => {
-                self.scroll_down(5);
-                OverlayKeyResult::Consumed
-            }
-            _ => OverlayKeyResult::Consumed,
-        }
-    }
 }
 
 impl MessageDialogOverlay {
@@ -369,11 +169,6 @@ pub(crate) enum OverlayKeyResult {
     },
     RevokePermissionEntry(usize),
     ActivatePermissionEntry(usize),
-    ResolvePermission {
-        approval_id: String,
-        action: crate::permission_prompt::PermissionOptionAction,
-        note: Option<String>,
-    },
     InsertSkill(String),
     ConfirmHandoff(super::handoff_launch::HandoffLaunchSpec),
     SessionPicker(super::session_picker::SessionPickerCommand),
@@ -650,17 +445,6 @@ impl Overlay {
         Self::Settings(SettingsOverlay::for_viewport(compact))
     }
 
-    #[cfg(test)]
-    pub(crate) fn permission_review(approval_id: String, body: String) -> Self {
-        Self::PermissionReview(PermissionReviewOverlay::new(approval_id, body))
-    }
-
-    pub(crate) fn permission_review_view(
-        view: crate::permission_prompt::PermissionReviewView,
-    ) -> Self {
-        Self::PermissionReview(PermissionReviewOverlay::from_view(view))
-    }
-
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> OverlayKeyResult {
         self.handle_key_with_permission_count(key, 0)
     }
@@ -672,7 +456,6 @@ impl Overlay {
     ) -> OverlayKeyResult {
         if key.code == KeyCode::Char('x')
             && key.modifiers.contains(KeyModifiers::ALT)
-            && !matches!(self, Self::PermissionReview(_))
             && !matches!(self, Self::Settings(settings) if settings.is_capturing_shortcut())
         {
             return OverlayKeyResult::Close;
@@ -729,7 +512,6 @@ impl Overlay {
                     OverlayKeyResult::ConfirmHandoff(spec)
                 }
             },
-            Self::PermissionReview(review) => review.handle_key(key),
             Self::Dialog(_) => match key.code {
                 KeyCode::Esc | KeyCode::Enter => OverlayKeyResult::Back,
                 _ => OverlayKeyResult::Consumed,
@@ -788,7 +570,6 @@ impl Overlay {
             Self::ModelPicker(picker) => picker.insert_paste(text),
             Self::SubagentInspect(takeover) => takeover.insert_paste(text),
             Self::PlanView(plan_view) => plan_view.insert_paste(text),
-            Self::PermissionReview(review) => review.insert_paste(text),
             Self::CommandDetails(_)
             | Self::BackgroundTaskInspect(_)
             | Self::Dialog(_)

@@ -7,6 +7,36 @@ use merry::permissions::{
 };
 use tokio_util::sync::CancellationToken;
 
+fn spawn_network_permission_request(
+    source: &Arc<ChannelPermissionAdmissionSource>,
+    id: &str,
+    cmd: &str,
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<Result<PermissionAdmissionDecision, String>>,
+) {
+    let request = parse_permission_request(&PendingToolCall::new(
+        ToolCallId::new(id).expect("id"),
+        ToolName::new("request_permissions").expect("tool"),
+        ToolCallArguments::try_from(serde_json::json!({
+            "requested": { "network": true },
+            "for_action": { "command": cmd, "cwd": "." }
+        }))
+        .expect("args"),
+    ))
+    .expect("req");
+    let token = CancellationToken::new();
+    let source = Arc::clone(source);
+    let child_token = token.clone();
+    let task = tokio::spawn(async move {
+        source
+            .review(request, PermissionAdmissionContext::new(child_token))
+            .await
+            .map_err(|err| err.to_string())
+    });
+    (token, task)
+}
+
 async fn submit_and_resolve_permission_review(
     session: &mut TuiRuntimeSession,
     call_id: &str,
@@ -392,4 +422,264 @@ async fn surgical_hot_reload_preserves_unrelated_grants_and_off_to_workspace_che
     }
 
     session.control.close().await.expect("close session");
+}
+
+#[tokio::test]
+async fn fifo_queue_prunes_mid_queue_cancellations_and_resolution_clears_lock_on_all_branches() {
+    use crate::tui::{
+        controller::{ControllerEffect, apply_resolve_permission_effect, handle_key_event},
+        keymap::Keymap,
+        state::TuiState,
+        theme::TuiTheme,
+    };
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let state_dir = tempfile::tempdir().expect("state");
+    let provider = Arc::new(crate::testing::ScriptedProvider::new(Vec::new()));
+    let mut session = test_tui_runtime_session(
+        workspace.path(),
+        state_dir.path(),
+        "perm-queue-prune-session",
+        provider,
+    )
+    .await;
+
+    let permission_source = Arc::clone(&session.permission_source);
+
+    let (tok1, task1) =
+        spawn_network_permission_request(&permission_source, "q1", "rm -rf ../tmp-cache");
+    let r1 = session.permission_requests.recv().await.expect("r1");
+    let v1 = session.enqueue_permission_review(r1).expect("v1");
+    assert_eq!(v1.queue_previews.len(), 1);
+    assert_eq!(v1.queue_previews[0].label, "rm");
+
+    let (tok2, _task2) =
+        spawn_network_permission_request(&permission_source, "q2", "curl https://example.com");
+    let r2 = session.permission_requests.recv().await.expect("r2");
+    let v1_with_2 = session.enqueue_permission_review(r2).expect("v1+2");
+    assert_eq!(v1_with_2.approval_id, v1.approval_id);
+    assert_eq!(
+        v1_with_2
+            .queue_previews
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["rm", "curl"]
+    );
+
+    let (_tok3, task3) =
+        spawn_network_permission_request(&permission_source, "q3", "git push origin main");
+    let r3 = session.permission_requests.recv().await.expect("r3");
+    let v1_with_3 = session.enqueue_permission_review(r3).expect("v1+3");
+    assert_eq!(
+        v1_with_3
+            .queue_previews
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["rm", "curl", "git"]
+    );
+
+    // Mid-queue cancellation (`curl`) is pruned immediately across the full queue (no ghost pill).
+    tok2.cancel();
+    let pruned = session
+        .prune_cancelled_permission_reviews()
+        .expect("mid-queue cancel must emit updated front view")
+        .expect("front still active");
+    assert_eq!(pruned.approval_id, v1.approval_id);
+    assert_eq!(
+        pruned
+            .queue_previews
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["rm", "git"]
+    );
+
+    // Wire into TuiState: verify double-Enter lock, Err branch lock clear, Ok(Some) in-place transition,
+    // and Ok(None) dock dismissal.
+    let mut state = TuiState::new(
+        workspace.path().to_path_buf(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    state.open_permission_review_view(pruned);
+
+    // First Enter locks `submitting_approval_id`; second Enter while in flight is swallowed.
+    let first = handle_key_event(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut state,
+    );
+    let ControllerEffect::ResolvePermission {
+        approval_id,
+        action,
+        note,
+    } = first
+    else {
+        panic!("expected ResolvePermission, got {first:?}");
+    };
+    assert!(state.permission_dock().is_some_and(|d| d.is_submitting()));
+    assert_eq!(
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state
+        ),
+        ControllerEffect::None
+    );
+
+    // Err branch (stale/mismatched approval_id) must clear `submitting_approval_id` so UI never deadlocks.
+    assert!(
+        apply_resolve_permission_effect(
+            &mut session,
+            &mut state,
+            "stale-approval-id",
+            action,
+            None,
+        )
+        .await
+        .is_err()
+    );
+    assert!(state.permission_dock().is_some_and(|d| !d.is_submitting()));
+
+    // Real cancellation of the front item (`tok1.cancel()` -> `Closed` / `is_cancelled()`) must
+    // NOT fail or crash the controller; it gracefully advances in place to `git` (2/2).
+    tok1.cancel();
+    apply_resolve_permission_effect(&mut session, &mut state, &approval_id, action, note)
+        .await
+        .expect("cancelled front must advance cleanly without failing TUI");
+    let _ = task1.await;
+    let dock_after_first = state.permission_dock().expect("dock stays open for 2/2");
+    assert!(!dock_after_first.is_submitting());
+    assert_eq!(dock_after_first.view().queue_total, 1);
+    assert_eq!(dock_after_first.view().queue_previews[0].label, "git");
+    let second_id = dock_after_first.approval_id().to_owned();
+
+    // Ok(None) resolves final item and explicitly dismisses the dock.
+    apply_resolve_permission_effect(
+        &mut session,
+        &mut state,
+        &second_id,
+        PermissionOptionAction::Deny,
+        None,
+    )
+    .await
+    .expect("resolve 2/2");
+    let _ = task3.await;
+    assert!(state.permission_dock().is_none());
+
+    session.control.close().await.expect("close session");
+}
+
+#[tokio::test]
+async fn coalesced_double_enter_in_single_vt_batch_never_submits_second_approval() {
+    use crate::tui::{
+        controller::{ControllerHost, run_controller},
+        input_history_store::InputHistoryStore,
+        keymap::Keymap,
+        preferences::TuiPreferencesStore,
+        state::TuiState,
+        terminal::TerminalSession,
+        theme::TuiTheme,
+        virtual_terminal::{VirtualOutputSink, VirtualTerminalConfig},
+    };
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let state_dir = tempfile::tempdir().expect("state");
+    let provider = Arc::new(crate::testing::ScriptedProvider::new(Vec::new()));
+    let session = test_tui_runtime_session(
+        workspace.path(),
+        state_dir.path(),
+        "coalesced-double-enter-session",
+        provider,
+    )
+    .await;
+
+    use tokio::sync::Notify;
+
+    let (_t1, mut task1) = spawn_network_permission_request(
+        &session.permission_source,
+        "batch-1",
+        "curl https://alpha.example",
+    );
+    let (t2, task2) = spawn_network_permission_request(
+        &session.permission_source,
+        "batch-2",
+        "wget https://beta-unique.test",
+    );
+
+    let two_queued = Arc::new(Notify::new());
+    let second_rendered = Arc::new(Notify::new());
+    let two_queued_cb = Arc::clone(&two_queued);
+    let second_rendered_cb = Arc::clone(&second_rendered);
+    let render_sync = std::sync::Mutex::new((0u8, String::new()));
+
+    let (mut terminal, handle) = TerminalSession::enter_virtual(
+        VirtualTerminalConfig::new(90, 26),
+        VirtualOutputSink::from_callback(move |bytes| {
+            let mut guard = render_sync.lock().expect("output buffer");
+            guard.1.push_str(&String::from_utf8_lossy(&bytes));
+            if guard.0 == 0 && guard.1.contains("(1/2)") {
+                guard.0 = 1;
+                guard.1.clear();
+                two_queued_cb.notify_one();
+            } else if guard.0 == 1 && guard.1.contains("beta-unique") {
+                guard.0 = 2;
+                second_rendered_cb.notify_one();
+            }
+        }),
+    )
+    .expect("enter vt");
+    let mut state = TuiState::new(
+        workspace.path().to_path_buf(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    state.insert_input_str("hidden draft must not submit");
+    let prefs_store = TuiPreferencesStore::new(state_dir.path().join("tui-preferences.json"));
+    let history_store = InputHistoryStore::for_workspace(state_dir.path(), workspace.path());
+    let controller = tokio::spawn(async move {
+        let host = ControllerHost {
+            preferences_store: &prefs_store,
+            input_history_store: &history_store,
+            provider_management: None,
+            allow_cross_workspace_resume: false,
+            update_notice: None,
+            model_cards_sync: None,
+        };
+        run_controller(&mut terminal, session, state, host).await
+    });
+
+    // Wait deterministically until both requests are queued and rendered as "(1/2)",
+    // then send TWO Enter keys in ONE VT chunk so `drain_queued_events` coalesces them.
+    let timeout = std::time::Duration::from_secs(2);
+    tokio::time::timeout(timeout, two_queued.notified())
+        .await
+        .expect("controller should render both queued approvals as (1/2)");
+    handle.send_input(b"\r\r").expect("send double enter");
+
+    // Request 1 must resolve promptly.
+    let res1 = tokio::time::timeout(timeout, &mut task1)
+        .await
+        .expect("first approval should resolve")
+        .expect("join 1")
+        .expect("decision 1");
+    assert!(matches!(res1, PermissionAdmissionDecision::Approved(_)));
+
+    // Wait deterministically for the post-batch render of request 2 (`second-approval`),
+    // confirming the coalesced loop finished and dropped the trailing Enter without submitting 2/2.
+    tokio::time::timeout(timeout, second_rendered.notified())
+        .await
+        .expect("controller should render second approval after resolving first");
+    assert!(
+        !task2.is_finished(),
+        "second Enter in the same coalesced batch must NOT auto-submit 2/2"
+    );
+
+    t2.cancel();
+    let _ = task2.await;
+    handle.shutdown();
+    let _ = controller.await.expect("join controller");
 }

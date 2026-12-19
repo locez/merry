@@ -69,9 +69,6 @@ pub(crate) fn render_overlay(frame: &mut Frame<'_>, state: &TuiState) {
         Overlay::HandoffPreview(preview) => {
             super::handoff_view::render_handoff_preview(frame, state, preview)
         }
-        Overlay::PermissionReview(review) => {
-            super::permission_render::render_permission_review(frame, state, review)
-        }
         Overlay::Dialog(dialog) => render_message_dialog(frame, state, dialog),
         Overlay::SubagentInspect(takeover) => {
             super::subagent_view::render_subagent_takeover(frame, state, takeover)
@@ -374,26 +371,6 @@ fn command_category_line(state: &TuiState, category: &str, surface: Style) -> Li
     ])
 }
 
-pub(super) fn centered_rect(area: Rect, max_width: u16, desired_height: u16) -> Rect {
-    let width = area.width.saturating_sub(4).min(max_width).max(1);
-    let height = area.height.saturating_sub(2).min(desired_height).max(1);
-    Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    )
-}
-
-pub(super) fn inset(region: Rect, horizontal: u16, vertical: u16) -> Rect {
-    Rect::new(
-        region.x.saturating_add(horizontal),
-        region.y.saturating_add(vertical),
-        region.width.saturating_sub(horizontal.saturating_mul(2)),
-        region.height.saturating_sub(vertical.saturating_mul(2)),
-    )
-}
-
 pub(super) fn code_surface_style(state: &TuiState) -> Style {
     modal_surface_style(state)
 }
@@ -465,9 +442,6 @@ pub(crate) fn overlay_pointer(
         Overlay::HandoffPreview(_) => {
             super::handoff_view::handoff_preview_pointer(state, area, position)
                 .map(OverlayPointer::HandoffPreview)
-        }
-        Overlay::PermissionReview(review) => {
-            super::permission_render::permission_review_pointer(state, area, review, position)
         }
         Overlay::Dialog(dialog) => {
             let split = dialog_split(area, dialog.message());

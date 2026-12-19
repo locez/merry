@@ -310,6 +310,12 @@ impl TuiState {
             return false;
         }
 
+        self.arm_or_confirm_quit_preserving_input()
+    }
+
+    /// Arms quit confirmation on the first press and confirms quit on the second
+    /// without mutating or clearing any hidden Composer draft.
+    pub(crate) fn arm_or_confirm_quit_preserving_input(&mut self) -> bool {
         if self.pending_empty_input_quit {
             self.pending_empty_input_quit = false;
             return true;
@@ -317,6 +323,14 @@ impl TuiState {
 
         self.pending_empty_input_quit = true;
         false
+    }
+
+    pub(crate) fn clear_pending_quit_arm(&mut self) {
+        self.pending_empty_input_quit = false;
+    }
+
+    pub(crate) const fn is_quit_armed(&self) -> bool {
+        self.pending_empty_input_quit
     }
 }
 

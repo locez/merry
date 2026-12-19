@@ -76,6 +76,7 @@ pub(crate) fn cockpit_rects(size: ratatui::layout::Size, state: &TuiState) -> Ti
             queue: heights.queue,
             completion: heights.completion,
             plan_banner: heights.plan_banner,
+            permission_dock: heights.permission_dock,
             input: heights.input,
             status: STATUS_HEIGHT,
         },
@@ -145,7 +146,11 @@ pub(crate) fn render(frame: &mut Frame<'_>, state: &TuiState) {
     if let Some(banner_region) = rects.plan_banner {
         super::plan_view::render_plan_approval_banner(frame, state, banner_region);
     }
-    render_input(frame, state, rects.input);
+    if let (Some(dock), Some(dock_region)) = (state.permission_dock(), rects.permission_dock) {
+        super::permission_render::render_permission_dock(frame, state, dock, dock_region);
+    } else {
+        render_input(frame, state, rects.input);
+    }
     render_status(frame, state, rects.status);
     overlay_render::render_overlay(frame, state);
 }
@@ -304,7 +309,14 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
         if !left_pad.is_empty() {
             spans.push(Span::styled(left_pad, bg_style));
         }
-        if (state.is_active_run() || state.is_distilling_handoff())
+        if let Some(dock) = state.permission_dock() {
+            spans.extend(motion::brand_idle_spans(state.theme()));
+            let (status_text, slot) = permission_status_line(state, dock);
+            spans.push(Span::styled(
+                status_text,
+                semantic_style(state, slot).patch(bg_style),
+            ));
+        } else if (state.is_active_run() || state.is_distilling_handoff())
             && state.history_search_status().is_none()
         {
             let now = Instant::now();
@@ -366,4 +378,40 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
             },
         );
     }
+}
+
+fn permission_status_line(
+    state: &TuiState,
+    dock: &crate::tui::permission_dock::PermissionDockState,
+) -> (String, SemanticColor) {
+    use crate::tui::permission_dock::PermissionDockMode;
+    if state.is_quit_armed() {
+        return (
+            "Press Ctrl+C again to quit".to_owned(),
+            SemanticColor::Warning,
+        );
+    }
+    if dock.is_submitting() {
+        return ("Submitting decision…".to_owned(), SemanticColor::Focus);
+    }
+    let total = dock.view().queue_total;
+    let waiting = if total > 1 {
+        format!("Waiting (1/{total})")
+    } else {
+        "Waiting".to_owned()
+    };
+    let text = match dock.mode() {
+        PermissionDockMode::MinimizedPeek => format!("{waiting} · Click or Enter to review"),
+        PermissionDockMode::Docked | PermissionDockMode::FullScreen => {
+            if dock.is_note_focused() {
+                format!("{waiting} · Enter confirm with note · Tab/Esc back")
+            } else {
+                let max_num = dock.view().options.len().max(2);
+                format!(
+                    "{waiting} · ↑↓/1-{max_num} Select · Enter Confirm · f Fullscreen · Esc Hide"
+                )
+            }
+        }
+    };
+    (text, SemanticColor::TextSecondary)
 }
