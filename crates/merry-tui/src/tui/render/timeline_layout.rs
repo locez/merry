@@ -88,7 +88,23 @@ fn build_item_width_profile(state: &TuiState, index: usize) -> WidthProfile {
             WidthProfile::from_text(text, 0, USER_PREFIX_COLS as u16, false)
         }
         TimelineItem::Assistant { text } => {
-            WidthProfile::from_text(text, usize::from(state.reply_chrome_enabled()), 0, true)
+            let chrome_overhead = if state.reply_chrome_enabled() {
+                // Each chrome edge consists of 1 bar row + 1 blank breathing row.
+                const EDGE_ROWS: usize = 2;
+                let has_bottom = matches!(
+                    state.copy_button_position(),
+                    crate::config::CopyButtonPosition::BottomLeft
+                        | crate::config::CopyButtonPosition::BottomRight
+                );
+                if has_bottom {
+                    EDGE_ROWS.saturating_mul(2)
+                } else {
+                    EDGE_ROWS
+                }
+            } else {
+                0
+            };
+            WidthProfile::from_text(text, chrome_overhead, 0, true)
         }
         TimelineItem::Thinking {
             text,

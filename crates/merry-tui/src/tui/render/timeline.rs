@@ -140,19 +140,33 @@ pub(super) fn assistant_lines(
 ) -> RenderedMarkdown {
     let mut rendered = markdown_lines(state, text, region_width);
     let chrome = reply_chrome(state, region_width);
+    let has_body = !rendered.rows.is_empty();
     let top_line_index = chrome.top_bar.map(|top_bar| {
         rendered
             .rows
             .insert(0, TranscriptRow::new(top_bar, SelectionPolicy::Skip));
+        let shift = if has_body {
+            rendered
+                .rows
+                .insert(1, TranscriptRow::new(Line::from(""), SelectionPolicy::Skip));
+            2
+        } else {
+            1
+        };
         for target in &mut rendered.copy_targets {
-            target.line_index += 1;
+            target.line_index += shift;
         }
         for target in &mut rendered.link_targets {
-            target.line_index += 1;
+            target.line_index += shift;
         }
         0
     });
     let bottom_line_index = chrome.bottom_bar.map(|bar| {
+        if has_body {
+            rendered
+                .rows
+                .push(TranscriptRow::new(Line::from(""), SelectionPolicy::Skip));
+        }
         let line_index = rendered.rows.len();
         rendered
             .rows
