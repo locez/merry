@@ -126,102 +126,62 @@ enum TerminalSizeSource {
     Virtual { size: VirtualSize, cursor: Position },
 }
 
-/// Ratatui backend wrapper around [`CrosstermBackend`] that quantizes 24-bit
-/// `Color::Rgb` cells to xterm-256 palette indices when the terminal does not
-/// advertise TrueColor support, buffers synchronized frames into a single atomic
-/// write, suppresses redundant cursor visibility/position churn, and supports
-/// virtual dimensions without querying process stdio file descriptors.
-pub(crate) struct TerminalBackend<W: Write> {
+/// Staged writer backing [`TerminalBackend`], routing writes either directly to
+/// `output` or into an in-memory synchronized-update buffer with static dispatch
+/// and split-borrow compatibility alongside `quantized_scratch`.
+struct FrameWriter<W: Write> {
     output: W,
     staging: Vec<u8>,
-    buffering: bool,
-    sync_prefix_len: usize,
-    color_support: ColorSupport,
-    size_source: TerminalSizeSource,
-    quantized_scratch: Vec<(u16, u16, Cell)>,
-    cursor_visible: Option<bool>,
-    last_cursor_pos: Option<Position>,
-    cursor_position_dirty: bool,
+    /// `Some(prefix_len)` while a synchronized frame is actively staged.
+    sync_prefix_len: Option<usize>,
 }
 
-impl<W: Write> TerminalBackend<W> {
-    pub(crate) fn new(output: W, color_support: ColorSupport) -> Self {
+impl<W: Write> FrameWriter<W> {
+    fn new(output: W) -> Self {
         Self {
             output,
             staging: Vec::new(),
-            buffering: false,
-            sync_prefix_len: 0,
-            color_support,
-            size_source: TerminalSizeSource::System,
-            quantized_scratch: Vec::new(),
-            cursor_visible: None,
-            last_cursor_pos: None,
-            cursor_position_dirty: true,
+            sync_prefix_len: None,
         }
     }
 
-    pub(crate) fn new_virtual(output: W, color_support: ColorSupport, size: VirtualSize) -> Self {
-        Self {
-            output,
-            staging: Vec::new(),
-            buffering: false,
-            sync_prefix_len: 0,
-            color_support,
-            size_source: TerminalSizeSource::Virtual {
-                size,
-                cursor: Position::ORIGIN,
-            },
-            quantized_scratch: Vec::new(),
-            cursor_visible: None,
-            last_cursor_pos: None,
-            cursor_position_dirty: true,
-        }
-    }
-
-    fn begin_synchronized_frame(&mut self) {
+    fn begin_sync_frame(&mut self, clear_screen: bool) {
         self.staging.clear();
         let _ = queue!(&mut self.staging, BeginSynchronizedUpdate);
-        self.sync_prefix_len = self.staging.len();
-        self.buffering = true;
+        let prefix_len = self.staging.len();
+        if clear_screen {
+            let _ = queue!(
+                &mut self.staging,
+                crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
+            );
+        }
+        self.sync_prefix_len = Some(prefix_len);
     }
 
-    fn finish_synchronized_frame(&mut self) -> io::Result<()> {
-        self.buffering = false;
-        if self.staging.len() <= self.sync_prefix_len {
+    fn finish_sync_frame(&mut self) -> io::Result<()> {
+        let Some(prefix_len) = self.sync_prefix_len.take() else {
+            return Ok(());
+        };
+        if self.staging.len() <= prefix_len {
             self.staging.clear();
-            self.sync_prefix_len = 0;
             return Ok(());
         }
-        queue!(&mut self.staging, EndSynchronizedUpdate)?;
-        let write_result = self.output.write_all(&self.staging);
+        let result = queue!(&mut self.staging, EndSynchronizedUpdate)
+            .and_then(|()| self.output.write_all(&self.staging))
+            .and_then(|()| self.output.flush());
         self.staging.clear();
-        self.sync_prefix_len = 0;
-        write_result?;
-        self.output.flush()
+        result
     }
 
-    fn abort_synchronized_frame(&mut self) {
-        self.buffering = false;
+    fn abort_sync_frame(&mut self) {
+        self.sync_prefix_len = None;
         self.staging.clear();
-        self.sync_prefix_len = 0;
-        self.cursor_visible = None;
-        self.last_cursor_pos = None;
-        self.cursor_position_dirty = true;
-    }
-
-    fn active_backend(&mut self) -> CrosstermBackend<&mut dyn Write> {
-        let writer: &mut dyn Write = if self.buffering {
-            &mut self.staging
-        } else {
-            &mut self.output
-        };
-        CrosstermBackend::new(writer)
     }
 }
 
-impl<W: Write> Write for TerminalBackend<W> {
+impl<W: Write> Write for FrameWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.buffering {
+        if self.sync_prefix_len.is_some() {
             self.staging.extend_from_slice(buf);
             Ok(buf.len())
         } else {
@@ -230,11 +190,100 @@ impl<W: Write> Write for TerminalBackend<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.buffering {
+        if self.sync_prefix_len.is_some() {
             Ok(())
         } else {
             self.output.flush()
         }
+    }
+}
+
+/// Ratatui backend wrapper around [`CrosstermBackend`] that quantizes 24-bit
+/// `Color::Rgb` cells to xterm-256 palette indices when the terminal does not
+/// advertise TrueColor support, buffers synchronized frames into a single atomic
+/// write, suppresses redundant cursor visibility/position churn, and supports
+/// virtual dimensions without querying process stdio file descriptors.
+pub(crate) struct TerminalBackend<W: Write> {
+    writer: FrameWriter<W>,
+    color_support: ColorSupport,
+    size_source: TerminalSizeSource,
+    quantized_scratch: Vec<(u16, u16, Cell)>,
+    cursor_visible: Option<bool>,
+    last_cursor_pos: Option<Position>,
+    /// Set after a failed synchronized commit so the next frame clears stale
+    /// terminal cells before redrawing the full viewport.
+    needs_full_redraw: bool,
+}
+
+impl<W: Write> TerminalBackend<W> {
+    fn new_with_size_source(
+        output: W,
+        color_support: ColorSupport,
+        size_source: TerminalSizeSource,
+    ) -> Self {
+        Self {
+            writer: FrameWriter::new(output),
+            color_support,
+            size_source,
+            quantized_scratch: Vec::new(),
+            cursor_visible: None,
+            last_cursor_pos: None,
+            needs_full_redraw: false,
+        }
+    }
+
+    pub(crate) fn new(output: W, color_support: ColorSupport) -> Self {
+        Self::new_with_size_source(output, color_support, TerminalSizeSource::System)
+    }
+
+    pub(crate) fn new_virtual(output: W, color_support: ColorSupport, size: VirtualSize) -> Self {
+        Self::new_with_size_source(
+            output,
+            color_support,
+            TerminalSizeSource::Virtual {
+                size,
+                cursor: Position::ORIGIN,
+            },
+        )
+    }
+
+    fn begin_synchronized_frame(&mut self) {
+        let clear_screen = self.needs_full_redraw;
+        if clear_screen {
+            self.invalidate_cursor_cache();
+        }
+        self.writer.begin_sync_frame(clear_screen);
+    }
+
+    fn invalidate_cursor_cache(&mut self) {
+        self.cursor_visible = None;
+        self.last_cursor_pos = None;
+    }
+
+    fn finish_synchronized_frame(&mut self) -> io::Result<()> {
+        let result = self.writer.finish_sync_frame();
+        if result.is_ok() {
+            self.needs_full_redraw = false;
+        } else {
+            self.invalidate_cursor_cache();
+            self.needs_full_redraw = true;
+        }
+        result
+    }
+
+    fn abort_synchronized_frame(&mut self) {
+        self.writer.abort_sync_frame();
+        self.invalidate_cursor_cache();
+    }
+}
+
+impl<W: Write> Write for TerminalBackend<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writer.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
     }
 }
 
@@ -251,8 +300,8 @@ impl<W: Write> Backend for TerminalBackend<W> {
                 if content.peek().is_none() {
                     return Ok(());
                 }
-                self.cursor_position_dirty = true;
-                self.active_backend().draw(content)
+                self.last_cursor_pos = None;
+                CrosstermBackend::new(&mut self.writer).draw(content)
             }
             ColorSupport::Ansi256 => {
                 self.quantized_scratch.clear();
@@ -265,14 +314,8 @@ impl<W: Write> Backend for TerminalBackend<W> {
                 if self.quantized_scratch.is_empty() {
                     return Ok(());
                 }
-                self.cursor_position_dirty = true;
-                let writer: &mut dyn Write = if self.buffering {
-                    &mut self.staging
-                } else {
-                    &mut self.output
-                };
-                let mut backend = CrosstermBackend::new(writer);
-                let result = backend.draw(
+                self.last_cursor_pos = None;
+                let result = CrosstermBackend::new(&mut self.writer).draw(
                     self.quantized_scratch
                         .iter()
                         .map(|(x, y, cell)| (*x, *y, cell)),
@@ -284,15 +327,15 @@ impl<W: Write> Backend for TerminalBackend<W> {
     }
 
     fn append_lines(&mut self, n: u16) -> io::Result<()> {
-        self.cursor_position_dirty = true;
-        self.active_backend().append_lines(n)
+        self.last_cursor_pos = None;
+        CrosstermBackend::new(&mut self.writer).append_lines(n)
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
         if self.cursor_visible == Some(false) {
             return Ok(());
         }
-        self.active_backend().hide_cursor()?;
+        CrosstermBackend::new(&mut self.writer).hide_cursor()?;
         self.cursor_visible = Some(false);
         Ok(())
     }
@@ -301,7 +344,7 @@ impl<W: Write> Backend for TerminalBackend<W> {
         if self.cursor_visible == Some(true) {
             return Ok(());
         }
-        self.active_backend().show_cursor()?;
+        CrosstermBackend::new(&mut self.writer).show_cursor()?;
         self.cursor_visible = Some(true);
         Ok(())
     }
@@ -318,25 +361,25 @@ impl<W: Write> Backend for TerminalBackend<W> {
         if let TerminalSizeSource::Virtual { cursor, .. } = &mut self.size_source {
             *cursor = position;
         }
-        if !self.cursor_position_dirty && self.last_cursor_pos == Some(position) {
+        if self.last_cursor_pos == Some(position) {
             return Ok(());
         }
-        self.active_backend().set_cursor_position(position)?;
+        CrosstermBackend::new(&mut self.writer).set_cursor_position(position)?;
         self.last_cursor_pos = Some(position);
-        self.cursor_position_dirty = false;
         Ok(())
     }
 
     fn clear(&mut self) -> io::Result<()> {
-        self.cursor_visible = None;
-        self.last_cursor_pos = None;
-        self.cursor_position_dirty = true;
-        self.active_backend().clear()
+        self.clear_region(ClearType::All)
     }
 
     fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
-        self.cursor_position_dirty = true;
-        self.active_backend().clear_region(clear_type)
+        if clear_type == ClearType::All {
+            self.invalidate_cursor_cache();
+        } else {
+            self.last_cursor_pos = None;
+        }
+        CrosstermBackend::new(&mut self.writer).clear_region(clear_type)
     }
 
     fn size(&self) -> io::Result<Size> {
@@ -675,6 +718,43 @@ pub(crate) fn write_leave_sequences(
     let _ = execute!(writer, EndSynchronizedUpdate, Show, LeaveAlternateScreen);
 }
 
+/// RAII guard ensuring `TerminalBackend::buffering` is always cleared and
+/// cursor tracking invalidated if `terminal.draw` returns an error or unwinds.
+struct SyncFrameGuard<'a, W: Write> {
+    terminal: &'a mut Terminal<TerminalBackend<W>>,
+    active: bool,
+}
+
+impl<'a, W: Write> SyncFrameGuard<'a, W> {
+    fn new(terminal: &'a mut Terminal<TerminalBackend<W>>) -> Self {
+        terminal.backend_mut().begin_synchronized_frame();
+        Self {
+            terminal,
+            active: true,
+        }
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        self.active = false;
+        let result = self.terminal.backend_mut().finish_synchronized_frame();
+        if result.is_err() {
+            // `Terminal::draw` already swapped buffers before commit; reset the
+            // backbuffer to blank so the next frame (paired with `Clear(All)`)
+            // redraws all cells instead of diffing empty against the lost frame.
+            self.terminal.swap_buffers();
+        }
+        result
+    }
+}
+
+impl<W: Write> Drop for SyncFrameGuard<'_, W> {
+    fn drop(&mut self) {
+        if self.active {
+            self.terminal.backend_mut().abort_synchronized_frame();
+        }
+    }
+}
+
 /// Wraps a ratatui frame in DECSET/DECRST 2026 synchronized update markers and
 /// commits the whole frame in a single atomic write + flush without mid-frame
 /// flushes or redundant cursor-visibility churn.
@@ -682,14 +762,9 @@ pub(crate) fn draw_synchronized<W: Write>(
     terminal: &mut Terminal<TerminalBackend<W>>,
     draw: impl FnOnce(&mut Frame<'_>),
 ) -> io::Result<()> {
-    terminal.backend_mut().begin_synchronized_frame();
-    match terminal.draw(draw) {
-        Ok(_) => terminal.backend_mut().finish_synchronized_frame(),
-        Err(err) => {
-            terminal.backend_mut().abort_synchronized_frame();
-            Err(err)
-        }
-    }
+    let guard = SyncFrameGuard::new(terminal);
+    guard.terminal.draw(draw)?;
+    guard.finish()
 }
 
 fn poll_next_crossterm_event() -> io::Result<Option<TerminalEvent>> {

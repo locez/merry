@@ -23,14 +23,23 @@ pub(super) const MIN_TIMELINE_HEIGHT: u16 = 3;
 
 pub(super) const MIN_INPUT_HEIGHT: u16 = 3;
 
-/// Left indent + prompt (`❯ `) prefix width + right padding.
+pub(super) const COMPOSER_PROMPT_GLYPH: &str = "\u{276F}";
+pub(super) const COMPOSER_SELECTED_MARKER: &str = "\u{276F} ";
+
+/// Shared horizontal side padding for the composer and its stacked popups.
 /// At standard widths (`>= 16`), `❯` aligns at col 1 and text starts at col 3 —
 /// vertically aligned with `🎀` on the top hairline (`── 🎀 ───`).
+pub(super) const fn composer_side_padding(width: u16) -> u16 {
+    if width >= 16 { 1 } else { 0 }
+}
+
+/// Left indent + prompt (`❯ `) prefix width + right padding.
 fn composer_horizontal_insets(width: u16) -> (u16, u16, u16) {
     // Returns (left_indent, prompt_width, right_pad).
-    if width >= 16 {
+    let side = composer_side_padding(width);
+    if side > 0 {
         // col 0: 1-space indent, cols 1..3: "❯ ", col 3: text start
-        (1, 2, 1)
+        (side, 2, side)
     } else {
         (0, 1, 0)
     }
@@ -114,7 +123,7 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
             if prefix_width >= 2 && text_rect.x >= 2 {
                 let prompt_x = text_rect.x.saturating_sub(2);
                 let cell = &mut frame.buffer_mut()[(prompt_x, text_rect.y)];
-                cell.set_symbol("❯");
+                cell.set_symbol(COMPOSER_PROMPT_GLYPH);
                 cell.set_style(prompt_style);
             }
 

@@ -16,7 +16,9 @@ use super::tool_editorial::{
     push_meta_sep, split_double_space_meta,
 };
 use crate::tui::{
-    copy_controls::{ChromeCopyEdge, CopyContent, CopyTarget, reply_chrome},
+    copy_controls::{
+        ChromeCopyEdge, CopyContent, CopyTarget, reply_chrome, reply_chrome_bar_count,
+    },
     layout::ViewportProfile,
     links::{LinkTarget, push_text_with_bare_urls, render_link_tooltip},
     markdown::{RenderedMarkdown, markdown_lines},
@@ -149,6 +151,15 @@ pub(crate) fn render_timeline_pane(
         };
         render_link_tooltip(frame, state, tooltip_bounds, body, hovered, screen_y);
     }
+}
+
+/// Each enabled reply chrome edge adds 1 bar row + 1 blank breathing row.
+const REPLY_CHROME_EDGE_ROWS: usize = 2;
+
+/// Nominal vertical chrome overhead for an assistant reply, shared with
+/// `WidthProfile` height estimation in `timeline_layout`.
+pub(super) fn assistant_chrome_overhead_rows(state: &TuiState) -> usize {
+    reply_chrome_bar_count(state).saturating_mul(REPLY_CHROME_EDGE_ROWS)
 }
 
 pub(super) fn assistant_lines(

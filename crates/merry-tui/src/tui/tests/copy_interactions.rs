@@ -683,6 +683,13 @@ fn chat_timeline_adds_reply_chrome_breathing_room_and_skips_gap_on_copy() {
     assert_eq!(user2.y - answer1.y - 1, 1);
     assert_eq!(read_b.y - read_a.y - 1, 0);
 
+    let user_bg = TuiTheme::default()
+        .bg_color(crate::tui::theme::SemanticColor::UserBackground)
+        .expect("default theme should define UserBackground");
+    let canvas_bg = TuiTheme::default()
+        .bg_color(crate::tui::theme::SemanticColor::Background)
+        .expect("default theme should define Background");
+
     let drag_start = Position::new(merry1.x, merry1.y);
     let drag_end = Position::new(answer1.x + 11, answer1.y);
     assert_eq!(
@@ -693,6 +700,9 @@ fn chat_timeline_adds_reply_chrome_breathing_room_and_skips_gap_on_copy() {
         handle_mouse_input(MouseInput::Drag(drag_end), size, &mut state),
         ControllerEffect::None
     );
+    let selection_buf = draw(&mut state, size);
+    assert_eq!(selection_buf[(0, user1.y)].bg, user_bg);
+    assert_eq!(selection_buf[(size.width - 1, user1.y)].bg, user_bg);
     assert_eq!(
         handle_mouse_input(MouseInput::Up(drag_end), size, &mut state),
         ControllerEffect::CopyText("first answer".into())
@@ -712,12 +722,6 @@ fn chat_timeline_adds_reply_chrome_breathing_room_and_skips_gap_on_copy() {
     assert_eq!(user1.x, 3);
     assert_eq!(thought.x, 3);
     assert_eq!(buffer[(1, user1.y)].symbol(), "❯");
-    let user_bg = TuiTheme::default()
-        .bg_color(crate::tui::theme::SemanticColor::UserBackground)
-        .expect("default theme should define UserBackground");
-    let canvas_bg = TuiTheme::default()
-        .bg_color(crate::tui::theme::SemanticColor::Background)
-        .expect("default theme should define Background");
     assert_eq!(buffer[(0, user1.y)].bg, user_bg);
     assert_eq!(buffer[(size.width - 1, user1.y)].bg, user_bg);
     assert_eq!(buffer[(0, answer1.y)].bg, canvas_bg);

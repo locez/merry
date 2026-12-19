@@ -6,9 +6,9 @@ use super::{
     sticky::pinned_user_index_for_scroll,
     subagent_crew::{subagent_crew_has_active, subagent_crew_lines, subagent_crew_width_profile},
     timeline::{
-        USER_PREFIX_COLS, assistant_lines, command_lines, diagnostic_lines, expanded_tool_lines,
-        local_command_lines, muted_lines, patch_lines, read_tool_lines, subagent_lines,
-        tool_running_lines, user_lines,
+        USER_PREFIX_COLS, assistant_chrome_overhead_rows, assistant_lines, command_lines,
+        diagnostic_lines, expanded_tool_lines, local_command_lines, muted_lines, patch_lines,
+        read_tool_lines, subagent_lines, tool_running_lines, user_lines,
     },
     timeline_cache::{
         CachedItemLayout, NextItemKind, TimelineCacheContext, TimelineItemChrome, TimelineItemMeta,
@@ -19,7 +19,6 @@ use super::{
     tool_batch::{tool_batch_lines, tool_batch_width_profile},
 };
 use crate::tui::{
-    layout::WidthClass,
     state::{CommandView, TimelineItem, TimelineReviewTarget, TuiState},
     transcript::{SelectionPolicy, TranscriptRow},
 };
@@ -88,23 +87,7 @@ fn build_item_width_profile(state: &TuiState, index: usize) -> WidthProfile {
             WidthProfile::from_text(text, 0, USER_PREFIX_COLS as u16, false)
         }
         TimelineItem::Assistant { text } => {
-            let chrome_overhead = if state.reply_chrome_enabled() {
-                // Each chrome edge consists of 1 bar row + 1 blank breathing row.
-                const EDGE_ROWS: usize = 2;
-                let has_bottom = matches!(
-                    state.copy_button_position(),
-                    crate::config::CopyButtonPosition::BottomLeft
-                        | crate::config::CopyButtonPosition::BottomRight
-                );
-                if has_bottom {
-                    EDGE_ROWS.saturating_mul(2)
-                } else {
-                    EDGE_ROWS
-                }
-            } else {
-                0
-            };
-            WidthProfile::from_text(text, chrome_overhead, 0, true)
+            WidthProfile::from_text(text, assistant_chrome_overhead_rows(state), 0, true)
         }
         TimelineItem::Thinking {
             text,
@@ -626,12 +609,8 @@ pub(crate) fn prepare_timeline_viewport(state: &mut TuiState, region: Rect) {
 pub(super) fn timeline_padding(region: Rect) -> Padding {
     let top = u16::from(region.height >= 6);
     let bottom = u16::from(region.height >= 12);
-    match WidthClass::from_width(region.width) {
-        WidthClass::Compact if region.width < 48 => Padding::new(1, 0, top, bottom),
-        WidthClass::Compact | WidthClass::Medium | WidthClass::Expanded | WidthClass::UltraWide => {
-            Padding::new(1, 1, top, bottom)
-        }
-    }
+    let right = u16::from(region.width >= 48);
+    Padding::new(1, right, top, bottom)
 }
 
 pub(crate) fn timeline_content_region(region: Rect) -> Rect {

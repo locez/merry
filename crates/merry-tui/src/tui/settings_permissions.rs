@@ -11,7 +11,7 @@ use super::{
     modal_frame::{modal_selection_style, modal_surface_style},
     overlay_render::semantic_style,
     settings_overlay::{SettingItem, SettingsCategory, SettingsFocus, SettingsOverlay},
-    settings_render::SettingsPointer,
+    settings_render::{SettingsPointer, settings_detail_header_line},
     state::TuiState,
     theme::SemanticColor,
 };
@@ -519,32 +519,13 @@ pub(crate) fn render_permissions_items_pane(
 
     let mut lines = Vec::with_capacity(usize::from(area.height));
     if has_header {
-        const HEADER_INDENT: &str = "  ";
-        let title = SettingsCategory::Permissions.label();
-        let sep = " · ";
-        let used =
-            HEADER_INDENT.len() + UnicodeWidthStr::width(title) + UnicodeWidthStr::width(sep);
-        let subtitle_budget = width.saturating_sub(used);
-        let mut header_spans = vec![
-            Span::styled(HEADER_INDENT, surface),
-            Span::styled(
-                title,
-                semantic_style(state, SemanticColor::Heading)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-        ];
-        if subtitle_budget >= 16 {
-            header_spans.push(Span::styled(
-                sep,
-                semantic_style(state, SemanticColor::Border).patch(surface),
-            ));
-            header_spans.push(Span::styled(
-                truncate_columns("Global paths, env & rules in config.toml", subtitle_budget),
-                semantic_style(state, SemanticColor::Muted).patch(surface),
-            ));
-        }
-        lines.push(Line::from(header_spans));
+        lines.push(settings_detail_header_line(
+            state,
+            SettingsCategory::Permissions.label(),
+            "Global paths, env & rules in config.toml",
+            width,
+            surface,
+        ));
         lines.push(Line::styled("", surface));
     }
 

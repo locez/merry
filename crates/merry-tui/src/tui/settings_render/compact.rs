@@ -17,6 +17,8 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+pub(super) const COMPACT_CATEGORY_SUMMARY_MIN_WIDTH: u16 = 44;
+
 pub(super) fn split_compact_back_header(area: Rect) -> (Rect, Rect) {
     if area.height <= 2 {
         return (Rect::default(), area);
@@ -62,7 +64,7 @@ pub(super) fn render_compact_categories(
     }
     let surface = modal_surface_style(state);
     let width = usize::from(area.width);
-    let show_summary = width >= 44;
+    let show_summary = area.width >= COMPACT_CATEGORY_SUMMARY_MIN_WIDTH;
     let selected_idx = SettingsCategory::ALL
         .iter()
         .position(|&category| category == settings.category())

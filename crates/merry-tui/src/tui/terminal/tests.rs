@@ -11,7 +11,7 @@ use ratatui::{
 #[derive(Clone, Default)]
 struct SharedBuf {
     bytes: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    writes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    write_count: std::sync::Arc<std::sync::Mutex<usize>>,
     flushes: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
 }
 
@@ -19,10 +19,7 @@ impl std::io::Write for SharedBuf {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let mut bytes = self.bytes.lock().expect("lock");
         bytes.extend_from_slice(buf);
-        self.writes
-            .lock()
-            .expect("lock")
-            .push(String::from_utf8_lossy(buf).into_owned());
+        *self.write_count.lock().expect("lock") += 1;
         Ok(buf.len())
     }
 
@@ -37,17 +34,21 @@ impl SharedBuf {
     fn take_utf8(&self) -> String {
         let mut bytes = self.bytes.lock().expect("lock");
         let taken = std::mem::take(&mut *bytes);
-        self.writes.lock().expect("lock").clear();
+        *self.write_count.lock().expect("lock") = 0;
         self.flushes.lock().expect("lock").clear();
         String::from_utf8(taken).expect("utf-8")
     }
 
-    fn take_trace(&self) -> (String, Vec<String>, Vec<usize>) {
+    fn take_trace(&self) -> (String, usize, Vec<usize>) {
         let mut bytes = self.bytes.lock().expect("lock");
         let taken = std::mem::take(&mut *bytes);
-        let writes = std::mem::take(&mut *self.writes.lock().expect("lock"));
+        let write_count = std::mem::take(&mut *self.write_count.lock().expect("lock"));
         let flushes = std::mem::take(&mut *self.flushes.lock().expect("lock"));
-        (String::from_utf8(taken).expect("utf-8"), writes, flushes)
+        (
+            String::from_utf8(taken).expect("utf-8"),
+            write_count,
+            flushes,
+        )
     }
 }
 
@@ -353,7 +354,7 @@ fn synchronized_active_run_frame_is_single_atomic_flush_without_redundant_cursor
     })
     .expect("frame 1");
     let (f1, f1_writes, f1_flushes) = shared.take_trace();
-    assert_eq!(f1_writes.len(), 1);
+    assert_eq!(f1_writes, 1);
     assert_eq!(f1_flushes, vec![f1.len()]);
     assert!(f1.starts_with("\x1b[?2026h"));
     assert!(f1.ends_with("\x1b[?2026l"));
@@ -375,8 +376,7 @@ fn synchronized_active_run_frame_is_single_atomic_flush_without_redundant_cursor
         "synchronized frame must flush once at EndSynchronizedUpdate, not mid-frame"
     );
     assert_eq!(
-        f2_writes.len(),
-        1,
+        f2_writes, 1,
         "synchronized frame must be written in a single atomic write"
     );
     assert!(f2.starts_with("\x1b[?2026h") && f2.ends_with("\x1b[?2026l"));
@@ -402,7 +402,7 @@ fn synchronized_active_run_frame_is_single_atomic_flush_without_redundant_cursor
     .expect("frame 3b");
     let (f3, f3_writes, f3_flushes) = shared.take_trace();
     assert!(
-        f3.is_empty() && f3_writes.is_empty() && f3_flushes.is_empty(),
+        f3.is_empty() && f3_writes == 0 && f3_flushes.is_empty(),
         "no-op frame must emit zero bytes instead of churning sync/cursor escapes: {f3:?}"
     );
 
@@ -413,7 +413,7 @@ fn synchronized_active_run_frame_is_single_atomic_flush_without_redundant_cursor
     })
     .expect("overlay open");
     let (f4, f4_writes, f4_flushes) = shared.take_trace();
-    assert_eq!(f4_writes.len(), 1);
+    assert_eq!(f4_writes, 1);
     assert_eq!(f4_flushes, vec![f4.len()]);
     assert!(
         f4.contains("\x1b[?25l"),
@@ -426,10 +426,201 @@ fn synchronized_active_run_frame_is_single_atomic_flush_without_redundant_cursor
     })
     .expect("overlay close");
     let (f5, f5_writes, f5_flushes) = shared.take_trace();
-    assert_eq!(f5_writes.len(), 1);
+    assert_eq!(f5_writes, 1);
     assert_eq!(f5_flushes, vec![f5.len()]);
     assert!(
         f5.contains("\x1b[?25h"),
         "closing overlay must show cursor once"
+    );
+}
+
+#[test]
+fn panic_during_synchronized_draw_restores_buffering_for_session_teardown_and_recovery() {
+    use crate::{
+        program_status::ProgramStatusReport,
+        tui::{
+            terminal::TerminalSession,
+            virtual_terminal::{VirtualOutputSink, VirtualTerminalConfig},
+        },
+    };
+    use std::io::Write as _;
+    use std::sync::{Arc, Mutex};
+
+    // 1. Virtual TerminalSession::drop must still emit leave sequences & OSC 7501 clear
+    //    when a render closure panics mid-frame and unwinds.
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink_buf = Arc::clone(&captured);
+    let sink = VirtualOutputSink::from_callback(move |chunk| {
+        sink_buf.lock().expect("lock").extend_from_slice(&chunk);
+    });
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (mut session, _handle) =
+            TerminalSession::enter_virtual(VirtualTerminalConfig::new(80, 24), sink)
+                .expect("enter virtual");
+        session.report_program_status(ProgramStatusReport::working());
+        captured.lock().expect("lock").clear();
+        let _ = session.draw(|_| panic!("simulated render panic"));
+    }));
+    assert!(unwind.is_err(), "render closure panic should unwind");
+    let teardown =
+        String::from_utf8(std::mem::take(&mut *captured.lock().expect("lock"))).expect("utf-8");
+    assert!(
+        teardown.contains("\x1b]7501;state=clear\x1b\\"),
+        "drop after draw panic must emit OSC 7501 clear, got {teardown:?}"
+    );
+    assert!(
+        teardown.contains("\x1b[?2026l")
+            && teardown.contains("\x1b[?25h")
+            && teardown.contains("\x1b[?1049l"),
+        "drop after draw panic must emit leave sequences, got {teardown:?}"
+    );
+
+    // 2. If a panic is caught, TerminalBackend must leave buffering=false so direct
+    //    writes pass through immediately and the next frame re-syncs cursor state.
+    let shared = SharedBuf::default();
+    let backend = TerminalBackend::new(shared.clone(), ColorSupport::TrueColor);
+    let options = ratatui::TerminalOptions {
+        viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 20, 4)),
+    };
+    let mut terminal = Terminal::with_options(backend, options).expect("terminal");
+    draw_synchronized(&mut terminal, |frame| {
+        frame.render_widget(Paragraph::new("ok"), frame.area());
+        frame.set_cursor_position(Position::new(2, 0));
+    })
+    .expect("initial draw");
+    let _ = shared.take_trace();
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = draw_synchronized(&mut terminal, |_| panic!("boom"));
+    }));
+    assert!(caught.is_err());
+    assert!(
+        shared.take_utf8().is_empty(),
+        "aborted panic frame must not leak partial synchronized bytes"
+    );
+
+    terminal
+        .backend_mut()
+        .write_all(b"\x1b]7501;state=clear\x1b\\")
+        .and_then(|()| terminal.backend_mut().flush())
+        .expect("direct write after panic");
+    assert_eq!(shared.take_utf8(), "\x1b]7501;state=clear\x1b\\");
+
+    // Same visual content & cursor position must re-emit Show and MoveTo after panic abort.
+    draw_synchronized(&mut terminal, |frame| {
+        frame.render_widget(Paragraph::new("ok"), frame.area());
+        frame.set_cursor_position(Position::new(2, 0));
+    })
+    .expect("recovery draw");
+    let recovered = shared.take_utf8();
+    assert!(
+        recovered.contains("\x1b[?25h") && recovered.contains("\x1b[1;3H"),
+        "recovery frame after panic abort must re-emit cursor visibility and position: {recovered:?}"
+    );
+}
+
+#[test]
+fn failed_synchronized_commit_invalidates_cursor_cache_for_subsequent_frames() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct FallibleWriter {
+        inner: SharedBuf,
+        fail_write: Arc<AtomicBool>,
+        fail_flush: Arc<AtomicBool>,
+    }
+
+    impl std::io::Write for FallibleWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail_write.swap(false, Ordering::SeqCst) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "injected write error",
+                ));
+            }
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush.swap(false, Ordering::SeqCst) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected flush error",
+                ));
+            }
+            self.inner.flush()
+        }
+    }
+
+    let shared = SharedBuf::default();
+    let fail_write = Arc::new(AtomicBool::new(false));
+    let fail_flush = Arc::new(AtomicBool::new(false));
+    let writer = FallibleWriter {
+        inner: shared.clone(),
+        fail_write: Arc::clone(&fail_write),
+        fail_flush: Arc::clone(&fail_flush),
+    };
+    let backend = TerminalBackend::new(writer, ColorSupport::TrueColor);
+    let options = ratatui::TerminalOptions {
+        viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 20, 4)),
+    };
+    let mut terminal = Terminal::with_options(backend, options).expect("terminal");
+
+    // Frame 1: visible cursor at (3, 0).
+    draw_synchronized(&mut terminal, |frame| {
+        frame.render_widget(Paragraph::new("frame1"), frame.area());
+        frame.set_cursor_position(Position::new(3, 0));
+    })
+    .expect("frame 1");
+    let _ = shared.take_trace();
+
+    // Frame 2: hide cursor, but write_all fails.
+    fail_write.store(true, Ordering::SeqCst);
+    let write_err = draw_synchronized(&mut terminal, |frame| {
+        frame.render_widget(Paragraph::new("overlay"), frame.area());
+    })
+    .expect_err("injected write error must propagate");
+    assert_eq!(write_err.kind(), std::io::ErrorKind::WouldBlock);
+    let _ = shared.take_trace();
+
+    // Frame 3: same hidden-cursor overlay must clear stale cells, redraw
+    // "overlay", and re-emit Hide because Frame 2 failed before commit.
+    draw_synchronized(&mut terminal, |frame| {
+        frame.render_widget(Paragraph::new("overlay"), frame.area());
+    })
+    .expect("frame 3");
+    let frame3 = shared.take_utf8();
+    assert!(
+        frame3.contains("\x1b[2J") && frame3.contains("overlay") && frame3.contains("\x1b[?25l"),
+        "frame after write failure must clear, redraw cells, and re-emit Hide cursor: {frame3:?}"
+    );
+
+    // Frame 4: show cursor at (4, 0), but flush fails.
+    fail_flush.store(true, Ordering::SeqCst);
+    let flush_err = draw_synchronized(&mut terminal, |frame| {
+        frame.render_widget(Paragraph::new("back"), frame.area());
+        frame.set_cursor_position(Position::new(4, 0));
+    })
+    .expect_err("injected flush error must propagate");
+    assert_eq!(flush_err.kind(), std::io::ErrorKind::BrokenPipe);
+    let _ = shared.take_trace();
+
+    // Frame 5: same visible cursor at (4, 0) must clear, redraw "back", and
+    // re-emit Show + MoveTo after flush failure.
+    draw_synchronized(&mut terminal, |frame| {
+        frame.render_widget(Paragraph::new("back"), frame.area());
+        frame.set_cursor_position(Position::new(4, 0));
+    })
+    .expect("frame 5");
+    let frame5 = shared.take_utf8();
+    assert!(
+        frame5.contains("\x1b[2J")
+            && frame5.contains("back")
+            && frame5.contains("\x1b[?25h")
+            && frame5.contains("\x1b[1;5H"),
+        "frame after flush failure must clear, redraw cells, and re-emit Show cursor + MoveTo: {frame5:?}"
     );
 }

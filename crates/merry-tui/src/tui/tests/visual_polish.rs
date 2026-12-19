@@ -446,6 +446,7 @@ fn user_prompt_uses_two_cols_without_rail_strips_prefix_on_copy_and_sticky_never
 
         // Regular height (24) shows 2 sticky rows on Compact width 60; Cramped (18) collapses to 1.
         let size = Size::new(60, 24);
+        let sticky_buf = draw(&mut state, size);
         let text = render_to_text(&state, size.width, size.height);
         assert!(text.contains("❯ line-1"), "{text}");
         assert!(text.contains("  line-2"), "{text}");
@@ -456,6 +457,16 @@ fn user_prompt_uses_two_cols_without_rail_strips_prefix_on_copy_and_sticky_never
             !text.contains("line-6"),
             "sticky truncation must drop trailing lines cleanly instead of duplicating last line:\n{text}"
         );
+        let sticky_row1 = point(&sticky_buf, "line-1");
+        let sticky_row2 = point(&sticky_buf, "line-2");
+        if expect_user_bg {
+            let expected_bg = sticky_buf[(sticky_row1.x, sticky_row1.y)].bg;
+            assert_ne!(expected_bg, Color::Reset);
+            assert_eq!(sticky_buf[(0, sticky_row1.y)].bg, expected_bg);
+            assert_eq!(sticky_buf[(size.width - 1, sticky_row1.y)].bg, expected_bg);
+            assert_eq!(sticky_buf[(0, sticky_row2.y)].bg, expected_bg);
+            assert_eq!(sticky_buf[(size.width - 1, sticky_row2.y)].bg, expected_bg);
+        }
 
         // Scroll to top and drag-copy the first two user lines; 2-col `❯ ` / `  ` must strip cleanly.
         state.scroll_timeline_up_by(usize::MAX);

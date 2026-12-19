@@ -1,5 +1,6 @@
 //! Completion menu and history search popup rows above the main composer.
 
+use super::composer::{COMPOSER_SELECTED_MARKER, composer_side_padding};
 use crate::tui::{
     state::TuiState,
     text_wrap::{semantic_style, truncate_columns},
@@ -42,7 +43,7 @@ pub(super) fn completion_lines(state: &TuiState, region: Rect) -> Vec<Line<'stat
     let (start, end) = menu.visible_window(usize::from(region.height));
     let total_items = menu.items().len();
     let show_counter = total_items > (end - start);
-    let side_pad = usize::from(region.width >= 16);
+    let side_pad = usize::from(composer_side_padding(region.width));
     let pad = if side_pad > 0 { " " } else { "" };
     let label_width = side_pad + 2;
     let content_width = usize::from(region.width).saturating_sub(label_width + side_pad);
@@ -83,7 +84,11 @@ pub(super) fn completion_lines(state: &TuiState, region: Rect) -> Vec<Line<'stat
                 with_bg(semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD));
             let suffix_style = with_bg(semantic_style(state, SemanticColor::Muted));
             let detail_style = with_bg(semantic_style(state, SemanticColor::Muted));
-            let marker = if selected { "\u{276F} " } else { "  " };
+            let marker = if selected {
+                COMPOSER_SELECTED_MARKER
+            } else {
+                "  "
+            };
             let label_text = format!("{pad}{marker}");
 
             let counter_text = if selected && show_counter {
@@ -166,7 +171,7 @@ fn history_search_lines(state: &TuiState, region: Rect) -> Vec<Line<'static>> {
     };
     let surface_bg = state.theme().bg_color(SemanticColor::SurfaceSubtle);
     let selected_bg = state.theme().bg_color(SemanticColor::SelectionBackground);
-    let side_pad = usize::from(region.width >= 16);
+    let side_pad = usize::from(composer_side_padding(region.width));
     let pad = if side_pad > 0 { " " } else { "" };
     let total_width = usize::from(region.width);
 
@@ -211,7 +216,11 @@ fn history_search_lines(state: &TuiState, region: Rect) -> Vec<Line<'static>> {
             let highlight_style =
                 with_bg(semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD));
 
-            let marker = if selected { "\u{276F} " } else { "  " };
+            let marker = if selected {
+                COMPOSER_SELECTED_MARKER
+            } else {
+                "  "
+            };
             let prefix = format!("{pad}{marker}");
             let content_width =
                 total_width.saturating_sub(UnicodeWidthStr::width(prefix.as_str()) + side_pad);

@@ -552,6 +552,7 @@ fn narrow_mobile_settings_uses_three_level_drill_down_menu_with_touch_targets() 
     ));
     let level1 = render_to_text(&state, mobile.width, mobile.height);
     assert!(level1.contains("Appearance"));
+    assert!(level1.contains("Theme, header, layout"));
     assert!(level1.contains("Permissions"));
     assert!(level1.contains("Shortcuts"));
 
