@@ -58,7 +58,7 @@
   <g>
     <rect x="52" y="182" width="276" height="58" rx="9" fill="#1F1B25" stroke="#5E4660" stroke-width="1"/>
     <text x="190" y="205" text-anchor="middle" fill="#FFF3F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Coding (merry-coding)</text>
-    <text x="190" y="224" text-anchor="middle" fill="#C9B3C5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">Plan · Subagents · Worktrees · Skills</text>
+    <text x="190" y="224" text-anchor="middle" fill="#C9B3C5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">Plan · Handoff · Subagents · Skills</text>
 
     <rect x="342" y="182" width="276" height="58" rx="9" fill="#1F1B25" stroke="#FF7AC8" stroke-opacity="0.7" stroke-width="1.2"/>
     <text x="480" y="205" text-anchor="middle" fill="#FFF3F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Core Runtime (merry-runtime)</text>

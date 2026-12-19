@@ -142,6 +142,9 @@ let result = try await Agent.withSession(
 import Merry
 
 struct MyProcessRunner: ProcessRunner {
+    // Optional: advertise host-side builtin/virtual commands outside PATH.
+    var extraCommands: [String] { ["my-host-cmd"] }
+
     func run(_ request: ProcessRequest, output: ProcessOutputPipe) async throws -> ProcessOutput {
         output.stdout("running \(request.summary)\n")
         try Task.checkCancellation()

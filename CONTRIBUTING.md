@@ -43,11 +43,14 @@ Run these checks locally before opening a PR:
 
 ```bash
 cargo fmt --all --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo build --locked -p merry-process --bin merry-sandbox-helper
+cargo test --locked --workspace --features merry-cli/web
 ```
 
-If you modify `sdks/python` or `crates/merry-py`, also run the Python checks defined in [`sdks/python/pyproject.toml`](sdks/python/pyproject.toml).
+Note: `--all-features` and `merry-cli/web` embed `web/dist/` — run `(cd web && npm ci && npm run build)` first on a clean checkout.
+
+If you modify `sdks/python` / `crates/merry-py`, `sdks/swift` / `crates/merry-uniffi`, or `web` / `crates/merry-web`, also run the subtree checks documented in [`sdks/python/AGENTS.md`](sdks/python/AGENTS.md), [`sdks/swift/AGENTS.md`](sdks/swift/AGENTS.md), or [`web/AGENTS.md`](web/AGENTS.md).
 
 ## License
 

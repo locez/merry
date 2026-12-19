@@ -49,11 +49,11 @@ What started as a personal terminal agent grew into a **runtime-first Rust archi
   <tr>
     <td width="50%" valign="top">
       <h3>Featherweight Native Core</h3>
-      Single static Rust binary with no JS runtime or background daemon, idling at <strong>23.4 MiB RSS</strong> in the full interactive TUI (<a href="#memory-footprint">benchmarks</a>). Prompt-cache-first context compilation, turn-preserving auto-compaction with lazy-loaded history archives, and cross-process session locks.
+      Single static Rust binary with no JS runtime or background daemon, idling at <strong>20.7 MiB RSS</strong> in the full interactive TUI (<a href="#memory-footprint">benchmarks</a>). Prompt-cache-first context compilation, turn-preserving auto-compaction with lazy-loaded history archives, and cross-process session locks.
     </td>
     <td width="50%" valign="top">
       <h3>Craft-Grade Streaming TUI</h3>
-      Syntax-highlighted Markdown &amp; diffs, <strong>Plan Mode</strong> (<code>Alt+P</code>) &amp; <code>/plans</code> history, inline timeline review comments (<code>Alt+C</code>), built-in <code>/code-review</code> &amp; <code>/security-review</code>, responsive <code>resume</code> workbench, clipboard image paste, local <strong>Web trajectory viewer</strong> (<code>Alt+G</code>), and 7 built-in themes with optional transparency.
+      Responsive centered layout with syntax-highlighted Markdown &amp; diffs, <strong>Plan Mode</strong> (<code>Alt+P</code>) &amp; <code>/plans</code> / <code>/handoff</code> session handoff, inline timeline review comments (<code>Alt+C</code>), built-in <code>/expand</code>, <code>/orchestrate</code>, <code>/code-review</code> &amp; <code>/security-review</code>, auto-expanding TodoDock &amp; elastic approval dock, responsive <code>resume</code> workbench, clipboard image paste, local <strong>Web trajectory viewer</strong> (<code>Alt+G</code>), and 7 built-in themes with layered transparency.
     </td>
   </tr>
   <tr>
@@ -63,7 +63,7 @@ What started as a personal terminal agent grew into a **runtime-first Rust archi
     </td>
     <td width="50%" valign="top">
       <h3>Parallel Subagents &amp; Working Dirs</h3>
-      Built-in <code>explore</code>, <code>coder</code>, and <code>review</code> specialists plus custom roles (<code>.merry/roles/&lt;name&gt;.toml</code>), VCS-agnostic per-task <code>working_dir</code> scoping, independent per-role provider/model/budget overrides, and live monitoring in the <code>/tasks</code> dock.
+      Built-in <code>explore</code>, <code>coder</code>, and <code>review</code> specialists plus custom roles (<code>.merry/roles/&lt;name&gt;.toml</code>), VCS-agnostic per-task <code>working_dir</code> scoping, independent per-role provider/model/budget overrides, and live Crew Card &amp; tabbed takeover monitoring in the <code>/tasks</code> dock.
     </td>
   </tr>
   <tr>
@@ -73,7 +73,7 @@ What started as a personal terminal agent grew into a **runtime-first Rust archi
     </td>
     <td width="50%" valign="top">
       <h3>Multi-Provider &amp; Multi-Language</h3>
-      OpenAI Responses &amp; Chat Completions, Anthropic Messages, per-role model overrides, zero-disk <code>MERRY_*</code> CI config, and native <strong>Rust</strong>, <strong>Python</strong>, and <strong>Swift 6</strong> SDKs (including an Apple XCFramework with virtual-terminal TUI embedding for iOS, macOS, Mac Catalyst, and visionOS).
+      OpenAI Responses &amp; Chat Completions, Anthropic Messages, Sign in with ChatGPT (<code>merry auth login chatgpt</code>), per-role model overrides, zero-disk <code>MERRY_*</code> CI config, and native <strong>Rust</strong>, <strong>Python</strong>, and <strong>Swift 6</strong> SDKs (including an Apple XCFramework with virtual-terminal TUI embedding for iOS, macOS, Mac Catalyst, and visionOS).
     </td>
   </tr>
 </table>
@@ -95,17 +95,17 @@ What started as a personal terminal agent grew into a **runtime-first Rust archi
 
 | Agent | Version | Idle RSS | Peak RSS (`VmHWM`) | vs. Merry |
 | --- | --- | ---: | ---: | ---: |
-| **Merry** | `0.1.1` | **23.4 MiB** | **23.4 MiB** | **1.0×** |
-| Pi | `1.10.0` | 113.6 MiB | 116.7 MiB | 4.9× |
-| Grok CLI | `1.0.89` | 114.1 MiB | 114.1 MiB | 4.9× |
-| Codex CLI | `0.171.0` | 125.9 MiB | 125.9 MiB | 5.4× |
-| Claude Code | `2.1.330` | 126.5 MiB | 137.2 MiB | 5.4× |
-| Antigravity CLI (`agy`) | `1.5.13` | 224.9 MiB | 224.9 MiB | 9.6× |
-| DeepSeek Harness (server only) | `0.2.2-rc.5` | 416.5 MiB | 416.5 MiB | 17.8× |
-| OpenCode CLI | `2.3.0` | 514.6 MiB | 703.7 MiB | 22.0× |
-| DeepSeek Harness (server + Chrome) | `0.2.2-rc.5` | 789.9 MiB* | — | 33.8× |
+| **Merry** | `0.2.0` | **20.7 MiB** | **20.7 MiB** | **1.0×** |
+| Pi | `1.10.0` | 113.6 MiB | 116.7 MiB | 5.5× |
+| Grok CLI | `1.0.89` | 114.1 MiB | 114.1 MiB | 5.5× |
+| Codex CLI | `0.171.0` | 125.9 MiB | 125.9 MiB | 6.1× |
+| Claude Code | `2.1.330` | 126.5 MiB | 137.2 MiB | 6.1× |
+| Antigravity CLI (`agy`) | `1.5.13` | 224.9 MiB | 224.9 MiB | 10.9× |
+| DeepSeek Harness (server only) | `0.2.2-rc.5` | 416.5 MiB | 416.5 MiB | 20.1× |
+| OpenCode CLI | `2.6.4` | 503.5 MiB | 740.7 MiB | 24.3× |
+| DeepSeek Harness (server + Chrome) | `0.2.2-rc.5` | 789.9 MiB* | — | 38.2× |
 
-<sub>Measured on Linux `x86_64` by cold-starting each agent in a 120×40 PTY inside the same repository directory with zero prompts sent, reading total process-tree `VmRSS` / `VmHWM` from `/proc` after settling (8s). Numbers vary with OS, version, plugins, and active sessions. Claude Code was measured at its initial workspace trust screen; Pi was launched with `--approve` to enter the full interactive TUI past its initial folder-trust prompt. DeepSeek Harness (`dsh web`) excludes the `npx` wrapper; `*` adds headless Chrome's deduplicated `PSS` (334.0 MiB across all browser processes; renderer processes alone: 178.3 MiB `PSS`) to the connected `dsh` server (455.9 MiB `VmRSS`) to avoid double-counting shared browser pages.</sub>
+<sub>Measured on Linux `x86_64` by cold-starting each agent in a 120×40 PTY inside the same repository directory with zero prompts sent, reading total process-tree `VmRSS` / `VmHWM` from `/proc` after settling (8s). Numbers vary with OS, version, plugins, and active sessions. Claude Code was measured at its initial workspace trust screen; Pi was launched with `--approve` to enter the full interactive TUI past its initial folder-trust prompt; OpenCode CLI was launched with `--standalone` so its private server is included in the process tree. DeepSeek Harness (`dsh web`) excludes the `npx` wrapper; `*` adds headless Chrome's deduplicated `PSS` (334.0 MiB across all browser processes; renderer processes alone: 178.3 MiB `PSS`) to the connected `dsh` server (455.9 MiB `VmRSS`) to avoid double-counting shared browser pages.</sub>
 
 </details>
 
@@ -186,10 +186,12 @@ merry                                   # interactive TUI
 merry resume                            # open the responsive session workbench
 merry run "fix the failing tests"       # headless coding run (inherits TUI settings)
 merry cmd "find the largest Rust files" # generate a command plan without executing
+merry auth login chatgpt                # sign in with ChatGPT (`chatgpt-plan`)
+merry update                            # check for and install prebuilt CLI updates
 merry completions fish                  # shell completions (bash, zsh, fish, powershell, elvish)
 ```
 
-For file-based configuration (custom providers, subagent roles, MCP servers, skills, themes, header items, and keymaps), copy [`examples/config.toml`](examples/config.toml) to `~/.config/merry/config.toml` (Linux/macOS) or `%APPDATA%\merry\config.toml` (Windows). Provider credentials stay isolated outside `config.toml` in `$XDG_DATA_HOME/merry/providers/providers.toml`.
+For file-based configuration (global instructions, subagent roles, MCP servers, skills, themes, header items, and keymaps), copy [`examples/config.toml`](examples/config.toml) to `~/.config/merry/config.toml` (Linux/macOS) or `%APPDATA%\merry\config.toml` (Windows). User-trusted global instructions can live in `~/.config/merry/AGENTS.md` or `[global].instructions` (or `programs.merry.instructions` in Home Manager) and are injected into the cacheable stable prefix across workspaces. Provider credentials stay isolated outside `config.toml` in `$XDG_DATA_HOME/merry/providers/providers.toml`.
 
 ---
 
@@ -213,23 +215,27 @@ Customize bindings in `[tui.keymap]` (both `alt+` and `option+` are accepted). O
 | `Esc` | `Esc` | Interrupt active turn |
 
 <details>
-<summary>Built-in slash commands (<code>/plan</code>, <code>/code-review</code>, <code>/permissions</code>, <code>/tasks</code>, …)</summary>
+<summary>Built-in slash commands (<code>/plan</code>, <code>/handoff</code>, <code>/orchestrate</code>, <code>/code-review</code>, <code>/permissions</code>, <code>/tasks</code>, …)</summary>
 
 <br />
 
 | Command | Aliases | Purpose |
 | --- | --- | --- |
 | `/plan [prompt]` | — | Toggle read-only Plan Mode or start planning a task |
-| `/plans` | — | Open the Plan Review & History view |
+| `/plans` | — | Open the Plan Review & History view (including Approve & Handoff) |
+| `/handoff [focus]` | — | Distill the current session and continue cleanly in a fresh session |
+| `/expand [idea or task]` | `/prompt-expand` | Compile a rough idea into a grounded executable prompt |
+| `/orchestrate [task or goal]` | — | Coordinate parallel coding & paired review slices as Tech Lead |
 | `/code-review [scope]` | `/review` | Multi-angle skeptical code review (uncommitted diff or target scope) |
 | `/security-review [scope]` | `/sec-review` | High-confidence security audit with false-positive filtering |
 | `/permissions` | `/perms` | Inspect and revoke live session grants and saved workspace permissions |
-| `/tasks` | — | Monitor background processes and parallel subagents live |
+| `/tasks` | — | Monitor background processes and parallel subagents live (Crew Card & takeover) |
 | `/skills` | `/skill` | Browse and insert on-demand `SKILL.md` skills (`$skill-name`) |
 | `/compact [focus]` | — | Compact conversation history into a checkpoint |
 | `/resume` · `/rename <title>` · `/new` | `/clear` | Switch sessions, rename current topic, or start fresh |
 | `/copy` · `/save` · `/status` · `/web` | — | Copy latest reply, save checkpoint, inspect status, open Web viewer |
-| `/model` · `/providers` · `/settings` | `/provider`, `/config` | Switch active model, manage providers, or open Settings |
+| `/model` · `/reasoning [effort]` · `/tier [tier]` | `/effort`, `/thinking`, `/service-tier` | Switch model, reasoning effort, or provider service tier / fast mode |
+| `/providers` · `/settings` | `/provider`, `/config` | Manage providers or open Settings |
 
 </details>
 

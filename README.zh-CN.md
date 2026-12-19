@@ -49,11 +49,11 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
   <tr>
     <td width="50%" valign="top">
       <h3>极致轻量的原生内核</h3>
-      单个静态 Rust 二进制，无 JS 运行时、无后台守护进程，完整交互式 TUI 冷启动空闲内存仅 <strong>23.4 MiB RSS</strong>（<a href="#内存占用">横向对比</a>）。面向 Prompt Cache 设计的上下文编译、保留完整轮次的自动压缩与懒加载归档，以及跨进程会话锁。
+      单个静态 Rust 二进制，无 JS 运行时、无后台守护进程，完整交互式 TUI 冷启动空闲内存仅 <strong>20.7 MiB RSS</strong>（<a href="#内存占用">横向对比</a>）。面向 Prompt Cache 设计的上下文编译、保留完整轮次的自动压缩与懒加载归档，以及跨进程会话锁。
     </td>
     <td width="50%" valign="top">
       <h3>打磨细致的流式 TUI</h3>
-      语法高亮 Markdown 与 Diff、<strong>Plan 模式</strong>（<code>Alt+P</code>）与 <code>/plans</code> 历史审阅、时间线行内评审批注（<code>Alt+C</code>）、内置 <code>/code-review</code> 与 <code>/security-review</code>、响应式 <code>resume</code> 会话工作台、剪贴板图片粘贴、本地 <strong>Web 轨迹查看器</strong>（<code>Alt+G</code>），以及 7 套内置主题与可选透明背景。
+      响应式居中排版、语法高亮 Markdown 与 Diff、<strong>Plan 模式</strong>（<code>Alt+P</code>）与 <code>/plans</code> / <code>/handoff</code> 会话衔接、时间线行内评审批注（<code>Alt+C</code>）、内置 <code>/expand</code> / <code>/orchestrate</code> / <code>/code-review</code> / <code>/security-review</code>、自动展开 TodoDock 与弹性底部审批坞、响应式 <code>resume</code> 会话工作台、剪贴板图片粘贴、本地 <strong>Web 轨迹查看器</strong>（<code>Alt+G</code>），以及 7 套内置主题与分层透明背景。
     </td>
   </tr>
   <tr>
@@ -63,7 +63,7 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
     </td>
     <td width="50%" valign="top">
       <h3>并行子代理与独立工作目录</h3>
-      内置 <code>explore</code>、<code>coder</code>、<code>review</code> 专家角色并支持自定义角色（<code>.merry/roles/&lt;name&gt;.toml</code>）、VCS 无关的按任务 <code>working_dir</code> 目录范围约束、按角色独立配置提供商/模型/预算，以及在 <code>/tasks</code> 面板中实时观测。
+      内置 <code>explore</code>、<code>coder</code>、<code>review</code> 专家角色并支持自定义角色（<code>.merry/roles/&lt;name&gt;.toml</code>）、VCS 无关的按任务 <code>working_dir</code> 目录范围约束、按角色独立配置提供商/模型/预算，以及在 <code>/tasks</code> 面板中通过 Crew Card 与分页接管视图实时观测。
     </td>
   </tr>
   <tr>
@@ -73,7 +73,7 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
     </td>
     <td width="50%" valign="top">
       <h3>多模型提供商与多语言 SDK</h3>
-      支持 OpenAI Responses / Chat Completions 与 Anthropic Messages、按角色覆写模型、面向 CI 的零磁盘 <code>MERRY_*</code> 环境变量配置，以及原生 <strong>Rust</strong>、<strong>Python</strong> 与 <strong>Swift 6</strong> SDK（含支持 iOS / macOS / Mac Catalyst / visionOS 虚拟终端 TUI 嵌入的 Apple XCFramework）。
+      支持 OpenAI Responses / Chat Completions、Anthropic Messages 与 ChatGPT 登录（<code>merry auth login chatgpt</code>）、按角色覆写模型、面向 CI 的零磁盘 <code>MERRY_*</code> 环境变量配置，以及原生 <strong>Rust</strong>、<strong>Python</strong> 与 <strong>Swift 6</strong> SDK（含支持 iOS / macOS / Mac Catalyst / visionOS 虚拟终端 TUI 嵌入的 Apple XCFramework）。
     </td>
   </tr>
 </table>
@@ -95,17 +95,17 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
 
 | Agent | 版本 | 空闲 RSS | 峰值 RSS (`VmHWM`) | 相对 Merry |
 | --- | --- | ---: | ---: | ---: |
-| **Merry** | `0.1.1` | **23.4 MiB** | **23.4 MiB** | **1.0×** |
-| Pi | `1.10.0` | 113.6 MiB | 116.7 MiB | 4.9× |
-| Grok CLI | `1.0.89` | 114.1 MiB | 114.1 MiB | 4.9× |
-| Codex CLI | `0.171.0` | 125.9 MiB | 125.9 MiB | 5.4× |
-| Claude Code | `2.1.330` | 126.5 MiB | 137.2 MiB | 5.4× |
-| Antigravity CLI (`agy`) | `1.5.13` | 224.9 MiB | 224.9 MiB | 9.6× |
-| DeepSeek Harness（仅服务端） | `0.2.2-rc.5` | 416.5 MiB | 416.5 MiB | 17.8× |
-| OpenCode CLI | `2.3.0` | 514.6 MiB | 703.7 MiB | 22.0× |
-| DeepSeek Harness（服务端 + Chrome） | `0.2.2-rc.5` | 789.9 MiB* | — | 33.8× |
+| **Merry** | `0.2.0` | **20.7 MiB** | **20.7 MiB** | **1.0×** |
+| Pi | `1.10.0` | 113.6 MiB | 116.7 MiB | 5.5× |
+| Grok CLI | `1.0.89` | 114.1 MiB | 114.1 MiB | 5.5× |
+| Codex CLI | `0.171.0` | 125.9 MiB | 125.9 MiB | 6.1× |
+| Claude Code | `2.1.330` | 126.5 MiB | 137.2 MiB | 6.1× |
+| Antigravity CLI (`agy`) | `1.5.13` | 224.9 MiB | 224.9 MiB | 10.9× |
+| DeepSeek Harness（仅服务端） | `0.2.2-rc.5` | 416.5 MiB | 416.5 MiB | 20.1× |
+| OpenCode CLI | `2.6.4` | 503.5 MiB | 740.7 MiB | 24.3× |
+| DeepSeek Harness（服务端 + Chrome） | `0.2.2-rc.5` | 789.9 MiB* | — | 38.2× |
 
-<sub>测试环境为 Linux `x86_64`：在同一仓库目录、120×40 PTY 中冷启动各 Agent 且不发送任何提示词，静置 8 秒后从 `/proc` 统计整个进程树的 `VmRSS` / `VmHWM`。实际数值会随操作系统、版本、插件与活跃会话而变化。Claude Code 测得于初始工作区信任界面；Pi 使用 `--approve` 跳过首次目录信任提示以进入完整交互式 TUI。DeepSeek Harness（`dsh web`）排除了 `npx` 包装进程；`*` 为连接中的 `dsh` 服务端（455.9 MiB `VmRSS`）加上无头 Chrome 去重后的 `PSS`（浏览器全部进程共 334.0 MiB，其中渲染进程 178.3 MiB `PSS`），避免重复计算共享内存页。</sub>
+<sub>测试环境为 Linux `x86_64`：在同一仓库目录、120×40 PTY 中冷启动各 Agent 且不发送任何提示词，静置 8 秒后从 `/proc` 统计整个进程树的 `VmRSS` / `VmHWM`。实际数值会随操作系统、版本、插件与活跃会话而变化。Claude Code 测得于初始工作区信任界面；Pi 使用 `--approve` 跳过首次目录信任提示以进入完整交互式 TUI；OpenCode CLI 使用 `--standalone` 启动以便将私有服务端一并计入进程树。DeepSeek Harness（`dsh web`）排除了 `npx` 包装进程；`*` 为连接中的 `dsh` 服务端（455.9 MiB `VmRSS`）加上无头 Chrome 去重后的 `PSS`（浏览器全部进程共 334.0 MiB，其中渲染进程 178.3 MiB `PSS`），避免重复计算共享内存页。</sub>
 
 </details>
 
@@ -186,10 +186,12 @@ merry                                   # 启动交互式 TUI
 merry resume                            # 打开响应式历史会话工作台
 merry run "修复失败的单元测试"           # 无头执行编程任务（默认继承 TUI 设置）
 merry cmd "查找体积最大的 Rust 文件"     # 仅生成命令计划而不自动执行
+merry auth login chatgpt                # 登录 ChatGPT（`chatgpt-plan`）
+merry update                            # 检查并安装预编译 CLI 更新
 merry completions fish                  # 输出 Shell 补全脚本（bash, zsh, fish, powershell, elvish）
 ```
 
-如需使用文件配置（自定义提供商、子代理角色、MCP 服务、技能目录、主题、顶栏项与快捷键），可将 [`examples/config.toml`](examples/config.toml) 复制到 `~/.config/merry/config.toml`（Linux/macOS）或 `%APPDATA%\merry\config.toml`（Windows）。模型凭据不会写入 `config.toml`，而是独立隔离保存在 `$XDG_DATA_HOME/merry/providers/providers.toml` 中。
+如需使用文件配置（全局指令、子代理角色、MCP 服务、技能目录、主题、顶栏项与快捷键），可将 [`examples/config.toml`](examples/config.toml) 复制到 `~/.config/merry/config.toml`（Linux/macOS）或 `%APPDATA%\merry\config.toml`（Windows）。用户信任的全局指令可放在 `~/.config/merry/AGENTS.md` 或 `[global].instructions`（Home Manager 中为 `programs.merry.instructions`），会自动注入跨工作区的可缓存稳定前缀。模型凭据不会写入 `config.toml`，而是独立隔离保存在 `$XDG_DATA_HOME/merry/providers/providers.toml` 中。
 
 ---
 
@@ -213,23 +215,27 @@ Merry 的 `ratatui` 界面专为长时间编码会话打造：流式 Markdown �
 | `Esc` | `Esc` | 中断当前轮次 |
 
 <details>
-<summary>内置斜杠命令（<code>/plan</code>、<code>/code-review</code>、<code>/permissions</code>、<code>/tasks</code> 等）</summary>
+<summary>内置斜杠命令（<code>/plan</code>、<code>/handoff</code>、<code>/orchestrate</code>、<code>/code-review</code>、<code>/permissions</code>、<code>/tasks</code> 等）</summary>
 
 <br />
 
 | 命令 | 别名 | 说明 |
 | --- | --- | --- |
 | `/plan [prompt]` | — | 切换只读 Plan 模式，或直接为指定任务开始规划 |
-| `/plans` | — | 打开计划审阅与历史视图 |
+| `/plans` | — | 打开计划审阅与历史视图（支持批准并 Handoff 到新会话） |
+| `/handoff [focus]` | — | 提炼当前会话并在干净的新会话中无缝衔接 |
+| `/expand [idea or task]` | `/prompt-expand` | 将粗略想法编译为贴合上下文的可执行提示词 |
+| `/orchestrate [task or goal]` | — | 以 Tech Lead 模式编排并行子代理切片与结对评审 |
 | `/code-review [scope]` | `/review` | 多视角批判性代码审查（默认审查未提交变更或指定范围） |
 | `/security-review [scope]` | `/sec-review` | 高置信度安全审计（带误报过滤） |
 | `/permissions` | `/perms` | 查看与撤销当前会话临时授权及已保存的工作区权限 |
-| `/tasks` | — | 实时监控后台进程与并行子代理 |
+| `/tasks` | — | 实时监控后台进程与并行子代理（Crew Card 与分页接管） |
 | `/skills` | `/skill` | 浏览并插入按需加载的 `SKILL.md` 技能（`$skill-name`） |
 | `/compact [focus]` | — | 手动将对话历史压缩为检查点 |
 | `/resume` · `/rename <title>` · `/new` | `/clear` | 切换历史会话、重命名当前主题或新建会话 |
 | `/copy` · `/save` · `/status` · `/web` | — | 复制最新回复、保存检查点、查看状态、打开 Web 查看器 |
-| `/model` · `/providers` · `/settings` | `/provider`, `/config` | 切换模型、管理提供商或打开设置 |
+| `/model` · `/reasoning [effort]` · `/tier [tier]` | `/effort`, `/thinking`, `/service-tier` | 切换模型、推理深度或服务档位 / fast 模式 |
+| `/providers` · `/settings` | `/provider`, `/config` | 管理提供商或打开设置 |
 
 </details>
 

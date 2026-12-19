@@ -50,13 +50,16 @@ under `$XDG_CACHE_HOME` (such as `ccache`, `sccache`, `clang`, `go-build`,
 absent), configured `[skills] roots` (default `~/.config/merry/skills`), and
 durable memory at `$XDG_DATA_HOME/merry/memory` (default
 `~/.local/share/merry/memory`). The skill and memory grants stay writable when
-the workspace itself is read-only. Cargo `bin` and rustup toolchains are
-read-only.
+the workspace itself is read-only; external skill directories or files reached
+via symlinks under `[skills] roots` are snapshotted at startup and granted
+read-only (links targeting protected or credential paths are rejected). Cargo
+`bin` and rustup toolchains are read-only.
 
 The rest of the home directory can be traversed so those granted paths can be
 opened. It is not listed or read. Merry's config directory
 (`$XDG_CONFIG_HOME/merry`, defaulting to `~/.config/merry` on Linux/macOS and
-`%APPDATA%\merry` on Windows — containing `config.toml`), its non-secret data
+`%APPDATA%\merry` on Windows — containing `config.toml` and optional global
+`AGENTS.md`), its non-secret data
 subtrees under `$XDG_DATA_HOME/merry` (`sessions/`, `input-history/`, and
 `settings/`, containing `tui-preferences.toml`, `workspace-trust.json`, and
 `workspace-permissions.json`), and its log directory
@@ -100,8 +103,8 @@ subsequent commands and in-process file tools (`read_file` / `apply_patch`)
 without exiting and resuming.
 
 Network and host integrations (`network`, `ssh_agent`, `gpg_agent`, `dbus`) use
-a unified three-state policy: `"deny"`, `"ask"` (default), or `"allow"` (legacy
-booleans remain accepted for compatibility). Under `"ask"`, ordinary actions
+a unified three-state policy: `"deny"`, `"ask"` (default), or `"allow"`
+(booleans are rejected). Under `"ask"`, ordinary actions
 start closed and must pass permission review; approving with `Once` applies only
 to that single action, while approving with `Session` retains the grant for
 later actions in the same runtime session (except protected/destructive
@@ -173,7 +176,9 @@ is the repository root, so a later launch from a subdirectory does not ask
 again and commands run with that root as the workspace. `--trust-workspace yes`
 or `no` sets the choice without a prompt. With no saved choice and no terminal,
 Merry stops and tells you to pass that flag. `--sandbox off` does not ask,
-because the process can already write anywhere, and it still loads `AGENTS.md`.
+because the process can already write anywhere, and it still loads workspace
+`AGENTS.md`. User-trusted global instructions in `$XDG_CONFIG_HOME/merry/AGENTS.md`
+and `[global].instructions` are always loaded, including in read-only workspaces.
 
 ## Host integrations
 

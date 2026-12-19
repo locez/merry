@@ -16,8 +16,8 @@ Refs: #
 
 ### Automated checks
 - [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --all-targets --all-features -- -D warnings`
-- [ ] `cargo test --all` (or list exact test commands run)
+- [ ] `cargo clippy --locked --all-targets --all-features -- -D warnings`
+- [ ] `cargo build --locked -p merry-process --bin merry-sandbox-helper && cargo test --locked --workspace --features merry-cli/web` (or list exact test commands run)
 
 ### Manual end-to-end testing
 <!-- Describe what you personally ran and verified in the actual binary (not just unit tests). -->
