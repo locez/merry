@@ -410,15 +410,17 @@ pub(crate) fn modal_surface_style(state: &TuiState) -> Style {
 
 /// Active/selected row style inside modals (`SemanticColor::SelectionBackground`).
 pub(crate) fn modal_selection_style(state: &TuiState, selected: bool) -> Style {
+    modal_selection_style_for_theme(state.theme(), selected)
+}
+
+pub(crate) fn modal_selection_style_for_theme(theme: &TuiTheme, selected: bool) -> Style {
     if !selected {
-        return modal_surface_style(state);
+        return theme.bg_style(SemanticColor::Surface);
     }
-    let foreground = state
-        .theme()
+    let foreground = theme
         .color(SemanticColor::Assistant)
         .unwrap_or(Color::White);
-    let background = state
-        .theme()
+    let background = theme
         .bg_color(SemanticColor::SelectionBackground)
         .unwrap_or(Color::Magenta);
     Style::default().fg(foreground).bg(background)
