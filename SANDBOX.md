@@ -9,7 +9,7 @@ action network switch.
 | Flag | Config | Behavior |
 | --- | --- | --- |
 | `--sandbox workspace` | `sandbox = "workspace"` | Default on Linux and macOS. Each action is confined by the OS sandbox and in-process file tools enforce the same `WorkspaceAccessPolicy`. Fails closed on Windows. Can be toggled live in TUI Settings (`Permissions -> Sandbox`) without restarting. |
-| `--sandbox off` | `sandbox = "off"` | Unrestricted mode (default on Windows). No OS sandbox or external-path allowlist is enforced: `read_file`/`apply_patch` can freely edit external files and `config.toml` (only Merry's own `providers/` credentials and `MERRY_API_KEY_FILE` remain denied), and `run_process` retains only AST destructive-command review (`rm -rf`, `git` mutations, `sudo`/env injection) governed by `--permission-mode`. Can be toggled live in TUI Settings (`off (unrestricted)`). |
+| `--sandbox off` | `sandbox = "off"` | Unrestricted mode (default on Windows). No OS sandbox or external-path allowlist is enforced: `read_file`/`apply_patch` can freely edit external files and `config.toml` (only Merry's own `providers/` and `mcp/` credentials and `MERRY_API_KEY_FILE` remain denied), and `run_process` retains only AST destructive-command review (`rm -rf`, `git` mutations, `sudo`/env injection) governed by `--permission-mode`. Can be toggled live in TUI Settings (`off (unrestricted)`). |
 
 On Linux, workspace mode uses [Landlock](https://docs.kernel.org/userspace-api/landlock.html)
 for the filesystem (and, on Linux 6.12+, Landlock ABI V6 scoping to block
@@ -76,11 +76,12 @@ action (never retained across the session); requesting a broader parent
 directory (such as `~/.local/state`, `~/.config`, `~/.local/share`, or `~`)
 that covers any protected Merry directory is rejected before review. Explicit
 `readwrite_paths` entries in `config.toml` override the default read-only
-protection for that path. Private keys, `~/.aws`, `~/.config/gh`, and provider
+protection for that path. Private keys, `~/.aws`, `~/.config/gh`, provider
 credentials under `$XDG_DATA_HOME/merry/providers` (default
 `~/.local/share/merry/providers` on Linux/macOS and
-`%LOCALAPPDATA%\merry\providers` on Windows) stay excluded from the default
-sandbox baseline. Merry's built-in protections (`providers/`,
+`%LOCALAPPDATA%\merry\providers` on Windows), and managed MCP server configs
+under `$XDG_DATA_HOME/merry/mcp` stay excluded from the default
+sandbox baseline. Merry's built-in protections (`providers/`, `mcp/`,
 `MERRY_API_KEY_FILE`, and sandboxed writes to `config.toml` / read-only data
 and log directories) never hard-lock the user out: direct access routes through
 (single-action `Once`, defaulting to `Deny` in interactive UIs) so the user
@@ -89,10 +90,10 @@ always has the final choice, while explicit user-configured restrictions in
 ceilings) stay hard-enforced before review. Provider definitions and credentials
 are not stored in `config.toml`; they live in `$XDG_DATA_HOME/merry/providers/`
 (edited in Merry Settings or directly on disk). The skill and memory grants do
-not include those credential directories, and on platforms where `providers/`
-and `memory/` share the same parent directory as state (such as Windows
-`%LOCALAPPDATA%\merry`), most-specific-prefix precedence keeps `providers/`
-protected while keeping `memory/` writable. If a user explicitly grants a broad
+not include those credential directories, and on platforms where `providers/`,
+`mcp/`, and `memory/` share the same parent directory as state (such as Windows
+`%LOCALAPPDATA%\merry`), most-specific-prefix precedence keeps `providers/` and
+`mcp/` protected while keeping `memory/` writable. If a user explicitly grants a broad
 parent directory (such as `~/.local/share` or `~`), Merry still starts rather
 than blocking the user: macOS Seatbelt continues denying those private subtrees
 (while allowing single-action explicitly approved targets and keeping skill/memory

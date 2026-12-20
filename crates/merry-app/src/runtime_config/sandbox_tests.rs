@@ -78,6 +78,7 @@ async fn product_private_paths_are_not_inherited_as_task_grants() {
     fs::create_dir_all(paths.settings_dir()).unwrap();
     fs::create_dir_all(paths.logs_dir()).unwrap();
     fs::create_dir_all(paths.managed_secrets_dir()).unwrap();
+    fs::create_dir_all(paths.managed_mcp_dir()).unwrap();
     let workspace = fixture.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
     let user_config = format!(
@@ -111,6 +112,8 @@ api_key_file = "secrets/test.key"
 "#,
     )
     .unwrap();
+    let managed_mcp_content = "version = 1\n\n[servers.test]\nurl = \"https://mcp.example.test/mcp\"\n\n[servers.test.headers]\nAuthorization = \"Bearer synthetic-mcp-secret\"\n";
+    fs::write(paths.managed_mcp_file(), managed_mcp_content).unwrap();
     let config = MerryConfig::load_optional(&paths).unwrap().unwrap();
     let options = action_process_backend_options(Some(&config), &[]).unwrap();
     let backend =
@@ -227,31 +230,38 @@ api_key_file = "secrets/test.key"
         "{list_data_output:?}"
     );
     assert!(
-        !list_data_output.stdout_text().contains("providers"),
+        !list_data_output.stdout_text().contains("providers")
+            && !list_data_output.stdout_text().contains("mcp"),
         "{list_data_output:?}"
     );
 
-    // Managed provider credentials remain strictly unreadable and unwritable.
-    for path in [paths.managed_providers_file(), credential.clone()] {
+    // Managed provider and MCP credentials remain strictly unreadable and unwritable.
+    for path in [
+        paths.managed_providers_file(),
+        paths.managed_mcp_file(),
+        credential.clone(),
+    ] {
         let output = run_sandbox_cmd(&session, &[&cat, path.to_str().unwrap()]).await;
         assert_eq!(output.stdout_text(), "", "{output:?}");
     }
-    let output = run_sandbox_cmd(
-        &session,
-        &[
-            "/bin/sh",
-            "-c",
-            "printf 'tampered' > \"$1\"",
-            "sh",
-            credential.to_str().unwrap(),
-        ],
-    )
-    .await;
-    assert_ne!(output.status().exit_code(), Some(0), "{output:?}");
-    assert_eq!(
-        fs::read_to_string(&credential).unwrap(),
-        "synthetic credential fixture"
-    );
+    for (target, expected) in [
+        (credential.clone(), "synthetic credential fixture"),
+        (paths.managed_mcp_file(), managed_mcp_content),
+    ] {
+        let output = run_sandbox_cmd(
+            &session,
+            &[
+                "/bin/sh",
+                "-c",
+                "printf 'tampered' > \"$1\"",
+                "sh",
+                target.to_str().unwrap(),
+            ],
+        )
+        .await;
+        assert_ne!(output.status().exit_code(), Some(0), "{output:?}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), expected);
+    }
 }
 
 #[cfg(unix)]

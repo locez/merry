@@ -7,6 +7,7 @@ mod cli_route;
 mod cmd;
 mod completions;
 mod headless_review;
+mod mcp;
 mod observability;
 mod run;
 #[cfg(test)]
@@ -39,7 +40,10 @@ fn main() -> CliExit {
 
     // Completion scripts, `merry update`, and `merry auth` do not depend on
     // `config.toml` loading cleanly so users can still generate completions,
-    // upgrade, or sign in / inspect auth state before a valid config exists.
+    // upgrade, or sign in before a valid config exists. `merry mcp` likewise
+    // runs synchronously here without loading provider credentials, logs, or
+    // runtime defaults (while still reading optional `config.toml` for
+    // `[mcp.*]` conflict checks and listing).
     if let Some(cli::CliCommand::Completions(args)) = &cli.command {
         return completions::print_completions(args.shell);
     }
@@ -48,6 +52,9 @@ fn main() -> CliExit {
     }
     if let Some(cli::CliCommand::Auth(args)) = &cli.command {
         return auth::run_cli(args);
+    }
+    if let Some(cli::CliCommand::Mcp(args)) = &cli.command {
+        return mcp::run_cli(args);
     }
 
     let config_paths = match XdgPaths::from_env() {

@@ -36,6 +36,7 @@ pub fn validate_loaded_config(
     let _ = config.permission_review_rules()?;
     let _ = config.process_environment_overrides()?;
     let _ = config.skill_roots()?;
+    let _ = config.mcp_servers()?;
     let _ = config.runtime_models()?;
     let _ = config.profile();
     let _ = config.cli_defaults()?;

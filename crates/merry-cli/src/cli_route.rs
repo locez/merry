@@ -88,6 +88,7 @@ pub(crate) async fn run(
         Some(CliCommand::Completions(args)) => crate::completions::print_completions(args.shell),
         Some(CliCommand::Update(args)) => crate::update::run_cli_async(&args).await,
         Some(CliCommand::Auth(args)) => crate::auth::run_cli_async(&args).await,
+        Some(CliCommand::Mcp(args)) => crate::mcp::run_cli(&args),
     };
 
     update_check.shutdown().await;

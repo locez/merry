@@ -11,7 +11,7 @@ const MAX_SYMLINK_DEPTH: usize = 40;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Creates `path` (and parents) with owner-only directory permissions (`0o700` on Unix).
-fn ensure_private_dir_sync(path: &Path) -> io::Result<()> {
+pub(crate) fn ensure_private_dir_sync(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
     {

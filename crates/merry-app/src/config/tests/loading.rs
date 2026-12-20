@@ -619,8 +619,8 @@ api_key_file = "secrets/deepseek-1-0.key"
         .expect("host path policy should resolve");
     assert_eq!(
         policy.denied(),
-        &[paths.managed_config_dir()],
-        "secrets/... path should stay covered by providers_dir"
+        &[paths.managed_config_dir(), paths.managed_mcp_dir()],
+        "secrets/... path should stay covered by providers_dir, and mcp/ should stay denied"
     );
     assert_eq!(
         policy.product_readonly(),

@@ -106,6 +106,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bash_zsh_and_fish_scripts_list_mcp_subcommands() {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            let script = script_for(shell);
+            for token in ["mcp", "add", "list", "remove"] {
+                assert!(
+                    script.contains(token),
+                    "{shell} script should list mcp token `{token}`"
+                );
+            }
+        }
+    }
+
     /// The script for `shell` rendered as text.
     fn script_for(shell: Shell) -> String {
         let mut script = Vec::new();

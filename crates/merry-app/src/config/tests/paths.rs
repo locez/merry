@@ -30,6 +30,14 @@ fn xdg_paths_use_defaults_when_env_is_missing_empty_or_relative() {
         paths.update_check_file(),
         Path::new("/home/alice/.cache/merry/update-check.json")
     );
+    assert_eq!(
+        paths.managed_mcp_dir(),
+        Path::new("/home/alice/.local/share/merry/mcp")
+    );
+    assert_eq!(
+        paths.managed_mcp_file(),
+        Path::new("/home/alice/.local/share/merry/mcp/servers.toml")
+    );
 
     let paths = XdgPaths::from_parts(home(), Some(PathBuf::new()), Some(PathBuf::from("state")));
     assert_eq!(paths.config_dir(), Path::new("/home/alice/.config/merry"));
@@ -81,5 +89,10 @@ fn xdg_paths_normalize_absolute_environment_values() {
     assert_eq!(
         paths.managed_config_dir(),
         Path::new("/tmp/data/merry/providers")
+    );
+    assert_eq!(paths.managed_mcp_dir(), Path::new("/tmp/data/merry/mcp"));
+    assert_eq!(
+        paths.managed_mcp_file(),
+        Path::new("/tmp/data/merry/mcp/servers.toml")
     );
 }

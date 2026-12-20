@@ -32,7 +32,11 @@ pub use managed_provider::{
     ChatGptPlanSettingPatch, ManagedProviderDefinition, ManagedProviderStore,
     ManagedProviderStoreError, ProviderAlias, UpsertChatGptPlanOutcome, derive_provider_alias,
 };
-use mcp::McpToml;
+pub use mcp::{
+    AddMcpServerOutcome, ConfiguredMcpServer, ManagedMcpStore, ManagedMcpStoreError,
+    McpServerSource,
+};
+use mcp::{McpServerToml, McpToml};
 pub use provider::{
     ConfiguredProviderKind, ConfiguredProviderProfile, EffectiveChatGptPlanProviderConfig,
     EffectiveProviderConfig, SecretString, provider_tier_spec,
@@ -78,6 +82,7 @@ pub struct MerryConfig {
     raw: MerryConfigToml,
     paths: XdgPaths,
     managed_providers: BTreeMap<String, NamedProviderToml>,
+    managed_mcp: BTreeMap<String, McpServerToml>,
 }
 
 impl MerryConfig {
@@ -94,15 +99,22 @@ impl MerryConfig {
     pub fn load_optional(paths: &XdgPaths) -> Result<Option<Self>, ConfigError> {
         let user_text = read_optional_config_text(paths.config_file())?;
         let managed_text = read_optional_managed_config_text(&paths.managed_providers_file())?;
-        Self::from_texts(user_text.as_deref(), managed_text.as_deref(), paths)
+        let managed_mcp_text = read_optional_managed_config_text(&paths.managed_mcp_file())?;
+        Self::from_texts(
+            user_text.as_deref(),
+            managed_text.as_deref(),
+            managed_mcp_text.as_deref(),
+            paths,
+        )
     }
 
     fn from_texts(
         user_text: Option<&str>,
         managed_text: Option<&str>,
+        managed_mcp_text: Option<&str>,
         paths: &XdgPaths,
     ) -> Result<Option<Self>, ConfigError> {
-        if user_text.is_none() && managed_text.is_none() {
+        if user_text.is_none() && managed_text.is_none() && managed_mcp_text.is_none() {
             return Ok(None);
         }
         let raw = user_text
@@ -115,10 +127,15 @@ impl MerryConfig {
             })
             .transpose()?
             .unwrap_or_default();
+        let managed_mcp = managed_mcp_text
+            .map(|text| mcp::parse_managed_mcp(text, &paths.managed_mcp_file()))
+            .transpose()?
+            .unwrap_or_default();
         Ok(Some(Self {
             raw,
             paths: paths.clone(),
             managed_providers,
+            managed_mcp,
         }))
     }
 
@@ -127,7 +144,7 @@ impl MerryConfig {
         text: Option<&str>,
         paths: &XdgPaths,
     ) -> Result<Option<Self>, ConfigError> {
-        Self::from_texts(text, None, paths)
+        Self::from_texts(text, None, None, paths)
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -136,7 +153,7 @@ impl MerryConfig {
         managed_text: Option<&str>,
         paths: &XdgPaths,
     ) -> Result<Option<Self>, ConfigError> {
-        Self::from_texts(user_text, managed_text, paths)
+        Self::from_texts(user_text, managed_text, None, paths)
     }
 
     pub fn effective_log_settings(
@@ -189,7 +206,7 @@ impl MerryConfig {
     /// (`$XDG_CONFIG_HOME/merry`, containing `config.toml`), non-secret data
     /// subtrees (`$XDG_DATA_HOME/merry/{sessions,input-history,settings}`),
     /// and logs (`$XDG_STATE_HOME/merry/logs`) stay read-only by default, and
-    /// `$XDG_DATA_HOME/merry/providers` plus any external `api_key_file`s
+    /// `$XDG_DATA_HOME/merry/{providers,mcp}` plus any external `api_key_file`s
     /// remain protected.
     pub(crate) fn host_path_policy(&self) -> Result<merry::paths::HostPathPolicy, ConfigError> {
         let providers_dir = self.paths.managed_config_dir();

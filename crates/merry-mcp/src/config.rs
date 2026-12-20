@@ -13,8 +13,14 @@ pub struct McpServerConfig {
 impl McpServerConfig {
     pub(crate) fn validated_source(&self) -> Result<merry_core::ToolSourceId, crate::McpError> {
         use reqwest::header::{HeaderName, HeaderValue};
+        use std::collections::HashSet;
 
         let source = merry_core::ToolSourceId::new(&self.id)?;
+        if self.url.trim() != self.url || self.url.chars().any(char::is_control) {
+            return Err(crate::McpError::InvalidConfiguration {
+                reason: "MCP endpoint URL must not contain leading/trailing whitespace or control characters",
+            });
+        }
         let url =
             reqwest::Url::parse(&self.url).map_err(|_| crate::McpError::InvalidConfiguration {
                 reason: "MCP endpoint must be a valid absolute HTTP(S) URL",
@@ -29,6 +35,7 @@ impl McpServerConfig {
                 reason: "MCP endpoint must use HTTP(S), without userinfo or fragments; use headers for authentication",
             });
         }
+        let mut seen_headers = HashSet::with_capacity(self.headers.len());
         for (name, value) in &self.headers {
             let header = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
                 crate::McpError::InvalidConfiguration {
@@ -52,6 +59,11 @@ impl McpServerConfig {
                     reason: "MCP headers must not override transport-owned headers",
                 });
             }
+            if !seen_headers.insert(header) {
+                return Err(crate::McpError::InvalidConfiguration {
+                    reason: "duplicate MCP HTTP header name",
+                });
+            }
         }
         if let Some(tools) = &self.tools {
             for name in tools {
@@ -66,6 +78,11 @@ impl McpServerConfig {
             })?;
         }
         Ok(source)
+    }
+
+    /// Validates this server configuration against local MCP contract boundaries.
+    pub fn validate(&self) -> crate::McpResult<()> {
+        self.validated_source().map(|_| ())
     }
 
     /// Creates a builder for one trusted HTTP MCP server.

@@ -112,6 +112,29 @@ async fn invalid_configuration_is_fatal_before_any_server_is_contacted() {
             Err(McpError::InvalidConfiguration { .. })
         ));
     }
+    for bad_url in [
+        " https://example.test/mcp?secret-ws ",
+        "https://example.test/mcp\r\n?secret-crlf",
+        "https://example.test/mcp\x1b[31m?secret-esc",
+    ] {
+        let err = McpServerConfig::builder("bad", bad_url)
+            .build()
+            .validate()
+            .unwrap_err();
+        assert!(matches!(err, McpError::InvalidConfiguration { .. }));
+        assert!(!err.to_string().contains("secret-"), "{err}");
+    }
+    let dup_err = McpServerConfig::builder("bad", healthy.url())
+        .header("Authorization", "Bearer s1")
+        .header("authorization", "Bearer s2")
+        .build()
+        .validate()
+        .unwrap_err();
+    assert!(matches!(
+        dup_err,
+        McpError::InvalidConfiguration { reason } if reason.contains("duplicate")
+    ));
+    assert!(!dup_err.to_string().contains("Bearer s"), "{dup_err}");
     assert_eq!(healthy.requests(), 0);
     healthy.stop().await;
 }

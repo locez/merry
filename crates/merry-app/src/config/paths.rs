@@ -168,10 +168,18 @@ impl XdgPaths {
         self.data_dir.join("providers")
     }
 
+    pub fn managed_mcp_dir(&self) -> PathBuf {
+        self.data_dir.join("mcp")
+    }
+
+    pub fn managed_mcp_file(&self) -> PathBuf {
+        self.managed_mcp_dir().join("servers.toml")
+    }
+
     pub fn host_path_policy(&self) -> HostPathPolicy {
         let default_skills = self.config_dir.join("skills");
         HostPathPolicy::new()
-            .with_denied([self.managed_config_dir()])
+            .with_denied([self.managed_config_dir(), self.managed_mcp_dir()])
             .with_product_readonly([
                 self.config_dir.clone(),
                 self.logs_dir(),

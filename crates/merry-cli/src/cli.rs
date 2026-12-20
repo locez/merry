@@ -309,6 +309,8 @@ pub(crate) enum CliCommand {
     Update(crate::update::Args),
     #[command(about = "Manage sign-in sessions for supported OAuth providers")]
     Auth(crate::auth::Args),
+    #[command(about = "Manage trusted remote HTTP MCP servers")]
+    Mcp(crate::mcp::Args),
 }
 
 pub(crate) fn root_usage() -> String {
@@ -331,6 +333,17 @@ pub(crate) fn cmd_usage() -> String {
         .find_subcommand_mut("cmd")
         .expect("cmd subcommand should exist");
     command.set_bin_name("merry cmd");
+    command_usage(command)
+}
+
+pub(crate) fn mcp_add_usage() -> String {
+    let mut command = Cli::command();
+    let command = command
+        .find_subcommand_mut("mcp")
+        .expect("mcp subcommand should exist")
+        .find_subcommand_mut("add")
+        .expect("mcp add subcommand should exist");
+    command.set_bin_name("merry mcp add");
     command_usage(command)
 }
 
