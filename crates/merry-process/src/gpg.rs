@@ -336,7 +336,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn discovery_times_out_and_cancels_the_process() {
-        let (_fixture, environment) = discovery_fixture("exec /bin/sleep 30");
+        let sleep = crate::tests::unix_bin("sleep").replace('\'', "'\\''");
+        let (_fixture, environment) = discovery_fixture(&format!("exec '{sleep}' 30"));
         let error = GpgAgentSockets::discover(Path::new("/fixture/home"), &environment)
             .await
             .unwrap_err();

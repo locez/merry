@@ -8,6 +8,32 @@ use merry_runtime::{
 };
 use std::sync::Arc;
 
+#[cfg(unix)]
+pub(crate) fn find_unix_bin(name: &str) -> Option<String> {
+    let path_env = crate::action_process_path();
+    let path = merry_core::host_paths::find_executable_in_path(&path_env, &[name], |candidate| {
+        use std::os::unix::fs::PermissionsExt;
+        candidate
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })?;
+    Some(
+        path.into_os_string()
+            .into_string()
+            .unwrap_or_else(|raw| panic!("non-UTF-8 executable path for `{name}`: {raw:?}")),
+    )
+}
+
+#[cfg(unix)]
+pub(crate) fn unix_bin(name: &str) -> String {
+    find_unix_bin(name).unwrap_or_else(|| {
+        panic!(
+            "required unix test executable `{name}` was not found in PATH `{}`",
+            crate::action_process_path().to_string_lossy()
+        )
+    })
+}
+
 #[test]
 fn session_keeps_admission_with_runner_capabilities() {
     let runner: Arc<dyn ProcessRunner> = Arc::new(TokioProcessRunner::new());
@@ -405,7 +431,7 @@ mod sandbox_tests {
         );
 
         let intent = merry_runtime::ProcessActionIntent::new(
-            vec!["/bin/sleep".to_owned(), "30".to_owned()],
+            vec![super::unix_bin("sleep"), "30".to_owned()],
             None,
             merry_runtime::ProcessEnvPolicy::empty(),
             None,

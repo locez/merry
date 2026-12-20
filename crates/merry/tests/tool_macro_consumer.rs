@@ -4,13 +4,18 @@ use std::{fs, path::Path, process::Command};
 fn tool_macro_supports_external_consumers_and_rejects_invalid_handlers() {
     let project = tempfile::tempdir().expect("temporary consumer project");
     let facade = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sdk_features = if cfg!(feature = "bundled-sqlite") {
+        r#", features = ["bundled-sqlite"]"#
+    } else {
+        ""
+    };
     let manifest = format!(
         r#"[package]
 name = "merry-macro-consumer"
 version = "0.0.0"
 edition = "2024"
 [dependencies]
-sdk = {{ package = "merry", path = {facade:?}, default-features = false }}
+sdk = {{ package = "merry", path = {facade:?}, default-features = false{sdk_features} }}
 serde = {{ version = "1", features = ["derive"] }}
 schemars = {{ version = "1", features = ["derive"] }}
 "#

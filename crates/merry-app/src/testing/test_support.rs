@@ -222,3 +222,24 @@ pub fn first_pending_tool_call(
         _ => None,
     })
 }
+
+/// Resolves a required Unix test executable through Merry's action `PATH`.
+#[cfg(unix)]
+pub fn unix_bin(name: &str) -> String {
+    let path_env = merry::process::action_process_path();
+    merry::paths::find_executable_in_path(&path_env, &[name], |candidate| {
+        use std::os::unix::fs::PermissionsExt;
+        candidate
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "required unix test executable `{name}` was not found in PATH `{}`",
+            path_env.to_string_lossy()
+        )
+    })
+    .into_os_string()
+    .into_string()
+    .unwrap_or_else(|raw| panic!("non-UTF-8 executable path for `{name}`: {raw:?}"))
+}

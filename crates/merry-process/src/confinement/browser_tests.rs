@@ -245,28 +245,44 @@ mod linux_tests {
         let profile = BrowserSandboxProfile::new("/bin/sh", profile_dir.path())
             .with_denied_paths([workspace.clone(), fake_home.clone(), providers.clone()]);
 
-        let host_supports_userns = std::process::Command::new("unshare")
-            .args(["-Ur", "true"])
-            .status()
-            .is_ok_and(|status| status.success());
+        let unshare_bin = crate::tests::find_unix_bin("unshare");
+        let host_supports_userns = unshare_bin.as_deref().is_some_and(|unshare| {
+            std::process::Command::new(unshare)
+                .args(["-Ur", "/bin/sh", "-c", ":"])
+                .status()
+                .is_ok_and(|status| status.success())
+        });
+        let unshare_check = match unshare_bin {
+            Some(unshare) => {
+                let escaped = unshare.replace('\'', "'\\''");
+                format!(
+                    "if '{escaped}' -Ur /bin/sh -c : 2>/dev/null; then\n  echo USERNS_OK >&2\nfi\n"
+                )
+            }
+            None => String::new(),
+        };
 
         let script = format!(
             concat!(
                 "set -u\n",
                 "printf 'ok' > \"$HOME/profile-write-check.txt\" || exit 10\n",
+                "(exec < \"$HOME/profile-write-check.txt\") 2>/dev/null || exit 13\n",
                 "if [ -e /proc/self/oom_score_adj ]; then\n",
-                "  oom=$(cat /proc/self/oom_score_adj) || exit 11\n",
+                "  IFS= read -r oom < /proc/self/oom_score_adj || exit 11\n",
                 "  printf '%s\\n' \"$oom\" > /proc/self/oom_score_adj || exit 12\n",
                 "fi\n",
-                "if command -v unshare >/dev/null 2>&1 && unshare -Ur true 2>/dev/null; then\n",
-                "  echo USERNS_OK >&2\n",
-                "fi\n",
-                "if cat '{ws}' >/dev/null 2>&1; then echo LEAK_WORKSPACE >&2; exit 21; fi\n",
-                "if cat '{hm}' >/dev/null 2>&1; then echo LEAK_HOME >&2; exit 22; fi\n",
-                "if cat '{pr}' >/dev/null 2>&1; then echo LEAK_PROVIDERS >&2; exit 23; fi\n",
-                "grep '^Seccomp:' /proc/self/status >&2\n",
+                "{unshare_check}",
+                "if (exec < '{ws}') 2>/dev/null; then echo LEAK_WORKSPACE >&2; exit 21; fi\n",
+                "if (exec < '{hm}') 2>/dev/null; then echo LEAK_HOME >&2; exit 22; fi\n",
+                "if (exec < '{pr}') 2>/dev/null; then echo LEAK_PROVIDERS >&2; exit 23; fi\n",
+                "while IFS= read -r line; do\n",
+                "  case \"$line\" in\n",
+                "    Seccomp:*) printf '%s\\n' \"$line\" >&2 ;;\n",
+                "  esac\n",
+                "done < /proc/self/status\n",
                 "printf 'HOME=%s\\n' \"$HOME\" >&2\n",
             ),
+            unshare_check = unshare_check,
             ws = workspace_secret.display(),
             hm = home_secret.display(),
             pr = provider_secret.display(),

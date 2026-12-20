@@ -56,7 +56,7 @@ async fn background_process_outlives_the_permissioned_runner() {
     let started = std::time::Instant::now();
     let output = runner
         .run(
-            background_intent(vec!["/bin/sleep".to_owned(), "30".to_owned()]),
+            background_intent(vec![crate::tests::unix_bin("sleep"), "30".to_owned()]),
             ProcessRunnerContext::new(CancellationToken::new()),
         )
         .await
@@ -260,8 +260,8 @@ async fn sandboxed_git_status_reads_the_user_ignore_file() {
         .expect("git init");
     assert!(init.success(), "host git init failed");
 
-    let environment =
-        WorkspaceProcessEnvironment::new("/usr/bin:/bin", &home, "/tmp").expect("environment");
+    let environment = WorkspaceProcessEnvironment::new(crate::action_process_path(), &home, "/tmp")
+        .expect("environment");
     let runner =
         WorkspaceProcessRunner::new_at_workspace_root(&workspace).with_environment(environment);
     let context = ProcessRunnerContext::new(CancellationToken::new());
@@ -277,6 +277,12 @@ async fn sandboxed_git_status_reads_the_user_ignore_file() {
         !secret.ok(),
         "git credentials stay unreadable: {}",
         secret.stdout_text()
+    );
+    assert!(
+        !matches!(secret.status(), ProcessExitStatus::Exited(126 | 127)),
+        "cat must execute so the denial comes from sandbox confinement (status={:?}): {}",
+        secret.status(),
+        secret.stderr_text()
     );
 }
 

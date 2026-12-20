@@ -1,5 +1,6 @@
 use super::action_process_backend_options;
 use crate::config::{MerryConfig, XdgPaths};
+use crate::testing::unix_bin;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -116,6 +117,9 @@ api_key_file = "secrets/test.key"
         LocalProcessBackend::new(&workspace, ProcessBackendMode::Isolated, options).unwrap();
     let session = backend.new_session();
 
+    let cat = unix_bin("cat");
+    let ls = unix_bin("ls");
+
     // Merry's config directory is readable, while configured skill roots
     // (including default `config_dir/skills` under read-only `config_dir`)
     // remain readable and writable by sandboxed actions.
@@ -124,7 +128,7 @@ api_key_file = "secrets/test.key"
         (default_skill.clone(), "default skill fixture"),
         (custom_skill.clone(), "custom skill fixture"),
     ] {
-        let output = run_sandbox_cmd(&session, &["/bin/cat", path.to_str().unwrap()]).await;
+        let output = run_sandbox_cmd(&session, &[&cat, path.to_str().unwrap()]).await;
         assert_eq!(output.stdout_text(), expected, "{output:?}");
     }
     for writable in [
@@ -171,11 +175,8 @@ api_key_file = "secrets/test.key"
     // Merry's non-secret data subtrees (`sessions/`, `input-history/`,
     // `settings/`) and `logs/` are readable while staying strictly
     // non-writable.
-    let list_output = run_sandbox_cmd(
-        &session,
-        &["/bin/ls", paths.sessions_dir().to_str().unwrap()],
-    )
-    .await;
+    let list_output =
+        run_sandbox_cmd(&session, &[&ls, paths.sessions_dir().to_str().unwrap()]).await;
     assert_eq!(list_output.status().exit_code(), Some(0), "{list_output:?}");
     assert!(list_output.stdout_text().contains("s1"), "{list_output:?}");
 
@@ -185,7 +186,7 @@ api_key_file = "secrets/test.key"
         (state_log.clone(), "{\"level\":\"INFO\"}\n"),
         (state_trust.clone(), "{\"trusted\":true}\n"),
     ] {
-        let output = run_sandbox_cmd(&session, &["/bin/cat", path.to_str().unwrap()]).await;
+        let output = run_sandbox_cmd(&session, &[&cat, path.to_str().unwrap()]).await;
         assert_eq!(output.stdout_text(), expected, "{output:?}");
     }
 
@@ -219,7 +220,7 @@ api_key_file = "secrets/test.key"
     // The `$XDG_DATA_HOME/merry` root itself must not be listable so sibling
     // `providers/` credentials are never exposed under Landlock.
     let list_data_output =
-        run_sandbox_cmd(&session, &["/bin/ls", paths.data_dir().to_str().unwrap()]).await;
+        run_sandbox_cmd(&session, &[&ls, paths.data_dir().to_str().unwrap()]).await;
     assert_ne!(
         list_data_output.status().exit_code(),
         Some(0),
@@ -232,7 +233,7 @@ api_key_file = "secrets/test.key"
 
     // Managed provider credentials remain strictly unreadable and unwritable.
     for path in [paths.managed_providers_file(), credential.clone()] {
-        let output = run_sandbox_cmd(&session, &["/bin/cat", path.to_str().unwrap()]).await;
+        let output = run_sandbox_cmd(&session, &[&cat, path.to_str().unwrap()]).await;
         assert_eq!(output.stdout_text(), "", "{output:?}");
     }
     let output = run_sandbox_cmd(
@@ -307,8 +308,9 @@ async fn sandbox_allows_readonly_access_to_symlinked_skill_dirs_and_single_files
         .unwrap()
         .new_session();
 
+    let cat = unix_bin("cat");
     for (path, expected) in [(&ext_dir_doc, "pattern-a"), (&ext_file, "pattern-b")] {
-        let out = run_sandbox_cmd(&session, &["/bin/cat", path.to_str().unwrap()]).await;
+        let out = run_sandbox_cmd(&session, &[&cat, path.to_str().unwrap()]).await;
         assert_eq!(out.status().exit_code(), Some(0), "{out:?}");
         assert!(out.stdout_text().contains(expected), "{out:?}");
     }

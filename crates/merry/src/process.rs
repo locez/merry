@@ -6,7 +6,7 @@ pub use merry_process::{
     CallbackProcessTerminalStatus, DEFAULT_REMOVED_ENV_PREFIX, GpgAgentSockets, LiveProcessBackend,
     LocalProcessBackend, PreparedLiveReplace, ProcessBackend, ProcessBackendError,
     ProcessBackendMode, ProcessBackendOptions, ProcessEnvIsolation, ProcessSession,
-    SessionGrantClearPolicy, default_development_path_rules,
+    SessionGrantClearPolicy, action_process_path, default_development_path_rules,
     default_development_path_rules_with_env, probe_workspace_sandbox,
 };
 pub use merry_runtime::{

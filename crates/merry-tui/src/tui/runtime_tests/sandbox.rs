@@ -266,13 +266,16 @@ async fn live_sandbox_reloads_retain_startup_snapshotted_skill_rules_without_res
         .await
         .expect("Site 1 reload succeeds");
 
+    let cat_bin = crate::testing::unix_bin("cat");
+
     let runner = live_backend.new_session().runner();
     let cat = |path: &std::path::Path| {
         let runner = Arc::clone(&runner);
+        let cat_bin = cat_bin.clone();
         let arg = path.to_str().unwrap().to_owned();
         async move {
             let intent = ProcessActionIntent::new(
-                vec!["/bin/cat".into(), arg],
+                vec![cat_bin, arg],
                 None,
                 ProcessEnvPolicy::empty(),
                 None,

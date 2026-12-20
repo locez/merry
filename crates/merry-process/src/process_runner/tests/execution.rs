@@ -160,7 +160,7 @@ async fn background_command_returns_while_the_process_stays_alive() {
     let started = std::time::Instant::now();
     let output = runner
         .run(
-            background_intent(vec!["/bin/sleep".to_owned(), "30".to_owned()]),
+            background_intent(vec![crate::tests::unix_bin("sleep"), "30".to_owned()]),
             ProcessRunnerContext::new(CancellationToken::new()),
         )
         .await
