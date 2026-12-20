@@ -5,6 +5,9 @@ on:
   push:
     branches:
       - main
+  schedule:
+    # Run the full Apple XCFramework slice matrix daily in addition to main pushes.
+    - cron: "0 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -12,7 +15,12 @@ permissions:
 
 concurrency:
   group: swift-sdk-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
 
 jobs:
   uniffi-rust-checks:
@@ -28,22 +36,27 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "merry-uniffi-linux"
 
       - name: Check merry-uniffi clippy (all features)
-        run: cargo clippy -p merry-uniffi --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked -p merry-uniffi --all-targets --all-features -- -D warnings
 
       - name: Check merry-uniffi clippy (headless OpenAI-only)
-        run: cargo clippy -p merry-uniffi --no-default-features --features openai-compatible --all-targets -- -D warnings
+        run: cargo clippy --locked -p merry-uniffi --no-default-features --features openai-compatible --all-targets -- -D warnings
 
       - name: Run merry-uniffi tests (default features)
-        run: cargo test -p merry-uniffi
+        run: cargo nextest run --locked --no-fail-fast -p merry-uniffi
 
       - name: Run merry-uniffi tests (headless OpenAI-only)
-        run: cargo test -p merry-uniffi --no-default-features --features openai-compatible
+        run: cargo nextest run --locked --no-fail-fast -p merry-uniffi --no-default-features --features openai-compatible
 
       - name: Verify generated Swift UniFFI bindings are up to date
         run: |
@@ -77,6 +90,9 @@ jobs:
 
   swift-xcframework-slices:
     name: Apple XCFramework slice (${{ matrix.slice }})
+    # PRs already verify UniFFI Rust checks, binding freshness, and macOS Swift 6 tests;
+    # run the 6-slice nightly fat-LTO Apple matrix on main pushes, daily schedule, and manual dispatch.
+    if: github.event_name != 'pull_request'
     runs-on: macos-26
     timeout-minutes: 35
     strategy:
@@ -121,6 +137,7 @@ jobs:
   swift-xcframework:
     name: Apple XCFramework build & audit (iOS + Catalyst + visionOS + macOS)
     needs: swift-xcframework-slices
+    if: github.event_name != 'pull_request'
     runs-on: macos-26
     timeout-minutes: 25
     steps:

@@ -17,8 +17,49 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
 
 jobs:
+  rust-slim:
+    name: Rust formatting and slim feature gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Verify scenario selection fails closed
+        run: bash .github/scripts/tests/cargo-test-scenario.sh
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "reliability-gate-slim-linux"
+
+      - name: Install slim test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes ripgrep libsqlite3-dev
+
+      - name: Verify slim optional-feature builds
+        run: |
+          cargo check --locked -p merry --no-default-features --features openai-compatible
+          cargo nextest run --locked --no-fail-fast -p merry-runtime -p merry-process -p merry-tools --no-default-features --lib
+          cargo nextest run --locked --no-fail-fast -p merry-cli --no-default-features --bins
+          cargo clippy --locked -p merry-cli --no-default-features --all-targets -- -D warnings
+
   rust:
     name: Rust reliability and security
     needs: web
@@ -37,11 +78,10 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-      - name: Verify scenario selection fails closed
-        run: bash .github/scripts/tests/cargo-test-scenario.sh
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
 
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@v2
@@ -56,12 +96,13 @@ jobs:
       - name: Run deterministic Rust suite
         run: |
           cargo build --locked -p merry-process --bin merry-sandbox-helper
-          cargo test --locked --workspace --features merry-cli/web
+          cargo nextest run --locked --no-fail-fast --workspace --features merry-cli/web
+          cargo test --locked --workspace --features merry-cli/web --doc
 
       - name: Verify required reliability and security scenarios
         run: |
           set -euo pipefail
-          listing=$(cargo test --locked --workspace --features merry-cli/web -- --list)
+          listing=$(cargo nextest list --locked --workspace --features merry-cli/web --no-pager --color=never --message-format oneline)
           for scenario in \
             t6_failure_links_journal_output_and_trajectory \
             provider_stream_eof_before_completed_emits_failed \
@@ -77,7 +118,7 @@ jobs:
             settings_debug_does_not_include_secret_material \
             product_private_paths_are_not_inherited_as_task_grants
           do
-            if ! grep -Eq "${scenario}.*: test$" <<< "$listing"; then
+            if ! grep -Eq "^[^[:space:]]+[[:space:]]+.*${scenario}" <<< "$listing"; then
               printf 'Required scenario missing from workspace test suite: %s\n' "$scenario" >&2
               exit 1
             fi
@@ -85,13 +126,6 @@ jobs:
 
       - name: Run Rust lint gate
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
-
-      - name: Verify slim optional-feature builds
-        run: |
-          cargo check --locked -p merry --no-default-features --features openai-compatible
-          cargo test --locked -p merry-runtime -p merry-process -p merry-tools --no-default-features --lib
-          cargo test --locked -p merry-cli --no-default-features --bins
-          cargo clippy --locked -p merry-cli --no-default-features --all-targets -- -D warnings
 
       - name: Summarize deterministic diagnostics
         if: always()
@@ -122,13 +156,18 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "reliability-gate-windows"
 
       - name: Run Windows cross-platform unit tests
-        run: cargo test --locked --no-fail-fast --workspace --exclude merry-py --features merry-cli/web --lib --bins
+        run: cargo nextest run --locked --no-fail-fast --workspace --exclude merry-py --features merry-cli/web --lib --bins
 
       - name: Run Windows lint gate
         run: cargo clippy --locked --all-targets --all-features -- -D warnings

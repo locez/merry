@@ -14,6 +14,11 @@ concurrency:
   group: python-sdk-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+
 jobs:
   python-lint:
     name: Python lint and type checks
@@ -59,8 +64,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.11", "3.14"]
+        # Orthogonal coverage: all three OSes plus oldest (3.11) and newest (3.14) Python.
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.14"
+          - os: macos-latest
+            python-version: "3.14"
+          - os: windows-latest
+            python-version: "3.14"
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -98,4 +111,9 @@ jobs:
 
       - name: Build default-feature wheel and source archive
         working-directory: sdks/python
+        env:
+          # Skip single-threaded thin LTO on PRs to keep packaging checks fast;
+          # pushes to main and manual dispatches keep the full release profile.
+          CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'pull_request' && 'off' || 'thin' }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
         run: uv build
