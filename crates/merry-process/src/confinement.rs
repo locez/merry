@@ -27,10 +27,14 @@ use crate::process_runner::{WorkspaceProcessEnvironment, process_current_dir};
 use merry_core::host_paths::{paths_overlap, resolve_path_with_existing_ancestor};
 
 mod browser;
+mod helper;
 mod os_baseline;
 mod seatbelt;
 
 pub use browser::BrowserSandboxProfile;
+#[cfg(target_os = "macos")]
+pub(crate) use helper::explicit_helper_program;
+pub(crate) use helper::helper_program;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::safe_existing_parent_for_landlock;
 #[cfg(target_os = "macos")]
@@ -277,73 +281,6 @@ pub(crate) fn prepare_launch(
         required_paths: strings_from_paths(&required_paths)?,
         allow_browser_mach_rendezvous: false,
     })
-}
-
-pub(crate) fn helper_program() -> Result<PathBuf, ProcessRunnerError> {
-    let explicit = explicit_helper_program();
-    let current = env::current_exe().ok();
-    let self_exec_registered = SELF_EXEC_HELPER_REGISTERED.load(Ordering::Acquire);
-    #[cfg(target_os = "linux")]
-    let proc_self_exe_exists = Path::new("/proc/self/exe").exists();
-    #[cfg(not(target_os = "linux"))]
-    let proc_self_exe_exists = false;
-
-    resolve_helper_program(
-        explicit,
-        current.as_deref(),
-        self_exec_registered,
-        proc_self_exe_exists,
-    )
-}
-
-fn resolve_helper_program(
-    explicit: Option<PathBuf>,
-    current_exe: Option<&Path>,
-    self_exec_registered: bool,
-    proc_self_exe_exists: bool,
-) -> Result<PathBuf, ProcessRunnerError> {
-    if let Some(path) = explicit {
-        return Ok(path);
-    }
-    if let Some(current) = current_exe
-        && let Some(profile_dir) = cargo_test_profile_dir(current)
-    {
-        let helper = profile_dir.join("merry-sandbox-helper");
-        if helper.is_file() {
-            return Ok(helper);
-        }
-        return Err(ProcessRunnerError::infrastructure(format!(
-            "sandbox helper binary `{}` was not found; build it first with `cargo build -p merry-process --bin merry-sandbox-helper` or set {HELPER_ENV} (refusing to re-exec test binary `{}`)",
-            helper.display(),
-            current.display()
-        )));
-    }
-    if !self_exec_registered {
-        return Err(ProcessRunnerError::infrastructure(format!(
-            "workspace sandbox helper is unavailable: current executable did not register `merry_process::sandbox_helper_requested()` at startup; build `merry-sandbox-helper` or set {HELPER_ENV} to a helper binary path"
-        )));
-    }
-    // On Linux, `env::current_exe()` reads `/proc/self/exe` into a path string
-    // that becomes `... (deleted)` once the running binary is replaced or
-    // unlinked during an in-place upgrade, causing `ENOENT` on spawn. Spawning
-    // `/proc/self/exe` directly executes the kernel's live open inode for this
-    // process, avoiding both `ENOENT` and policy-schema skew against a newer
-    // binary installed at the old path.
-    if cfg!(target_os = "linux") && proc_self_exe_exists {
-        return Ok(PathBuf::from("/proc/self/exe"));
-    }
-    if let Some(current) = current_exe {
-        return Ok(current.to_path_buf());
-    }
-    Err(ProcessRunnerError::infrastructure(
-        "could not resolve current executable for workspace sandbox helper",
-    ))
-}
-
-pub(crate) fn explicit_helper_program() -> Option<PathBuf> {
-    env::var_os(HELPER_ENV)
-        .filter(|value| Path::new(value).is_file())
-        .map(PathBuf::from)
 }
 
 #[cfg(target_os = "macos")]
@@ -956,22 +893,6 @@ fn os_to_string(value: &std::ffi::OsStr, label: &str) -> Result<String, ProcessR
         .filter(|text| !text.contains('\0'))
         .map(ToOwned::to_owned)
         .ok_or_else(|| ProcessRunnerError::infrastructure(format!("{label} must be valid UTF-8")))
-}
-
-fn cargo_test_profile_dir(current: &Path) -> Option<&Path> {
-    let parent = current.parent()?;
-    if parent.file_name()? == "deps" {
-        parent.parent()
-    } else if parent.file_name()? == "out" {
-        // Cargo 1.100+ places test binaries at `<profile>/build/<pkg>/<hash>/out/<bin>`.
-        let build_dir = parent.parent()?.parent()?.parent()?;
-        if build_dir.file_name()? != "build" {
-            return None;
-        }
-        build_dir.parent()
-    } else {
-        None
-    }
 }
 
 trait CommandExec {
