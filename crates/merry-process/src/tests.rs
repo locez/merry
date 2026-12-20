@@ -13,9 +13,10 @@ pub(crate) fn find_unix_bin(name: &str) -> Option<String> {
     let path_env = crate::action_process_path();
     let path = merry_core::host_paths::find_executable_in_path(&path_env, &[name], |candidate| {
         use std::os::unix::fs::PermissionsExt;
-        candidate
-            .metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        candidate.is_absolute()
+            && candidate
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     })?;
     Some(
         path.into_os_string()

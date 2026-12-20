@@ -229,9 +229,10 @@ pub fn unix_bin(name: &str) -> String {
     let path_env = merry::process::action_process_path();
     merry::paths::find_executable_in_path(&path_env, &[name], |candidate| {
         use std::os::unix::fs::PermissionsExt;
-        candidate
-            .metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        candidate.is_absolute()
+            && candidate
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     })
     .unwrap_or_else(|| {
         panic!(
