@@ -92,7 +92,7 @@ Update paired artifacts in the **same change** whenever their source schema/surf
 - **Async & setup discipline**: Cover normal, failure, cancellation, timeout, repeated-call, and exceptional-shutdown paths. Synchronize async tests with events, futures, cancellation tokens, paused Tokio time, or task handles—never arbitrary sleeps (except explicit timeout contracts). Extract shared test helpers once setup exceeds ~15 lines and repeats. Isolate live-provider tests behind mocks/fixtures/opt-in env.
 - **No test weakening**: Never fix a failing test by deleting coverage, weakening assertions, expanding lint exclusions, or swallowing errors.
 - **Interactive UI changes**: Unit tests alone are insufficient for TUI/Web UX changes—verify interactively when runnable, or state exact environment limits if unavailable.
-- **Verification commands** (run smallest touched checks while iterating, then full applicable gates before reporting; unrun = unverified):
+- **Verification commands** (run smallest touched checks while iterating, then full applicable gates before reporting; unrun = unverified). When `cargo-nextest` is available, prefer `cargo nextest run` over `cargo test` (and run `cargo test --doc` separately for doctests):
 
 ```bash
 git diff --check
@@ -105,6 +105,9 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 # Sandbox tests require the helper binary built first:
 cargo build --locked -p merry-process --bin merry-sandbox-helper
 cargo test --locked --workspace --features merry-cli/web
+# Or, when `cargo-nextest` is installed:
+#   cargo nextest run --locked --workspace --features merry-cli/web
+#   cargo test --locked --workspace --features merry-cli/web --doc
 ```
 
 - When changing optional features or `Cargo.toml` flags, also run CI's slim feature gates:
