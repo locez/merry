@@ -10,7 +10,7 @@ use serde::{
 use std::{
     borrow::Cow,
     fmt,
-    fs::File,
+    fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -203,11 +203,20 @@ pub(super) fn load_cache_metadata_sync(
     match stream_cache_document(BufReader::new(file), expected_source_url, SkipProvidersSeed) {
         Ok(meta) => Some(meta),
         Err(CacheReadError::HeaderMismatch) => {
-            tracing::debug!(path = %path.display(), "model-cards cache version or source_url changed; treating as cache miss");
+            tracing::debug!(
+                path = %path.display(),
+                "removing stale model-cards cache with changed version or source_url"
+            );
+            let _ = fs::remove_file(path);
             None
         }
         Err(CacheReadError::Parse(error)) => {
-            tracing::debug!(path = %path.display(), error = %error, "ignoring corrupt model-cards cache");
+            tracing::debug!(
+                path = %path.display(),
+                error = %error,
+                "removing corrupt model-cards cache"
+            );
+            let _ = fs::remove_file(path);
             None
         }
     }
@@ -264,13 +273,17 @@ fn touch_cache_metadata_sync(
     match res {
         Ok(_) => {}
         Err(CacheReadError::HeaderMismatch) => {
-            return Err(ModelCardsError::Payload(
-                "model-cards cache version or source_url mismatch".to_owned(),
-            ));
+            let _ = fs::remove_file(path);
+            return Err(ModelCardsError::Payload(format!(
+                "model-cards cache version or source_url mismatch at {}",
+                path.display()
+            )));
         }
         Err(CacheReadError::Parse(error)) => {
+            let _ = fs::remove_file(path);
             return Err(ModelCardsError::Payload(format!(
-                "corrupt model-cards cache: {error}"
+                "corrupt model-cards cache at {}: {error}",
+                path.display()
             )));
         }
     }

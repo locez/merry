@@ -113,13 +113,18 @@ async fn coding_session_open_enforces_lock_and_new_collision_and_resume() {
 fn classify_resume_error_matches_locked_and_corrupt_store_errors() {
     assert_eq!(
         classify_resume_error(&RuntimeError::SessionStore {
-            source: SessionStoreError::UnsupportedFormatVersion { actual: 6 },
+            source: SessionStoreError::UnsupportedFormatVersion {
+                path: PathBuf::from("/tmp/session/journal.jsonl"),
+                actual: 6,
+                expected: 7,
+            },
         }),
         Some(CodingSessionResumeFailure::IncompatibleFormat)
     );
     assert_eq!(
         classify_resume_error(&RuntimeError::SessionStore {
             source: SessionStoreError::InvalidDocument {
+                path: Some(PathBuf::from("/tmp/session/journal.jsonl")),
                 reason: "legacy journal",
             },
         }),

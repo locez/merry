@@ -133,6 +133,18 @@ impl ReplayedSideState {
 
 pub(crate) async fn session_from_journal(
     session_id: &SessionId,
+    journal_path: &Path,
+    bytes: &[u8],
+    images_dir: &Path,
+) -> Result<ReplayedJournal, SessionStoreError> {
+    session_from_journal_inner(session_id, journal_path, bytes, images_dir)
+        .await
+        .map_err(|error| error.with_path(journal_path))
+}
+
+async fn session_from_journal_inner(
+    session_id: &SessionId,
+    journal_path: &Path,
     bytes: &[u8],
     images_dir: &Path,
 ) -> Result<ReplayedJournal, SessionStoreError> {
@@ -150,11 +162,14 @@ pub(crate) async fn session_from_journal(
     };
     if *format_version != CURRENT_SESSION_JOURNAL_FORMAT_VERSION {
         return Err(SessionStoreError::UnsupportedFormatVersion {
+            path: journal_path.to_path_buf(),
             actual: *format_version,
+            expected: CURRENT_SESSION_JOURNAL_FORMAT_VERSION,
         });
     }
     if stored_id != session_id {
         return Err(SessionStoreError::SessionIdMismatch {
+            path: Some(journal_path.to_path_buf()),
             requested: session_id.clone(),
             actual: stored_id.clone(),
         });
@@ -344,6 +359,16 @@ pub(crate) async fn session_from_journal(
 pub(crate) fn journal_file_has_header(
     bytes: &[u8],
     session_id: &SessionId,
+    journal_path: &Path,
+) -> Result<bool, SessionStoreError> {
+    journal_file_has_header_inner(bytes, session_id, journal_path)
+        .map_err(|error| error.with_path(journal_path))
+}
+
+fn journal_file_has_header_inner(
+    bytes: &[u8],
+    session_id: &SessionId,
+    journal_path: &Path,
 ) -> Result<bool, SessionStoreError> {
     let Some(line) = complete_journal_lines(bytes).find(|line| !line.is_empty()) else {
         if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
@@ -358,11 +383,14 @@ pub(crate) fn journal_file_has_header(
         } => {
             if format_version != CURRENT_SESSION_JOURNAL_FORMAT_VERSION {
                 return Err(SessionStoreError::UnsupportedFormatVersion {
+                    path: journal_path.to_path_buf(),
                     actual: format_version,
+                    expected: CURRENT_SESSION_JOURNAL_FORMAT_VERSION,
                 });
             }
             if stored_id != *session_id {
                 return Err(SessionStoreError::SessionIdMismatch {
+                    path: Some(journal_path.to_path_buf()),
                     requested: session_id.clone(),
                     actual: stored_id,
                 });
@@ -438,9 +466,10 @@ pub(crate) fn extract_search_snapshot(
 pub(crate) fn extract_session_preview(
     bytes: &[u8],
     session_id: &SessionId,
+    journal_path: &Path,
     max_messages: usize,
 ) -> Result<SessionPreview, SessionStoreError> {
-    if !journal_file_has_header(bytes, session_id)? {
+    if !journal_file_has_header(bytes, session_id, journal_path)? {
         return Ok(SessionPreview {
             turn_count: 0,
             messages: Vec::new(),
@@ -451,7 +480,9 @@ pub(crate) fn extract_session_preview(
     let mut seen_item_ids = BTreeSet::new();
     let mut turn_count = 0usize;
     let mut messages = Vec::new();
-    for record in parse_journal_records(complete_bytes)? {
+    for record in
+        parse_journal_records(complete_bytes).map_err(|error| error.with_path(journal_path))?
+    {
         let JournalRecord::Commit { items, .. } = record else {
             continue;
         };

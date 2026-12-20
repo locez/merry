@@ -361,6 +361,42 @@ async fn upsert_chatgpt_plan_respects_existing_model_conflicts_and_readonly_file
     assert!(err.to_string().contains("refusing to overwrite"));
 }
 
+#[tokio::test]
+async fn unsupported_managed_providers_version_reports_file_path() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let paths = XdgPaths::from_parts(
+        temp.path().join("home"),
+        Some(temp.path().join("config")),
+        Some(temp.path().join("state")),
+    )
+    .with_data_home(temp.path().join("data"));
+    let providers_file = paths.managed_providers_file();
+    tokio::fs::create_dir_all(providers_file.parent().expect("providers parent"))
+        .await
+        .expect("create providers dir");
+    tokio::fs::write(&providers_file, "version = 99\n")
+        .await
+        .expect("write unsupported providers.toml");
+
+    let config_err = MerryConfig::load_optional(&paths)
+        .expect_err("unsupported providers.toml version must fail config load");
+    let config_msg = config_err.to_string();
+    assert!(
+        config_msg.contains(&providers_file.display().to_string()) && config_msg.contains("99"),
+        "expected path and version in config error: {config_msg}"
+    );
+
+    let store_err = ManagedProviderStore::new(&paths)
+        .delete(&ProviderAlias::new("demo").expect("valid alias"))
+        .await
+        .expect_err("unsupported providers.toml version must fail store load");
+    let store_msg = store_err.to_string();
+    assert!(
+        store_msg.contains(&providers_file.display().to_string()) && store_msg.contains("99"),
+        "expected path and version in store error: {store_msg}"
+    );
+}
+
 async fn secret_file_names(paths: &XdgPaths) -> BTreeSet<std::ffi::OsString> {
     let mut names = BTreeSet::new();
     let mut entries = tokio::fs::read_dir(paths.managed_secrets_dir())

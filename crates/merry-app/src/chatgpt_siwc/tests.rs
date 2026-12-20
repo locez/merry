@@ -322,3 +322,49 @@ async fn dropped_caller_still_persists_rotated_refresh_token() {
     assert_eq!(token, "at_rotated_1");
     assert_eq!(idp.refresh_hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn corrupt_and_unsupported_siwc_store_errors_include_file_path() {
+    let (_tmp, paths) = temp_xdg();
+    let store_paths = SiwcStorePaths::from_xdg_paths(&paths);
+    let store_file = store_paths.store_file.clone();
+    tokio::fs::create_dir_all(store_file.parent().expect("store parent"))
+        .await
+        .unwrap();
+    let store = ChatGptSiwcStore::new(store_paths).unwrap();
+
+    tokio::fs::write(&store_file, b"{not valid json")
+        .await
+        .unwrap();
+    let corrupt = store.status().await.expect_err("corrupt store must fail");
+    assert!(matches!(
+        &corrupt,
+        SiwcStoreError::CorruptStore { path, .. } if path == &store_file
+    ));
+    assert!(
+        corrupt
+            .to_string()
+            .contains(&store_file.display().to_string())
+    );
+
+    tokio::fs::write(&store_file, br#"{"version":99,"host_id":"h"}"#)
+        .await
+        .unwrap();
+    let unsupported = store
+        .status()
+        .await
+        .expect_err("unsupported version must fail");
+    assert!(matches!(
+        &unsupported,
+        SiwcStoreError::UnsupportedVersion {
+            path,
+            actual: 99,
+            expected: 1,
+        } if path == &store_file
+    ));
+    let rendered = unsupported.to_string();
+    assert!(
+        rendered.contains(&store_file.display().to_string()) && rendered.contains("99"),
+        "expected path and version in SIWC error: {rendered}"
+    );
+}

@@ -596,13 +596,7 @@ impl ManagedProviderStore {
                         source: Box::new(source),
                     }
                 })?;
-                if registry.version != MANAGED_PROVIDER_VERSION {
-                    return Err(ConfigError::Invalid(format!(
-                        "managed provider config version {} is unsupported; expected {MANAGED_PROVIDER_VERSION}",
-                        registry.version
-                    ))
-                    .into());
-                }
+                validate_managed_providers_version(registry.version, &self.providers_file)?;
                 Ok(registry)
             }
             Err(source) if source.kind() == io::ErrorKind::NotFound => {
@@ -718,16 +712,22 @@ pub(super) fn parse_managed_providers(
             path: path.to_path_buf(),
             source: Box::new(source),
         })?;
-    if managed.version != MANAGED_PROVIDER_VERSION {
-        return Err(ConfigError::Invalid(format!(
-            "managed provider config version {} is unsupported; expected {MANAGED_PROVIDER_VERSION}",
-            managed.version
-        )));
-    }
+    validate_managed_providers_version(managed.version, path)?;
     for alias in managed.providers.keys() {
-        ProviderAlias::new(alias)?;
+        ProviderAlias::new(alias)
+            .map_err(|error| ConfigError::Invalid(format!("in {}: {error}", path.display())))?;
     }
     Ok(managed.providers)
+}
+
+fn validate_managed_providers_version(version: u32, path: &Path) -> Result<(), ConfigError> {
+    if version != MANAGED_PROVIDER_VERSION {
+        return Err(ConfigError::Invalid(format!(
+            "unsupported managed provider config version {version} at {} (expected {MANAGED_PROVIDER_VERSION}). Fix or remove this file.",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn managed_provider_version() -> u32 {

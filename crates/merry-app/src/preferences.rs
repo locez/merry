@@ -653,6 +653,7 @@ impl TuiPreferencesStore {
             .version;
         if path_version != PREFERENCES_VERSION {
             return Err(PreferencesError::UnsupportedVersion {
+                path: self.path.clone(),
                 path_version,
                 supported_version: PREFERENCES_VERSION,
             });
@@ -662,12 +663,14 @@ impl TuiPreferencesStore {
                 path: self.path.clone(),
                 source: Box::new(source),
             })?;
-        preferences.validate()?;
+        preferences
+            .validate(&self.path)
+            .map_err(|error| error.with_loaded_file_path(&self.path))?;
         Ok(preferences)
     }
 
     pub async fn save(&self, preferences: &TuiPreferences) -> Result<(), PreferencesError> {
-        preferences.validate()?;
+        preferences.validate(&self.path)?;
         let text = toml::to_string_pretty(preferences).map_err(PreferencesError::Serialize)?;
         let parent = self.path.parent().ok_or_else(|| {
             PreferencesError::Invalid(format!(
@@ -702,9 +705,10 @@ impl TuiPreferencesStore {
 }
 
 impl TuiPreferences {
-    fn validate(&self) -> Result<(), PreferencesError> {
+    fn validate(&self, path: &Path) -> Result<(), PreferencesError> {
         if self.version != PREFERENCES_VERSION {
             return Err(PreferencesError::UnsupportedVersion {
+                path: path.to_path_buf(),
                 path_version: self.version,
                 supported_version: PREFERENCES_VERSION,
             });
@@ -835,7 +839,7 @@ pub enum PreferencesError {
         #[source]
         source: io::Error,
     },
-    #[error("failed to parse TUI preferences at {path}: {source}")]
+    #[error("failed to parse TUI preferences at {path}: {source}. Fix or remove this file.")]
     Parse {
         path: PathBuf,
         #[source]
@@ -844,12 +848,27 @@ pub enum PreferencesError {
     #[error("failed to serialize TUI preferences: {0}")]
     Serialize(#[source] toml::ser::Error),
     #[error(
-        "unsupported TUI preferences version {path_version}; this Merry supports version {supported_version}"
+        "unsupported TUI preferences version {path_version} at {path}; this Merry supports version {supported_version}. Remove this file to reset TUI preferences."
     )]
     UnsupportedVersion {
+        path: PathBuf,
         path_version: u32,
         supported_version: u32,
     },
     #[error("invalid TUI preferences: {0}")]
     Invalid(String),
+    #[error("invalid TUI preferences at {path}: {reason}. Fix or remove this file.")]
+    InvalidFile { path: PathBuf, reason: String },
+}
+
+impl PreferencesError {
+    fn with_loaded_file_path(self, path: &Path) -> Self {
+        match self {
+            Self::Invalid(reason) => Self::InvalidFile {
+                path: path.to_path_buf(),
+                reason,
+            },
+            other => other,
+        }
+    }
 }

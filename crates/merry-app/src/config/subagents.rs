@@ -498,7 +498,14 @@ pub fn load_project_subagent_roles(
                 path: path.clone(),
                 source: Box::new(source),
             })?;
-        let effective = parsed.to_effective(stem, config)?;
+        let effective = parsed
+            .to_effective(stem, config)
+            .map_err(|error| match error {
+                ConfigError::Invalid(reason) => {
+                    ConfigError::Invalid(format!("in {}: {reason}", path.display()))
+                }
+                other => other,
+            })?;
         roles.insert(stem.to_owned(), effective);
     }
 

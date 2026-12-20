@@ -88,6 +88,7 @@ impl RuntimeBuilder {
         if session.session_id() != &self.session_id {
             return Err(RuntimeError::SessionStore {
                 source: crate::SessionStoreError::SessionIdMismatch {
+                    path: None,
                     requested: self.session_id.clone(),
                     actual: session.session_id().clone(),
                 },

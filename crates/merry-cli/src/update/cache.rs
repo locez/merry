@@ -47,7 +47,13 @@ pub(super) async fn write_cache_atomic_async(
 
 pub(super) fn read_cache(path: &Path) -> Option<UpdateCheckCache> {
     let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<UpdateCheckCache>(&text).ok()
+    match serde_json::from_str::<UpdateCheckCache>(&text) {
+        Ok(cache) => Some(cache),
+        Err(_) => {
+            let _ = fs::remove_file(path);
+            None
+        }
+    }
 }
 
 pub(super) fn write_cache_atomic(path: &Path, entry: &UpdateCheckCache) -> io::Result<()> {

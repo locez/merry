@@ -274,8 +274,22 @@ async fn session_state_rejects_unsupported_format_before_body_decode() {
     let error = SessionState::load_from(&store, &session_id())
         .await
         .expect_err("unsupported format must reject before body decode");
+    let expected_path = temp
+        .path()
+        .join(session_id().as_str())
+        .join("journal.jsonl");
     assert!(matches!(
-        error,
-        crate::SessionStoreError::UnsupportedFormatVersion { actual: 99 }
+        &error,
+        crate::SessionStoreError::UnsupportedFormatVersion {
+            path,
+            actual: 99,
+            ..
+        } if path == &expected_path
     ));
+    assert!(
+        error
+            .to_string()
+            .contains(&expected_path.display().to_string()),
+        "error should expose journal path: {error}"
+    );
 }

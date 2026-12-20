@@ -37,7 +37,18 @@ impl ProviderManagementService {
             Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(cache_io("read", &path, source)),
         };
-        parse_cached_catalog(&path, &text).map(Some)
+        match parse_cached_catalog(&text) {
+            Ok(catalog) => Ok(Some(catalog)),
+            Err(reason) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    reason = %reason,
+                    "removing stale or corrupt model cache"
+                );
+                let _ = tokio::fs::remove_file(&path).await;
+                Ok(None)
+            }
+        }
     }
 
     pub async fn save_model_cache(
@@ -144,27 +155,23 @@ fn model_cache_path_for(paths: &XdgPaths, alias: &str) -> PathBuf {
         .join(format!("{alias}.json"))
 }
 
-fn parse_cached_catalog(
-    path: &Path,
-    text: &str,
-) -> Result<CachedModelCatalog, ProviderManagementError> {
-    let document = serde_json::from_str::<ModelCacheDocument>(text).map_err(|source| {
-        ProviderManagementError::CacheParse {
-            path: path.to_path_buf(),
-            source,
-        }
-    })?;
+fn parse_cached_catalog(text: &str) -> Result<CachedModelCatalog, String> {
+    let document =
+        serde_json::from_str::<ModelCacheDocument>(text).map_err(|source| source.to_string())?;
     if document.version != MODEL_CACHE_VERSION {
-        return Err(ProviderManagementError::Invalid(format!(
-            "model cache version {} is unsupported; expected {MODEL_CACHE_VERSION}",
+        return Err(format!(
+            "unsupported model cache version {} (expected {MODEL_CACHE_VERSION})",
             document.version
-        )));
+        ));
     }
     let mut models = Vec::with_capacity(document.models.len());
     for model in document.models {
-        let id = ModelName::new(&model.id)
-            .map_err(|error| ProviderManagementError::Invalid(error.to_string()))?;
-        models.push(ModelCatalogEntry::new(id, model.owner.as_deref())?.with_card(model.card));
+        let id = ModelName::new(&model.id).map_err(|error| error.to_string())?;
+        models.push(
+            ModelCatalogEntry::new(id, model.owner.as_deref())
+                .map_err(|error| error.to_string())?
+                .with_card(model.card),
+        );
     }
     Ok(CachedModelCatalog {
         catalog: ModelCatalog::from_ordered(models),

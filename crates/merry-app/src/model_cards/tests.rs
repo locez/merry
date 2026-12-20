@@ -697,6 +697,10 @@ fn cache_handles_out_of_order_fields_mismatch_and_truncation_fail_open() {
                 .is_none()
         );
         assert!(store::load_cache_metadata_sync(&cache_path, DEFAULT_MODEL_CARDS_URL).is_none());
+        assert!(
+            !cache_path.exists(),
+            "stale or corrupt model-cards cache should be deleted"
+        );
     }
 }
 

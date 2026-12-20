@@ -235,15 +235,40 @@ async fn rejects_unsupported_preferences_versions_with_typed_error() {
             .expect_err("non-v4 preferences must fail with UnsupportedVersion");
         assert!(
             matches!(
-                error,
+                &error,
                 PreferencesError::UnsupportedVersion {
+                    path: error_path,
                     path_version,
                     supported_version: 4,
-                } if path_version == version
+                } if *path_version == version && error_path == &path
             ),
             "version {version}: unexpected error {error:?}"
         );
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains(&path.display().to_string()) && rendered.contains("Remove this file"),
+            "version {version}: error should expose path and reset hint: {rendered}"
+        );
     }
+
+    tokio::fs::write(&path, "version = 4\nmax_reading_width = 10\n")
+        .await
+        .expect("write invalid v4 preferences");
+    let invalid = store
+        .load()
+        .await
+        .expect_err("out-of-range field must fail with InvalidFile");
+    assert!(
+        matches!(
+            &invalid,
+            PreferencesError::InvalidFile {
+                path: error_path,
+                ..
+            } if error_path == &path
+        ),
+        "unexpected error: {invalid:?}"
+    );
+    assert!(invalid.to_string().contains(&path.display().to_string()));
 }
 
 #[test]

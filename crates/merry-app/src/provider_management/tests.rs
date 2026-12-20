@@ -752,3 +752,32 @@ async fn discover_from_draft_forwards_retained_headers_only_for_matching_url_and
         .unwrap_err();
     assert!(err.to_string().contains("unsupported placeholder"), "{err}");
 }
+
+#[tokio::test]
+async fn stale_or_corrupt_model_cache_is_removed_and_treated_as_miss() {
+    let (_temp, paths) = test_paths();
+    let alias = ProviderAlias::new("gateway").unwrap();
+    let cache_file = paths.model_catalog_cache_dir().join("gateway.json");
+    tokio::fs::create_dir_all(cache_file.parent().expect("cache parent"))
+        .await
+        .unwrap();
+    let svc = ProviderManagementService::new(paths).unwrap();
+
+    for invalid_payload in [
+        r#"{"version":99,"fetched_at_unix_ms":1,"models":[]}"#,
+        r#"{not valid json"#,
+    ] {
+        tokio::fs::write(&cache_file, invalid_payload)
+            .await
+            .unwrap();
+        let loaded = svc
+            .load_model_cache(&alias)
+            .await
+            .expect("stale/corrupt model cache should self-heal to miss");
+        assert!(loaded.is_none());
+        assert!(
+            !cache_file.exists(),
+            "stale/corrupt cache file should be deleted"
+        );
+    }
+}

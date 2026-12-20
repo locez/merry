@@ -38,8 +38,19 @@ async fn unsupported_session_format_fails_without_discovery_or_migration() {
         .await
         .err()
         .expect("unsupported formats must fail");
+    let rendered = error.to_string();
     assert!(
-        matches!(error, RuntimeError::SessionStore { source } if source.to_string().contains("session document format version 3 is not supported"))
+        matches!(
+            &error,
+            RuntimeError::SessionStore {
+                source: merry::runtime::SessionStoreError::UnsupportedFormatVersion {
+                    path: error_path,
+                    actual: 3,
+                    ..
+                }
+            } if error_path == &path
+        ) && rendered.contains(&path.display().to_string()),
+        "expected journal path and version 3 in error: {rendered}"
     );
     assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes.as_bytes());
 }

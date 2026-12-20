@@ -733,12 +733,6 @@ pub enum ProviderManagementError {
         #[source]
         source: io::Error,
     },
-    #[error("failed to parse model cache {path}: {source}")]
-    CacheParse {
-        path: PathBuf,
-        #[source]
-        source: serde_json::Error,
-    },
     #[error("failed to serialize model cache: {0}")]
     CacheSerialize(#[from] serde_json::Error),
     #[error("invalid provider management request: {0}")]

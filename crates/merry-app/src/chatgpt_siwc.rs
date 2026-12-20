@@ -128,16 +128,31 @@ pub struct SiwcLoginOutcome {
 #[derive(Debug, Error)]
 pub enum SiwcStoreError {
     #[error(
-        "SIWC credential store file is corrupt or unreadable (re-run `merry auth login chatgpt`)"
+        "SIWC credential store at {path} is corrupt or unreadable ({reason}). Remove this file or re-run `merry auth login chatgpt`."
     )]
-    CorruptStore,
+    CorruptStore { path: PathBuf, reason: String },
+    #[error(
+        "unsupported SIWC credential store version {actual} at {path} (expected {expected}). Remove this file or re-run `merry auth login chatgpt`."
+    )]
+    UnsupportedVersion {
+        path: PathBuf,
+        actual: u32,
+        expected: u32,
+    },
     #[error("another ChatGPT sign-in is already in progress")]
     LoginAlreadyInProgress,
-    #[error("failed to {operation} SIWC store: {source}")]
+    #[error("failed to {operation} SIWC store at {path}: {source}")]
     Io {
         operation: &'static str,
+        path: PathBuf,
         #[source]
         source: io::Error,
+    },
+    #[error("failed to {operation} SIWC store: {source}")]
+    TaskJoin {
+        operation: &'static str,
+        #[source]
+        source: tokio::task::JoinError,
     },
     #[error(transparent)]
     OAuth(#[from] SiwcError),
@@ -745,6 +760,7 @@ fn acquire_file_lock(path: &Path, nonblocking: bool) -> Result<fs::File, SiwcSto
     let file =
         secret_file::open_private_lock_file_sync(path).map_err(|source| SiwcStoreError::Io {
             operation: "open lock file",
+            path: path.to_path_buf(),
             source,
         })?;
     if nonblocking {
@@ -752,12 +768,14 @@ fn acquire_file_lock(path: &Path, nonblocking: bool) -> Result<fs::File, SiwcSto
             fs::TryLockError::WouldBlock => SiwcStoreError::LoginAlreadyInProgress,
             fs::TryLockError::Error(source) => SiwcStoreError::Io {
                 operation: "acquire login lock",
+                path: path.to_path_buf(),
                 source,
             },
         })?;
     } else {
         file.lock().map_err(|source| SiwcStoreError::Io {
             operation: "acquire store lock",
+            path: path.to_path_buf(),
             source,
         })?;
     }
@@ -768,9 +786,16 @@ fn load_doc_sync(path: &Path) -> Result<SiwcDoc, SiwcStoreError> {
     match fs::read(path) {
         Ok(bytes) => {
             let doc: SiwcDoc =
-                serde_json::from_slice(&bytes).map_err(|_| SiwcStoreError::CorruptStore)?;
+                serde_json::from_slice(&bytes).map_err(|source| SiwcStoreError::CorruptStore {
+                    path: path.to_path_buf(),
+                    reason: source.to_string(),
+                })?;
             if doc.version != 1 {
-                return Err(SiwcStoreError::CorruptStore);
+                return Err(SiwcStoreError::UnsupportedVersion {
+                    path: path.to_path_buf(),
+                    actual: doc.version,
+                    expected: 1,
+                });
             }
             Ok(doc)
         }
@@ -780,6 +805,7 @@ fn load_doc_sync(path: &Path) -> Result<SiwcDoc, SiwcStoreError> {
         }),
         Err(source) => Err(SiwcStoreError::Io {
             operation: "read",
+            path: path.to_path_buf(),
             source,
         }),
     }
@@ -792,10 +818,14 @@ async fn load_doc_async(path: PathBuf) -> Result<SiwcDoc, SiwcStoreError> {
 fn save_doc_sync(path: &Path, doc: &SiwcDoc) -> Result<(), SiwcStoreError> {
     let mut doc = doc.clone();
     doc.version = 1;
-    let bytes = serde_json::to_vec_pretty(&doc).map_err(|_| SiwcStoreError::CorruptStore)?;
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(|source| SiwcStoreError::CorruptStore {
+        path: path.to_path_buf(),
+        reason: source.to_string(),
+    })?;
     secret_file::atomic_replace_private_file_sync(path, "chatgpt-siwc.json", &bytes).map_err(
         |source| SiwcStoreError::Io {
             operation: "write",
+            path: path.to_path_buf(),
             source,
         },
     )
@@ -807,10 +837,7 @@ async fn run_blocking<T: Send + 'static>(
 ) -> Result<T, SiwcStoreError> {
     tokio::task::spawn_blocking(f)
         .await
-        .map_err(|err| SiwcStoreError::Io {
-            operation,
-            source: io::Error::other(err),
-        })?
+        .map_err(|source| SiwcStoreError::TaskJoin { operation, source })?
 }
 
 fn now_unix_secs() -> u64 {

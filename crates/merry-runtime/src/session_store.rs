@@ -37,15 +37,26 @@ pub enum SessionStoreError {
         #[source]
         source: std::io::Error,
     },
-    #[error("session state JSON error: {source}")]
+    #[error("session state JSON error{}: {source}", format_optional_path(path))]
     Json {
-        #[from]
+        path: Option<PathBuf>,
+        #[source]
         source: serde_json::Error,
     },
-    #[error("session document format version {actual} is not supported")]
-    UnsupportedFormatVersion { actual: u32 },
-    #[error("session document id {actual} does not match requested session {requested}")]
+    #[error(
+        "unsupported session journal format version {actual} at {path} (expected {expected}); start a new session or remove this session directory"
+    )]
+    UnsupportedFormatVersion {
+        path: PathBuf,
+        actual: u32,
+        expected: u32,
+    },
+    #[error(
+        "session document{} id {actual} does not match requested session {requested}",
+        format_optional_path(path)
+    )]
     SessionIdMismatch {
+        path: Option<PathBuf>,
         requested: SessionId,
         actual: SessionId,
     },
@@ -58,8 +69,49 @@ pub enum SessionStoreError {
         session_id: SessionId,
         pending_count: usize,
     },
-    #[error("session document is invalid: {reason}")]
-    InvalidDocument { reason: &'static str },
+    #[error("session document{} is invalid: {reason}", format_optional_path(path))]
+    InvalidDocument {
+        path: Option<PathBuf>,
+        reason: &'static str,
+    },
+}
+
+impl From<serde_json::Error> for SessionStoreError {
+    fn from(source: serde_json::Error) -> Self {
+        Self::Json { path: None, source }
+    }
+}
+
+impl SessionStoreError {
+    pub(crate) fn with_path(self, file_path: &Path) -> Self {
+        match self {
+            Self::Json { path: None, source } => Self::Json {
+                path: Some(file_path.to_path_buf()),
+                source,
+            },
+            Self::SessionIdMismatch {
+                path: None,
+                requested,
+                actual,
+            } => Self::SessionIdMismatch {
+                path: Some(file_path.to_path_buf()),
+                requested,
+                actual,
+            },
+            Self::InvalidDocument { path: None, reason } => Self::InvalidDocument {
+                path: Some(file_path.to_path_buf()),
+                reason,
+            },
+            other => other,
+        }
+    }
+}
+
+fn format_optional_path(path: &Option<PathBuf>) -> String {
+    match path {
+        Some(path) => format!(" at {}", path.display()),
+        None => String::new(),
+    }
 }
 
 /// File-backed session storage. Durable session facts append directly to `journal.jsonl`.
@@ -472,7 +524,12 @@ impl FileSessionStore {
                 &mut bytes,
             )
             .map_err(|source| io_error(read_path.clone(), source))?;
-            match crate::session::extract_session_preview(&bytes, &session_id, max_messages) {
+            match crate::session::extract_session_preview(
+                &bytes,
+                &session_id,
+                &read_path,
+                max_messages,
+            ) {
                 Ok(preview) => Ok(preview),
                 Err(
                     SessionStoreError::UnsupportedFormatVersion { .. }
@@ -645,6 +702,7 @@ impl FileSessionStore {
         for image in images {
             if !crate::session::is_image_id(&image.id) {
                 return Err(SessionStoreError::InvalidDocument {
+                    path: Some(directory.clone()),
                     reason: "session journal image id is invalid",
                 });
             }
@@ -723,12 +781,13 @@ impl FileSessionStore {
         file_name: &str,
         content: &str,
     ) -> Result<PathBuf, SessionStoreError> {
+        let directory = self.session_dir(session_id).join(PLANS_DIR_NAME);
         if crate::plan::validate_plan_file_name(file_name).is_err() {
             return Err(SessionStoreError::InvalidDocument {
+                path: Some(directory),
                 reason: "plan file name is invalid",
             });
         }
-        let directory = self.session_dir(session_id).join(PLANS_DIR_NAME);
         tokio::fs::create_dir_all(&directory)
             .await
             .map_err(|source| io_error(directory.clone(), source))?;

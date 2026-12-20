@@ -67,11 +67,18 @@ impl SessionState {
         store: &FileSessionStore,
         session_id: &SessionId,
     ) -> Result<Self, SessionStoreError> {
+        let journal_path = store.journal_path(session_id);
         let bytes = store.read_journal_bytes(session_id).await?;
         let ReplayedJournal {
             mut session,
             truncate_to_len,
-        } = session_from_journal(session_id, &bytes, &images_dir(store, session_id)).await?;
+        } = session_from_journal(
+            session_id,
+            &journal_path,
+            &bytes,
+            &images_dir(store, session_id),
+        )
+        .await?;
         let mut plan_contents = BTreeMap::new();
         for summary in session.plan_state().summaries() {
             if let Some(content) = store.read_plan_file(session_id, &summary.file_name).await? {
@@ -443,8 +450,9 @@ pub(crate) async fn journal_destination_has_header(
     store: &FileSessionStore,
     session_id: &SessionId,
 ) -> Result<bool, SessionStoreError> {
+    let journal_path = store.journal_path(session_id);
     match store.read_journal_bytes(session_id).await {
-        Ok(bytes) => journal_file_has_header(&bytes, session_id),
+        Ok(bytes) => journal_file_has_header(&bytes, session_id, &journal_path),
         Err(SessionStoreError::Io { source, .. })
             if source.kind() == std::io::ErrorKind::NotFound =>
         {
@@ -455,7 +463,7 @@ pub(crate) async fn journal_destination_has_header(
 }
 
 pub(super) fn invalid_document(reason: &'static str) -> SessionStoreError {
-    SessionStoreError::InvalidDocument { reason }
+    SessionStoreError::InvalidDocument { path: None, reason }
 }
 
 pub(super) fn runtime_error_to_invalid_document(_error: RuntimeError) -> SessionStoreError {

@@ -140,14 +140,22 @@ async fn resume_rejects_unsupported_formats_without_migrating_the_document() {
         assert!(matches!(
             LoadedSession::load(&store, &id).await,
             Err(RuntimeError::SessionStore {
-                source: SessionStoreError::UnsupportedFormatVersion { actual }
-            }) if actual == version
+                source: SessionStoreError::UnsupportedFormatVersion {
+                    path: error_path,
+                    actual,
+                    ..
+                }
+            }) if actual == version && error_path == path
         ));
         assert!(matches!(
             Runtime::builder(id.clone()).resume_from_store(store.clone()).await,
             Err(RuntimeError::SessionStore {
-                source: SessionStoreError::UnsupportedFormatVersion { actual }
-            }) if actual == version
+                source: SessionStoreError::UnsupportedFormatVersion {
+                    path: error_path,
+                    actual,
+                    ..
+                }
+            }) if actual == version && error_path == path
         ));
         assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes.as_bytes());
     }
