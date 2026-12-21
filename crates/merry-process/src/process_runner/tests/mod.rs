@@ -11,6 +11,8 @@ mod execution;
 mod permissions;
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 mod sandbox_execution;
+#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
+mod sandbox_worktree;
 
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 fn intent(cwd: Option<&str>) -> ProcessActionIntent {

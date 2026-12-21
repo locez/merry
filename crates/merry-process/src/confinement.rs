@@ -27,6 +27,7 @@ use crate::process_runner::{WorkspaceProcessEnvironment, process_current_dir};
 use merry_core::host_paths::{paths_overlap, resolve_path_with_existing_ancestor};
 
 mod browser;
+mod git;
 mod helper;
 mod os_baseline;
 mod seatbelt;
@@ -436,11 +437,19 @@ fn filesystem_grants(
         push_if_exists(&mut read_only, Path::new(path));
     }
     let xdg_config_home = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    push_git_user_files(
+    git::push_git_user_files(
         &mut read_only,
         environment.home_path(),
         xdg_config_home.as_deref(),
         path_rules,
+    );
+    git::push_worktree_git_common_dir(
+        &mut read_only,
+        &mut read_write,
+        &resolved_workspace,
+        environment.home_path(),
+        path_rules,
+        workspace_writable,
     );
 
     for rule in path_rules {
@@ -810,45 +819,6 @@ fn append_host_integration_env(
         env.push((name, value));
     }
     Ok(())
-}
-
-fn push_git_user_files(
-    read_only: &mut Vec<PathBuf>,
-    home: &Path,
-    xdg_config_home: Option<&Path>,
-    rules: &[PathAccessRule],
-) {
-    for path in git_user_file_candidates(home, absolute_xdg_config_home(xdg_config_home)) {
-        if blocked_by_policy(&path, rules) {
-            continue;
-        }
-        push_if_exists(read_only, &path);
-    }
-}
-
-/// Git's default user files. A custom `core.excludesFile` is not followed.
-///
-/// `~/.git-credentials` and `git/credentials` stay off this list. Shell startup
-/// files stay off it too: home remains traverse-only.
-fn git_user_file_candidates(home: &Path, xdg_config_home: Option<&Path>) -> Vec<PathBuf> {
-    let mut paths = vec![home.join(".gitconfig")];
-    for root in [
-        Some(home.join(".config")),
-        xdg_config_home.map(Path::to_path_buf),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let git = root.join("git");
-        for name in ["config", "ignore", "attributes"] {
-            paths.push(git.join(name));
-        }
-    }
-    paths
-}
-
-fn absolute_xdg_config_home(value: Option<&Path>) -> Option<&Path> {
-    value.filter(|path| path.is_absolute())
 }
 
 fn push_directory(paths: &mut Vec<PathBuf>, path: &Path) {

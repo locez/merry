@@ -32,6 +32,7 @@ mod durable_memory;
 mod error;
 mod events;
 mod final_output;
+mod git_worktree;
 mod handoff;
 mod hooks;
 mod live_policy;
@@ -107,6 +108,7 @@ pub use final_output::{
     FINAL_OUTPUT_TOOL_NAME, FinalOutput, FinalOutputContract, FinalOutputContractError,
     StructuredOutputConfig, StructuredOutputMode,
 };
+pub use git_worktree::resolve_verified_linked_worktree_common_dir;
 pub use handoff::{HandoffDistillOutcome, PendingSessionHandoff};
 pub use hooks::{
     AfterModelDecision, AfterModelStepContext, AfterToolCallContext, AfterToolDecision,

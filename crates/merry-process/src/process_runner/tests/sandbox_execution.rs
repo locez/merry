@@ -749,8 +749,8 @@ async fn linux_landlock_blocks_ungranted_elf_execution_cwd_escape_and_hides_poli
     );
 }
 
-async fn run_shell(
-    runner: &WorkspaceProcessRunner,
+pub(super) async fn run_shell(
+    runner: &dyn ProcessRunner,
     command: &str,
     context: &ProcessRunnerContext,
 ) -> ProcessRunnerOutput {
@@ -759,8 +759,8 @@ async fn run_shell(
         None,
         ProcessEnvPolicy::empty(),
         None,
-        4096,
-        4096,
+        8192,
+        8192,
     )
     .expect("shell intent");
     runner

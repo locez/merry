@@ -1,7 +1,9 @@
 //! Safe, atomic, idempotent `.git/info/exclude` management for workspace-local
 //! Merry directories (`.merry/plans/`, `.merry/handoffs/`, `.merry/worktrees/`).
 
-use crate::plan::path::read_bounded_utf8_regular_file;
+use crate::{
+    git_worktree::resolve_verified_git_common_dir, plan::path::read_bounded_utf8_regular_file,
+};
 use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
@@ -12,7 +14,6 @@ use std::{
 
 const MERRY_GIT_EXCLUDE_ENTRIES: [&str; 3] =
     [".merry/plans/", ".merry/handoffs/", ".merry/worktrees/"];
-const MAX_GIT_POINTER_FILE_BYTES: usize = 4096;
 const MAX_EXCLUDE_FILE_BYTES: usize = 1024 * 1024;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -101,7 +102,7 @@ fn ensure_workspace_merry_git_excludes(workspace_root: &Path, workspace_writable
     if !workspace_writable {
         return;
     }
-    let Some(target_git_dir) = resolve_verified_git_dir(workspace_root) else {
+    let Some(target_git_dir) = resolve_verified_git_common_dir(workspace_root) else {
         return;
     };
     if let Err(error) = update_git_info_exclude(&target_git_dir) {
@@ -142,129 +143,6 @@ fn verify_optional_entry(
     }
 }
 
-fn resolve_verified_git_dir(workspace_root: &Path) -> Option<PathBuf> {
-    let dot_git = workspace_root.join(".git");
-    let meta = fs::symlink_metadata(&dot_git).ok()?;
-    if meta.file_type().is_symlink() {
-        tracing::debug!(path = %dot_git.display(), "refusing symlinked .git entry");
-        return None;
-    }
-
-    if meta.file_type().is_dir() {
-        let canonical = fs::canonicalize(&dot_git).ok()?;
-        return is_valid_git_dir(&canonical, true).then_some(canonical);
-    }
-
-    if !meta.file_type().is_file() {
-        return None;
-    }
-
-    let raw = read_bounded_regular_file(&dot_git, MAX_GIT_POINTER_FILE_BYTES)?;
-    let line = raw.trim_end_matches(['\r', '\n']);
-    let gitdir_raw = line.strip_prefix("gitdir:")?.trim();
-    let canonical_gitdir = resolve_non_symlink_git_pointer(workspace_root, gitdir_raw)?;
-    if !is_valid_git_dir(&canonical_gitdir, false) {
-        return None;
-    }
-
-    let commondir_path = canonical_gitdir.join("commondir");
-    if verify_optional_entry(&commondir_path, false, "invalid commondir").ok()? {
-        let raw_common = read_bounded_regular_file(&commondir_path, MAX_GIT_POINTER_FILE_BYTES)?;
-        let common_rel = raw_common.trim_end_matches(['\r', '\n']).trim();
-        let canonical_common = resolve_non_symlink_git_pointer(&canonical_gitdir, common_rel)?;
-        is_valid_git_dir(&canonical_common, true).then_some(canonical_common)
-    } else {
-        // Standalone `.git` file (for example a submodule) must still point
-        // to a real Git directory containing an `objects` directory.
-        is_valid_git_dir(&canonical_gitdir, true).then_some(canonical_gitdir)
-    }
-}
-
-fn resolve_non_symlink_git_pointer(base: &Path, raw: &str) -> Option<PathBuf> {
-    if raw.is_empty() || raw.chars().any(char::is_control) {
-        return None;
-    }
-    // Strip trailing slashes and reject empty/root-only paths or trailing `.`
-    // leaf components (`/.`) so POSIX `lstat` cannot silently follow a symlink.
-    let stripped = raw.trim_end_matches(['/', '\\']);
-    if stripped.is_empty()
-        || stripped == "."
-        || stripped.ends_with("/.")
-        || stripped.ends_with("\\.")
-    {
-        return None;
-    }
-
-    let pointer = Path::new(stripped);
-    if pointer.is_absolute() {
-        if pointer.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::CurDir | std::path::Component::ParentDir
-            )
-        }) {
-            return None;
-        }
-        return is_real_dir(pointer)
-            .then(|| fs::canonicalize(pointer).ok())
-            .flatten();
-    }
-
-    // Walk relative pointer components from the canonicalized base so neither
-    // intermediate nor leaf components can traverse a symlink.
-    let mut current = fs::canonicalize(base).ok()?;
-    for component in pointer.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !current.pop() {
-                    return None;
-                }
-            }
-            std::path::Component::Normal(segment) => {
-                current.push(segment);
-                if fs::symlink_metadata(&current)
-                    .ok()?
-                    .file_type()
-                    .is_symlink()
-                {
-                    return None;
-                }
-            }
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
-        }
-    }
-    is_real_dir(&current)
-        .then(|| fs::canonicalize(&current).ok())
-        .flatten()
-}
-
-fn is_valid_git_dir(dir: &Path, require_objects: bool) -> bool {
-    if !is_real_dir(dir) {
-        return false;
-    }
-    let Some(head_raw) = read_bounded_regular_file(&dir.join("HEAD"), MAX_GIT_POINTER_FILE_BYTES)
-    else {
-        return false;
-    };
-    is_valid_git_head_content(&head_raw) && (!require_objects || is_real_dir(&dir.join("objects")))
-}
-
-fn is_valid_git_head_content(raw: &str) -> bool {
-    let line = raw.trim_end_matches(['\r', '\n']);
-    if line.is_empty() || line.chars().any(char::is_control) {
-        return false;
-    }
-    if let Some(reference) = line.strip_prefix("ref: ") {
-        return !reference.trim().is_empty() && !reference.chars().any(char::is_control);
-    }
-    (line.len() == 40 || line.len() == 64) && line.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<String> {
-    read_bounded_utf8_regular_file(path, max_bytes).ok()
-}
-
 fn update_git_info_exclude(target_git_dir: &Path) -> io::Result<()> {
     let info_dir = target_git_dir.join("info");
     let info_exists = verify_optional_entry(
@@ -280,7 +158,7 @@ fn update_git_info_exclude(target_git_dir: &Path) -> io::Result<()> {
             false,
             "git info/exclude is a symlink or non-regular file",
         )? {
-        read_bounded_regular_file(&exclude_path, MAX_EXCLUDE_FILE_BYTES).ok_or_else(|| {
+        read_bounded_utf8_regular_file(&exclude_path, MAX_EXCLUDE_FILE_BYTES).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "git info/exclude could not be safely read",
@@ -388,6 +266,11 @@ mod tests {
 
         let worktree = dir.path().join("wt1");
         fs::create_dir_all(&worktree).expect("worktree root");
+        fs::write(
+            wt_gitdir.join("gitdir"),
+            format!("{}\n", worktree.join(".git").display()),
+        )
+        .expect("worktree gitdir back-pointer");
         fs::write(
             worktree.join(".git"),
             format!("gitdir: {}\n", wt_gitdir.display()),

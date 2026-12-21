@@ -62,30 +62,6 @@ fn read_only_workspace_names_the_read_only_grant() {
 }
 
 #[test]
-fn git_user_files_include_the_xdg_trio_and_skip_credentials() {
-    let home = Path::new("/home/alice");
-    let xdg = Path::new("/srv/xdg");
-    let paths = git_user_file_candidates(home, Some(xdg));
-    assert!(paths.iter().any(|path| path == &home.join(".gitconfig")));
-    for name in ["config", "ignore", "attributes"] {
-        assert!(
-            paths
-                .iter()
-                .any(|path| path == &home.join(".config/git").join(name))
-        );
-        assert!(paths.iter().any(|path| path == &xdg.join("git").join(name)));
-    }
-    assert!(paths.iter().all(|path| !path.ends_with("git-credentials")));
-    assert!(paths.iter().all(|path| !path.ends_with("credentials")));
-}
-
-#[test]
-fn relative_xdg_config_home_is_not_a_git_grant() {
-    assert!(absolute_xdg_config_home(Some(Path::new("relative"))).is_none());
-    assert!(absolute_xdg_config_home(None).is_none());
-}
-
-#[test]
 fn read_only_workspace_is_readable_and_tmp_stays_writable() {
     let launch = sample_launch(false, false);
     let resolved_tmp = resolve_path_with_existing_ancestor(Path::new("/tmp"));
