@@ -155,13 +155,9 @@ fn write_legacy_plan_journal(
     session_id: &SessionId,
     file_name: &str,
     title: &str,
-    body: Option<&str>,
 ) {
     let session_dir = store_dir.join(session_id.as_str());
-    fs::create_dir_all(session_dir.join("plans")).expect("plans dir");
-    if let Some(body) = body {
-        fs::write(session_dir.join("plans").join(file_name), body).expect("write legacy md");
-    }
+    fs::create_dir_all(&session_dir).expect("session dir");
     let header = json!({
         "type": "header",
         "format_version": 1,
@@ -503,13 +499,13 @@ async fn plan_approve_handoff_rereads_disk_persists_state_and_never_races_sessio
     assert_eq!(snapshot.mode, PlanModeState::Inactive);
     assert_eq!(snapshot.plans[0].status, PlanDocumentStatus::Approved);
     assert_eq!(runtime.plan_documents().await[0].content, edited_content);
-    let fallback_path = store_dir
-        .path()
-        .join(session_id.as_str())
-        .join("plans/20261217-120000-auth-handoff.md");
-    assert_eq!(
-        fs::read_to_string(fallback_path).expect("fallback"),
-        edited_content
+    assert!(
+        !store_dir
+            .path()
+            .join(session_id.as_str())
+            .join("plans")
+            .exists(),
+        "session store must not create legacy plans/ backup directory"
     );
 
     // S4: terminal plans reject repeat approval with PlanNotEditable.

@@ -3,10 +3,7 @@
 
 use crate::{
     PendingSessionHandoff, PermissionAdmissionReviewSource, RuntimeError, SessionHandoffMode,
-    plan::{
-        ExitPlanModeAction, ExitPlanModeInput, PlanError, PlanSessionState,
-        plan_file_name_from_workspace_path, resolve_plan_title, unix_time_ms,
-    },
+    plan::{ExitPlanModeAction, ExitPlanModeInput, PlanError, PlanSessionState, unix_time_ms},
     session::SessionState,
     tool::ToolExecutionContext,
 };
@@ -23,7 +20,7 @@ use super::{
     plan_tool_execution::{
         LoadedPlanTarget, check_model_can_finalize_plan, commit_tool_success_locked,
         load_plan_target, plan_error_code, read_workspace_plan_content, serialize_tool_output,
-        submit_tool_failure, write_plan_backup_if_needed,
+        submit_tool_failure,
     },
 };
 
@@ -56,19 +53,13 @@ pub(super) async fn execute_exit_plan_approve(
         Err((code, message)) => return submit_tool_failure(inner, pending, code, &message).await,
     };
 
-    if handoff
-        && let LoadedPlanTarget::LegacyActive {
-            file_name,
-            has_content: false,
-            ..
-        } = &target
-    {
+    if handoff && let LoadedPlanTarget::LegacyActive { file_name, .. } = &target {
         return submit_tool_failure(
             inner,
             pending,
             "plan_empty_content",
             &format!(
-                "Cannot hand off legacy plan `{file_name}` because its cached Markdown body is missing or empty. Write the plan to `.merry/plans/` with `apply_patch` first."
+                "Cannot hand off legacy plan `{file_name}` because it has no workspace plan file. Write the plan to `.merry/plans/` with `apply_patch` first."
             ),
         )
         .await;
@@ -98,23 +89,16 @@ pub(super) async fn execute_exit_plan_approve(
         .handoff_mode
         .unwrap_or(SessionHandoffMode::Orchestrate);
     let (approval_note, review_source) = if handoff {
+        let LoadedPlanTarget::Workspace {
+            rel_path, title, ..
+        } = &target
+        else {
+            unreachable!("legacy plans without a workspace path cannot be handed off");
+        };
         let plan_previously_reviewed = {
             let session = inner.session.lock().await;
             let plan = session.plan_state();
-            match &target {
-                LoadedPlanTarget::Workspace { rel_path, .. } => {
-                    plan.can_model_approve_plan() && plan.has_submitted_editable_plan_at(rel_path)
-                }
-                LoadedPlanTarget::LegacyActive { .. } => plan.can_model_approve_plan(),
-            }
-        };
-        let (title, source_file, source_is_workspace_file) = match &target {
-            LoadedPlanTarget::Workspace {
-                rel_path, title, ..
-            } => (title.clone(), rel_path.clone(), true),
-            LoadedPlanTarget::LegacyActive {
-                title, file_name, ..
-            } => (title.clone(), file_name.clone(), false),
+            plan.can_model_approve_plan() && plan.has_submitted_editable_plan_at(rel_path)
         };
 
         match review_session_handoff_permission(
@@ -122,9 +106,9 @@ pub(super) async fn execute_exit_plan_approve(
             pending,
             context,
             SessionHandoffReviewParams {
-                title,
-                source_file,
-                source_is_workspace_file,
+                title: title.clone(),
+                source_file: rel_path.clone(),
+                source_is_workspace_file: true,
                 launch_mode,
                 plan_previously_reviewed,
                 reason: input.reason.clone(),
@@ -177,31 +161,6 @@ pub(super) async fn execute_exit_plan_approve(
                 }
             }
 
-            let fallback_file_name = {
-                let session = inner.session.lock().await;
-                let plan = session.plan_state();
-                if !is_workspace_plan_approval_valid(plan, &rel_path, handoff) {
-                    drop(session);
-                    return submit_plan_mode_changed_failure(inner, pending).await;
-                }
-                match plan.resolve_fallback_file_name(&rel_path) {
-                    Ok(file_name) => file_name,
-                    Err(error) => {
-                        drop(session);
-                        return submit_plan_error_failure(inner, pending, &error).await;
-                    }
-                }
-            };
-            let raw_file_name =
-                plan_file_name_from_workspace_path(&rel_path).unwrap_or(&fallback_file_name);
-            if let Err(error) = resolve_plan_title(input.title.as_deref(), &content, raw_file_name)
-            {
-                return submit_plan_error_failure(inner, pending, &error).await;
-            }
-
-            write_plan_backup_if_needed(inner, pending, context, &fallback_file_name, &content)
-                .await?;
-
             let mut session = inner.session.lock().await;
             if context.cancellation_token().is_cancelled() {
                 return Err(RuntimeError::ToolExecutionCancelled {
@@ -209,10 +168,7 @@ pub(super) async fn execute_exit_plan_approve(
                     call_id: pending.id().clone(),
                 });
             }
-            let plan = session.plan_state();
-            let file_name_matches = plan.resolve_fallback_file_name(&rel_path).ok().as_deref()
-                == Some(fallback_file_name.as_str());
-            if !is_workspace_plan_approval_valid(plan, &rel_path, handoff) || !file_name_matches {
+            if !is_workspace_plan_approval_valid(session.plan_state(), &rel_path, handoff) {
                 drop(session);
                 return submit_plan_mode_changed_failure(inner, pending).await;
             }
@@ -255,12 +211,8 @@ pub(super) async fn execute_exit_plan_approve(
                 });
             }
             let plan = session.plan_state();
-            let still_valid = plan.active_plan_id() == Some(&plan_id)
-                && if handoff {
-                    plan.mode() == PlanModeState::Active
-                } else {
-                    plan.can_model_approve_plan()
-                };
+            let still_valid =
+                plan.active_plan_id() == Some(&plan_id) && plan.can_model_approve_plan();
             if !still_valid {
                 drop(session);
                 return submit_plan_mode_changed_failure(inner, pending).await;
@@ -268,7 +220,7 @@ pub(super) async fn execute_exit_plan_approve(
             let (doc, decision) = match session.plan_state_mut().approve_plan(
                 &plan_id,
                 approval_note.clone(),
-                handoff,
+                false,
                 now_ms,
             ) {
                 Ok(result) => result,
@@ -283,7 +235,7 @@ pub(super) async fn execute_exit_plan_approve(
                 pending,
                 ApprovedPlanCommit {
                     action,
-                    handoff,
+                    handoff: false,
                     launch_mode,
                     approval_note,
                     doc,

@@ -306,7 +306,7 @@ async fn plan_handoff_toctou_adopts_human_disk_edits_and_rejects_ai_mid_review_m
     let disk_plan = write_workspace_plan(workspace.path(), plan_rel, "# Plan v1\n\nInitial.\n");
 
     // 1. Ask (`HostDecisionOnly`): human edits disk file before approving -> both Session A
-    //    backup and PendingSessionHandoff adopt the latest disk truth.
+    //    plan document and PendingSessionHandoff adopt the latest disk truth without `<session_dir>/plans/`.
     {
         let (perm_source, perm_rx) = ChannelPermissionAdmissionSource::channel(2);
         let provider = Arc::new(RecordingProvider::new(
@@ -339,10 +339,11 @@ async fn plan_handoff_toctou_adopts_human_disk_edits_and_rejects_ai_mid_review_m
         let staged = runtime.take_pending_session_handoff().expect("staged");
         assert_eq!(staged.content, human_edit);
         assert_eq!(staged.title, "Plan v2");
-        let backup = store_dir
-            .path()
-            .join("session-ask-toctou/plans/20261217-152000-toctou-edit.md");
-        assert_eq!(fs::read_to_string(backup).expect("backup"), human_edit);
+        assert_eq!(runtime.plan_documents().await[0].content, human_edit);
+        assert!(
+            !store_dir.path().join("session-ask-toctou/plans").exists(),
+            "session store must not create legacy plans/ backup directory"
+        );
         h.close().await;
     }
 

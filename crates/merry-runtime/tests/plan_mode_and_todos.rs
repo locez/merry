@@ -547,12 +547,9 @@ async fn multi_plan_files_and_todos_persist_and_resume() {
             .expect("workspace plan 1"),
         "# First Plan\n\nDetails one."
     );
-    let session_plans_dir = dir.path().join(session_id.as_str()).join("plans");
-    assert_eq!(
-        tokio::fs::read_to_string(session_plans_dir.join("20261217-110000-second-plan.md"))
-            .await
-            .expect("fallback plan 2"),
-        "# Second Plan\n\nDetails two."
+    assert!(
+        !dir.path().join(session_id.as_str()).join("plans").exists(),
+        "session store must not create legacy plans/ backup directory"
     );
 
     let loaded = LoadedSession::load(&store, &session_id)

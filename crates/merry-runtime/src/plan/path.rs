@@ -230,8 +230,8 @@ pub(crate) fn resolve_plan_title(
     validate_title(bounded_stem).or_else(|_| Ok("Untitled Plan".to_owned()))
 }
 
-/// Validates a plan file name stored directly under `<session_dir>/plans/`.
-pub(crate) fn validate_plan_file_name(file_name: &str) -> Result<(), PlanError> {
+/// Validates a plan's normalized Markdown file name.
+pub(super) fn validate_plan_file_name(file_name: &str) -> Result<(), PlanError> {
     if file_name.is_empty()
         || file_name == ".md"
         || !file_name.ends_with(".md")

@@ -293,7 +293,7 @@ async fn plan_documents_and_approve_plan_reread_external_disk_edits_without_over
     assert_eq!(refreshed_docs[0].content, edited_v1);
 
     // User edits again before clicking Approve -> approve_plan() re-reads latest disk truth,
-    // updates the session-store fallback snapshot, and never overwrites the workspace file.
+    // updates the in-session cache, and never creates `<session_dir>/plans/` or overwrites the workspace file.
     let edited_v2 = "# Live Edit\n\nFinal external edit before approval.\n";
     fs::write(&disk_file, edited_v2).expect("external edit 2");
     let (approved_doc, _events) = runtime
@@ -305,17 +305,16 @@ async fn plan_documents_and_approve_plan_reread_external_disk_edits_without_over
         fs::read_to_string(&disk_file).expect("disk file intact"),
         edited_v2
     );
-    let fallback_path = store_dir
-        .path()
-        .join(session_id.as_str())
-        .join("plans")
-        .join("20261217-140000-live-edit.md");
-    assert_eq!(
-        fs::read_to_string(&fallback_path).expect("fallback snapshot refreshed"),
-        edited_v2
+    assert!(
+        !store_dir
+            .path()
+            .join(session_id.as_str())
+            .join("plans")
+            .exists(),
+        "session store must not create legacy plans/ backup directory"
     );
 
-    // If workspace file is later deleted, plan_documents() falls back gracefully to cached snapshot.
+    // If workspace file is later deleted, plan_documents() falls back gracefully to in-session cache.
     fs::remove_file(&disk_file).expect("delete workspace plan");
     let fallback_docs = runtime.plan_documents().await;
     assert_eq!(fallback_docs.len(), 1);
@@ -323,15 +322,17 @@ async fn plan_documents_and_approve_plan_reread_external_disk_edits_without_over
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn legacy_journal_without_workspace_path_and_session_plans_fallback_replays_cleanly() {
+async fn legacy_journal_without_workspace_path_replays_cleanly_with_empty_content() {
     let store_dir = tempdir().expect("store tempdir");
     let store = FileSessionStore::new(store_dir.path());
     let session_id = SessionId::new("legacy-plan-replay").expect("valid session id");
     let session_dir = store_dir.path().join(session_id.as_str());
-    fs::create_dir_all(session_dir.join("plans")).expect("plans dir");
-
-    let legacy_body = "# Legacy Plan\n\nStored only in session plans dir.\n";
-    fs::write(session_dir.join("plans/001-legacy-plan.md"), legacy_body).expect("legacy md");
+    fs::create_dir_all(session_dir.join("plans")).expect("legacy plans dir");
+    fs::write(
+        session_dir.join("plans/001-legacy-plan.md"),
+        "# Stray Legacy Plan\n\nMust be ignored on reload.\n",
+    )
+    .expect("stray legacy md");
 
     let header = json!({
         "type": "header",
@@ -385,7 +386,7 @@ async fn legacy_journal_without_workspace_path_and_session_plans_fallback_replay
     assert_eq!(docs[0].summary.file_name, "001-legacy-plan.md");
     assert_eq!(docs[0].summary.workspace_path, None);
     assert_eq!(docs[0].summary.status, PlanDocumentStatus::Approved);
-    assert_eq!(docs[0].content, legacy_body);
+    assert!(docs[0].content.is_empty());
 }
 
 struct UnusedChildFactory;
@@ -615,7 +616,7 @@ async fn apply_patch_emptying_plan_clears_matching_last_written_path_only() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn distinct_workspace_plans_with_same_basename_keep_separate_session_fallbacks() {
+async fn distinct_workspace_plans_with_same_basename_disambiguate_file_names_and_reload_cleanly() {
     let store_dir = tempdir().expect("store tempdir");
     let workspace = tempdir().expect("workspace tempdir");
     let store = FileSessionStore::new(store_dir.path());
@@ -648,7 +649,7 @@ async fn distinct_workspace_plans_with_same_basename_keep_separate_session_fallb
             FinishReason::ToolCalls,
             None,
         ),
-        // Revising .merry/plans/beta/plan.md must keep its disambiguated fallback file_name.
+        // Revising .merry/plans/beta/plan.md must keep its disambiguated file_name.
         ModelResponse::new(
             vec![
                 tool_call(
@@ -687,7 +688,16 @@ async fn distinct_workspace_plans_with_same_basename_keep_separate_session_fallb
     assert_eq!(docs[1].summary.workspace_path.as_deref(), Some(beta_plan));
     assert_eq!(docs[1].summary.revision, 2);
 
-    // Delete both workspace files and reload from session store: neither fallback clobbered the other.
+    assert!(
+        !store_dir
+            .path()
+            .join(session_id.as_str())
+            .join("plans")
+            .exists(),
+        "session store must not create legacy plans/ backup directory"
+    );
+
+    // Delete both workspace files and cold-reload: metadata is preserved and missing disk bodies yield empty content.
     fs::remove_file(workspace.path().join(alpha_plan)).expect("remove alpha plan");
     fs::remove_file(workspace.path().join(beta_plan)).expect("remove beta plan");
 
@@ -704,6 +714,17 @@ async fn distinct_workspace_plans_with_same_basename_keep_separate_session_fallb
         .expect("resumed runtime builds");
     let resumed_docs = resumed.plan_documents().await;
     assert_eq!(resumed_docs.len(), 2);
-    assert_eq!(resumed_docs[0].content, "# Alpha Plan\n\nAlpha.\n");
-    assert_eq!(resumed_docs[1].content, "# Beta Plan\n\nBeta v2.\n");
+    assert_eq!(resumed_docs[0].summary.file_name, "plan.md");
+    assert_eq!(
+        resumed_docs[0].summary.workspace_path.as_deref(),
+        Some(alpha_plan)
+    );
+    assert!(resumed_docs[0].content.is_empty());
+    assert_eq!(resumed_docs[1].summary.file_name, "002-plan.md");
+    assert_eq!(
+        resumed_docs[1].summary.workspace_path.as_deref(),
+        Some(beta_plan)
+    );
+    assert_eq!(resumed_docs[1].summary.revision, 2);
+    assert!(resumed_docs[1].content.is_empty());
 }

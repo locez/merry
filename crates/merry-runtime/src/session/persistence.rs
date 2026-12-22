@@ -79,13 +79,6 @@ impl SessionState {
             &images_dir(store, session_id),
         )
         .await?;
-        let mut plan_contents = BTreeMap::new();
-        for summary in session.plan_state().summaries() {
-            if let Some(content) = store.read_plan_file(session_id, &summary.file_name).await? {
-                plan_contents.insert(summary.id.clone(), content);
-            }
-        }
-        session.plan_state_mut().set_contents(plan_contents);
         session.set_tracked_store_dir(store.sessions_dir().to_path_buf());
         if let Some(valid_len) = truncate_to_len
             && let Err(error) = store.truncate_journal_tail(session_id, valid_len).await

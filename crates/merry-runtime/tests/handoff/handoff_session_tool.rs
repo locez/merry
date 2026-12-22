@@ -1,13 +1,13 @@
-//! Regression tests for standalone `handoff_session`, zero dirty plan-snapshot
-//! writes on failure, legacy non-workspace plan handoffs, and headless rejection.
+//! Regression tests for standalone `handoff_session`, rejected stale plan
+//! approvals, legacy non-workspace plan handoffs, and headless rejection.
 
 use super::{
     EVENT_TIMEOUT, HandoffHarness, RecordingProvider, runtime_builder, sample_distilled_markdown,
-    text_response, tool_call_output, tool_response, wait_for_event_until, wait_for_plan_approved,
+    text_response, tool_call_output, tool_response, wait_for_event_until,
     wait_for_plan_review_pause, wait_for_tool_diagnostic, write_legacy_plan_journal,
     write_workspace_plan,
 };
-use merry_core::{AgentRunState, RuntimeEvent, SessionId};
+use merry_core::{AgentRunState, PlanDocumentStatus, RuntimeEvent, SessionId};
 use merry_llm::ModelName;
 use merry_runtime::{
     ChannelPermissionAdmissionSource, FileSessionStore, LoadedSession, PermissionReviewMode,
@@ -155,7 +155,7 @@ async fn handoff_session_tool_distills_under_auto_and_rejects_invalid_states() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn plan_toctou_failure_does_not_dirty_write_session_store_backup_file() {
+async fn plan_toctou_failure_leaves_plan_unapproved_without_creating_session_plans_dir() {
     let workspace = tempdir().expect("workspace");
     let store_dir = tempdir().expect("store");
     let store = FileSessionStore::new(store_dir.path());
@@ -191,18 +191,12 @@ async fn plan_toctou_failure_does_not_dirty_write_session_store_backup_file() {
         .build()
         .expect("builds");
     runtime.set_plan_mode(true, false).await.expect("arm");
-    let mut h = HandoffHarness::start(runtime, provider, Some(perm_rx));
+    let mut h = HandoffHarness::start(runtime.clone(), provider, Some(perm_rx));
 
     h.input.submit("Plan.").await.expect("t1");
     let _ = wait_for_plan_review_pause(&mut h.events).await;
-    let backup_file = store_dir
-        .path()
-        .join(session_id.as_str())
-        .join("plans/20261217-161000-dirty-check.md");
-    assert_eq!(
-        fs::read_to_string(&backup_file).expect("backup v1"),
-        "# Initial Plan\n\nOriginal body.\n"
-    );
+    let session_plans_dir = store_dir.path().join(session_id.as_str()).join("plans");
+    assert!(!session_plans_dir.exists());
 
     fs::write(&disk_plan, "# Initial Plan\n\nUNCOMMITTED_DIRTY_BODY\n").expect("write v2");
     h.input.submit("ok").await.expect("t2");
@@ -220,68 +214,36 @@ async fn plan_toctou_failure_does_not_dirty_write_session_store_backup_file() {
         wait_for_tool_diagnostic(&mut h.events, "c-ho-toctou").await,
         "plan_mode_changed"
     );
-    assert_eq!(
-        fs::read_to_string(&backup_file).expect("backup still v1"),
-        "# Initial Plan\n\nOriginal body.\n"
-    );
+    let snapshot = runtime.plan_session_snapshot().await;
+    assert_eq!(snapshot.plans.len(), 1);
+    assert_eq!(snapshot.plans[0].status, PlanDocumentStatus::Draft);
+    assert_eq!(snapshot.plans[0].revision, 1);
+    assert!(runtime.take_pending_session_handoff().is_none());
+    assert!(!session_plans_dir.exists());
     h.close().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn legacy_non_workspace_plan_handoff_stages_authoritative_content_and_rejects_empty() {
+async fn legacy_non_workspace_plan_reloads_cleanly_and_rejects_empty_handoff() {
     let store_dir = tempdir().expect("store");
     let store = FileSessionStore::new(store_dir.path());
 
-    // 1. Legacy plan with cached body stages authoritative content.
-    let ok_id = SessionId::new("session-legacy-handoff").expect("id");
-    let legacy_body = "# Legacy Plan\n\nAUTHORITATIVE_LEGACY_CONTENT\n";
-    write_legacy_plan_journal(
-        store_dir.path(),
-        &ok_id,
-        "001-legacy-plan.md",
-        "Legacy Plan",
-        Some(legacy_body),
-    );
-    let loaded = LoadedSession::load(&store, &ok_id).await.expect("loads");
-    let provider = Arc::new(RecordingProvider::new(
-        "legacy-ho-provider",
-        vec![tool_response(vec![tool_call_output(
-            "c-legacy-ho",
-            "exit_plan_mode",
-            json!({ "action": "approve_and_handoff" }),
-        )])],
-    ));
-    let rt = Runtime::builder(ok_id)
-        .model_provider(provider.clone(), ModelName::new("test/primary").expect("m"))
-        .permission_review_mode(PermissionReviewMode::FullyTrusted)
-        .session_store(store.clone())
-        .with_loaded_session(loaded)
-        .coordinator_plan_tools()
-        .session_handoff_supported(true)
-        .build()
-        .expect("resume legacy");
-    let mut h = HandoffHarness::start(rt.clone(), provider, None);
-    h.input
-        .submit("ok, hand off legacy plan")
-        .await
-        .expect("t1");
-    let _ = wait_for_plan_approved(&mut h.events, true).await;
-    let staged = rt.take_pending_session_handoff().expect("staged legacy");
-    assert_eq!(staged.source_file, "001-legacy-plan.md");
-    assert!(!staged.source_is_workspace_file);
-    assert_eq!(staged.title, "Legacy Plan");
-    assert_eq!(staged.content, legacy_body);
-    h.close().await;
-
-    // 2. Legacy plan with missing/empty cached body fails cleanly with `plan_empty_content`.
+    // Legacy plan without `workspace_path` reloads cleanly with empty body and fails handoff
+    // cleanly with `plan_empty_content` without reading `<session_dir>/plans/`.
     let empty_id = SessionId::new("session-empty-legacy").expect("id");
     write_legacy_plan_journal(
         store_dir.path(),
         &empty_id,
         "001-missing-legacy.md",
         "Missing Body Legacy Plan",
-        None,
     );
+    let legacy_plans_dir = store_dir.path().join(empty_id.as_str()).join("plans");
+    fs::create_dir_all(&legacy_plans_dir).expect("legacy plans dir");
+    fs::write(
+        legacy_plans_dir.join("001-missing-legacy.md"),
+        "# Stray Legacy Plan\n\nMust not be loaded from session store.\n",
+    )
+    .expect("stray legacy md");
     let empty_loaded = LoadedSession::load(&store, &empty_id).await.expect("loads");
     let empty_provider = Arc::new(RecordingProvider::new(
         "empty-legacy-provider",
@@ -306,6 +268,12 @@ async fn legacy_non_workspace_plan_handoff_stages_authoritative_content_and_reje
         .session_handoff_supported(true)
         .build()
         .expect("builds");
+    let docs = empty_rt.plan_documents().await;
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].summary.title, "Missing Body Legacy Plan");
+    assert_eq!(docs[0].summary.workspace_path, None);
+    assert!(docs[0].content.is_empty());
+
     let mut eh = HandoffHarness::start(empty_rt.clone(), empty_provider, None);
     eh.input
         .submit("Hand off empty legacy plan.")

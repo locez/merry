@@ -291,7 +291,7 @@ async fn session_from_journal_inner(
         .map_err(|_| invalid_document("stored archived ref manifest is invalid"))?;
     let plan_state = state
         .plan_mode
-        .map(|persisted| PlanSessionState::from_persisted(persisted, BTreeMap::new()))
+        .map(PlanSessionState::from_persisted)
         .unwrap_or_default();
     let todo_list = TodoListState::from_items(state.todos);
     let mut session = SessionState {

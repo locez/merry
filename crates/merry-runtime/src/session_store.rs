@@ -17,8 +17,6 @@ const JOURNAL_FILE_NAME: &str = "journal.jsonl";
 
 const SESSION_LOCK_FILE_NAME: &str = ".session.lock";
 
-const PLANS_DIR_NAME: &str = "plans";
-
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -772,66 +770,6 @@ impl FileSessionStore {
         session_id: &SessionId,
     ) -> Result<Vec<u8>, SessionStoreError> {
         self.read_journal_bytes(session_id).await
-    }
-
-    /// Writes one named Markdown plan file under `<session_dir>/plans/<file_name>`.
-    pub(crate) async fn write_plan_file(
-        &self,
-        session_id: &SessionId,
-        file_name: &str,
-        content: &str,
-    ) -> Result<PathBuf, SessionStoreError> {
-        let directory = self.session_dir(session_id).join(PLANS_DIR_NAME);
-        if crate::plan::validate_plan_file_name(file_name).is_err() {
-            return Err(SessionStoreError::InvalidDocument {
-                path: Some(directory),
-                reason: "plan file name is invalid",
-            });
-        }
-        tokio::fs::create_dir_all(&directory)
-            .await
-            .map_err(|source| io_error(directory.clone(), source))?;
-        let path = directory.join(file_name);
-        let tmp_path = directory.join(format!(".{file_name}.tmp"));
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options
-            .open(&tmp_path)
-            .await
-            .map_err(|source| io_error(tmp_path.clone(), source))?;
-        file.write_all(content.as_bytes())
-            .await
-            .map_err(|source| io_error(tmp_path.clone(), source))?;
-        file.sync_all()
-            .await
-            .map_err(|source| io_error(tmp_path.clone(), source))?;
-        drop(file);
-        tokio::fs::rename(&tmp_path, &path)
-            .await
-            .map_err(|source| io_error(path.clone(), source))?;
-        Ok(path)
-    }
-
-    /// Reads one named Markdown plan file from `<session_dir>/plans/<file_name>`.
-    pub(crate) async fn read_plan_file(
-        &self,
-        session_id: &SessionId,
-        file_name: &str,
-    ) -> Result<Option<String>, SessionStoreError> {
-        if crate::plan::validate_plan_file_name(file_name).is_err() {
-            return Ok(None);
-        }
-        let path = self
-            .session_dir(session_id)
-            .join(PLANS_DIR_NAME)
-            .join(file_name);
-        match tokio::fs::read_to_string(&path).await {
-            Ok(content) => Ok(Some(content)),
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(io_error(path, source)),
-        }
     }
 
     #[cfg(test)]

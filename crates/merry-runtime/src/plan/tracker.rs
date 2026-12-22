@@ -55,8 +55,7 @@ pub enum PlanError {
 /// Durable Plan Mode state persisted in `journal.jsonl`.
 ///
 /// For workspace-backed plans, `<workspace_root>/<workspace_path>` is the
-/// single source of truth on disk; `<session_dir>/plans/<file_name>` retains
-/// historical fallback snapshots for archived or cross-machine replay.
+/// single source of truth on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PersistedPlanModeState {
@@ -130,15 +129,12 @@ pub(crate) struct PlanSessionState {
 }
 
 impl PlanSessionState {
-    /// Reconstructs Plan Mode state from persisted journal data and fallback plan bodies.
+    /// Reconstructs Plan Mode state from persisted journal data.
     ///
     /// Transient states (`Pending`, `ExitPending`) collapse cleanly on restart:
     /// `Pending -> Inactive`, `ExitPending -> Inactive` with a one-shot exit reminder.
     #[must_use]
-    pub(crate) fn from_persisted(
-        mut persisted: PersistedPlanModeState,
-        contents: BTreeMap<PlanId, String>,
-    ) -> Self {
+    pub(crate) fn from_persisted(mut persisted: PersistedPlanModeState) -> Self {
         match persisted.mode {
             PlanModeState::Pending => {
                 persisted.mode = PlanModeState::Inactive;
@@ -155,13 +151,8 @@ impl PlanSessionState {
         }
         Self {
             persisted,
-            contents,
+            contents: BTreeMap::new(),
         }
-    }
-
-    /// Populates in-memory plan bodies loaded from `<session_dir>/plans/`.
-    pub(crate) fn set_contents(&mut self, contents: BTreeMap<PlanId, String>) {
-        self.contents = contents;
     }
 
     /// Updates cached Markdown content for an existing plan after a fresh disk read.
@@ -268,12 +259,6 @@ impl PlanSessionState {
         }
     }
 
-    /// Returns all persisted plan summaries in chronological order.
-    #[must_use]
-    pub(crate) fn summaries(&self) -> &[PlanDocumentSummary] {
-        &self.persisted.plans
-    }
-
     /// Looks up one plan summary by id.
     #[must_use]
     pub(crate) fn plan_summary(&self, plan_id: &PlanId) -> Option<&PlanDocumentSummary> {
@@ -300,12 +285,6 @@ impl PlanSessionState {
             });
         }
         Ok(summary)
-    }
-
-    /// Looks up the cached Markdown body for one plan id.
-    #[must_use]
-    pub(crate) fn plan_content(&self, plan_id: &PlanId) -> Option<&str> {
-        self.contents.get(plan_id).map(String::as_str)
     }
 
     /// Returns all plan documents with their cached Markdown bodies.
@@ -429,8 +408,8 @@ impl PlanSessionState {
             .any(|plan| plan.file_name == file_name)
     }
 
-    /// Validates session capacity and resolves the unique `<session_dir>/plans/`
-    /// fallback file name for `workspace_path`.
+    /// Validates session capacity and resolves the unique session-scoped
+    /// `file_name` for `workspace_path`.
     ///
     /// Reuses an existing editable plan's `file_name` when revising in place,
     /// and disambiguates with `{seq:03}-` when a new plan's basename collides
@@ -634,15 +613,15 @@ impl PlanSessionState {
             if let Some(index) = self.editable_plan_index_for_workspace_path(&workspace_path) {
                 let summary = &mut self.persisted.plans[index];
                 let plan_id = summary.id.clone();
-                let content_changed =
-                    self.contents.get(&plan_id).map(String::as_str) != Some(content.as_str());
+                let cached = self.contents.get(&plan_id).map(String::as_str);
+                let content_changed = cached.is_some_and(|existing| existing != content.as_str());
                 let title_changed = summary.title != title;
                 summary.title = title;
                 summary.workspace_path = Some(workspace_path);
                 let saved_doc = if content_changed || title_changed {
                     summary.revision = summary.revision.saturating_add(1);
                     summary.updated_at_ms = now_ms;
-                    if content_changed {
+                    if cached != Some(content.as_str()) {
                         self.contents.insert(plan_id.clone(), content.clone());
                     }
                     Some(PlanDocument {
@@ -650,6 +629,9 @@ impl PlanSessionState {
                         content,
                     })
                 } else {
+                    if cached != Some(content.as_str()) {
+                        self.contents.insert(plan_id.clone(), content);
+                    }
                     None
                 };
                 (plan_id, saved_doc)

@@ -139,7 +139,7 @@ fn workspace_plans_upsert_revisions_derive_title_and_clear_on_approve() {
         .expect("plan 2");
     assert_eq!(p2.summary.id.as_str(), "plan-2");
     assert_eq!(p2.summary.title, "20261217-130000-panel");
-    assert_eq!(state.summaries().len(), 2);
+    assert_eq!(state.snapshot().plans.len(), 2);
 }
 
 #[test]
@@ -148,7 +148,7 @@ fn reload_collapses_transient_states() {
         mode: PlanModeState::ExitPending,
         ..Default::default()
     };
-    let restored = PlanSessionState::from_persisted(persisted, BTreeMap::new());
+    let restored = PlanSessionState::from_persisted(persisted);
     assert_eq!(restored.mode(), PlanModeState::Inactive);
     assert!(restored.dynamic_prompt_reminder(true).is_some());
 }
@@ -186,13 +186,10 @@ fn explicit_submission_updates_default_path_and_blocks_unsubmitted_approval() {
 
 #[test]
 fn resolve_fallback_file_name_terminates_at_u32_max_sequence() {
-    let mut state = PlanSessionState::from_persisted(
-        PersistedPlanModeState {
-            next_plan_sequence: u32::MAX,
-            ..Default::default()
-        },
-        BTreeMap::new(),
-    );
+    let mut state = PlanSessionState::from_persisted(PersistedPlanModeState {
+        next_plan_sequence: u32::MAX,
+        ..Default::default()
+    });
     state.activate_from_tool();
     let first = state
         .submit_workspace_plan_for_approval(
@@ -267,4 +264,43 @@ fn approve_workspace_plan_emits_pre_approval_saved_doc_and_bumps_revision_on_tit
     assert_eq!(direct_approved.summary.status, PlanDocumentStatus::Approved);
     let direct_saved = direct_saved.expect("newly inserted plan emits PlanSaved");
     assert_eq!(direct_saved.summary.status, PlanDocumentStatus::Draft);
+}
+
+#[test]
+fn cold_resume_workspace_approval_populates_cache_without_spurious_revision_bump() {
+    let mut initial = PlanSessionState::default();
+    initial.activate_from_tool();
+    let submitted = initial
+        .submit_workspace_plan_for_approval(
+            ".merry/plans/20261217-resume.md".to_owned(),
+            None,
+            "# Resume Plan\n\nBody.\n".to_owned(),
+            100,
+        )
+        .expect("submit plan");
+    assert_eq!(submitted.summary.revision, 1);
+
+    let persisted = initial.persisted().expect("persisted state");
+    let mut resumed = PlanSessionState::from_persisted(persisted);
+    assert!(resumed.documents()[0].content.is_empty());
+
+    let (approved, decision, saved_doc) = resumed
+        .approve_workspace_plan_from_tool(
+            ".merry/plans/20261217-resume.md".to_owned(),
+            None,
+            "# Resume Plan\n\nBody.\n".to_owned(),
+            None,
+            false,
+            200,
+        )
+        .expect("cold-resume approval succeeds");
+    assert_eq!(approved.summary.status, PlanDocumentStatus::Approved);
+    assert_eq!(approved.summary.revision, 1);
+    assert_eq!(approved.content, "# Resume Plan\n\nBody.\n");
+    assert_eq!(resumed.documents()[0].content, "# Resume Plan\n\nBody.\n");
+    assert!(saved_doc.is_none());
+    assert!(matches!(
+        decision,
+        PlanReviewDecision::Approved { handoff: false, .. }
+    ));
 }

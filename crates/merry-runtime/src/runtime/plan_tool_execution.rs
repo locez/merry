@@ -92,9 +92,7 @@ pub(super) enum LoadedPlanTarget {
     },
     LegacyActive {
         plan_id: merry_core::PlanId,
-        title: String,
         file_name: String,
-        has_content: bool,
     },
 }
 
@@ -122,27 +120,6 @@ pub(super) async fn read_workspace_plan_content(
     Ok(read_result.map_err(|error| (error.code(), error.message(rel_path))))
 }
 
-pub(super) async fn write_plan_backup_if_needed(
-    inner: &RuntimeInner,
-    pending: &PendingToolCall,
-    context: &ToolExecutionContext,
-    file_name: &str,
-    content: &str,
-) -> Result<(), RuntimeError> {
-    if let Some(store) = inner.persistence.store.as_ref() {
-        let _ = store
-            .write_plan_file(&inner.session_id, file_name, content)
-            .await?;
-    }
-    if context.cancellation_token().is_cancelled() {
-        return Err(RuntimeError::ToolExecutionCancelled {
-            session_id: inner.session_id.clone(),
-            call_id: pending.id().clone(),
-        });
-    }
-    Ok(())
-}
-
 pub(super) async fn load_plan_target(
     inner: &RuntimeInner,
     pending: &PendingToolCall,
@@ -166,15 +143,9 @@ pub(super) async fn load_plan_target(
                 && let Some(active_id) = session.plan_state().active_plan_id().cloned()
                 && let Some(summary) = session.plan_state().plan_summary(&active_id)
             {
-                let has_content = session
-                    .plan_state()
-                    .plan_content(&active_id)
-                    .is_some_and(|body| !body.trim().is_empty());
                 return Ok(Ok(LoadedPlanTarget::LegacyActive {
                     plan_id: active_id,
-                    title: summary.title.clone(),
                     file_name: summary.file_name.clone(),
-                    has_content,
                 }));
             } else {
                 None
@@ -317,6 +288,7 @@ async fn execute_exit_plan_request_review(
     context: &ToolExecutionContext,
     input: ExitPlanModeInput,
 ) -> Result<Vec<RuntimeJournalEvent>, RuntimeError> {
+    let initial_mode = inner.session.lock().await.plan_state().mode();
     let target = match load_plan_target(
         inner,
         pending,
@@ -337,26 +309,6 @@ async fn execute_exit_plan_request_review(
     };
 
     let now_ms = unix_time_ms();
-    let (initial_mode, fallback_file_name) = {
-        let session = inner.session.lock().await;
-        let plan = session.plan_state();
-        match plan.resolve_fallback_file_name(&rel_path) {
-            Ok(file_name) => (plan.mode(), file_name),
-            Err(error) => {
-                drop(session);
-                return submit_tool_failure(
-                    inner,
-                    pending,
-                    plan_error_code(&error),
-                    &error.to_string(),
-                )
-                .await;
-            }
-        }
-    };
-
-    write_plan_backup_if_needed(inner, pending, context, &fallback_file_name, &content).await?;
-
     let mut session = inner.session.lock().await;
     if context.cancellation_token().is_cancelled() {
         return Err(RuntimeError::ToolExecutionCancelled {
@@ -364,10 +316,7 @@ async fn execute_exit_plan_request_review(
             call_id: pending.id().clone(),
         });
     }
-    let plan = session.plan_state();
-    let file_name_matches = plan.resolve_fallback_file_name(&rel_path).ok().as_deref()
-        == Some(fallback_file_name.as_str());
-    if plan.mode() != initial_mode || !file_name_matches {
+    if session.plan_state().mode() != initial_mode {
         drop(session);
         return submit_tool_failure(
             inner,

@@ -25,7 +25,7 @@ impl Runtime {
     ///
     /// For workspace-backed plans (`workspace_path: Some(..)`), re-reads the
     /// latest Markdown content safely from disk as the single source of truth,
-    /// falling back gracefully to the cached/session-store snapshot if the
+    /// falling back gracefully to the in-session cached content if the
     /// workspace file is missing or unreadable.
     pub async fn plan_documents(&self) -> Vec<PlanDocument> {
         let mut docs = self.inner.session.lock().await.plan_state().documents();
@@ -244,9 +244,8 @@ impl Runtime {
 
     /// Approves a submitted plan, exits Plan Mode, and persists the updated state.
     ///
-    /// Re-reads workspace-backed plans from disk before recording approval and
-    /// refreshes the session-store fallback snapshot without ever overwriting
-    /// the workspace file.
+    /// Re-reads workspace-backed plans from disk before recording approval
+    /// without ever overwriting the workspace file.
     pub async fn approve_plan(
         &self,
         plan_id: PlanId,
@@ -255,7 +254,6 @@ impl Runtime {
     ) -> Result<(PlanDocument, Vec<RuntimeJournalEvent>), RuntimeError> {
         self.apply_plan_review_transition(
             &plan_id,
-            true,
             true,
             PlanModeState::Inactive,
             |plan_state, id, now_ms| plan_state.approve_plan(id, note, handoff, now_ms),
@@ -275,7 +273,6 @@ impl Runtime {
         self.apply_plan_review_transition(
             &plan_id,
             false,
-            false,
             PlanModeState::Active,
             |plan_state, id, now_ms| plan_state.request_changes(id, feedback, now_ms),
         )
@@ -290,7 +287,6 @@ impl Runtime {
         self.apply_plan_review_transition(
             &plan_id,
             false,
-            false,
             PlanModeState::Inactive,
             |plan_state, id, now_ms| plan_state.abandon_plan(id, now_ms),
         )
@@ -301,7 +297,6 @@ impl Runtime {
         &self,
         plan_id: &PlanId,
         refresh_from_disk: bool,
-        sync_session_store: bool,
         resulting_mode: PlanModeState,
         transition: F,
     ) -> Result<(PlanDocument, Vec<RuntimeJournalEvent>), RuntimeError>
@@ -313,7 +308,7 @@ impl Runtime {
         ) -> Result<(PlanDocument, PlanReviewDecision), PlanError>,
     {
         let fresh_content = if refresh_from_disk {
-            refresh_single_plan_from_disk(&self.inner, plan_id, sync_session_store).await?
+            refresh_single_plan_from_disk(&self.inner, plan_id).await?
         } else {
             // Validate existence and editable status before committing.
             self.inner
@@ -352,12 +347,14 @@ impl Runtime {
 async fn refresh_single_plan_from_disk(
     inner: &RuntimeInner,
     plan_id: &PlanId,
-    sync_session_store: bool,
 ) -> Result<Option<String>, RuntimeError> {
-    let (workspace_path, file_name) = {
+    let workspace_path = {
         let session = inner.session.lock().await;
-        let summary = session.plan_state().ensure_plan_editable(plan_id)?;
-        (summary.workspace_path.clone(), summary.file_name.clone())
+        session
+            .plan_state()
+            .ensure_plan_editable(plan_id)?
+            .workspace_path
+            .clone()
     };
     let Some(raw_workspace_path) = workspace_path else {
         return Ok(None);
@@ -396,12 +393,6 @@ async fn refresh_single_plan_from_disk(
         workspace_path: rel_path.clone(),
         message: error.message(&rel_path),
     })?;
-
-    if sync_session_store && let Some(store) = inner.persistence.store.as_ref() {
-        let _ = store
-            .write_plan_file(&inner.session_id, &file_name, &fresh_content)
-            .await?;
-    }
 
     Ok(Some(fresh_content))
 }
