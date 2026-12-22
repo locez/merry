@@ -61,12 +61,12 @@ impl SessionState {
         let has_header = journal_destination_has_header(store, &self.session_id).await?;
         let cursor = self.cursor_for_destination(true, has_header);
         let bundle = self.persistable_bundle_with_cursor(&cursor)?;
-        let outcome = write_session_bundle(store, &bundle).await?;
+        let sync_err = write_session_bundle(store, &bundle).await?;
         self.adopt_journal_cursor(bundle.cursor);
         if let Some(tracked) = TrackedStoreKey::from_ref(store) {
             self.set_tracked_store(tracked);
         }
-        outcome.into_result()
+        sync_err.map_or(Ok(()), Err)
     }
 
     pub(crate) async fn load_from(
@@ -139,14 +139,11 @@ impl SessionState {
         )
     }
 
-    /// Validates persistability for `prepared` and collects only image blobs not
-    /// already present in `journal_cursor.flushed_image_ids()`.
-    pub(crate) fn pending_images_for_compaction(
-        &self,
-        prepared: &PreparedCompactionInstall,
-        retention: &crate::HistoryRetention,
-    ) -> Result<Vec<JournalImageFile>, SessionStoreError> {
-        let view = PersistableSessionView {
+    fn view_with_compaction<'a>(
+        &'a self,
+        prepared: &'a PreparedCompactionInstall,
+    ) -> PersistableSessionView<'a> {
+        PersistableSessionView {
             transcript: prepared.transcript(),
             prompt_history_projection: prepared.prompt_history_projection(),
             compacted_checkpoint: prepared.compacted_checkpoint(),
@@ -157,20 +154,22 @@ impl SessionState {
             resolved_tool_calls: &self.resolved_tool_calls,
             plan_state: &self.plan_state,
             todo_list: &self.todo_list,
-        };
-        self.validate_persistable_view(&view)?;
+        }
+    }
 
-        let mut seen_ids = self.journal_cursor.flushed_image_ids().clone();
+    pub(crate) fn pending_images_for_compaction(
+        &self,
+        prepared: &PreparedCompactionInstall,
+        retention: &crate::HistoryRetention,
+    ) -> Result<Vec<JournalImageFile>, SessionStoreError> {
+        self.validate_persistable_view(&self.view_with_compaction(prepared))?;
+        let mut seen = self.journal_cursor.flushed_image_ids().clone();
         let mut pending = Vec::new();
-        collect_unflushed_images_from_items(
-            prepared.transcript().items(),
-            &mut seen_ids,
-            &mut pending,
-        );
+        collect_unflushed_images_from_items(prepared.transcript().items(), &mut seen, &mut pending);
         if let Some(pruned) = prepared.pruned_segment()
             && retention.archive_config().is_some()
         {
-            collect_unflushed_images_from_items(&pruned.pruned_items, &mut seen_ids, &mut pending);
+            collect_unflushed_images_from_items(&pruned.pruned_items, &mut seen, &mut pending);
         }
         Ok(pending)
     }
@@ -181,12 +180,11 @@ impl SessionState {
         retention: &crate::HistoryRetention,
         uploaded_image_ids: &BTreeSet<String>,
     ) -> Result<PersistableSessionBundle, SessionStoreError> {
-        let mut known_flushed_images = self.journal_cursor.flushed_image_ids().clone();
-        known_flushed_images.extend(uploaded_image_ids.iter().cloned());
-
+        let mut flushed = self.journal_cursor.flushed_image_ids().clone();
+        flushed.extend(uploaded_image_ids.iter().cloned());
         let (cursor, rotation) = match prepared.pruned_segment() {
             Some(pruned) => (
-                JournalCursor::for_tracked_rotation(known_flushed_images),
+                JournalCursor::for_tracked_rotation(flushed),
                 Some(prepare_journal_rotation(
                     &self.session_id,
                     pruned,
@@ -199,24 +197,9 @@ impl SessionState {
                 (append_cursor, None)
             }
         };
-        let mut bundle = self.persistable_bundle_for(
-            PersistableSessionView {
-                transcript: prepared.transcript(),
-                prompt_history_projection: prepared.prompt_history_projection(),
-                compacted_checkpoint: prepared.compacted_checkpoint(),
-                archived_ref_manifest: prepared.archived_ref_manifest(),
-                next_sequence: self.next_sequence,
-                session_started: self.session_started,
-                pending_tool_calls: &self.pending_tool_calls,
-                resolved_tool_calls: &self.resolved_tool_calls,
-                plan_state: &self.plan_state,
-                todo_list: &self.todo_list,
-            },
-            &cursor,
-        )?;
+        let mut bundle =
+            self.persistable_bundle_for(self.view_with_compaction(prepared), &cursor)?;
         if rotation.is_some() {
-            // Only retained live-transcript images are guaranteed to survive post-commit
-            // orphan image GC; pruned-only images must be re-uploaded if sent again later.
             bundle
                 .cursor
                 .set_flushed_image_ids(collect_transcript_image_ids(prepared.transcript()));
@@ -473,39 +456,17 @@ impl SessionState {
     }
 }
 
-/// Outcome of committing a non-rotation journal bundle to a [`SessionStore`].
-#[derive(Debug)]
-#[must_use = "session bundle write outcomes must be checked for directory durability"]
-pub(crate) enum BundleWriteOutcome {
-    NoOp,
-    Durable,
-    CommittedButNotSynced(SessionStoreError),
-}
-
-impl BundleWriteOutcome {
-    pub(crate) fn into_result(self) -> Result<(), SessionStoreError> {
-        match self {
-            Self::NoOp | Self::Durable => Ok(()),
-            Self::CommittedButNotSynced(error) => Err(error),
-        }
-    }
-}
-
-/// Centralized non-rotation store write helper.
-///
-/// Enforces that `append_journal` is never called with empty commit bytes,
-/// uploads any newly introduced content-addressed images first, invokes
-/// best-effort `on_user_text_committed`, and surfaces `CommittedButNotSynced`
-/// without discarding cursor advancement.
+/// Uploads newly introduced images, appends non-empty journal commits, runs best-effort
+/// `on_user_text_committed`, and returns `Ok(Some(err))` on `CommittedButNotSynced`.
 pub(crate) async fn write_session_bundle(
     store: &dyn SessionStore,
     bundle: &PersistableSessionBundle,
-) -> Result<BundleWriteOutcome, SessionStoreError> {
+) -> Result<Option<SessionStoreError>, SessionStoreError> {
     if bundle.document_bytes.is_empty() {
-        return Ok(BundleWriteOutcome::NoOp);
+        return Ok(None);
     }
     upload_journal_images(store, &bundle.session_id, &bundle.images).await?;
-    let outcome = match store
+    let sync_err = match store
         .append_journal(
             &bundle.session_id,
             &bundle.header_bytes,
@@ -513,18 +474,16 @@ pub(crate) async fn write_session_bundle(
         )
         .await
     {
-        Ok(()) => BundleWriteOutcome::Durable,
-        Err(error @ SessionStoreError::CommittedButNotSynced { .. }) => {
-            BundleWriteOutcome::CommittedButNotSynced(error)
-        }
-        Err(error) => return Err(error),
+        Ok(()) => None,
+        Err(err @ SessionStoreError::CommittedButNotSynced { .. }) => Some(err),
+        Err(err) => return Err(err),
     };
     if let Some(user_text) = bundle.search_user_text.as_deref() {
         store
             .on_user_text_committed(&bundle.session_id, user_text)
             .await;
     }
-    Ok(outcome)
+    Ok(sync_err)
 }
 
 pub(crate) async fn journal_destination_has_header(
@@ -542,18 +501,11 @@ pub(crate) fn local_journal_path(
     store: &dyn SessionStore,
     session_id: &SessionId,
 ) -> Option<PathBuf> {
-    if !store
-        .store_identity()
-        .as_deref()
-        .is_some_and(|id| id.starts_with("file:"))
-    {
-        return None;
-    }
-    store.local_archive_dir(session_id).and_then(|archive_dir| {
-        (archive_dir.file_name() == Some(std::ffi::OsStr::new("archive")))
-            .then(|| archive_dir.parent().map(|dir| dir.join(JOURNAL_FILE_NAME)))
-            .flatten()
-    })
+    store.store_identity()?.starts_with("file:").then_some(())?;
+    let archive_dir = store.local_archive_dir(session_id)?;
+    (archive_dir.file_name() == Some(std::ffi::OsStr::new("archive")))
+        .then(|| archive_dir.parent().map(|dir| dir.join(JOURNAL_FILE_NAME)))
+        .flatten()
 }
 
 pub(super) fn invalid_document(reason: &'static str) -> SessionStoreError {

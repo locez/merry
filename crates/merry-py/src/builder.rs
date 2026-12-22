@@ -16,10 +16,11 @@ use pyo3_async_runtimes::tokio::{future_into_py_with_locals, get_current_locals}
 use std::num::{NonZeroU64, NonZeroUsize};
 
 /// Mutable construction state exposed to Python before an agent is built.
+#[derive(Default)]
 #[pyclass(name = "AgentBuilder")]
 pub(crate) struct PyAgentBuilder {
     inner: Option<AgentBuilder>,
-    configured_store: Option<ConfiguredStore>,
+    store: Option<ConfiguredStore>,
     prompt_profile: Option<PromptProfile>,
     progress_commentary: Option<bool>,
     structured_output_retry_policy: Option<StructuredOutputRetryPolicy>,
@@ -31,13 +32,7 @@ impl PyAgentBuilder {
     fn new(session_id: String) -> PyResult<Self> {
         let session_id = merry::SessionId::new(&session_id)
             .map_err(|error| error::config_message_to_py(error.to_string()))?;
-        Ok(Self {
-            inner: Some(AgentBuilder::new(session_id)),
-            configured_store: None,
-            prompt_profile: None,
-            progress_commentary: None,
-            structured_output_retry_policy: None,
-        })
+        Ok(Self::from_inner(AgentBuilder::new(session_id)))
     }
 
     // Keep the PyO3 ABI scalar-only; Python groups these fields in OpenAICompatible.
@@ -258,11 +253,10 @@ impl PyAgentBuilder {
         if self.inner.is_none() {
             return Err(error::builder_consumed_to_py());
         }
-        let resolved =
-            session_store::resolve_configured_store(py, &store, self.configured_store.as_ref())?;
+        let resolved = session_store::resolve_store(py, &store, self.store.as_ref(), None)?.0;
         let builder = self.take_builder()?;
         self.inner = Some(builder.session_store(resolved.store()));
-        self.configured_store = Some(resolved);
+        self.store = Some(resolved);
         Ok(())
     }
 
@@ -343,34 +337,15 @@ impl PyAgentBuilder {
 
     fn build(&mut self, py: Python<'_>) -> PyResult<PyAgent> {
         let builder = self.take_finalized_builder()?;
-        let configured_store = self.configured_store.take();
+        let store = self.store.take();
         let agent = py
             .detach(move || builder.build())
             .map_err(error::agent_build_error_to_py)?;
-        Ok(PyAgent::new(agent, configured_store))
+        Ok(PyAgent::new(agent, store))
     }
 
     fn open<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        if self.inner.is_none() {
-            return Err(error::builder_consumed_to_py());
-        }
-        let locals = get_current_locals(py)?;
-        let builder = self.take_finalized_builder()?;
-        let configured_store = self.configured_store.take();
-        if let Some(store) = &configured_store {
-            store.set_locals(py, locals.clone());
-        }
-        future_into_py_with_locals(py, locals, async move {
-            match builder.open().await {
-                Ok(agent) => Ok(PyAgent::new(agent, configured_store)),
-                Err(err) => {
-                    if let Some(store) = &configured_store {
-                        store.clear_locals();
-                    }
-                    Err(error::agent_build_error_to_py(err))
-                }
-            }
-        })
+        self.finish_async(py, None)
     }
 
     #[doc(hidden)]
@@ -384,37 +359,63 @@ impl PyAgentBuilder {
         py: Python<'py>,
         store: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        self.finish_async(py, Some(store))
+    }
+}
+
+impl PyAgentBuilder {
+    pub(crate) fn from_inner(inner: AgentBuilder) -> Self {
+        Self {
+            inner: Some(inner),
+            ..Default::default()
+        }
+    }
+
+    fn finish_async<'py>(
+        &mut self,
+        py: Python<'py>,
+        resume: Option<Option<Bound<'_, PyAny>>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         if self.inner.is_none() {
             return Err(error::builder_consumed_to_py());
         }
         let locals = get_current_locals(py)?;
-        let resolved = match store {
-            Some(obj) => {
-                session_store::resolve_configured_store(py, &obj, self.configured_store.as_ref())?
+        let store = match &resume {
+            None => self.store.clone(),
+            Some(Some(o)) => {
+                Some(session_store::resolve_store(py, o, self.store.as_ref(), None)?.0)
             }
-            None => self.configured_store.clone().ok_or_else(|| {
+            Some(None) => Some(self.store.clone().ok_or_else(|| {
                 error::config_message_to_py(
                     "resume requires a store or a previously configured session store",
                 )
-            })?,
+            })?),
         };
         let builder = self.take_finalized_builder()?;
-        self.configured_store = None;
-        resolved.set_locals(py, locals.clone());
-        let store_arc = resolved.store();
+        self.store = None;
+        if let Some(s) = &store {
+            s.set_locals(py, locals.clone());
+        }
+        let resume_arc = resume
+            .is_some()
+            .then(|| store.as_ref().map(ConfiguredStore::store))
+            .flatten();
         future_into_py_with_locals(py, locals, async move {
-            match builder.resume_from_store(store_arc).await {
-                Ok(agent) => Ok(PyAgent::new(agent, Some(resolved))),
+            let outcome = match resume_arc {
+                Some(arc) => builder.resume_from_store(arc).await,
+                None => builder.open().await,
+            };
+            match outcome {
+                Ok(agent) => Ok(PyAgent::new(agent, store)),
                 Err(err) => {
-                    resolved.clear_locals();
+                    if let Some(s) = &store {
+                        s.clear_locals();
+                    }
                     Err(error::agent_build_error_to_py(err))
                 }
             }
         })
     }
-}
-
-impl PyAgentBuilder {
     fn take_builder(&mut self) -> PyResult<AgentBuilder> {
         self.inner.take().ok_or_else(error::builder_consumed_to_py)
     }

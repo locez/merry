@@ -10,10 +10,8 @@ use crate::{
         message_from_merry,
     },
 };
-use merry::{
-    SessionStore,
-    binding::{BindingAgentRun, OwnedAgentRun, wire},
-};
+use merry::SessionStore;
+use merry::binding::{BindingAgentRun, OwnedAgentRun, wire};
 use std::sync::Arc;
 
 /// Unified single-consumer owned agent run handle bridging output stream,

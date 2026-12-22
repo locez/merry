@@ -56,8 +56,7 @@ pub(crate) enum SessionTurnPhase {
     AwaitingToolResults,
 }
 
-/// Identifies the backing [`SessionStore`] that `SessionState::journal_cursor`
-/// is currently tracking incrementally without raw pointer ABA hazards.
+/// Identifies the backing [`SessionStore`] tracked by `journal_cursor` without raw-ptr ABA.
 #[derive(Clone)]
 pub(crate) enum TrackedStoreKey {
     Identity(String),
@@ -68,9 +67,9 @@ impl std::fmt::Debug for TrackedStoreKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Identity(id) => f.debug_tuple("Identity").field(id).finish(),
-            Self::Handle(weak) => f
+            Self::Handle(w) => f
                 .debug_tuple("Handle")
-                .field(&weak.as_ptr().cast::<()>())
+                .field(&w.as_ptr().cast::<()>())
                 .finish(),
         }
     }
@@ -79,7 +78,7 @@ impl std::fmt::Debug for TrackedStoreKey {
 impl TrackedStoreKey {
     pub(crate) fn from_arc(store: &Arc<dyn SessionStore>) -> Self {
         match store.store_identity() {
-            Some(identity) => Self::Identity(identity),
+            Some(id) => Self::Identity(id),
             None => Self::Handle(Arc::downgrade(store)),
         }
     }
@@ -89,22 +88,16 @@ impl TrackedStoreKey {
     }
 
     pub(crate) fn matches_arc(&self, store: &Arc<dyn SessionStore>) -> bool {
-        match (self, store.store_identity()) {
-            (Self::Identity(tracked), Some(candidate)) => tracked == &candidate,
-            (Self::Handle(tracked), None) => tracked
-                .upgrade()
-                .is_some_and(|alive| Arc::ptr_eq(&alive, store)),
-            _ => false,
-        }
+        self.matches_key(&Self::from_arc(store))
     }
 
     pub(crate) fn matches_key(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Identity(left), Self::Identity(right)) => left == right,
-            (Self::Handle(left), Self::Handle(right)) => match (left.upgrade(), right.upgrade()) {
-                (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
-                _ => false,
-            },
+            (Self::Identity(a), Self::Identity(b)) => a == b,
+            (Self::Handle(a), Self::Handle(b)) => a
+                .upgrade()
+                .zip(b.upgrade())
+                .is_some_and(|(x, y)| Arc::ptr_eq(&x, &y)),
             _ => false,
         }
     }

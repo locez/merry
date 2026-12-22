@@ -189,12 +189,8 @@ class MerrySessionLockedError(MerryRuntimeError):
     @classmethod
     def for_session(cls, session_id: str) -> MerrySessionLockedError:
         """Construct a lock-contention error for custom `SessionStore.acquire_lock`."""
-
         _validate_text(
-            "session_id",
-            session_id,
-            _MAX_ERROR_CONTEXT_CHARS,
-            allow_blank=False,
+            "session_id", session_id, _MAX_ERROR_CONTEXT_CHARS, allow_blank=False
         )
         return cls(
             MerryErrorInfo(

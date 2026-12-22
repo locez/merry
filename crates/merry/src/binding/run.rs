@@ -239,39 +239,31 @@ impl BindingAgentRun {
             .map_err(|err| BindingRunError::Agent(AgentError::from(err)))
     }
 
+    /// Saves the session to a file-backed store at `path` (or the configured session store).
+    pub async fn save_session(&self, path: Option<String>) -> Result<(), BindingRunError> {
+        if path.as_deref().is_some_and(|p| p.trim().is_empty()) {
+            return Err(BindingRunError::Config(
+                "session store path must not be blank".to_owned(),
+            ));
+        }
+        let store = path.map(|p| Arc::new(FileSessionStore::new(p)) as Arc<dyn SessionStore>);
+        self.save_session_to(store).await
+    }
+
     /// Saves the session to `store` (or the configured session store).
     pub async fn save_session_to(
         &self,
         store: Option<Arc<dyn SessionStore>>,
     ) -> Result<(), BindingRunError> {
-        let resolved = store
-            .or_else(|| self.session_store.clone())
-            .ok_or_else(|| {
-                BindingRunError::Config(
-                    "save_session requires a store or a previously configured session store"
-                        .to_owned(),
-                )
-            })?;
+        let Some(resolved) = store.or_else(|| self.session_store.clone()) else {
+            return Err(BindingRunError::Config(
+                "save_session requires a store or a previously configured session store".to_owned(),
+            ));
+        };
         self.control
             .save_session_to(resolved)
             .await
             .map_err(|err| BindingRunError::Agent(AgentError::from(err)))
-    }
-
-    /// Saves the session to a file-backed store at `path` (or the configured session store).
-    pub async fn save_session(&self, path: Option<String>) -> Result<(), BindingRunError> {
-        let store: Option<Arc<dyn SessionStore>> = match path {
-            Some(path) => {
-                if path.trim().is_empty() {
-                    return Err(BindingRunError::Config(
-                        "session store path must not be blank".to_owned(),
-                    ));
-                }
-                Some(Arc::new(FileSessionStore::new(path)))
-            }
-            None => None,
-        };
-        self.save_session_to(store).await
     }
 
     /// Applies a live settings update to the running session.

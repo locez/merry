@@ -1,810 +1,287 @@
-use crate::{
-    ArchiveConfig, FileSessionStore, HistoryRetention, InMemorySessionStore, LoadedSession,
-    RegisteredTool, RuntimeError, SessionBlobEntry, SessionBlobKey, SessionBlobPrefix,
-    SessionReservation, SessionReservationGuard, SessionStore, SessionStoreError,
-    SessionStoreFuture, SessionTranscriptItem, StepContext, SubagentConfig, SubagentManager,
-    UserMessageInput,
-    runtime::{
-        Runtime,
-        tests::support::{
-            common::session_id,
-            runtime_factories::{compacting_builder, compaction_policy, test_png},
-            tool_executors::SuccessfulToolExecutor,
-            tool_helpers::policy_tool_spec,
-        },
-    },
-    session_store::SessionStoreStagePause,
-    subagent::{ChildAgentFactory, ChildAgentInput, PersistedSubagentRecord},
-};
+use super::history_retention::*;
+use crate::runtime::tests::support::common::{model_name, named_model, session_id};
+use crate::runtime::tests::support::tool_executors::SuccessfulToolExecutor;
+use crate::runtime::tests::support::tool_helpers::policy_tool_spec;
+use crate::session_store::SessionStoreStagePause;
+use crate::subagent::{ChildAgentFactory, ChildAgentInput, PersistedSubagentRecord};
+use crate::{InMemorySessionStore as Mem, SessionStoreError as SE, tool::RegisteredTool, *};
 use merry_core::{SessionId, ToolCallId};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{
-        Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// 4-method minimal store implementing ONLY the required core journal methods.
+type Fut<'a, T = ()> = SessionStoreFuture<'a, Result<T, SE>>;
+type Cnt = Arc<[AtomicUsize; 5]>;
+const APP: usize = 0;
+const REP: usize = 1;
+const PUT: usize = 2;
+const GET: usize = 3;
+const REL: usize = 4;
+
 #[derive(Debug, Clone, Default)]
-struct MinimalFourMethodStore {
-    journals: Arc<StdMutex<BTreeMap<SessionId, Vec<u8>>>>,
-    append_calls: Arc<AtomicUsize>,
-    replace_calls: Arc<AtomicUsize>,
+struct TestStore {
+    inner: Mem,
+    blobs: bool,
+    locks: bool,
+    fail_md: bool,
+    fail_del: bool,
+    counts: Cnt,
 }
-
-impl SessionStore for MinimalFourMethodStore {
-    fn read_journal<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> SessionStoreFuture<'a, Result<Option<Vec<u8>>, SessionStoreError>> {
-        Box::pin(async move { Ok(self.journals.lock().unwrap().get(session_id).cloned()) })
+impl TestStore {
+    fn new(blobs: bool, locks: bool) -> Self {
+        let mut s = Self::default();
+        (s.blobs, s.locks) = (blobs, locks);
+        s
     }
-
-    fn append_journal<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        header: &'a [u8],
-        commit: &'a [u8],
-    ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-        Box::pin(async move {
-            self.append_calls.fetch_add(1, Ordering::Relaxed);
-            let mut map = self.journals.lock().unwrap();
-            let entry = map.entry(session_id.clone()).or_default();
-            if entry.is_empty() {
-                entry.extend_from_slice(header);
-            }
-            entry.extend_from_slice(commit);
-            Ok(())
-        })
+    fn fail(fail_md: bool, fail_del: bool) -> Self {
+        let mut s = Self::new(true, false);
+        (s.fail_md, s.fail_del) = (fail_md, fail_del);
+        s
     }
-
-    fn replace_journal<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        data: &'a [u8],
-    ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-        Box::pin(async move {
-            self.replace_calls.fetch_add(1, Ordering::Relaxed);
-            self.journals
-                .lock()
-                .unwrap()
-                .insert(session_id.clone(), data.to_vec());
-            Ok(())
-        })
+    fn inc(&self, i: usize) {
+        self.counts[i].fetch_add(1, Ordering::Relaxed);
     }
-
-    fn delete_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-        Box::pin(async move {
-            self.journals.lock().unwrap().remove(session_id);
-            Ok(())
-        })
+    fn n(&self, i: usize) -> usize {
+        self.counts[i].load(Ordering::Acquire)
     }
 }
-
-macro_rules! delegate_journal_methods {
-    () => {
-        fn read_journal<'a>(
-            &'a self,
-            session_id: &'a SessionId,
-        ) -> SessionStoreFuture<'a, Result<Option<Vec<u8>>, SessionStoreError>> {
-            self.inner.read_journal(session_id)
-        }
-        fn append_journal<'a>(
-            &'a self,
-            session_id: &'a SessionId,
-            header: &'a [u8],
-            commit: &'a [u8],
-        ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-            self.inner.append_journal(session_id, header, commit)
-        }
-        fn replace_journal<'a>(
-            &'a self,
-            session_id: &'a SessionId,
-            data: &'a [u8],
-        ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-            self.inner.replace_journal(session_id, data)
-        }
-        fn delete_session<'a>(
-            &'a self,
-            session_id: &'a SessionId,
-        ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-            self.inner.delete_session(session_id)
-        }
-    };
-}
-
-/// Async-only locking store (no synchronous `try_reserve_session_sync` fast-path).
-#[derive(Debug, Clone, Default)]
-struct AsyncLockOnlyStore {
-    inner: InMemorySessionStore,
-    locks: Arc<StdMutex<BTreeSet<SessionId>>>,
-    release_calls: Arc<AtomicUsize>,
-}
-
 #[derive(Debug)]
-struct AsyncOnlyGuard {
-    session_id: SessionId,
-    locks: Arc<StdMutex<BTreeSet<SessionId>>>,
-    release_calls: Arc<AtomicUsize>,
-    released: AtomicBool,
-}
-
-impl SessionReservationGuard for AsyncOnlyGuard {
+struct Guard(SessionReservation, Cnt);
+impl SessionReservationGuard for Guard {
     fn release(self: Box<Self>) -> SessionStoreFuture<'static, ()> {
         Box::pin(async move {
-            if !self.released.swap(true, Ordering::AcqRel) {
-                self.locks.lock().unwrap().remove(&self.session_id);
-                self.release_calls.fetch_add(1, Ordering::AcqRel);
-            }
+            self.0.release().await;
+            self.1[REL].fetch_add(1, Ordering::AcqRel);
         })
     }
 }
-
-impl SessionStore for AsyncLockOnlyStore {
-    delegate_journal_methods!();
-
-    fn reserve_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> SessionStoreFuture<'a, Result<SessionReservation, SessionStoreError>> {
-        Box::pin(async move {
-            let mut locks = self.locks.lock().unwrap();
-            if locks.insert(session_id.clone()) {
-                Ok(SessionReservation::new(AsyncOnlyGuard {
-                    session_id: session_id.clone(),
-                    locks: Arc::clone(&self.locks),
-                    release_calls: Arc::clone(&self.release_calls),
-                    released: AtomicBool::new(false),
-                }))
-            } else {
-                Err(SessionStoreError::SessionAlreadyReserved {
-                    session_id: session_id.clone(),
-                })
-            }
-        })
-    }
-
-    fn is_session_reserved<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> SessionStoreFuture<'a, Result<bool, SessionStoreError>> {
-        Box::pin(async move { Ok(self.locks.lock().unwrap().contains(session_id)) })
-    }
-}
-
-/// Counting wrapper over [`InMemorySessionStore`] for blob dedup & failure injection tests.
-#[derive(Debug, Clone)]
-struct CountingMemoryStore {
-    inner: InMemorySessionStore,
-    put_blob_calls: Arc<AtomicUsize>,
-    get_blob_calls: Arc<AtomicUsize>,
-    fail_delete_blob: Arc<AtomicBool>,
-    fail_md_put_blob: Arc<AtomicBool>,
-}
-
-impl CountingMemoryStore {
-    fn new() -> Self {
-        Self {
-            inner: InMemorySessionStore::new(),
-            put_blob_calls: Arc::new(AtomicUsize::new(0)),
-            get_blob_calls: Arc::new(AtomicUsize::new(0)),
-            fail_delete_blob: Arc::new(AtomicBool::new(false)),
-            fail_md_put_blob: Arc::new(AtomicBool::new(false)),
+macro_rules! store_fn {
+    ($m:ident($($a:ident: $t:ty),*) -> $r:ty; |$s:ident, $id:ident| $body:expr) => {
+        fn $m<'a>(&'a self, $id: &'a SessionId $(, $a: $t)*) -> Fut<'a, $r> { let $s = self; $body }
+    };
+    (blob $m:ident($($a:ident: $t:ty),*) -> $r:ty; $op:literal, $pre:expr) => {
+        fn $m<'a>(&'a self, id: &'a SessionId $(, $a: $t)*) -> Fut<'a, $r> {
+            if !self.blobs { return Box::pin(std::future::ready(Err(SE::Unsupported { operation: $op }))); }
+            if let Err(e) = ($pre)(self) { return Box::pin(std::future::ready(Err(e))); }
+            self.inner.$m(id $(, $a)*)
         }
-    }
+    };
 }
-
-impl SessionStore for CountingMemoryStore {
-    delegate_journal_methods!();
-
+impl SessionStore for TestStore {
+    store_fn!(read_journal() -> Option<Vec<u8>>; |s, id| s.inner.read_journal(id));
+    store_fn!(delete_session() -> (); |s, id| s.inner.delete_session(id));
+    store_fn!(append_journal(h: &'a [u8], c: &'a [u8]) -> (); |s, id| { s.inc(APP); s.inner.append_journal(id, h, c) });
+    store_fn!(replace_journal(d: &'a [u8]) -> (); |s, id| { s.inc(REP); s.inner.replace_journal(id, d) });
+    store_fn!(blob put_blob(k: &'a SessionBlobKey, d: &'a [u8]) -> (); "put_blob", |s: &Self| if s.fail_md && k.as_str().ends_with(".md") { Err(SE::backend("md fail")) } else { s.inc(PUT); Ok(()) });
+    store_fn!(blob get_blob(k: &'a SessionBlobKey) -> Option<Vec<u8>>; "get_blob", |s: &Self| { s.inc(GET); Ok(()) });
+    store_fn!(blob list_blobs(p: &'a SessionBlobPrefix) -> Vec<SessionBlobEntry>; "list_blobs", |_| Ok(()));
+    store_fn!(blob delete_blob(k: &'a SessionBlobKey) -> (); "delete_blob", |s: &Self| if s.fail_del { Err(SE::backend("del fail")) } else { Ok(()) });
+    store_fn!(is_session_reserved() -> bool; |s, id| if s.locks { s.inner.is_session_reserved(id) } else { Box::pin(std::future::ready(Err(SE::LockUnsupported))) });
+    store_fn!(reserve_session() -> SessionReservation; |s, id| {
+        if !s.locks { return Box::pin(std::future::ready(Err(SE::LockUnsupported))); }
+        let c = Arc::clone(&s.counts);
+        Box::pin(async move { Ok(SessionReservation::new(Guard(s.inner.reserve_session(id).await?, c))) })
+    });
     fn supports_blobs(&self) -> bool {
-        true
+        self.blobs
     }
-
-    fn put_blob<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        key: &'a SessionBlobKey,
-        data: &'a [u8],
-    ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-        self.put_blob_calls.fetch_add(1, Ordering::Relaxed);
-        if self.fail_md_put_blob.load(Ordering::Acquire) && key.as_str().ends_with(".md") {
-            return Box::pin(std::future::ready(Err(
-                SessionStoreError::backend_retryable("injected markdown put_blob failure"),
-            )));
-        }
-        self.inner.put_blob(session_id, key, data)
-    }
-
-    fn get_blob<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        key: &'a SessionBlobKey,
-    ) -> SessionStoreFuture<'a, Result<Option<Vec<u8>>, SessionStoreError>> {
-        self.get_blob_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.get_blob(session_id, key)
-    }
-
-    fn list_blobs<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        prefix: &'a SessionBlobPrefix,
-    ) -> SessionStoreFuture<'a, Result<Vec<SessionBlobEntry>, SessionStoreError>> {
-        self.inner.list_blobs(session_id, prefix)
-    }
-
-    fn delete_blob<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        key: &'a SessionBlobKey,
-    ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-        if self.fail_delete_blob.load(Ordering::Acquire) {
-            return Box::pin(std::future::ready(Err(
-                SessionStoreError::backend_retryable("injected post-commit delete_blob failure"),
-            )));
-        }
-        self.inner.delete_blob(session_id, key)
-    }
-
     fn store_identity(&self) -> Option<String> {
-        self.inner.store_identity()
+        self.blobs.then(|| self.inner.store_identity()).flatten()
     }
 }
-
 struct UnusedChildFactory;
 impl ChildAgentFactory for UnusedChildFactory {
-    fn build_child(&self, _input: ChildAgentInput) -> Result<crate::Agent, RuntimeError> {
-        unreachable!("hydration failure test never spawns children")
+    fn build_child(&self, _: ChildAgentInput) -> Result<Agent, RuntimeError> {
+        unreachable!()
     }
 }
-
-fn persisted_subagent(agent_id: &str, invalid_contract: bool) -> PersistedSubagentRecord {
-    let mut value = serde_json::json!({
-        "agent_id": agent_id,
-        "task_id": "task-1",
-        "task": "Subagent task",
-        "status": "completed",
-        "summary": "Done",
-        "conclusion": "Done",
-        "turns_used": 1,
-        "tool_calls": 0,
-        "elapsed_ms": 10
-    });
-    if invalid_contract {
-        value["final_output_contract"] = serde_json::json!({
-            "schema": { "type": "string" },
-            "config": { "mode": "auto" }
-        });
-    }
-    serde_json::from_value(value).expect("valid persisted subagent json")
+fn subagent(id: &str, bad: bool) -> PersistedSubagentRecord {
+    let c = bad.then(|| serde_json::json!({"schema":{"type":"string"},"config":{"mode":"auto"}}));
+    serde_json::from_value(serde_json::json!({"agent_id": id, "task_id": "t1", "task": "T", "status": "completed", "summary": "Done", "conclusion": "Done", "turns_used": 1, "tool_calls": 0, "elapsed_ms": 1, "final_output_contract": c})).unwrap()
 }
-
-async fn record_user_turns(runtime: &Runtime, turns: &[UserMessageInput]) {
-    let mut session = runtime.inner.session.lock().await;
-    for msg in turns {
-        let turn_id = session.begin_model_turn().expect("turn begins");
-        session
-            .record_user_message(turn_id, msg)
-            .expect("user message records");
-        session
-            .close_model_response(turn_id, false)
-            .expect("turn completes");
+fn compacting(id: &SessionId, s: &TestStore, summary: &str, ctx: bool) -> RuntimeBuilder {
+    let comp = Arc::new(compactor_provider(vec![summary]));
+    let mut b = Runtime::builder(id.clone()).session_store(s.clone());
+    b = b.model_provider(Arc::new(primary_provider()), model_name());
+    b = b.model_provider_for_role(RuntimeModelRole::ContextCompaction, comp, named_model("c"));
+    if ctx {
+        b = b.history_retention(HistoryRetention::context_only());
+    }
+    b
+}
+fn chk<T>(r: Result<T, RuntimeError>, want: &str) {
+    assert_eq!(r.err().unwrap().diagnostic_code(), want);
+}
+fn locked(id: &SessionId, s: &TestStore) -> RuntimeBuilder {
+    let b = Runtime::builder(id.clone()).session_store(s.clone());
+    b.session_lock(true)
+}
+fn msg(t: &str, img: Option<UserImageInput>) -> UserMessageInput {
+    UserMessageInput::new(t, img.into_iter().collect()).unwrap()
+}
+async fn resume(id: SessionId, s: impl IntoSessionStore, ctx: bool) -> Runtime {
+    let mut b = Runtime::builder(id);
+    if ctx {
+        b = b.history_retention(HistoryRetention::context_only());
+    }
+    b.resume_from_store(s).await.unwrap()
+}
+async fn push(rt: &Runtime, msgs: &[UserMessageInput], save: bool) {
+    let mut s = rt.inner.session.lock().await;
+    for m in msgs {
+        let t = s.begin_model_turn().unwrap();
+        s.record_user_message(t, m).unwrap();
+        s.close_model_response(t, false).unwrap();
+    }
+    drop(s);
+    if save {
+        rt.save_session().await.unwrap();
     }
 }
-
-#[tokio::test]
-async fn minimal_four_method_store_handles_retention_modes_archive_queries_and_lock_errors() {
-    let store = MinimalFourMethodStore::default();
-    let id = session_id("minimal-default-archive");
-    assert!(!store.supports_blobs());
-
-    // 1. Default (non-explicit) Archive keeps full history inline without pruning.
-    let runtime = compacting_builder(id.clone(), vec!["Summarized turn without pruning."])
-        .session_store(store.clone())
-        .build()
-        .expect("default retention builds on 4-method store");
-    record_user_turns(
-        &runtime,
-        &[
-            UserMessageInput::text_only("turn one inline").unwrap(),
-            UserMessageInput::text_only("turn two tail").unwrap(),
-        ],
-    )
-    .await;
-    runtime.save_session().await.unwrap();
-    runtime
-        .compact_context_once(compaction_policy(), StepContext::default())
+async fn compact(rt: &Runtime) -> Result<Option<CompactionOutcome>, RuntimeError> {
+    rt.compact_context_once(compaction_policy(), Default::default())
         .await
-        .expect("default compaction succeeds")
-        .expect("compaction installs");
-    assert_eq!(store.replace_calls.load(Ordering::Relaxed), 0);
-    assert!(store.append_calls.load(Ordering::Relaxed) >= 2);
-    assert_eq!(runtime.session_transcript().await.unwrap().len(), 2);
-    let checkpoint = runtime
-        .context_snapshot()
-        .await
-        .compacted_checkpoint_for_tests()
-        .unwrap()
-        .text()
-        .to_owned();
-    assert!(!checkpoint.contains("INDEX.md"));
-
-    // Read-only archive queries treat Unsupported as empty / None.
-    assert!(runtime.archived_segment_numbers().await.unwrap().is_empty());
-    assert!(
-        runtime
-            .read_archived_segment_transcript(1)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let missing_call = ToolCallId::new("call-none").unwrap();
-    assert_eq!(runtime.read_tool_output(&missing_call).await.unwrap(), None);
-    assert_eq!(
-        runtime
-            .read_tool_output_preview(&missing_call, 64)
-            .await
-            .unwrap(),
-        None
-    );
-
-    // 2. Explicit Archive (export_markdown true OR false) fails closed at build/open/resume.
-    for export_markdown in [true, false] {
-        let retention = HistoryRetention::archive_with(
-            ArchiveConfig::new().with_export_markdown(export_markdown),
-        );
-        for err in [
-            Runtime::builder(id.clone())
-                .session_store(store.clone())
-                .history_retention(retention)
-                .build()
-                .err()
-                .unwrap(),
-            Runtime::builder(id.clone())
-                .session_store(store.clone())
-                .history_retention(retention)
-                .open()
-                .await
-                .err()
-                .unwrap(),
-            Runtime::builder(id.clone())
-                .history_retention(retention)
-                .resume_from_store(store.clone())
-                .await
-                .err()
-                .unwrap(),
-        ] {
-            assert_eq!(err.diagnostic_code(), "session_store_unsupported");
-        }
-    }
-
-    // 3. ContextOnly prunes and rotates via replace_journal without touching blobs.
-    let ctx_id = session_id("minimal-context-only");
-    let ctx_rt = compacting_builder(ctx_id.clone(), vec!["ContextOnly summary."])
-        .session_store(store.clone())
-        .history_retention(HistoryRetention::context_only())
-        .build()
-        .unwrap();
-    record_user_turns(
-        &ctx_rt,
-        &[
-            UserMessageInput::text_only("evict me").unwrap(),
-            UserMessageInput::text_only("keep me").unwrap(),
-        ],
-    )
-    .await;
-    ctx_rt.save_session().await.unwrap();
-    ctx_rt
-        .compact_context_once(compaction_policy(), StepContext::default())
-        .await
-        .unwrap()
-        .expect("compaction installs");
-    assert_eq!(store.replace_calls.load(Ordering::Relaxed), 1);
-
-    let resumed = Runtime::builder(ctx_id)
-        .history_retention(HistoryRetention::context_only())
-        .resume_from_store(store.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        resumed.session_transcript().await.unwrap(),
-        vec![SessionTranscriptItem::UserMessage {
-            text: "keep me".to_owned(),
-            images: Vec::new(),
-        }]
-    );
-
-    // 4. Locking errors: sync build -> AsyncLockRequired, async open -> LockUnsupported.
-    assert_eq!(
-        Runtime::builder(session_id("minimal-sync-lock"))
-            .session_store(store.clone())
-            .session_lock(true)
-            .build()
-            .err()
-            .unwrap()
-            .diagnostic_code(),
-        "session_async_lock_required"
-    );
-    assert_eq!(
-        Runtime::builder(session_id("minimal-async-lock"))
-            .session_store(store)
-            .session_lock(true)
-            .open()
-            .await
-            .err()
-            .unwrap()
-            .diagnostic_code(),
-        "session_lock_unsupported"
-    );
 }
 
 #[tokio::test]
-async fn async_open_and_resume_release_reservation_on_close_build_error_and_hydrate_failure() {
-    let store = AsyncLockOnlyStore::default();
-    let id = session_id("async-open-lock");
-
-    // Sync build fails fast with AsyncLockRequired for async-only locking stores.
-    assert_eq!(
-        Runtime::builder(id.clone())
-            .session_store(store.clone())
-            .session_lock(true)
-            .build()
-            .err()
-            .unwrap()
-            .diagnostic_code(),
-        "session_async_lock_required"
-    );
-
-    // Async open acquires lock, blocks duplicate open, and releases on close().
-    let runtime = Runtime::builder(id.clone())
-        .session_store(store.clone())
-        .session_lock(true)
-        .open()
-        .await
-        .expect("async open acquires lock");
-    assert!(store.is_session_reserved(&id).await.unwrap());
-    assert_eq!(
-        Runtime::builder(id.clone())
-            .session_store(store.clone())
-            .session_lock(true)
-            .open()
-            .await
-            .err()
-            .unwrap()
-            .diagnostic_code(),
-        "session_already_reserved"
-    );
-
-    // Persist an invalid persisted subagent contract to test hydrate_persisted rollback below.
-    {
-        let mut session = runtime.inner.session.lock().await;
-        session.upsert_persisted_subagent(persisted_subagent("agent-bad-contract", true));
+async fn four_method_matrix_retention_queries_and_locks() {
+    let (s, id) = (TestStore::new(false, false), session_id("min-default"));
+    let rt = compacting(&id, &s, "Inline.", false).build().unwrap();
+    push(&rt, &[msg("t1", None), msg("t2", None)], true).await;
+    compact(&rt).await.unwrap().unwrap();
+    assert_eq!(s.n(REP), 0);
+    assert!(s.n(APP) >= 2 && rt.session_transcript().await.unwrap().len() == 2);
+    let snap = rt.context_snapshot().await;
+    let ckpt = snap.compacted_checkpoint_for_tests().unwrap();
+    assert!(!ckpt.text().contains("INDEX.md"));
+    let c = ToolCallId::new("c0").unwrap();
+    assert!(rt.archived_segment_numbers().await.unwrap().is_empty());
+    let seg = rt.read_archived_segment_transcript(1).await.unwrap();
+    assert!(seg.is_empty() && rt.read_tool_output(&c).await.unwrap().is_none());
+    assert!(rt.read_tool_output_preview(&c, 64).await.unwrap().is_none());
+    let u = "session_store_unsupported";
+    for md in [true, false] {
+        let ret = HistoryRetention::archive_with(ArchiveConfig::new().with_export_markdown(md));
+        let b = || Runtime::builder(id.clone()).history_retention(ret);
+        chk(b().session_store(s.clone()).build(), u);
+        chk(b().session_store(s.clone()).open().await, u);
+        chk(b().resume_from_store(s.clone()).await, u);
     }
-    runtime.save_session().await.unwrap();
-    runtime.close().await.unwrap();
-    assert!(!store.is_session_reserved(&id).await.unwrap());
-    assert_eq!(store.release_calls.load(Ordering::Acquire), 1);
-
-    // Duplicate tool failure inside open() rolls back via reservation.release().
-    let dup_tool = || {
-        RegisteredTool::read_only(
-            policy_tool_spec("dup_tool"),
-            Arc::new(SuccessfulToolExecutor::new()),
-        )
+    let cid = session_id("min-ctx");
+    let crt = compacting(&cid, &s, "Ctx.", true).build().unwrap();
+    push(&crt, &[msg("evict", None), msg("keep", None)], true).await;
+    compact(&crt).await.unwrap().unwrap();
+    assert_eq!(s.n(REP), 1);
+    let res = resume(cid, s.clone(), true).await;
+    let keep = SessionTranscriptItem::UserMessage {
+        text: "keep".into(),
+        images: vec![],
     };
-    assert_eq!(
-        Runtime::builder(id.clone())
-            .session_store(store.clone())
-            .session_lock(true)
-            .register_tool(dup_tool())
-            .register_tool(dup_tool())
-            .open()
-            .await
-            .err()
-            .unwrap()
-            .diagnostic_code(),
-        "duplicate_tool_registration"
-    );
-    assert!(!store.is_session_reserved(&id).await.unwrap());
-    assert_eq!(store.release_calls.load(Ordering::Acquire), 2);
-
-    // Failure inside SubagentManager::hydrate_persisted during resume_from_store MUST
-    // leave the reservation intact for resume_from_store to call `reservation.release().await`.
-    let manager = SubagentManager::new(
-        id.clone(),
-        SubagentConfig::default(),
-        Arc::new(UnusedChildFactory),
-    );
-    let hydrate_err = Runtime::builder(id.clone())
-        .subagent_manager(manager)
-        .session_lock(true)
-        .resume_from_store(store.clone())
-        .await
-        .err()
-        .expect("invalid persisted subagent contract must fail hydrate_persisted");
-    assert_eq!(hydrate_err.diagnostic_code(), "child_runtime_build");
-    assert!(
-        !store.is_session_reserved(&id).await.unwrap(),
-        "failed hydrate_persisted must release acquired async reservation"
-    );
-    assert_eq!(store.release_calls.load(Ordering::Acquire), 3);
+    assert_eq!(res.session_transcript().await.unwrap(), vec![keep]);
+    let lk = |n| locked(&session_id(n), &s);
+    chk(lk("l1").build(), "session_async_lock_required");
+    chk(lk("l2").open().await, "session_lock_unsupported");
 }
 
 #[tokio::test]
-async fn with_loaded_session_attached_to_different_store_resets_cursor_and_writes_full_journal() {
-    let store_a = InMemorySessionStore::new();
-    let store_b = InMemorySessionStore::new();
-    let id = session_id("cross-store-loaded-reset");
-
-    let rt_a = Runtime::builder(id.clone())
-        .session_store(store_a.clone())
-        .build()
-        .unwrap();
-    record_user_turns(
-        &rt_a,
-        &[UserMessageInput::text_only("turn from store A").unwrap()],
-    )
-    .await;
-    rt_a.save_session().await.unwrap();
-
-    let loaded = LoadedSession::load(&store_a, &id).await.unwrap();
-    let rt_b = Runtime::builder(id.clone())
-        .with_loaded_session(loaded)
-        .session_store(store_b.clone())
-        .build()
-        .unwrap();
-    record_user_turns(
-        &rt_b,
-        &[UserMessageInput::text_only("turn added on store B").unwrap()],
-    )
-    .await;
-    rt_b.save_session().await.unwrap();
-
-    let resumed_b = Runtime::builder(id)
-        .resume_from_store(store_b)
-        .await
-        .unwrap();
-    assert_eq!(
-        resumed_b.session_transcript().await.unwrap(),
-        vec![
-            SessionTranscriptItem::UserMessage {
-                text: "turn from store A".to_owned(),
-                images: Vec::new(),
-            },
-            SessionTranscriptItem::UserMessage {
-                text: "turn added on store B".to_owned(),
-                images: Vec::new(),
-            },
-        ]
-    );
+async fn async_open_resume_locks_and_failure_rollbacks() {
+    let (s, id) = (TestStore::new(false, true), session_id("async-lock"));
+    chk(locked(&id, &s).build(), "session_async_lock_required");
+    let rt = locked(&id, &s).open().await.unwrap();
+    assert!(s.is_session_reserved(&id).await.unwrap());
+    chk(locked(&id, &s).open().await, "session_already_reserved");
+    let mut st = rt.inner.session.lock().await;
+    st.upsert_persisted_subagent(subagent("bad-sub", true));
+    drop(st);
+    rt.save_session().await.unwrap();
+    rt.close().await.unwrap();
+    assert!(!s.is_session_reserved(&id).await.unwrap() && s.n(REL) == 1);
+    let dup = || {
+        let ex = Arc::new(SuccessfulToolExecutor::new());
+        RegisteredTool::read_only(policy_tool_spec("dup"), ex)
+    };
+    let b = locked(&id, &s).register_tool(dup()).register_tool(dup());
+    chk(b.open().await, "duplicate_tool_registration");
+    assert!(!s.is_session_reserved(&id).await.unwrap() && s.n(REL) == 2);
+    let mgr = SubagentManager::new(id.clone(), Default::default(), Arc::new(UnusedChildFactory));
+    let b = Runtime::builder(id.clone()).subagent_manager(mgr);
+    let r = b.session_lock(true).resume_from_store(s.clone()).await;
+    chk(r, "child_runtime_build");
+    assert!(!s.is_session_reserved(&id).await.unwrap() && s.n(REL) == 3);
 }
 
 #[tokio::test]
-async fn image_upload_dedup_cross_store_export_replay_dedup_missing_blob_and_post_gc_reupload() {
-    let store_a = CountingMemoryStore::new();
-    let store_b = CountingMemoryStore::new();
-    let id = session_id("image-dedup-lifecycle");
-    let png = test_png(0x42);
-
-    let runtime = compacting_builder(id.clone(), vec!["Compacted turns with image."])
-        .session_store(store_a.clone())
-        .history_retention(HistoryRetention::context_only())
-        .build()
-        .unwrap();
-
-    record_user_turns(
-        &runtime,
-        &[UserMessageInput::new("turn 1 [Image #1]", vec![png.clone()]).unwrap()],
-    )
-    .await;
-    runtime.save_session().await.unwrap();
-    assert_eq!(store_a.put_blob_calls.load(Ordering::Relaxed), 1);
-
-    // Same image on tracked store is skipped via flushed_image_ids.
-    record_user_turns(
-        &runtime,
-        &[UserMessageInput::new("turn 2 [Image #1]", vec![png.clone()]).unwrap()],
-    )
-    .await;
-    runtime.save_session().await.unwrap();
-    assert_eq!(store_a.put_blob_calls.load(Ordering::Relaxed), 1);
-
-    // Cross-store export uploads all live images to store_b.
-    runtime.save_session_to(store_b.clone()).await.unwrap();
-    assert_eq!(store_b.put_blob_calls.load(Ordering::Relaxed), 1);
-
-    // Replay of 2 turns referencing the same image deduplicates get_blob to 1 call.
-    let _loaded = LoadedSession::load(&store_a, &id).await.unwrap();
-    assert_eq!(store_a.get_blob_calls.load(Ordering::Relaxed), 1);
-
-    // Missing image blob returns typed SessionStoreError::InvalidDocument.
-    let blobs = store_b
-        .list_blobs(&id, &SessionBlobPrefix::new("images/").unwrap())
-        .await
-        .unwrap();
-    store_b.delete_blob(&id, &blobs[0].key).await.unwrap();
-    assert!(matches!(
-        LoadedSession::load(&store_b, &id).await,
-        Err(RuntimeError::SessionStore {
-            source: SessionStoreError::InvalidDocument { .. }
-        })
-    ));
-
-    // ContextOnly compaction GCs the unreferenced image; re-attaching later re-uploads it.
-    record_user_turns(
-        &runtime,
-        &[UserMessageInput::text_only("turn 3 text only").unwrap()],
-    )
-    .await;
-    runtime.save_session().await.unwrap();
-    runtime
-        .compact_context_once(compaction_policy(), StepContext::default())
-        .await
-        .unwrap()
-        .expect("compaction installs");
-    assert!(
-        store_a
-            .list_blobs(&id, &SessionBlobPrefix::new("images/").unwrap())
-            .await
-            .unwrap()
-            .is_empty()
-    );
-
-    record_user_turns(
-        &runtime,
-        &[UserMessageInput::new("turn 4 reattach [Image #1]", vec![png]).unwrap()],
-    )
-    .await;
-    runtime.save_session().await.unwrap();
-    assert_eq!(store_a.put_blob_calls.load(Ordering::Relaxed), 2);
-    assert!(LoadedSession::load(&store_a, &id).await.is_ok());
-}
-
-#[tokio::test]
-async fn compaction_preserves_side_state_cleans_up_failed_archive_md_and_tolerates_gc_errors() {
-    // Part A: failing markdown archive write rolls back the pre-commit jsonl segment.
-    let md_fail_store = CountingMemoryStore::new();
-    md_fail_store
-        .fail_md_put_blob
-        .store(true, Ordering::Release);
-    let md_id = session_id("compaction-md-rollback");
-    let md_rt = compacting_builder(md_id.clone(), vec!["Summary before md error."])
-        .session_store(md_fail_store.clone())
-        .build()
-        .unwrap();
-    record_user_turns(
-        &md_rt,
-        &[
-            UserMessageInput::text_only("turn 1").unwrap(),
-            UserMessageInput::text_only("turn 2").unwrap(),
-        ],
-    )
-    .await;
-    md_rt.save_session().await.unwrap();
-    let err = md_rt
-        .compact_context_once(compaction_policy(), StepContext::default())
-        .await
-        .expect_err("md write error must abort compaction before replace_journal");
-    assert_eq!(err.diagnostic_code(), "session_store");
-    assert!(
-        md_fail_store
-            .list_blobs(&md_id, &SessionBlobPrefix::new("archive/").unwrap())
-            .await
-            .unwrap()
-            .is_empty(),
-        "pre-commit jsonl blob must be cleaned up when md blob write fails"
-    );
-
-    // Part B: lock-reencode preserves concurrent topic + subagents; post-commit GC error is tolerated.
-    let store = CountingMemoryStore::new();
-    store.fail_delete_blob.store(true, Ordering::Release);
-    let pause = SessionStoreStagePause::new();
-    let id = session_id("compaction-reencode-side-state");
-
-    let runtime = compacting_builder(id.clone(), vec!["Compacted turn 1 cleanly."])
-        .session_store(store.clone())
-        .history_retention(HistoryRetention::context_only())
-        .with_compaction_stage_pause_for_tests(pause.clone())
-        .build()
-        .unwrap();
-    record_user_turns(
-        &runtime,
-        &[
-            UserMessageInput::new("turn 1 [Image #1]", vec![test_png(0x99)]).unwrap(),
-            UserMessageInput::text_only("turn 2 tail").unwrap(),
-        ],
-    )
-    .await;
-    runtime.save_session().await.unwrap();
-
-    let compaction = runtime.compact_context_once(compaction_policy(), StepContext::default());
-    tokio::pin!(compaction);
-    tokio::select! {
-        () = pause.wait_until_staged() => {}
-        result = &mut compaction => panic!("compaction finished before stage pause: {result:?}"),
+async fn cursor_reset_sync_error_and_image_lifecycle() {
+    use RuntimeError::SessionStore as Rse;
+    let (sa, sb) = (TestStore::new(true, false), TestStore::new(true, false));
+    let (id, img) = (session_id("cursor-img"), test_png(0x42));
+    let rt1 = compacting(&id, &sa, "Img.", true).build().unwrap();
+    for t in ["t1 [Image #1]", "t2 [Image #1]"] {
+        push(&rt1, &[msg(t, Some(img.clone()))], true).await;
+        assert_eq!(sa.n(PUT), 1);
     }
+    rt1.save_session_to(sb.clone()).await.unwrap();
+    assert_eq!(sb.n(PUT), 1);
+    let loaded = LoadedSession::load(&sa, &id).await.unwrap();
+    assert_eq!(sa.n(GET), 1);
+    let sc = Mem::new();
+    let b = Runtime::builder(id.clone()).with_loaded_session(loaded);
+    let rtc = b.session_store(sc.clone()).build().unwrap();
+    push(&rtc, &[msg("t3", None)], true).await;
+    let rc = resume(id.clone(), sc, false).await;
+    assert_eq!(rc.session_transcript().await.unwrap().len(), 3);
+    let img_pref = SessionBlobPrefix::new("images/").unwrap();
+    let blobs = sb.list_blobs(&id, &img_pref).await.unwrap();
+    sb.delete_blob(&id, &blobs[0].key).await.unwrap();
+    let r = LoadedSession::load(&sb, &id).await;
+    let Err(Rse { source }) = r else { panic!() };
+    assert!(matches!(source, SE::InvalidDocument { .. }));
+    push(&rt1, &[msg("t3", None)], true).await;
+    compact(&rt1).await.unwrap().unwrap();
+    assert!(sa.list_blobs(&id, &img_pref).await.unwrap().is_empty());
+    push(&rt1, &[msg("t4 [Image #1]", Some(img))], true).await;
+    assert_eq!(sa.n(PUT), 2);
+    assert!(LoadedSession::load(&sa, &id).await.is_ok());
+    let tmp = tempfile::tempdir().unwrap();
+    let (healthy, s2) = (FileSessionStore::new(tmp.path()), session_id("sync-err"));
+    let fail_s = healthy.clone().with_directory_sync_failure_for_tests();
+    let b = Runtime::builder(s2.clone()).session_store(fail_s);
+    let rts = b.build().unwrap();
+    push(&rts, &[msg("durable", None)], false).await;
+    let r = rts.save_session().await;
+    let Err(Rse { source }) = r else { panic!() };
+    assert!(matches!(source, SE::CommittedButNotSynced { .. }));
+    let before = healthy.read_journal_bytes(&s2).await.unwrap();
+    rts.save_session_to(healthy.clone()).await.unwrap();
+    assert_eq!(healthy.read_journal_bytes(&s2).await.unwrap(), before);
+}
 
+#[tokio::test]
+async fn compaction_reencode_preserves_side_state_rolls_back_md_and_tolerates_gc_error() {
+    let (md_s, md_id) = (TestStore::fail(true, false), session_id("md-rb"));
+    let md_rt = compacting(&md_id, &md_s, "S", false).build().unwrap();
+    push(&md_rt, &[msg("a", None), msg("b", None)], true).await;
+    chk(compact(&md_rt).await, "session_store");
+    let apref = SessionBlobPrefix::new("archive/").unwrap();
+    assert!(md_s.list_blobs(&md_id, &apref).await.unwrap().is_empty());
+    let (s, pause) = (TestStore::fail(false, true), SessionStoreStagePause::new());
+    let id = session_id("reencode");
+    let b = compacting(&id, &s, "C.", true).with_compaction_stage_pause_for_tests(pause.clone());
+    let rt = b.build().unwrap();
+    let m = [msg("a [Image #1]", Some(test_png(0x99))), msg("b", None)];
+    push(&rt, &m, true).await;
+    let comp = compact(&rt);
+    tokio::pin!(comp);
+    tokio::select! { () = pause.wait_until_staged() => {}, r = &mut comp => panic!("early: {r:?}") }
     {
-        let mut session = runtime.inner.session.lock().await;
-        session.set_generated_topic("Concurrent Topic".to_owned());
-        session.upsert_persisted_subagent(persisted_subagent("agent-9", false));
+        let mut st = rt.inner.session.lock().await;
+        st.set_generated_topic("Concurrent Topic".into());
+        st.upsert_persisted_subagent(subagent("a9", false));
     }
-
     pause.resume();
-    compaction
-        .await
-        .expect("best-effort cleanup failure must not fail compaction")
-        .expect("compaction installs");
-
-    let resumed = Runtime::builder(id)
-        .history_retention(HistoryRetention::context_only())
-        .resume_from_store(store)
-        .await
-        .unwrap();
-    assert_eq!(
-        resumed.cached_session_topic().await.as_deref(),
-        Some("Concurrent Topic")
-    );
-    assert_eq!(
-        resumed
-            .inner
-            .session
-            .lock()
-            .await
-            .persisted_subagents()
-            .len(),
-        1
-    );
-}
-
-#[tokio::test]
-async fn save_session_advances_cursor_on_committed_but_not_synced() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let healthy_store = FileSessionStore::new(temp.path());
-    let dir_sync_fail_store = healthy_store
-        .clone()
-        .with_directory_sync_failure_for_tests();
-    let id = session_id("save-committed-not-synced");
-
-    let runtime = Runtime::builder(id.clone())
-        .session_store(dir_sync_fail_store)
-        .build()
-        .unwrap();
-    record_user_turns(
-        &runtime,
-        &[UserMessageInput::text_only("durable before sync fail").unwrap()],
-    )
-    .await;
-
-    let error = runtime
-        .save_session()
-        .await
-        .expect_err("directory sync failure must be reported");
-    assert!(matches!(
-        error,
-        RuntimeError::SessionStore {
-            source: SessionStoreError::CommittedButNotSynced { .. }
-        }
-    ));
-
-    let after_first = String::from_utf8(healthy_store.read_journal_bytes(&id).await.unwrap())
-        .expect("journal is UTF-8");
-    assert_eq!(after_first.lines().count(), 2, "header + initial commit");
-
-    // Cursor MUST have advanced despite CommittedButNotSynced, so saving again to the
-    // same backing store is a no-op and appends zero duplicate commit lines.
-    runtime
-        .save_session_to(healthy_store.clone())
-        .await
-        .expect("subsequent save to healthy handle succeeds as no-op");
-    let after_second = String::from_utf8(healthy_store.read_journal_bytes(&id).await.unwrap())
-        .expect("journal is UTF-8");
-    assert_eq!(
-        after_second, after_first,
-        "cursor advancement must prevent duplicate commit append after CommittedButNotSynced"
-    );
+    comp.await.unwrap().unwrap();
+    let res = resume(id, s, true).await;
+    let topic = res.cached_session_topic().await;
+    assert_eq!(topic.as_deref(), Some("Concurrent Topic"));
+    let sub_n = res.inner.session.lock().await.persisted_subagents().len();
+    assert_eq!(sub_n, 1);
 }

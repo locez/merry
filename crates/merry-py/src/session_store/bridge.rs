@@ -1,482 +1,289 @@
-//! Cancellable PyO3 coroutine scheduling, `TaskLocals` acquisition, and safe drop-release.
-//!
-//! Never holds the GIL across `.await`, `watch::Receiver`, or Rust mutex locks.
-//! Uses pure typed `#[pyclass]` callbacks (no `eval` / `PyModule::from_code`).
+//! Cancellable PyO3 coroutine bridge, `TaskLocals` tracking, and GIL-safe drop-release.
 
-use merry::SessionStoreError;
-use pyo3::{intern, prelude::*};
+use super::{bad, sanitize_py_err};
+use merry::SessionStoreError as StoreErr;
+use pyo3::{intern, prelude::*, types::PyString};
 use pyo3_async_runtimes::TaskLocals;
-use std::{
-    collections::HashMap,
-    future::Future,
-    pin::Pin,
-    sync::{
-        Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
-    task::{Context, Poll},
-};
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::task::{Context, Poll};
 use tokio::sync::{oneshot, watch};
 
-static NEXT_DROP_TASK_ID: AtomicU64 = AtomicU64::new(1);
-static PENDING_DROP_RELEASE_TASKS: OnceLock<Mutex<HashMap<u64, Py<PyAny>>>> = OnceLock::new();
+type PyOutcome = Result<Py<PyAny>, PyErr>;
+type Tx = oneshot::Sender<PyOutcome>;
+type Rx = oneshot::Receiver<PyOutcome>;
+type SharedState = Arc<Mutex<CancelState>>;
+type LocalsTx = watch::Sender<Option<TaskLocals>>;
+type PyRes<'py> = PyResult<Bound<'py, PyAny>>;
+static DROP_TASKS: OnceLock<Mutex<HashMap<usize, Py<PyAny>>>> = OnceLock::new();
 
-fn drop_release_tasks() -> &'static Mutex<HashMap<u64, Py<PyAny>>> {
-    PENDING_DROP_RELEASE_TASKS.get_or_init(|| Mutex::new(HashMap::new()))
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
-
-fn remove_drop_task(py: Python<'_>, task_id: u64) {
-    let removed = py.detach(|| {
-        drop_release_tasks()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&task_id)
-    });
-    drop(removed);
+fn drop_tasks() -> MutexGuard<'static, HashMap<usize, Py<PyAny>>> {
+    lock(DROP_TASKS.get_or_init(Default::default))
+}
+fn py_flag(o: &Bound<'_, PyAny>, n: &Bound<'_, PyString>, d: bool) -> bool {
+    o.call_method0(n).and_then(|v| v.extract()).unwrap_or(d)
+}
+pub(super) fn is_loop_closed(lp: &Bound<'_, PyAny>) -> bool {
+    py_flag(lp, intern!(lp.py(), "is_closed"), true)
 }
 
 enum CancelState {
     Pending,
     Started(Py<PyAny>),
-    CancelledBeforeStart,
+    Cancelled,
 }
 
 /// Acquires live `TaskLocals`, dispatches a Python coroutine cancellably, and parses its result.
-pub(super) async fn invoke_py_coro<T, F, P, E>(
-    locals_tx: &watch::Sender<Option<TaskLocals>>,
-    release_if_orphaned: bool,
-    build_coro: F,
-    parse_result: P,
-    map_err: E,
-) -> Result<T, SessionStoreError>
-where
-    F: FnOnce(Python<'_>) -> Result<Py<PyAny>, SessionStoreError>,
-    P: FnOnce(Python<'_>, &Bound<'_, PyAny>) -> Result<T, SessionStoreError>,
-    E: FnOnce(Python<'_>, &PyErr) -> SessionStoreError,
-{
-    let locals = acquire_locals(locals_tx).await?;
-    let future = Python::try_attach(|py| {
-        if is_loop_closed(&locals.event_loop(py)) {
-            return Err(SessionStoreError::backend(
-                "Python asyncio event loop is closed",
-            ));
+pub(super) async fn invoke_py_coro<T>(
+    locals_tx: &LocalsTx,
+    rel: bool,
+    build: impl FnOnce(Python<'_>) -> Result<Py<PyAny>, StoreErr>,
+    parse: impl FnOnce(Python<'_>, &Bound<'_, PyAny>) -> Result<T, StoreErr>,
+    map_err: impl FnOnce(Python<'_>, &PyErr) -> StoreErr,
+) -> Result<T, StoreErr> {
+    let mut rx = locals_tx.subscribe();
+    let locals = loop {
+        if let Some(l) = rx.borrow_and_update().clone() {
+            break l;
         }
-        let coro = build_coro(py)?;
-        schedule_coro(py, &locals, coro, release_if_orphaned)
+        let e = |_| bad("event loop unavailable");
+        rx.changed().await.map_err(e)?;
+    };
+    let no_py = || bad("Python interpreter unavailable");
+    let fut = Python::try_attach(|py| {
+        let lp = locals.event_loop(py);
+        if is_loop_closed(&lp) {
+            return Err(bad("Python asyncio event loop is closed"));
+        }
+        let (tx, rx) = oneshot::channel();
+        let state = Arc::new(Mutex::new(CancelState::Pending));
+        let kind = StartKind::Scheduled(build(py)?, Arc::clone(&state), tx, rel);
+        let starter = CoroStarter(locals.clone(), Some(kind));
+        let cb = Py::new(py, starter).map_err(|e| bad(sanitize_py_err(py, &e)))?;
+        if let Err(err) = lp.call_method1(intern!(py, "call_soon_threadsafe"), (&cb,)) {
+            if let Some(StartKind::Scheduled(c, ..)) = cb.borrow_mut(py).1.take() {
+                close_if_coro(py, c.bind(py));
+            }
+            return Err(bad(sanitize_py_err(py, &err)));
+        }
+        Ok(PyCancellableFuture {
+            rx,
+            cancel_state: state,
+            locals,
+            release_if_orphaned: rel,
+            completed: false,
+        })
     })
-    .ok_or_else(|| SessionStoreError::backend("Python interpreter is unavailable"))??;
-
-    let outcome = future.await.map_err(|_| {
-        SessionStoreError::backend(
-            "Python asyncio event loop closed before session store operation completed",
-        )
-    })?;
-
-    Python::try_attach(|py| match outcome {
-        Ok(value) => {
-            let parsed = parse_result(py, value.bind(py));
-            drop(value);
-            parsed
-        }
+    .ok_or_else(no_py)??;
+    let e = |_| bad("event loop closed before completion");
+    let out = fut.await.map_err(e)?;
+    Python::try_attach(|py| match out {
+        Ok(val) => parse(py, val.bind(py)),
         Err(err) => Err(map_err(py, &err)),
     })
-    .ok_or_else(|| SessionStoreError::backend("Python interpreter is unavailable"))?
+    .ok_or_else(no_py)?
 }
-
-fn schedule_drop_release_with_locals(py: Python<'_>, lock_obj: Py<PyAny>, locals: &TaskLocals) {
-    let event_loop = locals.event_loop(py);
-    if !is_loop_closed(&event_loop) && is_loop_running(&event_loop) {
-        let cb = DropReleaseCallback {
-            lock_obj: Some(lock_obj),
-            event_loop: event_loop.clone().unbind(),
-            context: locals.context(py).unbind(),
-        };
-        if let Ok(cb) = Py::new(py, cb) {
-            let _ = event_loop.call_method1(intern!(py, "call_soon_threadsafe"), (cb,));
-        }
-    } else {
-        drop(lock_obj);
-    }
-}
-
 /// Schedules best-effort `lock_obj.release()` from `Drop` via `Python::try_attach`.
-pub(super) fn schedule_drop_release(
-    lock_obj: Py<PyAny>,
-    locals_tx: &watch::Sender<Option<TaskLocals>>,
-) {
+pub(super) fn schedule_drop_release(lk: Py<PyAny>, locals_tx: &LocalsTx) {
     let _ = Python::try_attach(|py| {
-        let locals = py.detach(|| locals_tx.borrow().clone());
-        if let Some(locals) = locals {
-            schedule_drop_release_with_locals(py, lock_obj, &locals);
-        } else {
-            drop(lock_obj);
+        if let Some(l) = py.detach(|| locals_tx.borrow().clone()) {
+            schedule_drop_with_locals(py, lk, &l);
         }
     });
 }
-
-pub(crate) fn is_loop_closed(event_loop: &Bound<'_, PyAny>) -> bool {
-    event_loop
-        .call_method0(intern!(event_loop.py(), "is_closed"))
-        .and_then(|v| v.extract::<bool>())
-        .unwrap_or(true)
-}
-
-fn is_loop_running(event_loop: &Bound<'_, PyAny>) -> bool {
-    event_loop
-        .call_method0(intern!(event_loop.py(), "is_running"))
-        .and_then(|v| v.extract::<bool>())
-        .unwrap_or(false)
-}
-
-async fn acquire_locals(
-    locals_tx: &watch::Sender<Option<TaskLocals>>,
-) -> Result<TaskLocals, SessionStoreError> {
-    let mut rx = locals_tx.subscribe();
-    if let Some(locals) = rx.borrow_and_update().clone() {
-        return Ok(locals);
+fn schedule_drop_with_locals(py: Python<'_>, lk: Py<PyAny>, locals: &TaskLocals) {
+    let lp = locals.event_loop(py);
+    if is_loop_closed(&lp) || !py_flag(&lp, intern!(py, "is_running"), false) {
+        return;
     }
-    loop {
-        rx.changed()
-            .await
-            .map_err(|_| SessionStoreError::backend("Python asyncio event loop is unavailable"))?;
-        if let Some(locals) = rx.borrow_and_update().clone() {
-            return Ok(locals);
-        }
+    let starter = CoroStarter(locals.clone(), Some(StartKind::DropRelease(lk)));
+    if let Ok(cb) = Py::new(py, starter) {
+        let _ = lp.call_method1(intern!(py, "call_soon_threadsafe"), (cb,));
     }
 }
-
-fn schedule_coro(
-    py: Python<'_>,
-    locals: &TaskLocals,
-    coro: Py<PyAny>,
-    release_if_orphaned: bool,
-) -> Result<PyCancellableFuture, SessionStoreError> {
-    let (tx, rx) = oneshot::channel();
-    let cancel_state = Arc::new(Mutex::new(CancelState::Pending));
-    let event_loop = locals.event_loop(py);
-    let cb = Py::new(
-        py,
-        ScheduleCoroutineCallback {
-            coro: Some(coro),
-            event_loop: event_loop.clone().unbind(),
-            context: locals.context(py).unbind(),
-            cancel_state: Arc::clone(&cancel_state),
-            tx: Some(tx),
-            release_if_orphaned,
-        },
-    )
-    .map_err(|err| SessionStoreError::backend(super::codec::sanitize_py_err(py, &err)))?;
-
-    if let Err(err) = event_loop.call_method1(intern!(py, "call_soon_threadsafe"), (&cb,)) {
-        if let Some(coro) = cb.borrow_mut(py).coro.take() {
-            close_if_coroutine(py, coro.bind(py));
-            drop(coro);
-        }
-        return Err(SessionStoreError::backend(super::codec::sanitize_py_err(
-            py, &err,
-        )));
-    }
-    Ok(PyCancellableFuture {
-        rx,
-        cancel_state,
-        locals: locals.clone(),
-        release_if_orphaned,
-        completed: false,
-    })
-}
-
 struct PyCancellableFuture {
-    rx: oneshot::Receiver<Result<Py<PyAny>, PyErr>>,
-    cancel_state: Arc<Mutex<CancelState>>,
+    rx: Rx,
+    cancel_state: SharedState,
     locals: TaskLocals,
     release_if_orphaned: bool,
     completed: bool,
 }
-
 impl Future for PyCancellableFuture {
-    type Output = Result<Result<Py<PyAny>, PyErr>, oneshot::error::RecvError>;
-
+    type Output = Result<PyOutcome, oneshot::error::RecvError>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match Pin::new(&mut self.rx).poll(cx) {
-            Poll::Ready(result) => {
-                self.completed = true;
-                Poll::Ready(result)
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        let r = Pin::new(&mut self.rx).poll(cx);
+        self.completed |= r.is_ready();
+        r
     }
 }
-
 impl Drop for PyCancellableFuture {
     fn drop(&mut self) {
         self.rx.close();
-        let task_to_cancel = {
-            let mut guard = self
-                .cancel_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match std::mem::replace(&mut *guard, CancelState::CancelledBeforeStart) {
-                CancelState::Started(task) => Some(task),
-                CancelState::Pending | CancelState::CancelledBeforeStart => None,
-            }
+        let task = match std::mem::replace(&mut *lock(&self.cancel_state), CancelState::Cancelled) {
+            CancelState::Started(t) => Some(t),
+            _ => None,
         };
         if self.completed {
             return;
         }
-        if self.release_if_orphaned
-            && let Ok(Ok(orphaned)) = self.rx.try_recv()
-        {
-            let _ = Python::try_attach(|py| {
-                schedule_drop_release_with_locals(py, orphaned, &self.locals);
-                drop(task_to_cancel);
-            });
-            return;
+        let mut orph = None;
+        if self.release_if_orphaned {
+            orph = self.rx.try_recv().ok().and_then(Result::ok);
         }
-        if let Some(task) = task_to_cancel {
+        if orph.is_some() || task.is_some() {
             let _ = Python::try_attach(|py| {
-                let event_loop = self.locals.event_loop(py);
-                if !is_loop_closed(&event_loop)
-                    && let Ok(cancel_fn) = task.bind(py).getattr(intern!(py, "cancel"))
-                {
-                    let _ =
-                        event_loop.call_method1(intern!(py, "call_soon_threadsafe"), (cancel_fn,));
+                if let Some(lk) = orph {
+                    schedule_drop_with_locals(py, lk, &self.locals);
+                } else if let Some(t) = &task {
+                    let lp = self.locals.event_loop(py);
+                    if !is_loop_closed(&lp)
+                        && let Ok(c) = t.bind(py).getattr(intern!(py, "cancel"))
+                    {
+                        let _ = lp.call_method1(intern!(py, "call_soon_threadsafe"), (c,));
+                    }
                 }
                 drop(task);
             });
         }
     }
 }
-
-#[pyclass]
-struct ScheduleCoroutineCallback {
-    coro: Option<Py<PyAny>>,
-    event_loop: Py<PyAny>,
-    context: Py<PyAny>,
-    cancel_state: Arc<Mutex<CancelState>>,
-    tx: Option<oneshot::Sender<Result<Py<PyAny>, PyErr>>>,
-    release_if_orphaned: bool,
+enum StartKind {
+    Scheduled(Py<PyAny>, SharedState, Tx, bool),
+    DropRelease(Py<PyAny>),
 }
-
+#[pyclass]
+struct CoroStarter(TaskLocals, Option<StartKind>);
 #[pymethods]
-impl ScheduleCoroutineCallback {
-    fn __call__(&mut self, py: Python<'_>) -> PyResult<()> {
-        let Some(coro) = self.coro.take() else {
-            return Ok(());
+impl CoroStarter {
+    fn __call__(&mut self, py: Python<'_>) {
+        let Some(kind) = self.1.take() else { return };
+        let (coro, state, tx, release_if_orphaned) = match kind {
+            StartKind::DropRelease(lk) => return spawn_drop_release(py, lk.bind(py), &self.0),
+            StartKind::Scheduled(c, s, tx, r) => (c, s, tx, r),
         };
-        let Some(tx) = self.tx.take() else {
-            close_if_coroutine(py, coro.bind(py));
-            return Ok(());
-        };
-        let cancelled = py.detach(|| {
-            matches!(
-                &*self
-                    .cancel_state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-                CancelState::CancelledBeforeStart
-            )
-        });
-        if cancelled {
-            close_if_coroutine(py, coro.bind(py));
-            return Ok(());
+        if py.detach(|| matches!(&*lock(&state), CancelState::Cancelled)) {
+            return close_if_coro(py, coro.bind(py));
         }
-
-        let task = match create_task_in_context(
-            py,
-            self.event_loop.bind(py),
-            self.context.bind(py),
-            coro.bind(py),
-        ) {
-            Ok(task) => task,
-            Err(err) => {
-                close_if_coroutine(py, coro.bind(py));
-                let _ = tx.send(Err(err));
-                return Ok(());
+        let task = match create_task(py, &self.0, coro.bind(py)) {
+            Ok(t) => t,
+            Err(e) => {
+                close_if_coro(py, coro.bind(py));
+                let _ = tx.send(Err(e));
+                return;
             }
         };
-
-        let done_cb = match Py::new(
-            py,
-            TaskDoneCallback {
-                tx: None,
-                release_if_orphaned: self.release_if_orphaned,
-                event_loop: self.event_loop.clone_ref(py),
-                context: self.context.clone_ref(py),
-            },
-        ) {
-            Ok(done_cb) => done_cb,
-            Err(err) => {
-                let _ = task.call_method0(intern!(py, "cancel"));
-                let _ = tx.send(Err(err));
-                return Ok(());
-            }
+        let cancel = || drop(task.call_method0(intern!(py, "cancel")));
+        let kind = TaskDoneKind::Scheduled {
+            tx: Some(tx),
+            release_if_orphaned,
+            locals: self.0.clone(),
         };
-        done_cb.borrow_mut(py).tx = Some(tx);
-        if let Err(err) = task.call_method1(intern!(py, "add_done_callback"), (&done_cb,)) {
-            let _ = task.call_method0(intern!(py, "cancel"));
-            if let Some(tx) = done_cb.borrow_mut(py).tx.take() {
-                let _ = tx.send(Err(err));
+        let Ok(cb) = Py::new(py, TaskDone { kind }) else {
+            return cancel();
+        };
+        if let Err(e) = task.call_method1(intern!(py, "add_done_callback"), (&cb,)) {
+            cancel();
+            if let TaskDoneKind::Scheduled { tx, .. } = &mut cb.borrow_mut(py).kind
+                && let Some(tx) = tx.take()
+            {
+                let _ = tx.send(Err(e));
             }
-            return Ok(());
-        }
-
-        let task_handle = task.clone().unbind();
-        let rejected = py.detach(|| {
-            let mut guard = self
-                .cancel_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match &*guard {
-                CancelState::CancelledBeforeStart => Some(task_handle),
-                CancelState::Pending | CancelState::Started(_) => {
-                    *guard = CancelState::Started(task_handle);
-                    None
-                }
-            }
-        });
-        if let Some(handle) = rejected {
-            drop(handle);
-            let _ = task.call_method0(intern!(py, "cancel"));
-        }
-        Ok(())
-    }
-}
-
-impl Drop for ScheduleCoroutineCallback {
-    fn drop(&mut self) {
-        if let Some(coro) = self.coro.take() {
-            let _ = Python::try_attach(|py| {
-                close_if_coroutine(py, coro.bind(py));
-                drop(coro);
-            });
-        }
-    }
-}
-
-#[pyclass]
-struct TaskDoneCallback {
-    tx: Option<oneshot::Sender<Result<Py<PyAny>, PyErr>>>,
-    release_if_orphaned: bool,
-    event_loop: Py<PyAny>,
-    context: Py<PyAny>,
-}
-
-#[pymethods]
-impl TaskDoneCallback {
-    fn __call__(&mut self, py: Python<'_>, task: &Bound<'_, PyAny>) -> PyResult<()> {
-        let result = task.call_method0(intern!(py, "result")).map(Bound::unbind);
-        if let Some(tx) = self.tx.take()
-            && let Err(Ok(orphaned)) = tx.send(result)
-            && self.release_if_orphaned
-        {
-            spawn_drop_release(
-                py,
-                orphaned.bind(py),
-                self.event_loop.bind(py),
-                self.context.bind(py),
-            );
-        }
-        Ok(())
-    }
-}
-
-#[pyclass]
-struct DropReleaseCallback {
-    lock_obj: Option<Py<PyAny>>,
-    event_loop: Py<PyAny>,
-    context: Py<PyAny>,
-}
-
-#[pymethods]
-impl DropReleaseCallback {
-    fn __call__(&mut self, py: Python<'_>) -> PyResult<()> {
-        if let Some(lock_obj) = self.lock_obj.take() {
-            spawn_drop_release(
-                py,
-                lock_obj.bind(py),
-                self.event_loop.bind(py),
-                self.context.bind(py),
-            );
-        }
-        Ok(())
-    }
-}
-
-#[pyclass]
-struct DropReleaseDoneCallback {
-    task_id: u64,
-}
-
-#[pymethods]
-impl DropReleaseDoneCallback {
-    fn __call__(&self, py: Python<'_>, task: &Bound<'_, PyAny>) -> PyResult<()> {
-        remove_drop_task(py, self.task_id);
-        let cancelled = task
-            .call_method0(intern!(py, "cancelled"))
-            .and_then(|v| v.extract::<bool>())
-            .unwrap_or(false);
-        if !cancelled {
-            let _ = task.call_method0(intern!(py, "exception"));
-        }
-        Ok(())
-    }
-}
-
-fn spawn_drop_release(
-    py: Python<'_>,
-    lock_obj: &Bound<'_, PyAny>,
-    event_loop: &Bound<'_, PyAny>,
-    context: &Bound<'_, PyAny>,
-) {
-    if is_loop_closed(event_loop) {
-        return;
-    }
-    let Ok(coro) = lock_obj.call_method0(intern!(py, "release")) else {
-        return;
-    };
-    let task = match create_task_in_context(py, event_loop, context, &coro) {
-        Ok(task) => task,
-        Err(_) => {
-            close_if_coroutine(py, &coro);
             return;
         }
-    };
-    let task_id = NEXT_DROP_TASK_ID.fetch_add(1, Ordering::Relaxed);
-    let task_ref = task.clone().unbind();
-    py.detach(|| {
-        drop_release_tasks()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(task_id, task_ref);
-    });
-    let added = Py::new(py, DropReleaseDoneCallback { task_id }).and_then(|cb| {
-        task.call_method1(intern!(py, "add_done_callback"), (&cb,))
-            .map(|_| ())
-    });
-    if added.is_err() {
-        remove_drop_task(py, task_id);
+        let h = task.clone().unbind();
+        if py.detach(|| set_started(&state, h)).is_some() {
+            cancel();
+        }
     }
 }
-
-fn create_task_in_context<'py>(
-    py: Python<'py>,
-    event_loop: &Bound<'py, PyAny>,
-    context: &Bound<'py, PyAny>,
-    coro: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let create_task = event_loop.getattr(intern!(py, "create_task"))?;
-    if context.is_none() {
-        create_task.call1((coro,))
-    } else {
-        let copied = context.call_method0(intern!(py, "copy"))?;
-        copied.call_method1(intern!(py, "run"), (&create_task, coro))
+impl Drop for CoroStarter {
+    fn drop(&mut self) {
+        if let Some(StartKind::Scheduled(c, ..)) = self.1.take() {
+            let _ = Python::try_attach(|py| close_if_coro(py, c.bind(py)));
+        }
     }
 }
-
-fn close_if_coroutine(py: Python<'_>, obj: &Bound<'_, PyAny>) {
-    if let Ok(close) = obj.getattr(intern!(py, "close"))
-        && close.is_callable()
+enum TaskDoneKind {
+    Scheduled {
+        tx: Option<Tx>,
+        release_if_orphaned: bool,
+        locals: TaskLocals,
+    },
+    DropRelease,
+}
+#[pyclass]
+struct TaskDone {
+    kind: TaskDoneKind,
+}
+#[pymethods]
+impl TaskDone {
+    fn __call__(&mut self, py: Python<'_>, task: &Bound<'_, PyAny>) {
+        match &mut self.kind {
+            TaskDoneKind::Scheduled {
+                tx,
+                release_if_orphaned: rel,
+                locals,
+            } => {
+                let Some(tx) = tx.take() else { return };
+                let r = task.call_method0(intern!(py, "result")).map(Bound::unbind);
+                if let Err(Ok(lk)) = tx.send(r)
+                    && *rel
+                {
+                    spawn_drop_release(py, lk.bind(py), locals);
+                }
+            }
+            TaskDoneKind::DropRelease => {
+                let key = task.as_ptr() as usize;
+                if py.detach(|| drop_tasks().remove(&key)).is_some()
+                    && !py_flag(task, intern!(py, "cancelled"), false)
+                {
+                    let _ = task.call_method0(intern!(py, "exception"));
+                }
+            }
+        }
+    }
+}
+fn set_started(state: &SharedState, h: Py<PyAny>) -> Option<Py<PyAny>> {
+    let mut g = lock(state);
+    if matches!(&*g, CancelState::Cancelled) {
+        return Some(h);
+    }
+    *g = CancelState::Started(h);
+    None
+}
+fn spawn_drop_release(py: Python<'_>, lk: &Bound<'_, PyAny>, locals: &TaskLocals) {
+    if !is_loop_closed(&locals.event_loop(py))
+        && let Ok(coro) = lk.call_method0(intern!(py, "release"))
     {
-        let _ = close.call0();
+        let Ok(task) = create_task(py, locals, &coro) else {
+            return close_if_coro(py, &coro);
+        };
+        let (key, tref) = (task.as_ptr() as usize, task.clone().unbind());
+        py.detach(|| drop_tasks().insert(key, tref));
+        let kind = TaskDoneKind::DropRelease;
+        let cb = Py::new(py, TaskDone { kind });
+        let add = cb.and_then(|c| task.call_method1(intern!(py, "add_done_callback"), (&c,)));
+        if add.is_err() {
+            drop(py.detach(|| drop_tasks().remove(&key)));
+        }
+    }
+}
+fn create_task<'py>(py: Python<'py>, l: &TaskLocals, c: &Bound<'py, PyAny>) -> PyRes<'py> {
+    let f = l.event_loop(py).getattr(intern!(py, "create_task"))?;
+    let ctx = l.context(py);
+    if ctx.is_none() {
+        return f.call1((c,));
+    }
+    let copy = ctx.call_method0(intern!(py, "copy"))?;
+    copy.call_method1(intern!(py, "run"), (&f, c))
+}
+fn close_if_coro(py: Python<'_>, o: &Bound<'_, PyAny>) {
+    if let Ok(c) = o.getattr(intern!(py, "close")) {
+        let _ = c.is_callable().then(|| c.call0());
     }
 }

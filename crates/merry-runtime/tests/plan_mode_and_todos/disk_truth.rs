@@ -310,8 +310,7 @@ async fn plan_documents_and_approve_plan_reread_external_disk_edits_without_over
             .path()
             .join(session_id.as_str())
             .join("plans")
-            .exists(),
-        "session store must not create legacy plans/ backup directory"
+            .exists()
     );
 
     // If workspace file is later deleted, plan_documents() falls back gracefully to in-session cache.
@@ -693,8 +692,7 @@ async fn distinct_workspace_plans_with_same_basename_disambiguate_file_names_and
             .path()
             .join(session_id.as_str())
             .join("plans")
-            .exists(),
-        "session store must not create legacy plans/ backup directory"
+            .exists()
     );
 
     // Delete both workspace files and cold-reload: metadata is preserved and missing disk bodies yield empty content.

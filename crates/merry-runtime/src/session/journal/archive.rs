@@ -42,24 +42,14 @@ pub(crate) struct PreparedJournalRotation {
 }
 
 /// Post-commit cleanup handle returned by [`write_pre_commit_archive_segment`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct PreparedArchiveCommit {
     archive_config: Option<ArchiveConfig>,
     new_index_row: Option<IndexRow>,
-    written_jsonl_key: Option<SessionBlobKey>,
-    written_md_key: Option<SessionBlobKey>,
+    written_keys: Vec<SessionBlobKey>,
 }
 
 impl PreparedArchiveCommit {
-    pub(crate) const fn none() -> Self {
-        Self {
-            archive_config: None,
-            new_index_row: None,
-            written_jsonl_key: None,
-            written_md_key: None,
-        }
-    }
-
     /// Best-effort deletes pre-commit archive segment blobs if compaction is
     /// cancelled or fails before the atomic `replace_journal` commit lands.
     pub(crate) async fn cleanup_uncommitted(
@@ -67,17 +57,9 @@ impl PreparedArchiveCommit {
         store: &dyn SessionStore,
         session_id: &SessionId,
     ) {
-        for key in [self.written_md_key, self.written_jsonl_key]
-            .into_iter()
-            .flatten()
-        {
+        for key in self.written_keys.into_iter().rev() {
             if let Err(error) = store.delete_blob(session_id, &key).await {
-                tracing::warn!(
-                    session_id = %session_id,
-                    blob_key = %key,
-                    error = %error,
-                    "failed to clean up uncommitted pre-commit archive blob"
-                );
+                tracing::warn!(%session_id, blob_key = %key, %error, "failed to clean up uncommitted archive blob");
             }
         }
     }
@@ -123,72 +105,50 @@ pub(crate) fn prepare_journal_rotation(
     })
 }
 
-/// Performs strictly additive pre-commit archive writes (`archive/seg_NNNN.jsonl`
-/// and optional `archive/seg_NNNN.md`) before `replace_journal`.
-///
-/// Never deletes old segments or overwrites `archive/INDEX.md` prior to the
-/// atomic commit point.
+/// Performs strictly additive pre-commit archive writes before `replace_journal`.
 pub(crate) async fn write_pre_commit_archive_segment(
     store: &dyn SessionStore,
     rotation: &PreparedJournalRotation,
 ) -> Result<PreparedArchiveCommit, SessionStoreError> {
     let Some(config) = rotation.archive_config else {
-        return Ok(PreparedArchiveCommit::none());
+        return Ok(PreparedArchiveCommit::default());
     };
-
-    let existing_segments = list_archive_segments(store, &rotation.session_id).await?;
-    let next_segment = existing_segments
+    let next = list_archive_segments(store, &rotation.session_id)
+        .await?
         .last()
         .map_or(1, |seg| seg.number.saturating_add(1));
 
-    let mut written_jsonl_key = None;
+    let mut commit = PreparedArchiveCommit {
+        archive_config: Some(config),
+        ..Default::default()
+    };
     if let Some(archive_bytes) = rotation.archive_jsonl_bytes.as_deref() {
-        let key = segment_jsonl_key(next_segment);
+        let key = segment_key(next, "jsonl");
         store
             .put_blob(&rotation.session_id, &key, archive_bytes)
             .await?;
-        written_jsonl_key = Some(key);
+        commit.written_keys.push(key);
     }
-
-    let mut new_index_row = None;
-    let mut written_md_key = None;
     if let Some(markdown) = rotation.markdown.as_ref() {
-        let doc = markdown.render_document(next_segment);
-        let key = segment_md_key(next_segment);
+        let doc = markdown.render_document(next);
+        let key = segment_key(next, "md");
         if let Err(error) = store
             .put_blob(&rotation.session_id, &key, doc.as_bytes())
             .await
         {
-            if let Some(jsonl_key) = written_jsonl_key.as_ref()
-                && let Err(cleanup_error) = store.delete_blob(&rotation.session_id, jsonl_key).await
-            {
-                tracing::warn!(
-                    session_id = %rotation.session_id,
-                    blob_key = %jsonl_key,
-                    error = %cleanup_error,
-                    "failed to clean up archive jsonl blob after markdown write error"
-                );
-            }
+            commit
+                .cleanup_uncommitted(store, &rotation.session_id)
+                .await;
             return Err(error);
         }
-        written_md_key = Some(key);
-        new_index_row = Some(markdown.index_row(next_segment));
+        commit.written_keys.push(key);
+        commit.new_index_row = Some(markdown.index_row(next));
     }
-
-    Ok(PreparedArchiveCommit {
-        archive_config: Some(config),
-        new_index_row,
-        written_jsonl_key,
-        written_md_key,
-    })
+    Ok(commit)
 }
 
-/// Runs best-effort post-commit cleanup after `replace_journal` has landed:
-/// evicts excess old archive segments, rewrites `archive/INDEX.md`, and GCs
-/// unreferenced images.
-///
-/// Failures are logged at `warn` and never propagated as errors to avoid
-/// split-brain reporting after the journal commit has already succeeded.
+/// Best-effort post-commit cleanup after `replace_journal`: retention eviction,
+/// `archive/INDEX.md` update, and orphan image GC (logs `warn`, never returns `Err`).
 pub(crate) async fn run_post_commit_rotation_cleanup(
     store: &dyn SessionStore,
     session_id: &SessionId,
@@ -197,77 +157,64 @@ pub(crate) async fn run_post_commit_rotation_cleanup(
 ) {
     if let Some(config) = archive_commit.archive_config {
         match enforce_archive_retention(store, session_id, &config).await {
-            Ok(surviving_numbers) => {
-                if config.export_markdown()
-                    && let Err(error) = update_index_markdown(
-                        store,
-                        session_id,
-                        archive_commit.new_index_row,
-                        &surviving_numbers,
-                    )
-                    .await
+            Ok(surviving) if config.export_markdown() => {
+                if let Err(error) = update_index_markdown(
+                    store,
+                    session_id,
+                    archive_commit.new_index_row,
+                    &surviving,
+                )
+                .await
                 {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        error = %error,
-                        "failed to update archive/INDEX.md after compaction rotation"
-                    );
+                    tracing::warn!(%session_id, %error, "failed to update archive/INDEX.md");
                 }
             }
+            Ok(_) => {}
             Err(error) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    error = %error,
-                    "failed to enforce archive retention after compaction rotation"
-                );
+                tracing::warn!(%session_id, %error, "failed to enforce archive retention")
             }
         }
     }
-
     if store.supports_blobs()
         && let Err(error) = gc_orphan_images(store, session_id, live_journal_bytes).await
         && !matches!(error, SessionStoreError::Unsupported { .. })
     {
-        tracing::warn!(
-            session_id = %session_id,
-            error = %error,
-            "failed to garbage-collect orphan session images after rotation"
-        );
+        tracing::warn!(%session_id, %error, "failed to garbage-collect orphan session images");
     }
 }
 
-/// Lists surviving archived segment numbers in ascending chronological order (`1, 2, ...`).
-///
-/// Returns `Ok(Vec::new())` when the store does not support blob operations.
+/// Lists surviving archived segment numbers in ascending order (`1, 2, ...`).
 pub(crate) async fn list_archived_segment_numbers(
     store: &dyn SessionStore,
     session_id: &SessionId,
 ) -> Result<Vec<u32>, SessionStoreError> {
-    let entries = match store.list_blobs(session_id, &archive_prefix()).await {
+    let entries = match store
+        .list_blobs(session_id, &blob_prefix(ARCHIVE_PREFIX))
+        .await
+    {
         Ok(entries) => entries,
         Err(SessionStoreError::Unsupported { .. }) => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    let mut numbers = entries
+    let mut numbers: Vec<u32> = entries
         .iter()
-        .filter_map(|entry| parse_segment_jsonl_key(&entry.key))
-        .collect::<Vec<_>>();
+        .filter_map(|e| parse_segment_key(&e.key, ".jsonl"))
+        .collect();
     numbers.sort_unstable();
     numbers.dedup();
     Ok(numbers)
 }
 
-/// Loads one archived `archive/seg_NNNN.jsonl` segment as UI/SDK transcript items
-/// for on-demand upward scrollback paging.
-///
-/// Returns `Ok(Vec::new())` when the segment is absent or blobs are unsupported.
+/// Loads one archived `archive/seg_NNNN.jsonl` segment as UI/SDK transcript items.
 pub(crate) async fn read_archived_segment_transcript(
     store: &dyn SessionStore,
     session_id: &SessionId,
     segment_number: u32,
 ) -> Result<Vec<SessionTranscriptItem>, SessionStoreError> {
-    let key = segment_jsonl_key(segment_number);
-    let bytes = match store.get_blob(session_id, &key).await {
+    let bytes = match store
+        .get_blob(session_id, &segment_key(segment_number, "jsonl"))
+        .await
+    {
         Ok(Some(bytes)) => bytes,
         Ok(None) | Err(SessionStoreError::Unsupported { .. }) => return Ok(Vec::new()),
         Err(error) => return Err(error),
@@ -280,19 +227,21 @@ pub(crate) async fn read_archived_segment_transcript(
         .collect())
 }
 
-/// Scans archived `archive/seg_NNNN.jsonl` blobs from newest to oldest to retrieve
-/// the full output of a pruned tool call on demand.
-///
-/// Returns `Ok(None)` when no matching output exists or blobs are unsupported.
+/// Scans archived `archive/seg_NNNN.jsonl` blobs newest-first for a pruned tool output.
 pub(crate) async fn read_archived_tool_output(
     store: &dyn SessionStore,
     session_id: &SessionId,
     call_id: &ToolCallId,
 ) -> Result<Option<ToolOutput>, SessionStoreError> {
-    let numbers = list_archived_segment_numbers(store, session_id).await?;
-    for number in numbers.into_iter().rev() {
-        let key = segment_jsonl_key(number);
-        let bytes = match store.get_blob(session_id, &key).await {
+    for number in list_archived_segment_numbers(store, session_id)
+        .await?
+        .into_iter()
+        .rev()
+    {
+        let bytes = match store
+            .get_blob(session_id, &segment_key(number, "jsonl"))
+            .await
+        {
             Ok(Some(bytes)) => bytes,
             Ok(None) => continue,
             Err(SessionStoreError::Unsupported { .. }) => return Ok(None),
@@ -317,32 +266,30 @@ async fn list_archive_segments(
     store: &dyn SessionStore,
     session_id: &SessionId,
 ) -> Result<Vec<ArchiveSegmentInfo>, SessionStoreError> {
-    let entries = store.list_blobs(session_id, &archive_prefix()).await?;
-    let mut jsonl_by_num = BTreeMap::<u32, (SessionBlobKey, u64)>::new();
-    let mut md_by_num = BTreeMap::<u32, (SessionBlobKey, u64)>::new();
-
-    for entry in entries {
-        if let Some(number) = parse_segment_jsonl_key(&entry.key) {
-            jsonl_by_num.insert(number, (entry.key, entry.size_bytes));
-        } else if let Some(number) = parse_segment_md_key(&entry.key) {
-            md_by_num.insert(number, (entry.key, entry.size_bytes));
+    let mut jsonl = BTreeMap::new();
+    let mut md = BTreeMap::new();
+    for e in store
+        .list_blobs(session_id, &blob_prefix(ARCHIVE_PREFIX))
+        .await?
+    {
+        if let Some(n) = parse_segment_key(&e.key, ".jsonl") {
+            jsonl.insert(n, (e.key, e.size_bytes));
+        } else if let Some(n) = parse_segment_key(&e.key, ".md") {
+            md.insert(n, (e.key, e.size_bytes));
         }
     }
-
-    let mut segments = Vec::with_capacity(jsonl_by_num.len());
-    for (number, (jsonl_key, jsonl_bytes)) in jsonl_by_num {
-        let (md_key, md_bytes) = match md_by_num.remove(&number) {
-            Some((key, bytes)) => (Some(key), bytes),
-            None => (None, 0),
-        };
-        segments.push(ArchiveSegmentInfo {
-            number,
-            jsonl_key,
-            md_key,
-            total_bytes: jsonl_bytes.saturating_add(md_bytes),
-        });
-    }
-    Ok(segments)
+    Ok(jsonl
+        .into_iter()
+        .map(|(number, (jsonl_key, j_bytes))| {
+            let (md_key, m_bytes) = md.remove(&number).map_or((None, 0), |(k, b)| (Some(k), b));
+            ArchiveSegmentInfo {
+                number,
+                jsonl_key,
+                md_key,
+                total_bytes: j_bytes.saturating_add(m_bytes),
+            }
+        })
+        .collect())
 }
 
 async fn enforce_archive_retention(
@@ -387,11 +334,12 @@ async fn update_index_markdown(
     new_row: Option<IndexRow>,
     surviving_numbers: &BTreeSet<u32>,
 ) -> Result<(), SessionStoreError> {
-    let key = index_md_key();
-    let existing_content = match store.get_blob(session_id, &key).await? {
-        Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        None => String::new(),
-    };
+    let key = blob_key(INDEX_BLOB_KEY);
+    let existing_content = store
+        .get_blob(session_id, &key)
+        .await?
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     let mut rows = parse_index_markdown(&existing_content)
         .into_iter()
         .filter(|row| surviving_numbers.contains(&row.segment_number))
@@ -415,7 +363,9 @@ async fn gc_orphan_images(
     session_id: &SessionId,
     live_journal_bytes: &[u8],
 ) -> Result<(), SessionStoreError> {
-    let image_blobs = store.list_blobs(session_id, &images_prefix()).await?;
+    let image_blobs = store
+        .list_blobs(session_id, &blob_prefix(IMAGES_PREFIX))
+        .await?;
     if image_blobs.is_empty() {
         return Ok(());
     }
@@ -437,7 +387,7 @@ async fn gc_orphan_images(
             .key
             .as_str()
             .strip_prefix(IMAGES_PREFIX)
-            .and_then(|name| name.strip_suffix(".png"))
+            .and_then(|n| n.strip_suffix(".png"))
             .filter(|stem| is_image_id(stem))
         else {
             continue;
@@ -449,40 +399,22 @@ async fn gc_orphan_images(
     Ok(())
 }
 
-fn archive_prefix() -> SessionBlobPrefix {
-    SessionBlobPrefix::new(ARCHIVE_PREFIX).expect("static archive prefix is valid")
+fn blob_prefix(prefix: &str) -> SessionBlobPrefix {
+    SessionBlobPrefix::new(prefix).expect("static blob prefix is valid")
 }
 
-fn images_prefix() -> SessionBlobPrefix {
-    SessionBlobPrefix::new(IMAGES_PREFIX).expect("static images prefix is valid")
+fn blob_key(key: impl Into<String>) -> SessionBlobKey {
+    SessionBlobKey::new(key).expect("archive blob key is valid")
 }
 
-fn segment_jsonl_key(number: u32) -> SessionBlobKey {
-    SessionBlobKey::new(format!("{ARCHIVE_PREFIX}seg_{number:04}.jsonl"))
-        .expect("formatted archive segment jsonl key is valid")
+fn segment_key(number: u32, ext: &str) -> SessionBlobKey {
+    blob_key(format!("{ARCHIVE_PREFIX}seg_{number:04}.{ext}"))
 }
 
-fn segment_md_key(number: u32) -> SessionBlobKey {
-    SessionBlobKey::new(format!("{ARCHIVE_PREFIX}seg_{number:04}.md"))
-        .expect("formatted archive segment md key is valid")
-}
-
-fn index_md_key() -> SessionBlobKey {
-    SessionBlobKey::new(INDEX_BLOB_KEY).expect("static archive index key is valid")
-}
-
-fn parse_segment_jsonl_key(key: &SessionBlobKey) -> Option<u32> {
-    let rest = key
-        .as_str()
+fn parse_segment_key(key: &SessionBlobKey, ext: &str) -> Option<u32> {
+    key.as_str()
         .strip_prefix("archive/seg_")?
-        .strip_suffix(".jsonl")?;
-    rest.parse::<u32>().ok()
-}
-
-fn parse_segment_md_key(key: &SessionBlobKey) -> Option<u32> {
-    let rest = key
-        .as_str()
-        .strip_prefix("archive/seg_")?
-        .strip_suffix(".md")?;
-    rest.parse::<u32>().ok()
+        .strip_suffix(ext)?
+        .parse()
+        .ok()
 }

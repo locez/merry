@@ -325,11 +325,9 @@ class _RunControlMixin:
             raise _decode_native_error(error) from error
 
     async def save_session(self, store: SessionStoreInput | None = None) -> None:
-        """Persist the session at an idle boundary to its configured or explicit store."""
+        """Persist the session at an idle boundary."""
 
-        resolved = (
-            None if store is None else resolve_store_arg(store, param_name="store")
-        )
+        resolved = None if store is None else resolve_store_arg(store)
         try:
             await self._native.save_session(resolved)
         except NativeMerryError as error:

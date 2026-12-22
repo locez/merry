@@ -20,21 +20,17 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+type Store = Arc<dyn SessionStore>;
+
 struct BuilderState {
     inner: AgentBuilder,
     provider_config: Option<ProviderConfig>,
     compaction_provider_config: Option<ProviderConfig>,
     bearer_token_provider: Option<Arc<dyn HostBearerTokenProvider>>,
-    session_store: Option<Arc<dyn SessionStore>>,
+    session_store: Option<Store>,
     prompt_profile: Option<PromptProfile>,
     progress_commentary: Option<bool>,
     structured_output_retry_policy: Option<StructuredOutputRetryPolicy>,
-    mcp_servers: Vec<McpServerConfigRecord>,
-}
-
-struct FinalizedBuilder {
-    builder: AgentBuilder,
-    session_store: Option<Arc<dyn SessionStore>>,
     mcp_servers: Vec<McpServerConfigRecord>,
 }
 
@@ -183,7 +179,7 @@ impl MerryAgentBuilder {
             mcp_servers,
             ..
         } = state;
-        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(path));
+        let store: Store = Arc::new(FileSessionStore::new(path));
         let inner = inner.session_store(Arc::clone(&store));
         *guard = Some(BuilderState {
             inner,
@@ -283,11 +279,7 @@ impl MerryAgentBuilder {
     /// Fails with a `Config` error if MCP servers are configured; use
     /// [`Self::build`] when MCP server discovery is required.
     pub fn build_sync(&self) -> Result<Arc<MerryAgent>, MerryFfiError> {
-        let FinalizedBuilder {
-            builder,
-            session_store,
-            mcp_servers,
-        } = self.take_finalized_state()?;
+        let (builder, session_store, mcp_servers) = self.take_finalized_state()?;
         if !mcp_servers.is_empty() {
             return Err(error::config_error(
                 "build_sync cannot perform async MCP server discovery; call async build() instead",
@@ -300,11 +292,7 @@ impl MerryAgentBuilder {
     /// Builds a new [`MerryAgent`], discovering any configured HTTP MCP servers
     /// asynchronously without blocking the caller thread.
     pub async fn build(&self) -> Result<Arc<MerryAgent>, MerryFfiError> {
-        let FinalizedBuilder {
-            mut builder,
-            session_store,
-            mcp_servers,
-        } = self.take_finalized_state()?;
+        let (mut builder, session_store, mcp_servers) = self.take_finalized_state()?;
         builder = attach_mcp_servers(builder, &mcp_servers).await?;
         let agent = builder.build().map_err(error::from_agent_build_error)?;
         Ok(Arc::new(MerryAgent::new(agent, session_store)))
@@ -313,31 +301,20 @@ impl MerryAgentBuilder {
     /// Resumes an existing session from `path` (or the configured session store),
     /// discovering any configured HTTP MCP servers asynchronously.
     pub async fn resume(&self, path: Option<String>) -> Result<Arc<MerryAgent>, MerryFfiError> {
-        let FinalizedBuilder {
-            mut builder,
-            session_store,
-            mcp_servers,
-        } = self.take_finalized_state()?;
-        let resolved_store: Arc<dyn SessionStore> = match path {
-            Some(path) => {
-                if path.trim().is_empty() {
-                    return Err(error::config_error("session store path must not be empty"));
-                }
-                Arc::new(FileSessionStore::new(path))
-            }
-            None => session_store.ok_or_else(|| {
-                error::config_error(
-                    "resume requires a path or a previously configured session store",
-                )
-            })?,
-        };
+        let (mut builder, session_store, mcp_servers) = self.take_finalized_state()?;
+        if path.as_deref().is_some_and(|p| p.trim().is_empty()) {
+            return Err(error::config_error("session store path must not be empty"));
+        }
+        let explicit = path.map(|p| Arc::new(FileSessionStore::new(p)) as Store);
+        let store = explicit.or(session_store).ok_or_else(|| {
+            error::config_error("resume requires a path or a previously configured session store")
+        })?;
         builder = attach_mcp_servers(builder, &mcp_servers).await?;
-        let final_store = Some(Arc::clone(&resolved_store));
         let agent = builder
-            .resume_from_store(resolved_store)
+            .resume_from_store(Arc::clone(&store))
             .await
             .map_err(error::from_agent_build_error)?;
-        Ok(Arc::new(MerryAgent::new(agent, final_store)))
+        Ok(Arc::new(MerryAgent::new(agent, Some(store))))
     }
 }
 
@@ -393,7 +370,9 @@ impl MerryAgentBuilder {
         }
     }
 
-    fn take_finalized_state(&self) -> Result<FinalizedBuilder, MerryFfiError> {
+    fn take_finalized_state(
+        &self,
+    ) -> Result<(AgentBuilder, Option<Store>, Vec<McpServerConfigRecord>), MerryFfiError> {
         let mut guard = self
             .state
             .lock()
@@ -442,11 +421,7 @@ impl MerryAgentBuilder {
         if let Some(policy) = state.structured_output_retry_policy {
             builder = builder.structured_output_retry_policy(policy);
         }
-        Ok(FinalizedBuilder {
-            builder,
-            session_store: state.session_store,
-            mcp_servers: state.mcp_servers,
-        })
+        Ok((builder, state.session_store, state.mcp_servers))
     }
 }
 

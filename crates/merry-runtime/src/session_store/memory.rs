@@ -1,121 +1,76 @@
 //! In-memory [`SessionStore`] implementation for zero-disk testing and ephemeral hosts.
 
 use super::{
-    SessionBlobEntry, SessionBlobKey, SessionBlobPrefix, SessionReservation,
-    SessionReservationGuard, SessionStore, SessionStoreError, SessionStoreFuture,
+    SessionBlobEntry as BlobEntry, SessionBlobKey as BlobKey, SessionBlobPrefix as Pref,
+    SessionReservation as Res, SessionReservationGuard, SessionStore, SessionStoreError as SE,
+    SessionStoreFuture, protocol::StoreFut,
 };
 use merry_core::SessionId;
 use std::{
     collections::BTreeMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::AtomicU64, atomic::Ordering},
 };
 
-static NEXT_MEMORY_STORE_ID: AtomicU64 = AtomicU64::new(1);
+type Key = (String, SessionId);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Default)]
-struct InMemorySessionEntry {
+struct Entry {
     journal: Option<Vec<u8>>,
-    blobs: BTreeMap<SessionBlobKey, Vec<u8>>,
+    blobs: BTreeMap<BlobKey, Vec<u8>>,
 }
-
 #[derive(Debug, Default)]
-struct InMemoryStoreState {
-    sessions: BTreeMap<(String, SessionId), InMemorySessionEntry>,
-    locks: BTreeMap<(String, SessionId), u64>,
-    next_lock_token: u64,
+struct State {
+    sessions: BTreeMap<Key, Entry>,
+    locks: BTreeMap<Key, u64>,
+    next_token: u64,
 }
-
 #[derive(Debug)]
-struct InMemoryReservationGuard {
-    namespace: String,
-    session_id: SessionId,
-    token: u64,
-    state: Arc<Mutex<InMemoryStoreState>>,
-}
-
-impl InMemoryReservationGuard {
-    fn unlock(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (self.namespace.clone(), self.session_id.clone());
-        if state.locks.get(&key) == Some(&self.token) {
-            state.locks.remove(&key);
+struct Guard(Key, u64, Arc<Mutex<State>>);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let mut s = lock_state(&self.2);
+        if s.locks.get(&self.0) == Some(&self.1) {
+            s.locks.remove(&self.0);
         }
     }
 }
-
-impl Drop for InMemoryReservationGuard {
-    fn drop(&mut self) {
-        self.unlock();
-    }
-}
-
-impl SessionReservationGuard for InMemoryReservationGuard {
+impl SessionReservationGuard for Guard {
     fn release(self: Box<Self>) -> SessionStoreFuture<'static, ()> {
-        Box::pin(async move {
-            self.unlock();
-        })
+        Box::pin(async move { drop(self) })
     }
 }
 
 /// Thread-safe, cloneable in-memory [`SessionStore`].
-///
-/// Clones share the same underlying state and [`SessionStore::store_identity`],
-/// while distinct [`Self::new`] calls allocate isolated instances with unique
-/// identities. Child views returned by [`SessionStore::subagents_store`] share
-/// the backing mutex while using a distinct scoped namespace and identity.
 #[derive(Debug, Clone)]
-pub struct InMemorySessionStore {
-    identity: String,
-    state: Arc<Mutex<InMemoryStoreState>>,
-}
+pub struct InMemorySessionStore(String, Arc<Mutex<State>>);
 
 impl InMemorySessionStore {
     /// Creates a new isolated in-memory session store with a unique identity.
     #[must_use]
     pub fn new() -> Self {
-        let id = NEXT_MEMORY_STORE_ID.fetch_add(1, Ordering::Relaxed);
-        Self {
-            identity: format!("memory:{id}"),
-            state: Arc::new(Mutex::new(InMemoryStoreState::default())),
-        }
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Self(format!("memory:{id}"), Arc::default())
     }
-
-    fn key(&self, session_id: &SessionId) -> (String, SessionId) {
-        (self.identity.clone(), session_id.clone())
+    fn with_key<'a, T: Send + 'a>(
+        &'a self,
+        id: &'a SessionId,
+        f: impl FnOnce(&mut State, Key) -> Result<T, SE> + Send + 'a,
+    ) -> StoreFut<'a, T> {
+        Box::pin(async move { f(&mut lock_state(&self.1), (self.0.clone(), id.clone())) })
     }
-
-    fn reserve_sync(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<SessionReservation, SessionStoreError> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = self.key(session_id);
-        if state.locks.contains_key(&key) {
-            return Err(SessionStoreError::SessionAlreadyReserved {
-                session_id: session_id.clone(),
-            });
+    fn reserve_sync(&self, id: &SessionId) -> Result<Res, SE> {
+        let mut s = lock_state(&self.1);
+        let key = (self.0.clone(), id.clone());
+        if s.locks.contains_key(&key) {
+            return Err(busy(id));
         }
-        state.next_lock_token = state.next_lock_token.wrapping_add(1);
-        let token = state.next_lock_token;
-        state.locks.insert(key, token);
-        Ok(SessionReservation::new(InMemoryReservationGuard {
-            namespace: self.identity.clone(),
-            session_id: session_id.clone(),
-            token,
-            state: Arc::clone(&self.state),
-        }))
+        s.next_token = s.next_token.wrapping_add(1);
+        let tok = s.next_token;
+        s.locks.insert(key.clone(), tok);
+        Ok(Res::new(Guard(key, tok, Arc::clone(&self.1))))
     }
 }
-
 impl Default for InMemorySessionStore {
     fn default() -> Self {
         Self::new()
@@ -123,243 +78,95 @@ impl Default for InMemorySessionStore {
 }
 
 impl SessionStore for InMemorySessionStore {
-    fn read_journal<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> SessionStoreFuture<'a, Result<Option<Vec<u8>>, SessionStoreError>> {
-        Box::pin(async move {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(state
-                .sessions
-                .get(&self.key(session_id))
-                .and_then(|entry| entry.journal.clone()))
+    fn read_journal<'a>(&'a self, id: &'a SessionId) -> StoreFut<'a, Option<Vec<u8>>> {
+        self.with_key(id, |s, k| {
+            Ok(s.sessions.get(&k).and_then(|e| e.journal.clone()))
         })
     }
-
-    fn append_journal<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        header: &'a [u8],
-        commit: &'a [u8],
-    ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-        Box::pin(async move {
-            if commit.is_empty() {
-                return Ok(());
-            }
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = state.sessions.entry(self.key(session_id)).or_default();
-            match &mut entry.journal {
-                Some(existing) if !existing.is_empty() => {
-                    existing.extend_from_slice(commit);
-                }
-                slot => {
-                    let mut bytes = Vec::with_capacity(header.len() + commit.len());
-                    bytes.extend_from_slice(header);
-                    bytes.extend_from_slice(commit);
-                    *slot = Some(bytes);
+    fn append_journal<'a>(&'a self, id: &'a SessionId, h: &'a [u8], c: &'a [u8]) -> StoreFut<'a> {
+        self.with_key(id, move |s, k| {
+            if !c.is_empty() {
+                match &mut s.sessions.entry(k).or_default().journal {
+                    Some(cur) if !cur.is_empty() => cur.extend_from_slice(c),
+                    slot => *slot = Some([h, c].concat()),
                 }
             }
             Ok(())
         })
     }
-
-    fn replace_journal<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        data: &'a [u8],
-    ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-        Box::pin(async move {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = state.sessions.entry(self.key(session_id)).or_default();
-            entry.journal = Some(data.to_vec());
+    fn replace_journal<'a>(&'a self, id: &'a SessionId, d: &'a [u8]) -> StoreFut<'a> {
+        self.with_key(id, move |s, k| {
+            s.sessions.entry(k).or_default().journal = Some(d.to_vec());
             Ok(())
         })
     }
-
-    fn delete_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-        Box::pin(async move {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let key = self.key(session_id);
-            if state.locks.contains_key(&key) {
-                return Err(SessionStoreError::SessionAlreadyReserved {
-                    session_id: session_id.clone(),
-                });
+    fn delete_session<'a>(&'a self, id: &'a SessionId) -> StoreFut<'a> {
+        self.with_key(id, move |s, k| {
+            if s.locks.contains_key(&k) {
+                return Err(busy(id));
             }
-            state.sessions.remove(&key);
+            s.sessions.remove(&k);
             Ok(())
         })
     }
-
-    fn contains_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> SessionStoreFuture<'a, Result<bool, SessionStoreError>> {
-        Box::pin(async move {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(state
-                .sessions
-                .get(&self.key(session_id))
-                .is_some_and(|entry| entry.journal.is_some()))
-        })
-    }
-
     fn supports_blobs(&self) -> bool {
         true
     }
-
-    fn put_blob<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        key: &'a SessionBlobKey,
-        data: &'a [u8],
-    ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-        Box::pin(async move {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = state.sessions.entry(self.key(session_id)).or_default();
-            entry.blobs.insert(key.clone(), data.to_vec());
+    fn put_blob<'a>(&'a self, id: &'a SessionId, k: &'a BlobKey, d: &'a [u8]) -> StoreFut<'a> {
+        self.with_key(id, move |s, sk| {
+            let e = s.sessions.entry(sk).or_default();
+            e.blobs.insert(k.clone(), d.to_vec());
             Ok(())
         })
     }
-
-    fn get_blob<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        key: &'a SessionBlobKey,
-    ) -> SessionStoreFuture<'a, Result<Option<Vec<u8>>, SessionStoreError>> {
-        Box::pin(async move {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(state
-                .sessions
-                .get(&self.key(session_id))
-                .and_then(|entry| entry.blobs.get(key).cloned()))
+    fn get_blob<'a>(&'a self, id: &'a SessionId, k: &'a BlobKey) -> StoreFut<'a, Option<Vec<u8>>> {
+        self.with_key(id, move |s, sk| {
+            Ok(s.sessions.get(&sk).and_then(|e| e.blobs.get(k).cloned()))
         })
     }
-
-    fn list_blobs<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        prefix: &'a SessionBlobPrefix,
-    ) -> SessionStoreFuture<'a, Result<Vec<SessionBlobEntry>, SessionStoreError>> {
-        Box::pin(async move {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(state
-                .sessions
-                .get(&self.key(session_id))
-                .map(|entry| {
-                    entry
-                        .blobs
-                        .iter()
-                        .filter(|(blob_key, _)| prefix.matches(blob_key))
-                        .map(|(blob_key, bytes)| SessionBlobEntry {
-                            key: blob_key.clone(),
-                            size_bytes: bytes.len() as u64,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default())
+    fn list_blobs<'a>(&'a self, id: &'a SessionId, p: &'a Pref) -> StoreFut<'a, Vec<BlobEntry>> {
+        self.with_key(id, move |s, k| {
+            let iter = s.sessions.get(&k).into_iter().flat_map(|e| e.blobs.iter());
+            let entries = iter
+                .filter(|(bk, _)| p.matches(bk))
+                .map(|(bk, b)| BlobEntry {
+                    key: bk.clone(),
+                    size_bytes: b.len() as u64,
+                });
+            Ok(entries.collect())
         })
     }
-
-    fn delete_blob<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        key: &'a SessionBlobKey,
-    ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-        Box::pin(async move {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = state.sessions.get_mut(&self.key(session_id)) {
-                entry.blobs.remove(key);
+    fn delete_blob<'a>(&'a self, id: &'a SessionId, k: &'a BlobKey) -> StoreFut<'a> {
+        self.with_key(id, move |s, sk| {
+            if let Some(e) = s.sessions.get_mut(&sk) {
+                e.blobs.remove(k);
             }
             Ok(())
         })
     }
-
-    fn reserve_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> SessionStoreFuture<'a, Result<SessionReservation, SessionStoreError>> {
-        Box::pin(async move { self.reserve_sync(session_id) })
+    fn reserve_session<'a>(&'a self, id: &'a SessionId) -> StoreFut<'a, Res> {
+        Box::pin(async move { self.reserve_sync(id) })
     }
-
-    fn is_session_reserved<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> SessionStoreFuture<'a, Result<bool, SessionStoreError>> {
-        Box::pin(async move {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(state.locks.contains_key(&self.key(session_id)))
-        })
+    fn is_session_reserved<'a>(&'a self, id: &'a SessionId) -> StoreFut<'a, bool> {
+        self.with_key(id, |s, k| Ok(s.locks.contains_key(&k)))
     }
-
-    fn try_reserve_session_sync(
-        &self,
-        session_id: &SessionId,
-    ) -> Option<Result<SessionReservation, SessionStoreError>> {
-        Some(self.reserve_sync(session_id))
+    fn try_reserve_session_sync(&self, id: &SessionId) -> Option<Result<Res, SE>> {
+        Some(self.reserve_sync(id))
     }
-
-    fn truncate_journal_tail<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        valid_len: u64,
-    ) -> SessionStoreFuture<'a, Result<(), SessionStoreError>> {
-        Box::pin(async move {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = state.sessions.get_mut(&self.key(session_id))
-                && let Some(bytes) = entry.journal.as_mut()
-                && let Ok(valid_len) = usize::try_from(valid_len)
-                && bytes.len() > valid_len
-            {
-                bytes.truncate(valid_len);
-            }
-            Ok(())
-        })
-    }
-
     fn store_identity(&self) -> Option<String> {
-        Some(self.identity.clone())
+        Some(self.0.clone())
     }
+    fn subagents_store(&self, parent_id: &SessionId) -> Option<Arc<dyn SessionStore>> {
+        let identity = format!("{}:subagents:{}", self.0, parent_id.as_str());
+        Some(Arc::new(Self(identity, Arc::clone(&self.1))))
+    }
+}
 
-    fn subagents_store(&self, parent_session_id: &SessionId) -> Option<Arc<dyn SessionStore>> {
-        Some(Arc::new(Self {
-            identity: format!("{}:subagents:{}", self.identity, parent_session_id.as_str()),
-            state: Arc::clone(&self.state),
-        }))
+fn busy(id: &SessionId) -> SE {
+    SE::SessionAlreadyReserved {
+        session_id: id.clone(),
     }
+}
+fn lock_state(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
 }

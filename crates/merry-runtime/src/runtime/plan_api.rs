@@ -25,7 +25,7 @@ impl Runtime {
     ///
     /// For workspace-backed plans (`workspace_path: Some(..)`), re-reads the
     /// latest Markdown content safely from disk as the single source of truth,
-    /// falling back gracefully to the in-session cached content if the
+    /// falling back gracefully to the cached/session-store snapshot if the
     /// workspace file is missing or unreadable.
     pub async fn plan_documents(&self) -> Vec<PlanDocument> {
         let mut docs = self.inner.session.lock().await.plan_state().documents();
@@ -242,8 +242,9 @@ impl Runtime {
 
     /// Approves a submitted plan, exits Plan Mode, and persists the updated state.
     ///
-    /// Re-reads workspace-backed plans from disk before recording approval
-    /// without ever overwriting the workspace file.
+    /// Re-reads workspace-backed plans from disk before recording approval and
+    /// refreshes the session-store fallback snapshot without ever overwriting
+    /// the workspace file.
     pub async fn approve_plan(
         &self,
         plan_id: PlanId,

@@ -1,7 +1,7 @@
-//! Content-addressed sidecar PNG storage for session journals via [`SessionStore`] blobs.
+//! Content-addressed sidecar PNG storage for session journals.
 //!
-//! Image bytes are stored at blob key `"images/<sha256>.png"`; journal lines store
-//! only the image id and dimensions.
+//! Image bytes are written once to `<session_id>/images/<sha256>.png`; journal
+//! lines store only the image id and dimensions.
 
 use super::wire::JournalImageRef;
 use crate::{
@@ -31,8 +31,9 @@ pub(crate) async fn upload_journal_images(
     images: &[JournalImageFile],
 ) -> Result<(), SessionStoreError> {
     for image in images {
-        let key = image_blob_key(&image.id)?;
-        store.put_blob(session_id, &key, &image.bytes).await?;
+        store
+            .put_blob(session_id, &image_blob_key(&image.id)?, &image.bytes)
+            .await?;
     }
     Ok(())
 }
@@ -76,21 +77,22 @@ pub(super) async fn load_images(
         if !is_image_id(&image.id) {
             return Err(invalid_document("session journal image id is invalid"));
         }
-        let shared = if let Some(cached) = cache.get(&image.id) {
-            Arc::clone(cached)
-        } else {
-            let key = image_blob_key(&image.id)?;
-            let bytes = store.get_blob(session_id, &key).await?.ok_or_else(|| {
-                invalid_document("referenced session image blob is missing from store")
-            })?;
-            if image_id(&bytes) != image.id {
-                return Err(invalid_document(
-                    "session image does not match its journal id",
-                ));
+        let shared = match cache.get(&image.id) {
+            Some(cached) => Arc::clone(cached),
+            None => {
+                let bytes = store
+                    .get_blob(session_id, &image_blob_key(&image.id)?)
+                    .await?
+                    .ok_or_else(|| invalid_document("referenced session image blob is missing"))?;
+                if image_id(&bytes) != image.id {
+                    return Err(invalid_document(
+                        "session image does not match its journal id",
+                    ));
+                }
+                let shared = Arc::<[u8]>::from(bytes);
+                cache.insert(image.id.clone(), Arc::clone(&shared));
+                shared
             }
-            let shared = Arc::<[u8]>::from(bytes);
-            cache.insert(image.id.clone(), Arc::clone(&shared));
-            shared
         };
         loaded.push(
             UserImageInput::png(&image.label, shared, image.width, image.height)

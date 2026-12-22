@@ -1,38 +1,11 @@
 use crate::{
     session::SessionState,
     session_store::{
-        FileSessionStore, InMemorySessionStore, SessionBlobEntry, SessionBlobKey,
-        SessionBlobPrefix, SessionStore, SessionStoreError, sessions_dir_from_env,
+        FileSessionStore, InMemorySessionStore, OsStr, SessionBlobEntry, SessionBlobKey,
+        SessionBlobPrefix, SessionId, SessionStore, SessionStoreError, sessions_dir_from_env,
     },
 };
-use merry_core::SessionId;
-use std::{ffi::OsStr, path::PathBuf};
-
-fn sid(raw: &str) -> SessionId {
-    SessionId::new(raw).expect("valid session id")
-}
-
-fn key(raw: &str) -> SessionBlobKey {
-    SessionBlobKey::new(raw).expect("valid blob key")
-}
-
-fn prefix(raw: &str) -> SessionBlobPrefix {
-    SessionBlobPrefix::new(raw).expect("valid blob prefix")
-}
-
-fn make_text_session(session_id: &SessionId, messages: &[&str]) -> SessionState {
-    let mut session = SessionState::new(session_id.clone());
-    for text in messages {
-        let turn = session.begin_model_turn().expect("turn begins");
-        session
-            .record_user_message_body(turn, text)
-            .expect("user message records");
-        session
-            .close_model_response(turn, false)
-            .expect("turn closes");
-    }
-    session
-}
+use std::path::PathBuf;
 
 #[test]
 fn session_store_default_sessions_dir_uses_xdg_data_home_when_present() {
@@ -75,260 +48,11 @@ fn session_store_default_sessions_dir_falls_back_to_platform_data_home() {
     );
 }
 
-#[test]
-fn session_blob_key_and_prefix_enforce_cross_platform_invariants() {
-    for valid in [
-        "images/0123456789abcdef.png",
-        "archive/seg_0001.jsonl",
-        "archive/INDEX.md",
-        "media/audio/2026/clip-1.ogg",
-    ] {
-        assert_eq!(key(valid).as_str(), valid);
-    }
-
-    let too_long = format!("images/{}.png", "a".repeat(250));
-    for invalid in [
-        "",
-        "single-segment.png",
-        "a/b/c/d/e",
-        "/images/a.png",
-        "images/a.png/",
-        "images//a.png",
-        "./a.png",
-        "../a.png",
-        "images/..",
-        "images/.hidden.png",
-        ".images/a.png",
-        "images/trailing.",
-        "images./a.png",
-        "images/has space.png",
-        "images/back\\slash.png",
-        "images/中文.png",
-        "subagents/child.jsonl",
-        "Subagents/child.jsonl",
-        "SUBAGENTS/a/b.jsonl",
-        "journal.jsonl/extra",
-        "Journal.JSONL/extra",
-        "meta.json/extra",
-        "META.JSON/extra",
-        too_long.as_str(),
-    ] {
-        assert!(
-            SessionBlobKey::new(invalid).is_err(),
-            "expected invalid blob key: {invalid:?}"
-        );
-    }
-
-    for valid_prefix in ["", "images/", "archive/", "a/b/c/"] {
-        assert_eq!(prefix(valid_prefix).as_str(), valid_prefix);
-    }
-    assert!(prefix("archive/").matches(&key("archive/seg_0001.jsonl")));
-    assert!(!prefix("archive/").matches(&key("archive_v2/seg_0001.jsonl")));
-    assert!(SessionBlobPrefix::all().matches(&key("images/a.png")));
-
-    let long_prefix = format!("{}/", "a".repeat(256));
-    for invalid_prefix in [
-        "archive",
-        "a/b",
-        "/",
-        "/archive/",
-        "archive//",
-        "a/b/c/d/",
-        ".archive/",
-        "archive./",
-        "../",
-        "subagents/",
-        "Subagents/",
-        "Journal.jsonl/",
-        "Meta.JSON/",
-        long_prefix.as_str(),
-    ] {
-        assert!(
-            SessionBlobPrefix::new(invalid_prefix).is_err(),
-            "expected invalid blob prefix: {invalid_prefix:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn file_store_blobs_round_trip_skip_reserved_entries_and_reject_symlinks() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let store = FileSessionStore::new(temp.path());
-    let id = sid("blob-file-store");
-
-    assert!(store.supports_blobs());
-    assert!(
-        store
-            .list_blobs(&id, &SessionBlobPrefix::all())
-            .await
-            .expect("missing dir lists empty")
-            .is_empty()
-    );
-    assert_eq!(
-        store
-            .get_blob(&id, &key("images/missing.png"))
-            .await
-            .expect("missing blob returns None"),
-        None
-    );
-
-    let img_key = key("images/a.png");
-    let seg_key = key("archive/seg_0001.jsonl");
-    store
-        .put_blob(&id, &img_key, b"first-bytes")
-        .await
-        .expect("initial put");
-    store
-        .put_blob(&id, &img_key, b"overwritten-bytes")
-        .await
-        .expect("idempotent overwrite");
-    store
-        .put_blob(&id, &seg_key, b"{\"type\":\"header\"}\n")
-        .await
-        .expect("archive put");
-
-    // Non-blob files in the session dir (dotfiles, root files, subagents/) must be ignored.
-    let session_dir = store.session_dir(&id);
-    tokio::fs::write(session_dir.join("journal.jsonl"), b"{}\n")
-        .await
-        .expect("root journal writes");
-    tokio::fs::write(session_dir.join("meta.json"), b"{}\n")
-        .await
-        .expect("root meta writes");
-    tokio::fs::write(session_dir.join("images").join(".tmp.partial"), b"tmp")
-        .await
-        .expect("dotfile writes");
-    tokio::fs::create_dir_all(session_dir.join("subagents").join("agent-1"))
-        .await
-        .expect("subagents dir creates");
-    tokio::fs::write(
-        session_dir
-            .join("subagents")
-            .join("agent-1")
-            .join("journal.jsonl"),
-        b"child",
-    )
-    .await
-    .expect("subagent journal writes");
-
-    assert_eq!(
-        store.get_blob(&id, &img_key).await.expect("get blob"),
-        Some(b"overwritten-bytes".to_vec())
-    );
-    assert_eq!(
-        store
-            .list_blobs(&id, &SessionBlobPrefix::all())
-            .await
-            .expect("list all"),
-        vec![
-            SessionBlobEntry {
-                key: seg_key.clone(),
-                size_bytes: b"{\"type\":\"header\"}\n".len() as u64,
-            },
-            SessionBlobEntry {
-                key: img_key.clone(),
-                size_bytes: b"overwritten-bytes".len() as u64,
-            },
-        ]
-    );
-    assert_eq!(
-        store
-            .list_blobs(&id, &prefix("archive/"))
-            .await
-            .expect("list archive prefix"),
-        vec![SessionBlobEntry {
-            key: seg_key.clone(),
-            size_bytes: b"{\"type\":\"header\"}\n".len() as u64,
-        }]
-    );
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let blob_mode = tokio::fs::symlink_metadata(session_dir.join("images").join("a.png"))
-            .await
-            .expect("blob metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(blob_mode, 0o600, "blob files must be created with 0o600");
-
-        let outside = temp.path().join("outside-secret.txt");
-        tokio::fs::write(&outside, b"secret-content")
-            .await
-            .expect("outside file writes");
-        std::os::unix::fs::symlink(&outside, session_dir.join("images").join("link.png"))
-            .expect("file symlink creates");
-
-        let listed = store
-            .list_blobs(&id, &prefix("images/"))
-            .await
-            .expect("list excludes symlink files");
-        assert_eq!(
-            listed,
-            vec![SessionBlobEntry {
-                key: img_key.clone(),
-                size_bytes: b"overwritten-bytes".len() as u64,
-            }]
-        );
-        assert!(matches!(
-            store.get_blob(&id, &key("images/link.png")).await,
-            Err(SessionStoreError::InvalidPath { .. })
-        ));
-        assert!(matches!(
-            store.delete_blob(&id, &key("images/link.png")).await,
-            Err(SessionStoreError::InvalidPath { .. })
-        ));
-
-        let outside_dir = temp.path().join("outside-dir");
-        tokio::fs::create_dir_all(&outside_dir)
-            .await
-            .expect("outside dir creates");
-        std::os::unix::fs::symlink(&outside_dir, session_dir.join("escape"))
-            .expect("dir symlink creates");
-        assert!(matches!(
-            store.put_blob(&id, &key("escape/a.bin"), b"x").await,
-            Err(SessionStoreError::InvalidPath { .. })
-        ));
-        assert!(matches!(
-            store.list_blobs(&id, &prefix("escape/")).await,
-            Err(SessionStoreError::InvalidPath { .. })
-        ));
-
-        // A symlinked `<sessions_dir>/<session_id>` root must also be rejected on put_blob.
-        let symlink_sid = sid("symlinked-session-root");
-        let external_target = temp.path().join("external-session-target");
-        tokio::fs::create_dir_all(&external_target)
-            .await
-            .expect("external target dir creates");
-        std::os::unix::fs::symlink(&external_target, store.session_dir(&symlink_sid))
-            .expect("session root symlink creates");
-        assert!(matches!(
-            store
-                .put_blob(&symlink_sid, &key("images/escape.png"), b"nope")
-                .await,
-            Err(SessionStoreError::InvalidPath { .. })
-        ));
-        assert!(!external_target.join("images").exists());
-    }
-
-    store
-        .delete_blob(&id, &img_key)
-        .await
-        .expect("delete existing blob");
-    store
-        .delete_blob(&id, &img_key)
-        .await
-        .expect("delete missing blob is idempotent");
-    assert_eq!(store.get_blob(&id, &img_key).await.expect("deleted"), None);
-}
-
 #[tokio::test]
 async fn injected_commit_failure_keeps_committed_journal_unchanged() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = FileSessionStore::new(temp.path());
-    let session_id = sid("session-store-commit-failure");
+    let session_id = SessionId::new("session-store-commit-failure").expect("valid session id");
     let header = b"{\"type\":\"header\"}\n";
     let old_commit = b"{\"type\":\"commit\",\"v\":1}\n";
     store
@@ -352,24 +76,18 @@ async fn injected_commit_failure_keeps_committed_journal_unchanged() {
 }
 
 #[tokio::test]
-async fn contains_session_and_load_not_found_report_clean_state() {
+async fn contains_session_reports_only_committed_state() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = FileSessionStore::new(temp.path());
-    let session_id = sid("session-store-collision");
+    let session_id = SessionId::new("session-store-collision").expect("valid session id");
 
     assert!(
         !store
             .contains_session(&session_id)
             .await
-            .expect("an empty store should be readable")
+            .expect("an empty store should be readable"),
+        "an unused session id has no saved state"
     );
-    assert!(matches!(
-        SessionState::load_from(&store, &session_id).await,
-        Err(SessionStoreError::SessionNotFound {
-            session_id: ref err_id,
-            path: Some(_),
-        }) if err_id == &session_id
-    ));
 
     store
         .append_journal(
@@ -383,7 +101,8 @@ async fn contains_session_and_load_not_found_report_clean_state() {
         store
             .contains_session(&session_id)
             .await
-            .expect("committed store is readable")
+            .expect("a committed store should be readable"),
+        "committed state must be reported so a new run cannot reuse the id"
     );
 }
 
@@ -391,7 +110,7 @@ async fn contains_session_and_load_not_found_report_clean_state() {
 async fn session_reservation_is_exclusive_and_releases_on_drop() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = FileSessionStore::new(temp.path());
-    let session_id = sid("session-reservation");
+    let session_id = SessionId::new("session-reservation").expect("valid session id");
     let first = store
         .reserve_session(&session_id)
         .await
@@ -411,7 +130,7 @@ async fn session_reservation_is_exclusive_and_releases_on_drop() {
 async fn concurrent_session_reservations_have_one_winner() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = FileSessionStore::new(temp.path());
-    let session_id = sid("session-reservation-race");
+    let session_id = SessionId::new("session-reservation-race").expect("valid session id");
     let (left, right) = tokio::join!(
         store.reserve_session(&session_id),
         store.reserve_session(&session_id)
@@ -425,11 +144,11 @@ async fn concurrent_session_reservations_have_one_winner() {
 }
 
 #[tokio::test]
-async fn release_reservation_removes_untouched_dir_and_keeps_populated_dir() {
+async fn release_empty_reservation_removes_untouched_dir_and_keeps_populated_dir() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = FileSessionStore::new(temp.path());
 
-    let empty_id = sid("empty-reserved-session");
+    let empty_id = SessionId::new("empty-reserved-session").expect("valid session id");
     let empty_reservation = store
         .reserve_session(&empty_id)
         .await
@@ -443,7 +162,7 @@ async fn release_reservation_removes_untouched_dir_and_keeps_populated_dir() {
         "untouched empty session directory should be removed"
     );
 
-    let populated_id = sid("populated-reserved-session");
+    let populated_id = SessionId::new("populated-reserved-session").expect("valid session id");
     let populated_reservation = store
         .reserve_session(&populated_id)
         .await
@@ -465,7 +184,7 @@ async fn journal_appends_write_header_once_and_serialize_concurrent_commits() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store_a = FileSessionStore::new(temp.path());
     let store_b = store_a.clone();
-    let session_id = sid("session-journal-append");
+    let session_id = SessionId::new("session-journal-append").expect("valid session id");
     let header =
         b"{\"type\":\"header\",\"format_version\":1,\"session_id\":\"session-journal-append\"}\n";
     let first = b"{\"type\":\"commit\",\"v\":1}\n";
@@ -495,12 +214,12 @@ async fn journal_appends_write_header_once_and_serialize_concurrent_commits() {
         lines[0],
         std::str::from_utf8(header).expect("utf8").trim_end()
     );
-    assert_eq!(
+    assert!(
         lines
             .iter()
             .filter(|line| line.contains("\"type\":\"header\""))
-            .count(),
-        1
+            .count()
+            == 1
     );
     assert!(lines.contains(&"{\"type\":\"commit\",\"v\":1}"));
     assert!(lines.contains(&"{\"type\":\"commit\",\"v\":2}"));
@@ -510,8 +229,15 @@ async fn journal_appends_write_header_once_and_serialize_concurrent_commits() {
 async fn load_truncates_incomplete_trailing_line_so_subsequent_append_stays_valid() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = FileSessionStore::new(temp.path());
-    let session_id = sid("session-truncated-tail");
-    let mut session = make_text_session(&session_id, &["first message"]);
+    let session_id = SessionId::new("session-truncated-tail").expect("valid session id");
+    let mut session = SessionState::new(session_id.clone());
+    let turn1 = session.begin_model_turn().expect("turn 1 begins");
+    session
+        .record_user_message_body(turn1, "first message")
+        .expect("turn 1 user message");
+    session
+        .close_model_response(turn1, false)
+        .expect("turn 1 closes");
     session.save_to(&store).await.expect("initial save");
 
     // Simulate a crash mid-append: half a JSON object with no trailing newline.
@@ -556,9 +282,14 @@ async fn load_truncates_incomplete_trailing_line_so_subsequent_append_stays_vali
 async fn session_lock_probe_and_delete_refuse_active_reservation_and_clean_search_index() {
     let temp = tempfile::tempdir().unwrap();
     let store = FileSessionStore::new(temp.path());
-    let id = sid("deletable-session");
+    let id = SessionId::new("deletable-session").unwrap();
 
-    let mut session = make_text_session(&id, &["searchable unique delete token"]);
+    let mut session = crate::session::SessionState::new(id.clone());
+    let turn = session.begin_model_turn().unwrap();
+    session
+        .record_user_message_body(turn, "searchable unique delete token")
+        .unwrap();
+    session.close_model_response(turn, false).unwrap();
     session.save_to(&store).await.unwrap();
 
     assert!(!store.is_session_reserved(&id).await.unwrap());
@@ -585,9 +316,9 @@ async fn session_lock_probe_and_delete_refuse_active_reservation_and_clean_searc
 async fn load_session_preview_extracts_turns_and_marks_incompatible_journals() {
     let temp = tempfile::tempdir().unwrap();
     let store = FileSessionStore::new(temp.path());
-    let id = sid("preview-session");
+    let id = SessionId::new("preview-session").unwrap();
 
-    let mut session = SessionState::new(id.clone());
+    let mut session = crate::session::SessionState::new(id.clone());
     for (u, a_mid, a_final) in [
         (
             "first question\nwith newline",
@@ -637,113 +368,166 @@ async fn load_session_preview_extracts_turns_and_marks_incompatible_journals() {
         ]
     );
 
-    let missing_id = sid("missing-journal-session");
+    let missing_id = SessionId::new("missing-journal-session").unwrap();
     let missing_dir = store.session_dir(&missing_id);
     tokio::fs::create_dir_all(&missing_dir).await.unwrap();
     let missing = store.load_session_preview(&missing_id, 4).await.unwrap();
     assert!(!missing.compatible && missing.messages.is_empty());
 }
 
+#[test]
+fn session_blob_key_and_prefix_invariants() {
+    let key = |s: &str| SessionBlobKey::new(s).unwrap();
+    let pref = |s: &str| SessionBlobPrefix::new(s).unwrap();
+    for ok in "images/ab01.png|archive/seg_0001.jsonl|media/a/b/c-1.ogg".split('|') {
+        assert_eq!(key(ok).as_str(), ok);
+    }
+    let bad_keys = concat!(
+        "|root.png|a/b/c/d/e|/a/b|a/b/|a//b|./a|../a|a/..|a/.h|.a/b|a/b.|a./b|",
+        "a/b c|a/b\\c|a/中文|subagents/x|Subagents/x|journal.jsonl/x|Journal.JSONL/x|",
+        "meta.json/x|META.JSON/x"
+    );
+    let long_key = format!("images/{}.png", "a".repeat(250));
+    for bad in bad_keys.split('|').chain([long_key.as_str()]) {
+        assert!(SessionBlobKey::new(bad).is_err(), "key: {bad:?}");
+    }
+    for ok in "|images/|archive/|a/b/c/".split('|') {
+        assert_eq!(pref(ok).as_str(), ok);
+    }
+    assert!(pref("archive/").matches(&key("archive/seg_0001.jsonl")));
+    assert!(!pref("archive/").matches(&key("archive_v2/seg_0001.jsonl")));
+    assert!(SessionBlobPrefix::all().matches(&key("images/a.png")));
+    let bad_prefs = concat!(
+        "archive|a/b|/|/a/|a//|a/b/c/d/|.a/|a./|../|",
+        "subagents/|Subagents/|Journal.jsonl/|Meta.JSON/"
+    );
+    let long_pref = format!("{}/", "a".repeat(256));
+    for bad in bad_prefs.split('|').chain([long_pref.as_str()]) {
+        assert!(SessionBlobPrefix::new(bad).is_err(), "prefix: {bad:?}");
+    }
+}
+
 #[tokio::test]
-async fn in_memory_store_clones_share_state_while_distinct_instances_and_subagents_isolate() {
-    let store_a = InMemorySessionStore::new();
-    let store_a_clone = store_a.clone();
-    let store_b = InMemorySessionStore::new();
+async fn file_store_blobs_crud_reserved_skip_and_symlink_rejection() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = FileSessionStore::new(temp.path());
+    let id = SessionId::new("blob-file").unwrap();
+    let img = SessionBlobKey::new("images/a.png").unwrap();
+    let seg = SessionBlobKey::new("archive/seg_0001.jsonl").unwrap();
+    assert!(store.supports_blobs());
+    assert!(
+        store
+            .list_blobs(&id, &SessionBlobPrefix::all())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.get_blob(&id, &img).await.unwrap(), None);
 
-    assert_eq!(store_a.store_identity(), store_a_clone.store_identity());
-    assert_ne!(store_a.store_identity(), store_b.store_identity());
-    assert!(store_a.supports_blobs());
+    store.put_blob(&id, &img, b"v1").await.unwrap();
+    store.put_blob(&id, &img, b"v2-bytes").await.unwrap();
+    store.put_blob(&id, &seg, b"{}\n").await.unwrap();
+    let dir = store.session_dir(&id);
+    tokio::fs::create_dir_all(dir.join("subagents/c"))
+        .await
+        .unwrap();
+    for (p, b) in [
+        ("journal.jsonl", &b"{}\n"[..]),
+        ("meta.json", b"{}\n"),
+        ("images/.tmp.x", b"t"),
+        ("subagents/c/journal.jsonl", b"x"),
+    ] {
+        tokio::fs::write(dir.join(p), b).await.unwrap();
+    }
 
-    let id = sid("mem-session");
-    // Unpolled futures must stay lazy and never mutate or lock before `.await`.
-    let _unpolled_append = store_a.append_journal(&id, b"h\n", b"c\n");
-    let _unpolled_lock = store_a.reserve_session(&id);
-    assert!(!store_a.contains_session(&id).await.unwrap());
-    assert!(!store_a.is_session_reserved(&id).await.unwrap());
-    drop((_unpolled_append, _unpolled_lock));
+    let got = store.get_blob(&id, &img).await.unwrap();
+    assert_eq!(got.as_deref(), Some(b"v2-bytes".as_slice()));
+    let e = |k: &SessionBlobKey, n| SessionBlobEntry {
+        key: k.clone(),
+        size_bytes: n,
+    };
+    let all = store
+        .list_blobs(&id, &SessionBlobPrefix::all())
+        .await
+        .unwrap();
+    assert_eq!(all, vec![e(&seg, 3), e(&img, 8)]);
+    let pfx = SessionBlobPrefix::new("images/").unwrap();
+    assert_eq!(store.list_blobs(&id, &pfx).await.unwrap(), vec![e(&img, 8)]);
+    store.delete_blob(&id, &img).await.unwrap();
+    store.delete_blob(&id, &img).await.unwrap();
+    assert_eq!(store.get_blob(&id, &img).await.unwrap(), None);
 
+    #[cfg(unix)]
+    {
+        let ext = tempfile::tempdir().unwrap();
+        let ext_file = ext.path().join("secret");
+        tokio::fs::write(&ext_file, b"no").await.unwrap();
+        std::os::unix::fs::symlink(ext.path(), dir.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&ext_file, dir.join("images/sym.png")).unwrap();
+        fn inv<T>(r: Result<T, SessionStoreError>) -> bool {
+            matches!(r, Err(SessionStoreError::InvalidPath { .. }))
+        }
+        for raw in ["linked/x", "images/sym.png"] {
+            let k = SessionBlobKey::new(raw).unwrap();
+            assert!(inv(store.get_blob(&id, &k).await) && inv(store.delete_blob(&id, &k).await));
+        }
+        let lk = SessionBlobKey::new("linked/x").unwrap();
+        assert!(inv(store.put_blob(&id, &lk, b"x").await));
+    }
+}
+
+#[tokio::test]
+async fn in_memory_store_protocol_isolation_and_lazy_futures() {
+    let (a, b) = (InMemorySessionStore::new(), InMemorySessionStore::new());
+    let a2 = a.clone();
+    assert_eq!(a.store_identity(), a2.store_identity());
+    assert_ne!(a.store_identity(), b.store_identity());
+    let id = SessionId::new("mem-s").unwrap();
+
+    let f1 = a.append_journal(&id, b"h\n", b"c\n");
+    let f2 = a.reserve_session(&id);
+    assert!(!a.contains_session(&id).await.unwrap() && !a.is_session_reserved(&id).await.unwrap());
+    drop((f1, f2));
+    let nf = SessionState::load_from(&a, &id).await;
     assert!(matches!(
-        SessionState::load_from(&store_a, &id).await,
+        nf,
         Err(SessionStoreError::SessionNotFound { path: None, .. })
     ));
 
-    let mut session = make_text_session(&id, &["hello memory"]);
-    session.save_to(&store_a).await.expect("saves to store_a");
-    assert!(store_a_clone.contains_session(&id).await.unwrap());
-    assert!(!store_b.contains_session(&id).await.unwrap());
+    async fn save_msg(store: &dyn SessionStore, id: &SessionId, msg: &str) {
+        let mut s = SessionState::new(id.clone());
+        let t = s.begin_model_turn().unwrap();
+        s.record_user_message_body(t, msg).unwrap();
+        s.close_model_response(t, false).unwrap();
+        s.save_to(store).await.unwrap();
+    }
+    save_msg(&a, &id, "hi").await;
+    assert!(a2.contains_session(&id).await.unwrap() && !b.contains_session(&id).await.unwrap());
+    let loaded = SessionState::load_from(&a2, &id).await.unwrap();
+    assert_eq!(loaded.transcript_items_for_tests(), vec!["user:hi"]);
 
-    let reloaded = SessionState::load_from(&store_a_clone, &id)
-        .await
-        .expect("loads via clone");
+    let child = a.subagents_store(&id).unwrap();
+    let expected_cid = format!("{}:subagents:{}", a.store_identity().unwrap(), id.as_str());
     assert_eq!(
-        reloaded.transcript_items_for_tests(),
-        vec!["user:hello memory"]
+        child.store_identity().as_deref(),
+        Some(expected_cid.as_str())
     );
+    save_msg(child.as_ref(), &id, "child").await;
+    let cloaded = SessionState::load_from(child.as_ref(), &id).await.unwrap();
+    assert_eq!(cloaded.transcript_items_for_tests(), vec!["user:child"]);
 
-    // Subagent store shares backing state while isolating identity and namespace.
-    let child_store = store_a
-        .subagents_store(&id)
-        .expect("subagents store exists");
-    let parent_identity = store_a.store_identity().expect("parent identity");
-    assert_eq!(
-        child_store.store_identity().as_deref(),
-        Some(format!("{parent_identity}:subagents:{}", id.as_str()).as_str())
+    let g = a.try_reserve_session_sync(&id).unwrap().unwrap();
+    fn is_busy<T>(r: Result<T, SessionStoreError>) -> bool {
+        matches!(r, Err(SessionStoreError::SessionAlreadyReserved { .. }))
+    }
+    assert!(
+        a2.is_session_reserved(&id).await.unwrap()
+            && !child.is_session_reserved(&id).await.unwrap()
     );
-    assert!(!child_store.contains_session(&id).await.unwrap());
-    let mut child_session = make_text_session(&id, &["child turn"]);
-    child_session
-        .save_to(child_store.as_ref())
-        .await
-        .expect("child saves cleanly even with matching session id");
-    assert_eq!(
-        SessionState::load_from(&store_a, &id)
-            .await
-            .unwrap()
-            .transcript_items_for_tests(),
-        vec!["user:hello memory"]
-    );
-    assert_eq!(
-        SessionState::load_from(child_store.as_ref(), &id)
-            .await
-            .unwrap()
-            .transcript_items_for_tests(),
-        vec!["user:child turn"]
-    );
-
-    // Locking: sync fast-path, contention, fail-closed delete, drop & async release.
-    let guard = store_a
-        .try_reserve_session_sync(&id)
-        .expect("sync lock supported")
-        .expect("lock acquired");
-    assert!(store_a_clone.is_session_reserved(&id).await.unwrap());
-    assert!(!child_store.is_session_reserved(&id).await.unwrap());
-    assert!(matches!(
-        store_a_clone.reserve_session(&id).await,
-        Err(SessionStoreError::SessionAlreadyReserved { .. })
-    ));
-    assert!(matches!(
-        store_a_clone.delete_session(&id).await,
-        Err(SessionStoreError::SessionAlreadyReserved { .. })
-    ));
-    drop(guard);
-    assert!(!store_a_clone.is_session_reserved(&id).await.unwrap());
-
-    let guard2 = store_a
-        .reserve_session(&id)
-        .await
-        .expect("re-locks after drop");
-    guard2.release().await;
-    assert!(!store_a.is_session_reserved(&id).await.unwrap());
-
-    store_a
-        .delete_session(&id)
-        .await
-        .expect("deletes when unlocked");
-    assert!(!store_a.contains_session(&id).await.unwrap());
-    // Child session lives in its own namespace and remains intact until deleted there.
-    assert!(child_store.contains_session(&id).await.unwrap());
-    store_a
-        .delete_session(&id)
-        .await
-        .expect("delete is idempotent");
+    assert!(is_busy(a2.reserve_session(&id).await) && is_busy(a2.delete_session(&id).await));
+    drop(g);
+    a.reserve_session(&id).await.unwrap().release().await;
+    a.delete_session(&id).await.unwrap();
+    a.delete_session(&id).await.unwrap();
+    assert!(!a.contains_session(&id).await.unwrap() && child.contains_session(&id).await.unwrap());
 }

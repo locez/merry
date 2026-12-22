@@ -89,11 +89,10 @@ async fn transactional_compaction_fixture(
             .persistable_bundle()
             .expect("fixture state is persistable")
     };
-    crate::session::write_session_bundle(durable_store, &bundle)
+    let sync_err = crate::session::write_session_bundle(durable_store, &bundle)
         .await
-        .expect("old state saves")
-        .into_result()
-        .expect("old state is durable");
+        .expect("old state saves");
+    assert!(sync_err.is_none(), "old state is durable");
     runtime
         .inner
         .session

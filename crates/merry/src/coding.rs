@@ -50,10 +50,8 @@ pub use merry_runtime::{
     WaitSubagentsOutput, resolve_effective_context_window,
     resolve_effective_context_window_with_hint,
 };
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 pub use surface::*;
 use thiserror::Error;
 

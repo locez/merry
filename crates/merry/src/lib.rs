@@ -132,15 +132,17 @@ pub mod runtime {
         AgentEventStream, AgentInput, AgentRun, AgentRunMessage, AgentSubagentSettings,
         AgentTurnResult, CitationCompactionPolicy, DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS,
         DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DurableMemory, FinalOutputContract,
-        GlobalInstructionSection, GlobalInstructions, InMemorySessionStore, IntoSessionStore,
-        LoadedSession, MAX_GLOBAL_INSTRUCTIONS_BYTES, MemoryLayout, ProjectRules, RegisteredTool,
-        Runtime, RuntimeBuilder, RuntimeError, RuntimeModelRole, RuntimeProfile,
-        RuntimeProfileBuilder, SessionBlobEntry, SessionBlobKey, SessionBlobPrefix,
-        SessionReservation, SessionReservationGuard, SessionStore, SessionStoreError,
-        SessionStoreFuture, SkillCatalog, SkillError, SkillLoadWarning, StepContext, StepInput,
+        GlobalInstructionSection, GlobalInstructions, LoadedSession, MAX_GLOBAL_INSTRUCTIONS_BYTES,
+        MemoryLayout, ProjectRules, RegisteredTool, Runtime, RuntimeBuilder, RuntimeError,
+        RuntimeModelRole, RuntimeProfile, RuntimeProfileBuilder, SessionReservation,
+        SessionStoreError, SkillCatalog, SkillError, SkillLoadWarning, StepContext, StepInput,
         StructuredOutputConfig, StructuredOutputMode, SubagentConfig, SubagentLimitBehavior,
         ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
         ToolExecutorFuture, TurnBudget, TurnRequest,
+    };
+    pub use merry_runtime::{
+        InMemorySessionStore, IntoSessionStore, SessionBlobEntry, SessionBlobKey,
+        SessionBlobPrefix, SessionReservationGuard, SessionStore, SessionStoreFuture,
     };
 }
 /// Rust-only lifetime-bearing adapter types for advanced hosts.
@@ -182,14 +184,17 @@ pub use merry_runtime::{
     CompactionPrompt, EphemeralContextScope, EphemeralTurnContext, FINAL_OUTPUT_TOOL_NAME,
     FileSessionStore, FinalOutput, GlobalInstructionSection, GlobalInstructions,
     HandoffDistillOutcome, HistoryRetention, HookDecision, HookError, HookFuture, HookInvocation,
-    HookInvocationId, HookPoint, HookRegistry, HookRequest, HookSubscriptions,
-    InMemorySessionStore, InputDelivery, InterruptReason, IntoSessionStore,
-    MAX_GLOBAL_INSTRUCTIONS_BYTES, PendingSessionHandoff, PromptBlock, PromptError, PromptProfile,
-    QueuedInputId, ReasoningVisibility, RuntimeHookHandler, RuntimeModelRole, SessionBlobEntry,
-    SessionBlobKey, SessionBlobPrefix, SessionPreview, SessionPreviewMessage, SessionPreviewRole,
+    HookInvocationId, HookPoint, HookRegistry, HookRequest, HookSubscriptions, InputDelivery,
+    InterruptReason, MAX_GLOBAL_INSTRUCTIONS_BYTES, PendingSessionHandoff, PromptBlock,
+    PromptError, PromptProfile, QueuedInputId, ReasoningVisibility, RuntimeHookHandler,
+    RuntimeModelRole, SessionPreview, SessionPreviewMessage, SessionPreviewRole,
+    StructuredOutputConfig, StructuredOutputMode, StructuredOutputRetryPolicy, ToolFailurePolicy,
+    ToolHookFilter, TurnBudget, TurnRequest,
+};
+pub use merry_runtime::{
+    InMemorySessionStore, IntoSessionStore, SessionBlobEntry, SessionBlobKey, SessionBlobPrefix,
     SessionReservation, SessionReservationGuard, SessionStore, SessionStoreError,
-    SessionStoreFuture, StructuredOutputConfig, StructuredOutputMode, StructuredOutputRetryPolicy,
-    ToolFailurePolicy, ToolHookFilter, TurnBudget, TurnRequest,
+    SessionStoreFuture,
 };
 pub use profile::{AgentProfile, AgentProfileContext};
 pub use stream::{AgentEventStream, StructuredAgentEventStream, StructuredRunResult};

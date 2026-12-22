@@ -1,15 +1,12 @@
 use crate::{
-    ArchiveConfig, FileSessionStore, HistoryRetention, RuntimeModelRole, SessionTranscriptItem,
-    StepContext, UserMessageInput,
+    ArchiveConfig, CitationCompactionPolicy, FileSessionStore, HistoryRetention, RuntimeModelRole,
+    SessionTranscriptItem, StepContext, UserImageInput, UserMessageInput,
     durable_memory::condense::{condense_turn_range_with_offset, count_external_turns},
     runtime::{
         Runtime,
         tests::support::{
-            common::{model_name, named_model, session_id},
-            runtime_factories::{
-                compaction_policy, compactor_provider,
-                primary_compaction_provider as primary_provider, test_png,
-            },
+            common::{completed_event_with, model_name, named_model, session_id},
+            model_provider::{RecordingModelProvider, ScriptedModelProviderResponse},
         },
     },
     session::{TranscriptItemSnapshot, UserInputOrigin},
@@ -18,7 +15,43 @@ use merry_core::{
     PendingToolCall, ToolCallArguments, ToolCallId, ToolCallResult, ToolCallResultStatus, ToolName,
     ToolOutput,
 };
+use merry_llm::{FinishReason, ModelCapabilities, ModelOutput};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
+
+pub(super) fn test_png(byte: u8) -> UserImageInput {
+    let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    bytes.extend_from_slice(&[byte; 56]);
+    UserImageInput::png("[Image #1]", bytes, 16, 16).expect("valid test png")
+}
+
+pub(super) fn compactor_provider(summaries: Vec<&str>) -> RecordingModelProvider {
+    let responses = summaries
+        .into_iter()
+        .map(|text| {
+            ScriptedModelProviderResponse::Stream(vec![Ok(completed_event_with(
+                vec![ModelOutput::text(text)],
+                FinishReason::Stop,
+            ))])
+        })
+        .collect();
+    RecordingModelProvider::with_script_and_capabilities(
+        responses,
+        ModelCapabilities::new(true, true, false, true, Some(256_000), None)
+            .expect("valid compactor capabilities"),
+    )
+}
+
+pub(super) fn primary_provider() -> RecordingModelProvider {
+    RecordingModelProvider::with_script_and_capabilities(
+        Vec::new(),
+        ModelCapabilities::new(true, true, false, true, Some(64_000), None)
+            .expect("valid primary capabilities"),
+    )
+}
+
+pub(super) fn compaction_policy() -> CitationCompactionPolicy {
+    CitationCompactionPolicy::new(Some(512), Some(16_384), 1).expect("valid policy")
+}
 
 async fn count_png_files(images_dir: &Path) -> usize {
     let Ok(mut entries) = tokio::fs::read_dir(images_dir).await else {

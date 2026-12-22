@@ -270,34 +270,22 @@ fn approve_workspace_plan_emits_pre_approval_saved_doc_and_bumps_revision_on_tit
 fn cold_resume_workspace_approval_populates_cache_without_spurious_revision_bump() {
     let mut initial = PlanSessionState::default();
     initial.activate_from_tool();
+    let path = ".merry/plans/20261217-resume.md";
+    let body = "# Resume Plan\n\nBody.\n";
     let submitted = initial
-        .submit_workspace_plan_for_approval(
-            ".merry/plans/20261217-resume.md".to_owned(),
-            None,
-            "# Resume Plan\n\nBody.\n".to_owned(),
-            100,
-        )
-        .expect("submit plan");
+        .submit_workspace_plan_for_approval(path.to_owned(), None, body.to_owned(), 100)
+        .unwrap();
     assert_eq!(submitted.summary.revision, 1);
 
-    let persisted = initial.persisted().expect("persisted state");
-    let mut resumed = PlanSessionState::from_persisted(persisted);
+    let mut resumed = PlanSessionState::from_persisted(initial.persisted().unwrap());
     assert!(resumed.documents()[0].content.is_empty());
-
     let (approved, decision, saved_doc) = resumed
-        .approve_workspace_plan_from_tool(
-            ".merry/plans/20261217-resume.md".to_owned(),
-            None,
-            "# Resume Plan\n\nBody.\n".to_owned(),
-            None,
-            false,
-            200,
-        )
-        .expect("cold-resume approval succeeds");
+        .approve_workspace_plan_from_tool(path.to_owned(), None, body.to_owned(), None, false, 200)
+        .unwrap();
     assert_eq!(approved.summary.status, PlanDocumentStatus::Approved);
     assert_eq!(approved.summary.revision, 1);
-    assert_eq!(approved.content, "# Resume Plan\n\nBody.\n");
-    assert_eq!(resumed.documents()[0].content, "# Resume Plan\n\nBody.\n");
+    assert_eq!(approved.content, body);
+    assert_eq!(resumed.documents()[0].content, body);
     assert!(saved_doc.is_none());
     assert!(matches!(
         decision,

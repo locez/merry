@@ -67,24 +67,18 @@ impl JournalCursor {
         Self::default()
     }
 
-    /// Cursor for rewriting a rotated live journal on the already-tracked store:
-    /// re-emits all retained transcript items and state while skipping content-addressed
-    /// images already confirmed present on this store.
     pub(crate) fn for_tracked_rotation(flushed_image_ids: BTreeSet<String>) -> Self {
         Self {
             flushed_image_ids,
             ..Self::default()
         }
     }
-
     pub(crate) fn flushed_image_ids(&self) -> &BTreeSet<String> {
         &self.flushed_image_ids
     }
-
     pub(crate) fn set_flushed_image_ids(&mut self, ids: BTreeSet<String>) {
         self.flushed_image_ids = ids;
     }
-
     pub(crate) fn extend_flushed_image_ids(&mut self, ids: impl IntoIterator<Item = String>) {
         self.flushed_image_ids.extend(ids);
     }
@@ -176,7 +170,7 @@ pub(crate) fn prepare_journal_append(
     input: JournalAppendInput<'_>,
 ) -> Result<PreparedJournalAppend, SessionStoreError> {
     let cursor = input.cursor;
-    let mut raw_images = Vec::new();
+    let mut images = Vec::new();
     let mut items = Vec::new();
     let mut flushed_item_ids = cursor.flushed_item_ids.clone();
     let mut flushed_image_ids = cursor.flushed_image_ids.clone();
@@ -190,13 +184,9 @@ pub(crate) fn prepare_journal_append(
         if !flushed_item_ids.insert(id) {
             continue;
         }
-        items.push(journal_item_from_transcript(item, &mut raw_images));
+        items.push(journal_item_from_transcript(item, &mut images));
     }
-
-    let images = raw_images
-        .into_iter()
-        .filter(|image| flushed_image_ids.insert(image.id.clone()))
-        .collect::<Vec<_>>();
+    images.retain(|image| flushed_image_ids.insert(image.id.clone()));
 
     let summary = input
         .compacted_checkpoint
@@ -267,20 +257,14 @@ pub(super) fn cursor_after_load(session: &SessionState) -> JournalCursor {
     let mut user_message_count = 0usize;
     for item in session.transcript.items() {
         flushed_item_ids.insert(item.id().as_u64());
-        match item {
-            TranscriptItem::UserMessage { images, .. } => {
-                user_message_count += 1;
-                for image in images {
-                    flushed_image_ids.insert(image_id(&image.shared_png_bytes()));
-                }
-            }
-            TranscriptItem::ToolResult { payload, .. } => {
-                for image in payload.images() {
-                    flushed_image_ids.insert(image_id(&image.shared_png_bytes()));
-                }
-            }
-            _ => {}
+        if matches!(item, TranscriptItem::UserMessage { .. }) {
+            user_message_count += 1;
         }
+        flushed_image_ids.extend(
+            item_images(item)
+                .iter()
+                .map(|i| image_id(&i.shared_png_bytes())),
+        );
     }
     JournalCursor {
         committed_any: true,
@@ -509,10 +493,10 @@ pub(super) fn encode_pruned_segment_journal(
     compacted_through: ModelTurnId,
     summary: &str,
 ) -> Result<Vec<u8>, SessionStoreError> {
-    let mut ignored_images = Vec::new();
+    let mut images = Vec::new();
     let items = pruned_items
         .iter()
-        .map(|item| journal_item_from_transcript(item, &mut ignored_images))
+        .map(|item| journal_item_from_transcript(item, &mut images))
         .collect::<Vec<_>>();
     let mut bytes = encode_header_line(session_id)?;
     let commit = encode_record_line(&JournalRecord::Commit {
@@ -528,46 +512,34 @@ pub(super) fn encode_pruned_segment_journal(
     Ok(bytes)
 }
 
-/// Collects all content-addressed image ids currently referenced by `transcript`.
 pub(crate) fn collect_transcript_image_ids(transcript: &Transcript) -> BTreeSet<String> {
-    let mut ids = BTreeSet::new();
-    for item in transcript.items() {
-        match item {
-            TranscriptItem::UserMessage { images, .. } => {
-                for image in images {
-                    ids.insert(image_id(&image.shared_png_bytes()));
-                }
-            }
-            TranscriptItem::ToolResult { payload, .. } => {
-                for image in payload.images() {
-                    ids.insert(image_id(&image.shared_png_bytes()));
-                }
-            }
-            _ => {}
-        }
-    }
-    ids
+    transcript
+        .items()
+        .iter()
+        .flat_map(item_images)
+        .map(|image| image_id(&image.shared_png_bytes()))
+        .collect()
 }
 
-/// Collects image blobs from `items` whose content id is not already in `seen_ids`.
 pub(crate) fn collect_unflushed_images_from_items(
     items: &[TranscriptItem],
     seen_ids: &mut BTreeSet<String>,
     out: &mut Vec<JournalImageFile>,
 ) {
-    for item in items {
-        let images: &[crate::UserImageInput] = match item {
-            TranscriptItem::UserMessage { images, .. } => images,
-            TranscriptItem::ToolResult { payload, .. } => payload.images(),
-            _ => continue,
-        };
-        for image in images {
-            let bytes = image.shared_png_bytes();
-            let id = image_id(&bytes);
-            if seen_ids.insert(id.clone()) {
-                out.push(JournalImageFile { id, bytes });
-            }
+    for image in items.iter().flat_map(item_images) {
+        let bytes = image.shared_png_bytes();
+        let id = image_id(&bytes);
+        if seen_ids.insert(id.clone()) {
+            out.push(JournalImageFile { id, bytes });
         }
+    }
+}
+
+fn item_images(item: &TranscriptItem) -> &[crate::UserImageInput] {
+    match item {
+        TranscriptItem::UserMessage { images, .. } => images,
+        TranscriptItem::ToolResult { payload, .. } => payload.images(),
+        _ => &[],
     }
 }
 

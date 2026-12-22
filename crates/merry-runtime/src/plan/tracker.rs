@@ -55,7 +55,8 @@ pub enum PlanError {
 /// Durable Plan Mode state persisted in `journal.jsonl`.
 ///
 /// For workspace-backed plans, `<workspace_root>/<workspace_path>` is the
-/// single source of truth on disk.
+/// single source of truth on disk; `<session_dir>/plans/<file_name>` retains
+/// historical fallback snapshots for archived or cross-machine replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PersistedPlanModeState {
@@ -129,7 +130,7 @@ pub(crate) struct PlanSessionState {
 }
 
 impl PlanSessionState {
-    /// Reconstructs Plan Mode state from persisted journal data.
+    /// Reconstructs Plan Mode state from persisted journal data and fallback plan bodies.
     ///
     /// Transient states (`Pending`, `ExitPending`) collapse cleanly on restart:
     /// `Pending -> Inactive`, `ExitPending -> Inactive` with a one-shot exit reminder.
@@ -408,8 +409,8 @@ impl PlanSessionState {
             .any(|plan| plan.file_name == file_name)
     }
 
-    /// Validates session capacity and resolves the unique session-scoped
-    /// `file_name` for `workspace_path`.
+    /// Validates session capacity and resolves the unique `<session_dir>/plans/`
+    /// fallback file name for `workspace_path`.
     ///
     /// Reuses an existing editable plan's `file_name` when revising in place,
     /// and disambiguates with `{seq:03}-` when a new plan's basename collides

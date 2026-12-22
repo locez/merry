@@ -128,22 +128,14 @@ async fn write_resume_safe_savepoint_locked(
         }
     };
     match crate::session::write_session_bundle(store.as_ref(), &bundle).await {
-        Ok(outcome) => {
-            if let Err(error) = outcome.into_result() {
-                tracing::warn!(
-                    session_id = %inner.session_id,
-                    error = %error,
-                    "automatic session resume savepoint landed without directory sync"
-                );
+        Ok(sync_err) => {
+            if let Some(error) = sync_err {
+                tracing::warn!(session_id = %inner.session_id, %error, "automatic savepoint landed without directory sync");
             }
             Some((write_guard, bundle.cursor))
         }
         Err(error) => {
-            tracing::warn!(
-                session_id = %inner.session_id,
-                error = %error,
-                "automatic session resume savepoint failed"
-            );
+            tracing::warn!(session_id = %inner.session_id, %error, "automatic session resume savepoint failed");
             None
         }
     }

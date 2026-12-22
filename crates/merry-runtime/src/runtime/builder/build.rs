@@ -277,28 +277,24 @@ impl RuntimeBuilder {
             }
         }
 
-        // Transfer or acquire the exclusive session reservation only after every
-        // fallible validation and hydration step has succeeded so async callers
-        // (`open` / `resume_from_store`) can always run `reservation.release().await`
-        // on failure and sync `build` never leaks a lock directory.
-        let owned_reservation = match reservation.take() {
+        // Transfer or acquire reservation only after all fallible validation/hydration succeeds.
+        let owned = match reservation.take() {
             Some(existing) => Some(existing),
             None if self.session_lock => match inner.persistence.store.as_ref() {
-                Some(store) => match store.try_reserve_session_sync(&inner.session_id) {
-                    Some(result) => Some(result?),
-                    None => {
-                        return Err(RuntimeError::SessionStore {
+                Some(store) => Some(
+                    store
+                        .try_reserve_session_sync(&inner.session_id)
+                        .ok_or_else(|| RuntimeError::SessionStore {
                             source: crate::SessionStoreError::AsyncLockRequired {
                                 session_id: inner.session_id.clone(),
                             },
-                        });
-                    }
-                },
+                        })??,
+                ),
                 None => None,
             },
             None => None,
         };
-        if let Some(owned) = owned_reservation {
+        if let Some(owned) = owned {
             *inner
                 .persistence
                 .reservation

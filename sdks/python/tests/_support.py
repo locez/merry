@@ -8,39 +8,11 @@ from socketserver import TCPServer
 from threading import Thread
 from typing import Protocol, runtime_checkable
 
-from _session_store_helpers import (
-    CompactionRecorder,
-    _RecordedRequestsProtocol,
-    open_compaction_agent,
-    open_scripted_turns_agent,
-    seed_image_session,
-)
-
 import merry
 from merry import Hooks, _merry
-from merry._errors import NativeMerryError, _decode_native_error
 from merry._json import JsonObject, JsonValue, dump_json
 from merry._session_store import SessionStoreInput, resolve_store_arg
 from merry._tools import ToolRegistration
-
-__all__ = [
-    "CompactionRecorder",
-    "compaction_agent",
-    "context_and_hooks_agent",
-    "echo_request_agent",
-    "fake_agent",
-    "final_output_agent",
-    "loopback_http_server",
-    "open_compaction_agent",
-    "open_scripted_turns_agent",
-    "parallel_tools_agent",
-    "pending_native_agent",
-    "scripted_agent",
-    "scripted_native_agent",
-    "scripted_turns_agent",
-    "seed_image_session",
-    "streamed_text_delta_agent",
-]
 
 
 @runtime_checkable
@@ -85,8 +57,7 @@ class _ScriptedTurnsFactory(Protocol):
         session_id: str,
         turns_json: str,
         tool_names: list[str],
-        session_store: object | None = None,
-        session_lock: bool = True,
+        session_store: object | None,
         /,
     ) -> _merry.Agent: ...
 
@@ -136,6 +107,11 @@ class _ContextAndHooksFactory(Protocol):
 
 
 @runtime_checkable
+class _RecordedRequestsProtocol(Protocol):
+    def requests_json(self) -> str: ...
+
+
+@runtime_checkable
 class _CompactionAgentFactory(Protocol):
     def __call__(
         self,
@@ -149,6 +125,25 @@ class _CompactionAgentFactory(Protocol):
     ) -> tuple[_merry.Agent, _RecordedRequestsProtocol]: ...
 
 
+def _fake_response_native(session_id: str, final_text: str) -> _merry.Agent:
+    factory: object = getattr(_merry, "test_agent_with_fake_response", None)
+    if not isinstance(factory, _FakeResponseFactory):
+        raise TypeError("test-utils native extension is required")
+    return factory(session_id, final_text)
+
+
+def _scripted_tool_native(
+    session_id: str,
+    tool_name: str,
+    arguments_json: str,
+    final_text: str,
+) -> _merry.Agent:
+    factory: object = getattr(_merry, "test_agent_with_scripted_tool_call", None)
+    if not isinstance(factory, _ScriptedToolFactory):
+        raise TypeError("test-utils native extension is required")
+    return factory(session_id, tool_name, arguments_json, final_text)
+
+
 def streamed_text_delta_agent(
     *,
     delta: str,
@@ -158,7 +153,17 @@ def streamed_text_delta_agent(
     factory: object = getattr(_merry, "test_agent_with_streamed_text_delta", None)
     if not isinstance(factory, _StreamedTextDeltaFactory):
         raise TypeError("test-utils native extension is required")
-    return merry.Agent._from_native(factory(session_id, delta, final_text))
+    native = factory(session_id, delta, final_text)
+    return merry.Agent._from_native(native)
+
+
+def _final_output_native(
+    session_id: str, arguments_json: str, final_text: str
+) -> _merry.Agent:
+    factory: object = getattr(_merry, "test_agent_with_final_output", None)
+    if not isinstance(factory, _FinalOutputFactory):
+        raise TypeError("test-utils native extension is required")
+    return factory(session_id, arguments_json, final_text)
 
 
 def pending_native_agent(session_id: str) -> _merry.Agent:
@@ -171,10 +176,8 @@ def pending_native_agent(session_id: str) -> _merry.Agent:
 def fake_agent(
     final_text: str = "done", *, session_id: str = "python-fake"
 ) -> merry.Agent:
-    factory: object = getattr(_merry, "test_agent_with_fake_response", None)
-    if not isinstance(factory, _FakeResponseFactory):
-        raise TypeError("test-utils native extension is required")
-    return merry.Agent._from_native(factory(session_id, final_text))
+    native = _fake_response_native(session_id, final_text)
+    return merry.Agent._from_native(native)
 
 
 def scripted_native_agent(
@@ -184,11 +187,8 @@ def scripted_native_agent(
     final_text: str = "done",
     session_id: str = "python-scripted",
 ) -> _merry.Agent:
-    factory: object = getattr(_merry, "test_agent_with_scripted_tool_call", None)
-    if not isinstance(factory, _ScriptedToolFactory):
-        raise TypeError("test-utils native extension is required")
     arguments_json = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
-    return factory(session_id, tool_name, arguments_json, final_text)
+    return _scripted_tool_native(session_id, tool_name, arguments_json, final_text)
 
 
 def scripted_agent(
@@ -227,24 +227,18 @@ def scripted_turns_agent(
     *,
     tools: Sequence[ToolRegistration] = (),
     session_store: SessionStoreInput | None = None,
-    session_lock: bool = True,
     session_id: str = "python-scripted-turns",
 ) -> merry.Agent:
     factory: object = getattr(_merry, "test_agent_with_scripted_turns", None)
     if not isinstance(factory, _ScriptedTurnsFactory):
         raise TypeError("test-utils native extension is required")
     turns_json = json.dumps(list(turns), ensure_ascii=False, separators=(",", ":"))
-    resolved = None if session_store is None else resolve_store_arg(session_store)
-    try:
-        native = factory(
-            session_id,
-            turns_json,
-            [item.name for item in tools],
-            resolved,
-            session_lock,
-        )
-    except NativeMerryError as error:
-        raise _decode_native_error(error) from error
+    native = factory(
+        session_id,
+        turns_json,
+        [item.name for item in tools],
+        None if session_store is None else resolve_store_arg(session_store),
+    )
     return merry.Agent._from_native(native, tools=tuple(tools))
 
 
@@ -278,11 +272,9 @@ def final_output_agent(
     *,
     session_id: str = "python-final-output",
 ) -> merry.Agent:
-    factory: object = getattr(_merry, "test_agent_with_final_output", None)
-    if not isinstance(factory, _FinalOutputFactory):
-        raise TypeError("test-utils native extension is required")
     arguments_json = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
-    return merry.Agent._from_native(factory(session_id, arguments_json, "unused"))
+    native = _final_output_native(session_id, arguments_json, "unused")
+    return merry.Agent._from_native(native)
 
 
 def context_and_hooks_agent(
@@ -312,6 +304,24 @@ def context_and_hooks_agent(
         max_model_turns,
     )
     return merry.Agent._from_native(native, tools=tuple(tools), hooks=hooks)
+
+
+class CompactionRecorder:
+    """Typed reader for recorded requests emitted by the Rust compaction test provider."""
+
+    def __init__(self, native: _RecordedRequestsProtocol) -> None:
+        self._native = native
+
+    def requests(self) -> list[JsonObject]:
+        raw: object = json.loads(self._native.requests_json())
+        if not isinstance(raw, list):
+            raise TypeError("recorded requests payload must be a list")
+        result: list[JsonObject] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise TypeError("recorded request entry must be a dict")
+            result.append(item)
+        return result
 
 
 def compaction_agent(

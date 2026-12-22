@@ -285,25 +285,22 @@ impl Runtime {
         let has_header =
             crate::session::journal_destination_has_header(store.as_ref(), &self.inner.session_id)
                 .await?;
-        let (bundle, tracked, adopt_destination) =
-            {
-                let session = self.inner.session.lock().await;
-                let configured_matches =
-                    self.inner.persistence.store.as_ref().map(|configured| {
-                        TrackedStoreKey::from_arc(configured).matches_arc(&store)
-                    });
-                let (tracked, adopt_destination) = match configured_matches {
-                    Some(matches) => (matches, false),
-                    None => match session.tracked_store() {
-                        Some(tracked_key) => (tracked_key.matches_arc(&store), false),
-                        None => (true, true),
-                    },
-                };
-                let cursor = session.cursor_for_destination(tracked, has_header);
-                let bundle = session.persistable_bundle_with_cursor(&cursor)?;
-                (bundle, tracked, adopt_destination)
-            };
-        let outcome = write_session_bundle(store.as_ref(), &bundle).await?;
+        let (bundle, tracked, adopt_destination) = {
+            let session = self.inner.session.lock().await;
+            let tracked_key = self
+                .inner
+                .persistence
+                .store
+                .as_ref()
+                .map(TrackedStoreKey::from_arc)
+                .or_else(|| session.tracked_store().cloned());
+            let adopt_destination = tracked_key.is_none();
+            let tracked = adopt_destination || tracked_key.is_some_and(|k| k.matches_arc(&store));
+            let cursor = session.cursor_for_destination(tracked, has_header);
+            let bundle = session.persistable_bundle_with_cursor(&cursor)?;
+            (bundle, tracked, adopt_destination)
+        };
+        let sync_err = write_session_bundle(store.as_ref(), &bundle).await?;
         if tracked {
             let mut session = self.inner.session.lock().await;
             if adopt_destination {
@@ -311,7 +308,9 @@ impl Runtime {
             }
             session.adopt_journal_cursor(bundle.cursor);
         }
-        outcome.into_result()?;
+        if let Some(error) = sync_err {
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -434,13 +433,15 @@ impl Runtime {
             session.persistable_bundle_if_resume_safe()?
         };
         if let Some(bundle) = prepared {
-            let outcome = write_session_bundle(store.as_ref(), &bundle).await?;
+            let sync_err = write_session_bundle(store.as_ref(), &bundle).await?;
             self.inner
                 .session
                 .lock()
                 .await
                 .adopt_journal_cursor(bundle.cursor);
-            outcome.into_result()?;
+            if let Some(error) = sync_err {
+                return Err(error.into());
+            }
         }
         Ok(())
     }

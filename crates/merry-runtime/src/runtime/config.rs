@@ -4,25 +4,24 @@ use crate::{
 use merry_llm::ReasoningEffort;
 use std::num::{NonZeroU64, NonZeroUsize};
 
-/// Policy governing how compacted session history is retained in memory and in the session store.
+/// Policy governing how compacted session history is retained in memory and on disk.
 ///
 /// Orthogonal to persistence (`session_store`):
 /// - [`Self::Archive`] (the default) retains compacted history cleanly:
-///   - When a blob-capable `session_store` is attached, compaction rotates turns
-///     `<= compacted_through` out of hot memory and live `journal.jsonl` into
-///     `archive/seg_NNNN.jsonl` blobs (plus deterministic Markdown `archive/seg_NNNN.md`
-///     and `archive/INDEX.md` when enabled), keeping startup and hot RAM bounded.
-///     By default there is no segment or byte cap, so full history is preserved;
-///     optional `max_segments` / `max_bytes` caps enable rolling eviction and
-///     orphan image GC for long-lived bots.
-///   - When no `session_store` is attached (or a non-blob store is used with default
-///     non-explicit retention), turns stay unpruned so history is not silently discarded.
+///   - When a `session_store` is attached, compaction always rotates turns `<= compacted_through`
+///     out of hot memory and live `journal.jsonl` into `<session_dir>/archive/seg_NNNN.jsonl`
+///     (plus a unified deterministic Markdown archive `seg_NNNN.md` + `INDEX.md` when enabled),
+///     keeping startup and hot RAM bounded. By default there is no segment or byte cap, so full
+///     history is preserved; optional `max_segments` / `max_bytes` caps enable rolling eviction
+///     and orphan image GC for long-lived bots.
+///   - When no `session_store` is attached, nothing is written to disk and turns stay in memory
+///     so history is not silently discarded.
 /// - [`Self::ContextOnly`] retains only the active post-compaction tail and checkpoint summary:
 ///   prunes compacted turns from hot memory, rewrites `journal.jsonl` when persisted, deletes
-///   unreferenced sidecar image blobs when supported, and writes no `archive/` blobs.
+///   unreferenced sidecar images, and writes no `archive/` files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryRetention {
-    /// Rotate compacted segments into `archive/` blobs when persisted on a blob-capable store
+    /// Rotate compacted segments into `<session_dir>/archive/` when persisted
     /// (unbounded by default; optionally capped via [`ArchiveConfig`]).
     Archive(ArchiveConfig),
     /// Retain only the active post-compaction tail and compacted checkpoint summary.
@@ -36,13 +35,13 @@ impl Default for HistoryRetention {
 }
 
 impl HistoryRetention {
-    /// Retains all compacted history in `archive/` blobs with no retention cap.
+    /// Retains all compacted history in `<session_dir>/archive/` with no retention cap.
     #[must_use]
     pub const fn archive() -> Self {
         Self::Archive(ArchiveConfig::new())
     }
 
-    /// Retains compacted history in `archive/` blobs using custom [`ArchiveConfig`].
+    /// Retains compacted history in `<session_dir>/archive/` using custom [`ArchiveConfig`].
     #[must_use]
     pub const fn archive_with(config: ArchiveConfig) -> Self {
         Self::Archive(config)
@@ -54,12 +53,12 @@ impl HistoryRetention {
         Self::ContextOnly
     }
 
-    /// Whether compacted turns should be pruned from hot memory (and rotated in the store when stored).
+    /// Whether compacted turns should be pruned from hot memory (and rotated on disk when stored).
     #[must_use]
-    pub(crate) const fn prunes_compacted_history(&self, can_archive: bool) -> bool {
+    pub(crate) const fn prunes_compacted_history(&self, has_session_store: bool) -> bool {
         match self {
             Self::ContextOnly => true,
-            Self::Archive(_) => can_archive,
+            Self::Archive(_) => has_session_store,
         }
     }
 

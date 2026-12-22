@@ -292,23 +292,17 @@ impl SubagentEventSink {
             return;
         };
         match crate::session::write_session_bundle(store.as_ref(), &bundle).await {
-            Ok(outcome) => {
+            Ok(sync_err) => {
                 self.session
                     .lock()
                     .await
                     .adopt_journal_cursor(bundle.cursor);
-                if let Err(error) = outcome.into_result() {
-                    tracing::warn!(
-                        error = %error,
-                        "parent session savepoint after subagent update landed without directory sync"
-                    );
+                if let Some(error) = sync_err {
+                    tracing::warn!(%error, "parent savepoint after subagent update landed without directory sync");
                 }
             }
             Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "failed to flush parent session savepoint after subagent state update"
-                );
+                tracing::warn!(%error, "failed to flush parent session savepoint after subagent state update");
             }
         }
     }

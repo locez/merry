@@ -25,8 +25,7 @@ fn version() -> &'static str {
 #[pyo3(name = "_merry")]
 fn merry_py(module: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register(module)?;
-    module.add_class::<session_store::PyFileSessionStore>()?;
-    module.add_class::<session_store::PyInMemorySessionStore>()?;
+    module.add_class::<session_store::PyNativeSessionStore>()?;
     module.add_class::<builder::PyAgentBuilder>()?;
     module.add_class::<agent::PyAgent>()?;
     module.add_class::<run::PyAgentRun>()?;

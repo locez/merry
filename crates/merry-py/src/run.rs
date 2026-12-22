@@ -9,51 +9,49 @@ use merry::{
     binding::{BindingAgentRun, OwnedAgentRun},
 };
 use pyo3::prelude::*;
-use pyo3_async_runtimes::{
-    TaskLocals,
-    tokio::{future_into_py_with_locals, get_current_locals},
-};
-use std::sync::Arc;
+use pyo3_async_runtimes::tokio::future_into_py_with_locals;
+use std::{future::Future, sync::Arc};
 
 /// Unified single-consumer owned run bridging stream, input queue, and control handles.
 #[pyclass(name = "AgentRun")]
 pub(crate) struct PyAgentRun {
     inner: BindingAgentRun,
     agent: Arc<Agent>,
-    configured_store: Option<ConfiguredStore>,
+    store: Option<ConfiguredStore>,
 }
 
 impl PyAgentRun {
     pub(crate) fn new(
         run: OwnedAgentRun,
         agent: Arc<Agent>,
-        configured_store: Option<ConfiguredStore>,
+        store: Option<ConfiguredStore>,
     ) -> Self {
-        let session_store = configured_store.as_ref().map(ConfiguredStore::store);
+        let inner = BindingAgentRun::new(run, store.as_ref().map(ConfiguredStore::store));
         Self {
-            inner: BindingAgentRun::new(run, session_store),
+            inner,
             agent,
-            configured_store,
+            store,
         }
     }
 
-    fn refresh_locals(&self, py: Python<'_>) -> PyResult<TaskLocals> {
-        let locals = get_current_locals(py)?;
-        if !self.agent.is_closed()
-            && let Some(store) = &self.configured_store
-        {
-            store.set_locals(py, locals.clone());
-        }
-        Ok(locals)
+    fn refresh(&self, py: Python<'_>) -> PyResult<pyo3_async_runtimes::TaskLocals> {
+        session_store::refresh(py, self.store.as_ref(), self.agent.is_closed())
+    }
+
+    fn run_async<'py, F, T>(&self, py: Python<'py>, fut: F) -> PyResult<Bound<'py, PyAny>>
+    where
+        F: Future<Output = PyResult<T>> + Send + 'static,
+        T: for<'a> IntoPyObject<'a> + Send + 'static,
+    {
+        future_into_py_with_locals(py, self.refresh(py)?, fut)
     }
 }
 
 #[pymethods]
 impl PyAgentRun {
     fn next<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             let message = run
                 .next_message()
                 .await
@@ -76,9 +74,8 @@ impl PyAgentRun {
             protocol::parse_batch_id(&batch_id).map_err(error::protocol_message_to_py)?;
         let results =
             protocol::parse_tool_results(&results_json).map_err(error::protocol_message_to_py)?;
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             let submission = run
                 .submit_tool_results(batch_id, results)
                 .await
@@ -97,9 +94,8 @@ impl PyAgentRun {
             .map_err(error::protocol_message_to_py)?;
         let decision =
             protocol::parse_hook_decision(&decision_json).map_err(error::protocol_message_to_py)?;
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             run.submit_hook_decision(invocation_id, decision)
                 .await
                 .map_err(error::binding_run_error_to_py)
@@ -114,9 +110,8 @@ impl PyAgentRun {
     ) -> PyResult<Bound<'py, PyAny>> {
         let invocation_id = protocol::parse_hook_invocation_id(&invocation_id)
             .map_err(error::protocol_message_to_py)?;
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             run.fail_hook_invocation(invocation_id, message)
                 .await
                 .map_err(error::binding_run_error_to_py)
@@ -124,16 +119,15 @@ impl PyAgentRun {
     }
 
     fn result<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             let result = run.result().await.map_err(error::binding_run_error_to_py)?;
             protocol::run_result_to_json(&result).map_err(error::serialization_error_to_py)
         })
     }
 
     fn cancel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
+        let locals = self.refresh(py)?;
         self.inner.request_cancel();
         let run = self.inner.clone();
         future_into_py_with_locals(py, locals, async move {
@@ -154,9 +148,8 @@ impl PyAgentRun {
             .map(protocol::parse_ephemeral_turn_context)
             .transpose()
             .map_err(error::protocol_message_to_py)?;
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             let item = run
                 .submit_input(&text, ephemeral_context)
                 .await
@@ -167,9 +160,8 @@ impl PyAgentRun {
     }
 
     fn steer<'py>(&self, py: Python<'py>, text: String) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             let item = run
                 .steer_input(&text)
                 .await
@@ -180,9 +172,8 @@ impl PyAgentRun {
     }
 
     fn queue<'py>(&self, py: Python<'py>, text: String) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             let item = run
                 .queue_input(&text)
                 .await
@@ -198,9 +189,8 @@ impl PyAgentRun {
         input_id: u64,
         text: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             run.update_input(input_id, &text)
                 .await
                 .map_err(error::binding_run_error_to_py)
@@ -208,9 +198,8 @@ impl PyAgentRun {
     }
 
     fn remove_input<'py>(&self, py: Python<'py>, input_id: u64) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             run.remove_input(input_id)
                 .await
                 .map_err(error::binding_run_error_to_py)
@@ -218,9 +207,8 @@ impl PyAgentRun {
     }
 
     fn set_paused<'py>(&self, py: Python<'py>, paused: bool) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             run.set_paused(paused)
                 .await
                 .map_err(error::binding_run_error_to_py)
@@ -228,17 +216,15 @@ impl PyAgentRun {
     }
 
     fn flush<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             run.flush().await.map_err(error::binding_run_error_to_py)
         })
     }
 
     fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             let snapshot = run
                 .input_snapshot()
                 .await
@@ -249,9 +235,8 @@ impl PyAgentRun {
     }
 
     fn interrupt<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             run.interrupt()
                 .await
                 .map_err(error::binding_run_error_to_py)
@@ -264,23 +249,20 @@ impl PyAgentRun {
         py: Python<'py>,
         store: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
-        let (target, temp_guard) = match store {
-            Some(obj) => {
-                let (resolved, guard) = session_store::resolve_store_for_operation(
-                    py,
-                    &obj,
-                    self.configured_store.as_ref(),
-                    &locals,
-                )?;
-                (Some(resolved), guard)
-            }
-            None => (None, None),
+        let locals = self.refresh(py)?;
+        let target = match store {
+            Some(o) => Some(session_store::resolve_store(
+                py,
+                &o,
+                self.store.as_ref(),
+                Some(&locals),
+            )?),
+            None => None,
         };
         let run = self.inner.clone();
         future_into_py_with_locals(py, locals, async move {
-            let _guard = temp_guard;
-            run.save_session_to(target)
+            let (s, _guard) = target.map_or((None, None), |(c, g)| (Some(c.store()), g));
+            run.save_session_to(s)
                 .await
                 .map_err(error::binding_run_error_to_py)
         })
@@ -293,9 +275,8 @@ impl PyAgentRun {
     ) -> PyResult<Bound<'py, PyAny>> {
         let update = config::parse_interactive_settings_update(&settings_json)
             .map_err(config::ProviderBuildError::into_py_err)?;
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             run.update_settings(update)
                 .await
                 .map_err(error::binding_run_error_to_py)
@@ -314,9 +295,8 @@ impl PyAgentRun {
             .map(config::parse_compaction_policy)
             .transpose()
             .map_err(error::config_message_to_py)?;
-        let locals = self.refresh_locals(py)?;
         let run = self.inner.clone();
-        future_into_py_with_locals(py, locals, async move {
+        self.run_async(py, async move {
             let outcome = run
                 .compact(focus, policy)
                 .await
@@ -330,7 +310,7 @@ impl PyAgentRun {
     }
 
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
+        let locals = self.refresh(py)?;
         self.inner.request_cancel();
         let run = self.inner.clone();
         future_into_py_with_locals(py, locals, async move {

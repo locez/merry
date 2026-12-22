@@ -368,7 +368,7 @@ impl CodingRuntimeInput {
         self
     }
 
-    /// Sets how compacted history is retained in memory and in the session store.
+    /// Sets how compacted history is retained in memory and on disk.
     #[must_use]
     pub fn with_history_retention(mut self, retention: HistoryRetention) -> Self {
         self.history_retention = retention;

@@ -7,45 +7,23 @@ use crate::{
 };
 use merry::Agent;
 use pyo3::prelude::*;
-use pyo3_async_runtimes::{
-    TaskLocals,
-    tokio::{future_into_py_with_locals, get_current_locals},
-};
+use pyo3_async_runtimes::tokio::future_into_py_with_locals;
 use std::sync::Arc;
 
 /// Built Rust-owned agent handle.
 #[pyclass(name = "Agent")]
 pub(crate) struct PyAgent {
     inner: Arc<Agent>,
-    configured_store: Option<ConfiguredStore>,
+    store: Option<ConfiguredStore>,
     close_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl PyAgent {
-    pub(crate) fn new(agent: Agent, configured_store: Option<ConfiguredStore>) -> Self {
+    pub(crate) fn new(agent: Agent, store: Option<ConfiguredStore>) -> Self {
         Self {
             inner: Arc::new(agent),
-            configured_store,
+            store,
             close_lock: Arc::new(tokio::sync::Mutex::new(())),
-        }
-    }
-
-    fn refresh_locals(&self, py: Python<'_>) -> PyResult<TaskLocals> {
-        let locals = get_current_locals(py)?;
-        if !self.inner.is_closed()
-            && let Some(store) = &self.configured_store
-        {
-            store.set_locals(py, locals.clone());
-        }
-        Ok(locals)
-    }
-
-    fn sync_refresh_or_clear_closed_locals(&self, py: Python<'_>) {
-        if self.inner.is_closed() {
-            return;
-        }
-        if let Some(store) = &self.configured_store {
-            store.sync_refresh_or_clear_closed_locals(py);
         }
     }
 }
@@ -99,27 +77,27 @@ impl PyAgent {
             .map(protocol::parse_ephemeral_turn_context)
             .transpose()
             .map_err(error::protocol_message_to_py)?;
-        self.sync_refresh_or_clear_closed_locals(py);
-        let configured_store = self.configured_store.clone();
+        session_store::sync_refresh(py, self.store.as_ref(), self.inner.is_closed());
+        let store = self.store.clone();
         let result = py.detach(move || {
             let _guard = pyo3_async_runtimes::tokio::get_runtime().enter();
             agent.stream_with_owned_tool_handoff(&task, final_output, ephemeral_context)
         });
         result
-            .map(|run| PyAgentRun::new(run, Arc::clone(&self.inner), configured_store))
+            .map(|run| PyAgentRun::new(run, Arc::clone(&self.inner), store))
             .map_err(error::agent_error_to_py)
     }
 
     fn start_session(&self, py: Python<'_>) -> PyResult<PyAgentRun> {
-        self.sync_refresh_or_clear_closed_locals(py);
+        session_store::sync_refresh(py, self.store.as_ref(), self.inner.is_closed());
         let agent = Arc::clone(&self.inner);
-        let configured_store = self.configured_store.clone();
+        let store = self.store.clone();
         let result = py.detach(move || {
             let _guard = pyo3_async_runtimes::tokio::get_runtime().enter();
             agent.start_session_owned()
         });
         result
-            .map(|run| PyAgentRun::new(run, Arc::clone(&self.inner), configured_store))
+            .map(|run| PyAgentRun::new(run, Arc::clone(&self.inner), store))
             .map_err(error::agent_error_to_py)
     }
 
@@ -135,7 +113,7 @@ impl PyAgent {
             .map(config::parse_compaction_policy)
             .transpose()
             .map_err(error::config_message_to_py)?;
-        let locals = self.refresh_locals(py)?;
+        let locals = session_store::refresh(py, self.store.as_ref(), self.inner.is_closed())?;
         let agent = Arc::clone(&self.inner);
         future_into_py_with_locals(py, locals, async move {
             let outcome = agent
@@ -156,28 +134,24 @@ impl PyAgent {
         py: Python<'py>,
         store: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
+        let locals = session_store::refresh(py, self.store.as_ref(), self.inner.is_closed())?;
+        let target = match store {
+            Some(o) => Some(session_store::resolve_store(
+                py,
+                &o,
+                self.store.as_ref(),
+                Some(&locals),
+            )?),
+            None => None,
+        };
         let agent = Arc::clone(&self.inner);
-        match store {
-            None => future_into_py_with_locals(py, locals, async move {
-                agent.save_session().await.map_err(error::agent_error_to_py)
-            }),
-            Some(obj) => {
-                let (target, temp_guard) = session_store::resolve_store_for_operation(
-                    py,
-                    &obj,
-                    self.configured_store.as_ref(),
-                    &locals,
-                )?;
-                future_into_py_with_locals(py, locals, async move {
-                    let _guard = temp_guard;
-                    agent
-                        .save_session_to(target)
-                        .await
-                        .map_err(error::agent_error_to_py)
-                })
+        future_into_py_with_locals(py, locals, async move {
+            match target {
+                None => agent.save_session().await,
+                Some((s, _guard)) => agent.save_session_to(s.store()).await,
             }
-        }
+            .map_err(error::agent_error_to_py)
+        })
     }
 
     fn is_closed(&self) -> bool {
@@ -185,15 +159,17 @@ impl PyAgent {
     }
 
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let locals = self.refresh_locals(py)?;
-        let agent = Arc::clone(&self.inner);
-        let configured_store = self.configured_store.clone();
-        let close_lock = Arc::clone(&self.close_lock);
+        let locals = session_store::refresh(py, self.store.as_ref(), self.inner.is_closed())?;
+        let (agent, store, close_lock) = (
+            Arc::clone(&self.inner),
+            self.store.clone(),
+            Arc::clone(&self.close_lock),
+        );
         future_into_py_with_locals(py, locals, async move {
-            let _close_guard = close_lock.lock().await;
+            let _guard = close_lock.lock().await;
             agent.close().await.map_err(error::agent_error_to_py)?;
-            if let Some(store) = configured_store {
-                store.clear_locals();
+            if let Some(s) = store {
+                s.clear_locals();
             }
             Ok(())
         })
