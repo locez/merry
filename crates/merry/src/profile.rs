@@ -4,7 +4,7 @@
 //! how a profile contributes runtime configuration and loop policy; concrete
 //! profiles remain in their owning crates.
 
-use crate::{AgentLoopConfig, AgentProfileError, FileSessionStore, Tool};
+use crate::{AgentLoopConfig, AgentProfileError, IntoSessionStore, Tool};
 use merry_coding::CodingAgentProfile;
 use merry_runtime::{RuntimeBuilder, RuntimeProfile};
 use std::num::NonZeroUsize;
@@ -38,7 +38,7 @@ impl AgentProfileContext {
     }
 
     /// Sets the session store used by this agent profile.
-    pub fn session_store(&mut self, store: FileSessionStore) -> Result<(), AgentProfileError> {
+    pub fn session_store(&mut self, store: impl IntoSessionStore) -> Result<(), AgentProfileError> {
         let Some(builder) = self.runtime_builder.take() else {
             return Err(AgentProfileError::ContextUnavailable);
         };

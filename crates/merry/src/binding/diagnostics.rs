@@ -13,22 +13,18 @@ const MAX_MESSAGE_CHARS: usize = 4096;
 #[must_use]
 pub fn classify_agent_build_error(error: &AgentBuildError) -> MerryErrorInfo {
     if let AgentBuildError::Runtime {
+        source: crate::runtime::RuntimeError::SessionStore { source },
+    }
+    | AgentBuildError::Profile {
         source:
-            crate::runtime::RuntimeError::SessionStore {
-                source: crate::runtime::SessionStoreError::SessionAlreadyReserved { session_id },
+            crate::AgentProfileError::Runtime {
+                source: crate::runtime::RuntimeError::SessionStore { source },
             },
     } = error
+        && let Some(info) =
+            classify_session_store_error(source, error.diagnostic_code(), &error.to_string(), true)
     {
-        return build_error_info(
-            error.diagnostic_code(),
-            MerryErrorDomain::Runtime,
-            MerryRetryability::Retryable,
-            &error.to_string(),
-            Some(
-                "Close the active Agent holding this session lock or wait for the other process to finish before retrying.",
-            ),
-            Some(("session_id", session_id.as_str())),
-        );
+        return info;
     }
 
     let domain = match error {
@@ -64,6 +60,21 @@ pub fn classify_agent_error(error: &AgentError) -> MerryErrorInfo {
             Some("Create a new Agent or resume the session from its store after closing."),
             Some(("session_id", session_id.as_str())),
         );
+    }
+
+    if let AgentError::Runtime {
+        source: crate::runtime::RuntimeError::SessionStore { source },
+    }
+    | AgentError::Run {
+        source:
+            merry_runtime::AgentError::Runtime {
+                source: crate::runtime::RuntimeError::SessionStore { source },
+            },
+    } = error
+        && let Some(info) =
+            classify_session_store_error(source, error.diagnostic_code(), &error.to_string(), false)
+    {
+        return info;
     }
 
     let (domain, retryability, hint) = match error {
@@ -162,6 +173,98 @@ pub fn classify_agent_error(error: &AgentError) -> MerryErrorInfo {
         Some(hint),
         None,
     )
+}
+
+fn classify_session_store_error(
+    error: &crate::runtime::SessionStoreError,
+    code: &str,
+    message: &str,
+    in_build: bool,
+) -> Option<MerryErrorInfo> {
+    use crate::runtime::SessionStoreError;
+    match error {
+        SessionStoreError::SessionNotFound { session_id, .. } => Some(build_error_info(
+            code,
+            MerryErrorDomain::Runtime,
+            MerryRetryability::UserActionRequired,
+            message,
+            Some("Verify the session ID and store, or start a new session instead of resuming."),
+            Some(("session_id", session_id.as_str())),
+        )),
+        SessionStoreError::SessionAlreadyReserved { session_id } => Some(build_error_info(
+            code,
+            MerryErrorDomain::Runtime,
+            MerryRetryability::Retryable,
+            message,
+            Some(
+                "Close the active Agent holding this session lock or wait for the other process to finish before retrying.",
+            ),
+            Some(("session_id", session_id.as_str())),
+        )),
+        SessionStoreError::LockUnsupported => Some(build_error_info(
+            code,
+            MerryErrorDomain::Config,
+            MerryRetryability::UserActionRequired,
+            message,
+            Some(
+                "Disable session_lock or implement exclusive locking on the configured session store.",
+            ),
+            None,
+        )),
+        SessionStoreError::AsyncLockRequired { session_id } => Some(build_error_info(
+            code,
+            MerryErrorDomain::Config,
+            MerryRetryability::UserActionRequired,
+            message,
+            Some("Call async open() instead of sync build(), or disable session_lock."),
+            Some(("session_id", session_id.as_str())),
+        )),
+        SessionStoreError::Unsupported { .. } => Some(build_error_info(
+            code,
+            if in_build {
+                MerryErrorDomain::Config
+            } else {
+                MerryErrorDomain::Runtime
+            },
+            MerryRetryability::UserActionRequired,
+            message,
+            Some(
+                "Use a session store that supports this capability or adjust the configured history retention options.",
+            ),
+            None,
+        )),
+        SessionStoreError::Backend { retryable, .. } => Some(build_error_info(
+            code,
+            MerryErrorDomain::Runtime,
+            if *retryable {
+                MerryRetryability::Retryable
+            } else {
+                MerryRetryability::NotRetryable
+            },
+            message,
+            Some("Inspect the session store backend diagnostic before retrying."),
+            None,
+        )),
+        SessionStoreError::CommittedButNotSynced { .. } => Some(build_error_info(
+            code,
+            MerryErrorDomain::Runtime,
+            MerryRetryability::Unknown,
+            message,
+            Some(
+                "Session data was written, but parent directory sync failed; verify storage health before retrying.",
+            ),
+            None,
+        )),
+        SessionStoreError::UnsupportedFormatVersion { .. } => Some(build_error_info(
+            code,
+            MerryErrorDomain::Runtime,
+            MerryRetryability::UserActionRequired,
+            message,
+            Some("Start a new session or remove the incompatible persisted session."),
+            None,
+        )),
+        _ => None,
+    }
 }
 
 /// Classifies a [`CodingAgentProfileBuildError`] into a stable [`MerryErrorInfo`].

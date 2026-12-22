@@ -17,10 +17,10 @@ use merry_core::{CoreError, HostPathPolicy, SessionId};
 use merry_llm::{ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
 use merry_process::ProcessBackend;
 use merry_runtime::{
-    AgentLoopConfig, AgentLoopConfigError, CompactionConfig, DurableMemory, FileSessionStore,
-    GlobalInstructions, HistoryRetention, LoadedSession, PermissionReviewRules, RegisteredTool,
-    Runtime, RuntimeError, RuntimeHookHandler, RuntimeModelRole, SkillCatalog, SkillError,
-    SubagentConfig, SubagentError,
+    AgentLoopConfig, AgentLoopConfigError, CompactionConfig, DurableMemory, GlobalInstructions,
+    HistoryRetention, IntoSessionStore, LoadedSession, PermissionReviewRules, RegisteredTool,
+    Runtime, RuntimeError, RuntimeHookHandler, RuntimeModelRole, SessionStore, SkillCatalog,
+    SkillError, SubagentConfig, SubagentError,
 };
 use merry_tools::{BrowserProcessLauncher, WorkspaceToolLimits};
 pub use permission_policy::{
@@ -198,6 +198,7 @@ pub struct CodingRuntimeInput {
     extra_tools: Vec<RegisteredTool>,
     automatic_compaction: CompactionConfig,
     history_retention: HistoryRetention,
+    history_retention_explicit: bool,
     retry_policy: Option<ModelRetryPolicy>,
     model_roles: Vec<CodingModelRoleConfig>,
     skill_roots: Vec<PathBuf>,
@@ -239,6 +240,7 @@ impl CodingRuntimeInput {
             extra_tools: Vec::new(),
             automatic_compaction: CompactionConfig::default(),
             history_retention: HistoryRetention::default(),
+            history_retention_explicit: false,
             retry_policy: None,
             model_roles: Vec::new(),
             skill_roots: Vec::new(),
@@ -305,6 +307,7 @@ impl CodingRuntimeInput {
             extra_tools: Vec::new(),
             automatic_compaction: CompactionConfig::default(),
             history_retention: HistoryRetention::default(),
+            history_retention_explicit: false,
             retry_policy: None,
             model_roles: Vec::new(),
             skill_roots: Vec::new(),
@@ -365,10 +368,11 @@ impl CodingRuntimeInput {
         self
     }
 
-    /// Sets how compacted history is retained in memory and on disk.
+    /// Sets how compacted history is retained in memory and in the session store.
     #[must_use]
     pub fn with_history_retention(mut self, retention: HistoryRetention) -> Self {
         self.history_retention = retention;
+        self.history_retention_explicit = true;
         self
     }
 
@@ -513,7 +517,7 @@ pub struct CodingRuntimeBuilder {
     variant: CodingRuntimeVariant,
     permission: CodingPermissionPolicy,
     loaded_session: Option<LoadedSession>,
-    session_store: Option<FileSessionStore>,
+    session_store: Option<Arc<dyn SessionStore>>,
 }
 
 impl CodingRuntimeBuilder {
@@ -562,8 +566,8 @@ impl CodingRuntimeBuilder {
 
     /// Configures automatic incremental session persistence into `store`.
     #[must_use]
-    pub fn session_store(mut self, store: FileSessionStore) -> Self {
-        self.session_store = Some(store);
+    pub fn session_store(mut self, store: impl IntoSessionStore) -> Self {
+        self.session_store = Some(store.into_session_store());
         self
     }
 
@@ -599,7 +603,7 @@ impl CodingRuntimeBuilder {
     /// Resumes a parent runtime without automatic savepoints.
     pub async fn resume_from_store_without_automatic_savepoints(
         self,
-        store: FileSessionStore,
+        store: impl IntoSessionStore,
     ) -> Result<CodingRuntime, CodingRuntimeBuildError> {
         let (builder, profile) = self.compose()?;
         let loop_config = profile.loop_config()?;
@@ -637,6 +641,7 @@ impl CodingRuntimeBuilder {
             extra_tools,
             automatic_compaction,
             history_retention,
+            history_retention_explicit,
             retry_policy,
             model_roles,
             skill_roots,
@@ -784,6 +789,7 @@ impl CodingRuntimeBuilder {
             catalog_context_window,
             automatic_compaction,
             history_retention,
+            history_retention_explicit,
             model_roles,
             permission: ResolvedPermissionSpec::Root {
                 policy: permission,

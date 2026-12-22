@@ -32,7 +32,8 @@ use merry_core::{
 };
 use merry_llm::GenerationConfig;
 use merry_runtime::{
-    Agent as RuntimeAgent, LoadedSession, Runtime, SessionReservation, StepContext, StepInput,
+    Agent as RuntimeAgent, IntoSessionStore, LoadedSession, Runtime, SessionReservation,
+    SessionStore, StepContext, StepInput,
 };
 pub use merry_runtime::{
     AgentConfig, AgentControl, AgentError as RuntimeAgentError, AgentEventStream, AgentInput,
@@ -49,7 +50,10 @@ pub use merry_runtime::{
     WaitSubagentsOutput, resolve_effective_context_window,
     resolve_effective_context_window_with_hint,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 pub use surface::*;
 use thiserror::Error;
 
@@ -122,7 +126,8 @@ pub fn classify_resume_error(error: &RuntimeError) -> Option<CodingSessionResume
         } => Some(CodingSessionResumeFailure::AlreadyOpen),
         RuntimeError::SessionStore {
             source:
-                SessionStoreError::UnsupportedFormatVersion { .. }
+                SessionStoreError::SessionNotFound { .. }
+                | SessionStoreError::UnsupportedFormatVersion { .. }
                 | SessionStoreError::InvalidDocument { .. }
                 | SessionStoreError::Json { .. }
                 | SessionStoreError::SessionIdMismatch { .. }
@@ -179,7 +184,7 @@ pub fn attach_durable_memory_from_env(input: CodingRuntimeInput) -> CodingRuntim
 pub struct CodingSessionBuilder {
     input: CodingRuntimeInput,
     permission_policy: CodingPermissionPolicy,
-    session_store: Option<FileSessionStore>,
+    session_store: Option<Arc<dyn SessionStore>>,
     loaded_session: Option<LoadedSession>,
 }
 
@@ -205,8 +210,8 @@ impl CodingSessionBuilder {
     /// Attaches a session store for automatic savepoints when building directly
     /// with [`Self::build`].
     #[must_use]
-    pub fn session_store(mut self, store: FileSessionStore) -> Self {
-        self.session_store = Some(store);
+    pub fn session_store(mut self, store: impl IntoSessionStore) -> Self {
+        self.session_store = Some(store.into_session_store());
         self
     }
 
@@ -314,14 +319,14 @@ impl CodingSessionBuilder {
                     Ok(exists) => exists,
                     Err(source) => {
                         if let Some(res) = reservation.take() {
-                            store.release_empty_reservation(&session_id, res).await;
+                            res.release().await;
                         }
                         return Err(CodingSessionOpenError::SessionStore { source });
                     }
                 };
                 if exists {
                     if let Some(res) = reservation.take() {
-                        store.release_empty_reservation(&session_id, res).await;
+                        res.release().await;
                     }
                     return Err(CodingSessionOpenError::SessionAlreadyExists { session_id });
                 }
@@ -331,7 +336,7 @@ impl CodingSessionBuilder {
                     Ok(loaded) => loaded,
                     Err(error) => {
                         if let Some(res) = reservation.take() {
-                            store.release_empty_reservation(&session_id, res).await;
+                            res.release().await;
                         }
                         return Err(CodingSessionOpenError::ResumeUnavailable {
                             kind: classify_resume_error(&error)
@@ -346,12 +351,12 @@ impl CodingSessionBuilder {
             }
         }
 
-        self.session_store = Some(store.clone());
+        self.session_store = Some(store.into_session_store());
         match self.build_with_reservation(&mut reservation) {
             Ok(session) => Ok(session),
             Err(source) => {
                 if let Some(res) = reservation.take() {
-                    store.release_empty_reservation(&session_id, res).await;
+                    res.release().await;
                 }
                 Err(CodingSessionOpenError::Build { source })
             }
@@ -703,7 +708,7 @@ impl CodingSessionHandle {
     }
 
     /// Saves the session state to `store`.
-    pub async fn save_session_to(&self, store: FileSessionStore) -> Result<(), RuntimeError> {
+    pub async fn save_session_to(&self, store: impl IntoSessionStore) -> Result<(), RuntimeError> {
         self.runtime.save_session_to(store).await
     }
 

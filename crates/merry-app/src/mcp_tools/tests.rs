@@ -44,7 +44,7 @@ async fn unsupported_session_format_fails_without_discovery_or_migration() {
             &error,
             RuntimeError::SessionStore {
                 source: merry::runtime::SessionStoreError::UnsupportedFormatVersion {
-                    path: error_path,
+                    path: Some(error_path),
                     actual: 3,
                     ..
                 }

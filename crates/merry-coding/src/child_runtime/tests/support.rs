@@ -101,6 +101,7 @@ pub(crate) fn live_env_for(
         approval_review_role: None,
         automatic_compaction: Some(CompactionConfig::disabled()),
         history_retention: HistoryRetention::default(),
+        history_retention_explicit: false,
         permission_governance: governance,
         workspace_scope: ChildWorkspaceScope::workspace_root(),
         delegatable_tools,

@@ -10,7 +10,11 @@ use crate::{
         message_from_merry,
     },
 };
-use merry::binding::{BindingAgentRun, OwnedAgentRun, wire};
+use merry::{
+    SessionStore,
+    binding::{BindingAgentRun, OwnedAgentRun, wire},
+};
+use std::sync::Arc;
 
 /// Unified single-consumer owned agent run handle bridging output stream,
 /// input queue, and live control handles.
@@ -20,9 +24,9 @@ pub struct MerryAgentRun {
 }
 
 impl MerryAgentRun {
-    pub(crate) fn new(run: OwnedAgentRun, session_store_path: Option<String>) -> Self {
+    pub(crate) fn new(run: OwnedAgentRun, session_store: Option<Arc<dyn SessionStore>>) -> Self {
         Self {
-            inner: BindingAgentRun::new(run, session_store_path),
+            inner: BindingAgentRun::new(run, session_store),
         }
     }
 }

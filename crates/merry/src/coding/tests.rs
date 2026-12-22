@@ -114,9 +114,18 @@ fn classify_resume_error_matches_locked_and_corrupt_store_errors() {
     assert_eq!(
         classify_resume_error(&RuntimeError::SessionStore {
             source: SessionStoreError::UnsupportedFormatVersion {
-                path: PathBuf::from("/tmp/session/journal.jsonl"),
+                path: Some(PathBuf::from("/tmp/session/journal.jsonl")),
                 actual: 6,
                 expected: 7,
+            },
+        }),
+        Some(CodingSessionResumeFailure::IncompatibleFormat)
+    );
+    assert_eq!(
+        classify_resume_error(&RuntimeError::SessionStore {
+            source: SessionStoreError::SessionNotFound {
+                session_id: SessionId::new("missing").expect("valid id"),
+                path: None,
             },
         }),
         Some(CodingSessionResumeFailure::IncompatibleFormat)
@@ -156,6 +165,22 @@ async fn coding_session_discard_if_empty_removes_untouched_dir() {
 
     session.discard_if_empty().await;
     assert!(!store.session_dir(&session_id).exists());
+
+    let missing_id = SessionId::new("missing-resume").expect("valid session id");
+    let missing_resume = CodingSession::builder(test_input("missing-resume", &workspace))
+        .open(store.clone(), CodingSessionOpenMode::Resume)
+        .await;
+    assert!(matches!(
+        missing_resume,
+        Err(CodingSessionOpenError::ResumeUnavailable {
+            kind: CodingSessionResumeFailure::IncompatibleFormat,
+            ..
+        })
+    ));
+    assert!(
+        !store.session_dir(&missing_id).exists(),
+        "failed resume on absent session must release reservation and clean up empty session dir"
+    );
 }
 
 #[tokio::test]

@@ -15,10 +15,10 @@ use merry_core::{SessionId, ToolInputSchema, ToolName, ToolSpec};
 use merry_llm::{GenerationConfig, ModelName, ModelProvider};
 use merry_runtime::{
     Agent as RuntimeAgent, AgentConfig, AgentLoopConfig, CitationCompactionPolicy,
-    CompactionConfig, CompactionOutcome, EphemeralTurnContext, FileSessionStore,
-    FinalOutputContract, HistoryRetention, Runtime, RuntimeBuilder, RuntimeModelRole,
-    RuntimeProfile, StepContext, StepInput, StructuredOutputConfig, StructuredOutputRetryPolicy,
-    TurnBudget, TurnRequest,
+    CompactionConfig, CompactionOutcome, EphemeralTurnContext, FinalOutputContract,
+    HistoryRetention, IntoSessionStore, Runtime, RuntimeBuilder, RuntimeModelRole, RuntimeProfile,
+    StepContext, StepInput, StructuredOutputConfig, StructuredOutputRetryPolicy, TurnBudget,
+    TurnRequest,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -31,7 +31,8 @@ use std::{
 ///
 /// The builder owns only application-facing composition. The resulting
 /// [`Agent`] delegates execution and state to [`Runtime`]. A primary provider
-/// must be configured before [`Self::build`] or [`Self::resume_from_store`].
+/// must be configured before [`Self::build`], [`Self::open`], or
+/// [`Self::resume_from_store`].
 pub struct AgentBuilder {
     runtime_builder: RuntimeBuilder,
     loop_config: AgentLoopConfig,
@@ -43,9 +44,9 @@ pub struct AgentBuilder {
 impl AgentBuilder {
     /// Creates a builder for a new or persisted session.
     ///
-    /// When a [`FileSessionStore`] is configured, exclusive OS-level session
-    /// locking is enabled by default so concurrent processes cannot double-write
-    /// the same session. Call [`Self::session_lock`] with `false` to opt out.
+    /// When a [`crate::SessionStore`] is configured, exclusive session locking
+    /// is enabled by default so concurrent handles cannot double-write the same
+    /// session. Call [`Self::session_lock`] with `false` to opt out.
     #[must_use]
     pub fn new(session_id: SessionId) -> Self {
         Self {
@@ -280,20 +281,20 @@ impl AgentBuilder {
 
     /// Sets the store used by explicit and automatic session savepoints.
     #[must_use]
-    pub fn session_store(mut self, store: FileSessionStore) -> Self {
+    pub fn session_store(mut self, store: impl IntoSessionStore) -> Self {
         self.runtime_builder = self.runtime_builder.session_store(store);
         self
     }
 
-    /// Controls whether this agent acquires an exclusive OS-level session lock
-    /// on its configured [`FileSessionStore`] (enabled by default).
+    /// Controls whether this agent acquires an exclusive session lock
+    /// on its configured [`crate::SessionStore`] (enabled by default).
     #[must_use]
     pub fn session_lock(mut self, enabled: bool) -> Self {
         self.runtime_builder = self.runtime_builder.session_lock(enabled);
         self
     }
 
-    /// Configures how compacted session history is retained in memory and on disk.
+    /// Configures how compacted session history is retained in memory and in the session store.
     #[must_use]
     pub fn history_retention(mut self, retention: HistoryRetention) -> Self {
         self.runtime_builder = self.runtime_builder.history_retention(retention);
@@ -328,10 +329,35 @@ impl AgentBuilder {
         })
     }
 
-    /// Resumes this agent's session from an explicit file-backed store.
+    /// Asynchronously opens a new agent session, acquiring an asynchronous
+    /// exclusive session lock when `session_lock` is enabled.
+    ///
+    /// Unlike [`Self::resume_from_store`], this starts a new session without
+    /// loading prior history.
+    pub async fn open(self) -> Result<Agent, AgentBuildError> {
+        if !self.has_primary_provider {
+            return Err(AgentBuildError::MissingPrimaryProvider);
+        }
+        let Self {
+            runtime_builder,
+            loop_config,
+            generation_config,
+            profile,
+            ..
+        } = self;
+        let runtime = runtime_builder.open().await?;
+        Ok(Agent {
+            runtime,
+            loop_config,
+            generation_config,
+            profile,
+        })
+    }
+
+    /// Resumes this agent's session from an explicit session store.
     pub async fn resume_from_store(
         self,
-        store: FileSessionStore,
+        store: impl IntoSessionStore,
     ) -> Result<Agent, AgentBuildError> {
         if !self.has_primary_provider {
             return Err(AgentBuildError::MissingPrimaryProvider);
@@ -627,7 +653,7 @@ impl Agent {
     }
 
     /// Saves the current resume-safe session state to an explicit store.
-    pub async fn save_session_to(&self, store: FileSessionStore) -> Result<(), AgentError> {
+    pub async fn save_session_to(&self, store: impl IntoSessionStore) -> Result<(), AgentError> {
         self.runtime
             .save_session_to(store)
             .await
@@ -646,8 +672,9 @@ impl Agent {
         self.runtime.is_closed()
     }
 
-    /// Closes this agent session, releasing any held OS-level session lock and
-    /// removing an untouched empty session directory.
+    /// Closes this agent session, releasing any held session reservation and
+    /// performing backend cleanup (such as removing an untouched empty local
+    /// session directory).
     ///
     /// Closing is idempotent once completed. Subsequent operations on the
     /// closed agent fail with [`merry_runtime::RuntimeError::SessionClosed`].

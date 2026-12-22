@@ -1,9 +1,13 @@
 //! PyO3 adapter for the unified owned agent run (single-turn and long-lived sessions).
 
 use crate::{config, error, protocol};
-use merry::binding::{BindingAgentRun, OwnedAgentRun};
+use merry::{
+    FileSessionStore, SessionStore,
+    binding::{BindingAgentRun, OwnedAgentRun},
+};
 use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio::future_into_py;
+use std::sync::Arc;
 
 /// Unified single-consumer owned run bridging stream, input queue, and control handles.
 #[pyclass(name = "AgentRun")]
@@ -13,8 +17,10 @@ pub(crate) struct PyAgentRun {
 
 impl PyAgentRun {
     pub(crate) fn new(run: OwnedAgentRun, session_store_path: Option<String>) -> Self {
+        let session_store: Option<Arc<dyn SessionStore>> =
+            session_store_path.map(|path| Arc::new(FileSessionStore::new(path)) as _);
         Self {
-            inner: BindingAgentRun::new(run, session_store_path),
+            inner: BindingAgentRun::new(run, session_store),
         }
     }
 }
@@ -220,13 +226,9 @@ impl PyAgentRun {
         py: Python<'py>,
         path: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let resolved_path = self
-            .inner
-            .resolve_save_session_path(path)
-            .map_err(error::binding_run_error_to_py)?;
         let run = self.inner.clone();
         future_into_py(py, async move {
-            run.save_session_to_resolved_path(resolved_path)
+            run.save_session(path)
                 .await
                 .map_err(error::binding_run_error_to_py)
         })

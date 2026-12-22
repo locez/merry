@@ -16,12 +16,12 @@ use merry_llm::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, Re
 use merry_process::{ProcessBackend, ProcessSessionRequest};
 use merry_runtime::{
     Agent, AgentConfig, BuiltChildAgent, CatalogContextWindowHint, ChildAgentFactory,
-    ChildAgentInput, ChildWorkspaceScope, CompactionConfig, DurableMemory, FileSessionStore,
-    GlobalInstructions, HistoryRetention, LiveAgentEnv, LivePermissionGovernance, LoadedSession,
+    ChildAgentInput, ChildWorkspaceScope, CompactionConfig, DurableMemory, GlobalInstructions,
+    HistoryRetention, LiveAgentEnv, LivePermissionGovernance, LoadedSession,
     LocalWorkspaceProcessSandboxProfile, PermissionActor, PermissionReviewRules,
     ProcessSessionPermissionView, ProjectRules, PromptBlock, PromptProfile, RegisteredTool,
     Runtime, RuntimeBuilder, RuntimeError, RuntimeHookHandler, RuntimeModelRole,
-    SUBAGENT_HANDOFF_CONTEXT_ID, SkillCatalog, SubagentActivityHub, SubagentConfig,
+    SUBAGENT_HANDOFF_CONTEXT_ID, SessionStore, SkillCatalog, SubagentActivityHub, SubagentConfig,
     SubagentManager, SubagentPersistencePolicy, ToolAdmission, ToolRunner, WorkspaceReviewNotes,
     child_agent_config, preload_context_files, render_subagent_handoff,
     subagent_registered_tools_with_roles,
@@ -93,6 +93,7 @@ pub(crate) struct ResolvedAgentSpec {
     pub(crate) catalog_context_window: Option<CatalogContextWindowHint>,
     pub(crate) automatic_compaction: CompactionConfig,
     pub(crate) history_retention: HistoryRetention,
+    pub(crate) history_retention_explicit: bool,
     pub(crate) model_roles: Vec<CodingModelRoleConfig>,
     pub(crate) permission: ResolvedPermissionSpec,
     pub(crate) permission_actor: PermissionActor,
@@ -105,7 +106,7 @@ pub(crate) struct ResolvedAgentSpec {
     pub(crate) initial_context_summaries: Vec<(String, String)>,
     pub(crate) native_hooks: Option<Arc<dyn RuntimeHookHandler>>,
     pub(crate) durable_memory_maintenance: bool,
-    pub(crate) session_store: Option<FileSessionStore>,
+    pub(crate) session_store: Option<Arc<dyn SessionStore>>,
     pub(crate) session_lock: bool,
     pub(crate) loaded_session: Option<LoadedSession>,
     pub(crate) activity_hub: Option<Arc<SubagentActivityHub>>,
@@ -272,6 +273,7 @@ impl ResolvedAgentSpec {
             catalog_context_window: resolved.catalog_context_window,
             automatic_compaction: parent_env.automatic_compaction.clone().unwrap_or_default(),
             history_retention: parent_env.history_retention,
+            history_retention_explicit: parent_env.history_retention_explicit,
             model_roles,
             permission: ResolvedPermissionSpec::Inherited(parent_env.permission_governance.clone()),
             permission_actor,
@@ -308,13 +310,16 @@ pub(crate) fn assemble_coding_runtime(
 ) -> Result<(RuntimeBuilder, CodingAgentProfile), CodingRuntimeBuildError> {
     let mut builder = Runtime::builder(spec.session_id.clone())
         .automatic_compaction(spec.automatic_compaction)
-        .history_retention(spec.history_retention)
         .model_provider(Arc::clone(&spec.provider), spec.model.clone())
         .session_lock(spec.session_lock)
         .permission_actor(spec.permission_actor)
         .workspace_root(spec.workspace_root.clone())
         .workspace_writable(spec.workspace_writable)
         .subagent_workspace_root(spec.workspace_root.clone());
+
+    if spec.history_retention_explicit {
+        builder = builder.history_retention(spec.history_retention);
+    }
 
     if let Some(cache_key) = spec.prompt_cache_key {
         builder = builder.prompt_cache_key(cache_key);

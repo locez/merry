@@ -11,7 +11,7 @@ use super::{
 use crate::{
     AgentControl, AgentError, AgentInput, AgentInputItem, AgentInputSnapshot, AgentSettingsUpdate,
     CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext, FileSessionStore,
-    HookDecision, HookInvocationId, InterruptReason, QueuedInputId, RunResult,
+    HookDecision, HookInvocationId, InterruptReason, QueuedInputId, RunResult, SessionStore,
 };
 use std::{future::Future, pin::Pin, sync::Arc};
 use thiserror::Error;
@@ -54,20 +54,20 @@ pub struct BindingAgentRun {
     stream_state: Arc<ExclusiveState<OwnedAgentEventStream>>,
     input: AgentInput,
     control: AgentControl,
-    session_store_path: Option<String>,
+    session_store: Option<Arc<dyn SessionStore>>,
     cancellation: CancellationToken,
 }
 
 impl BindingAgentRun {
     /// Splits an [`OwnedAgentRun`] into a shared binding run handle.
     #[must_use]
-    pub fn new(run: OwnedAgentRun, session_store_path: Option<String>) -> Self {
+    pub fn new(run: OwnedAgentRun, session_store: Option<Arc<dyn SessionStore>>) -> Self {
         let (stream, input, control) = run.split();
         Self {
             stream_state: Arc::new(ExclusiveState::new("agent run", stream)),
             input,
             control,
-            session_store_path,
+            session_store,
             cancellation: CancellationToken::new(),
         }
     }
@@ -239,42 +239,39 @@ impl BindingAgentRun {
             .map_err(|err| BindingRunError::Agent(AgentError::from(err)))
     }
 
-    /// Resolves and validates the target store path for [`Self::save_session`].
-    pub fn resolve_save_session_path(
+    /// Saves the session to `store` (or the configured session store).
+    pub async fn save_session_to(
         &self,
-        path: Option<String>,
-    ) -> Result<String, BindingRunError> {
-        let resolved_path = path
-            .or_else(|| self.session_store_path.clone())
+        store: Option<Arc<dyn SessionStore>>,
+    ) -> Result<(), BindingRunError> {
+        let resolved = store
+            .or_else(|| self.session_store.clone())
             .ok_or_else(|| {
                 BindingRunError::Config(
-                    "save_session requires a path or a previously configured session store"
+                    "save_session requires a store or a previously configured session store"
                         .to_owned(),
                 )
             })?;
-        if resolved_path.trim().is_empty() {
-            return Err(BindingRunError::Config(
-                "session store path must not be blank".to_owned(),
-            ));
-        }
-        Ok(resolved_path)
-    }
-
-    /// Saves the session to `path` (or the configured session store path).
-    pub async fn save_session(&self, path: Option<String>) -> Result<(), BindingRunError> {
-        let resolved_path = self.resolve_save_session_path(path)?;
-        self.save_session_to_resolved_path(resolved_path).await
-    }
-
-    /// Saves the session to a pre-validated path from [`Self::resolve_save_session_path`].
-    pub async fn save_session_to_resolved_path(
-        &self,
-        resolved_path: String,
-    ) -> Result<(), BindingRunError> {
         self.control
-            .save_session_to(FileSessionStore::new(resolved_path))
+            .save_session_to(resolved)
             .await
             .map_err(|err| BindingRunError::Agent(AgentError::from(err)))
+    }
+
+    /// Saves the session to a file-backed store at `path` (or the configured session store).
+    pub async fn save_session(&self, path: Option<String>) -> Result<(), BindingRunError> {
+        let store: Option<Arc<dyn SessionStore>> = match path {
+            Some(path) => {
+                if path.trim().is_empty() {
+                    return Err(BindingRunError::Config(
+                        "session store path must not be blank".to_owned(),
+                    ));
+                }
+                Some(Arc::new(FileSessionStore::new(path)))
+            }
+            None => None,
+        };
+        self.save_session_to(store).await
     }
 
     /// Applies a live settings update to the running session.

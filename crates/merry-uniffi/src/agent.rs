@@ -7,21 +7,21 @@ use crate::{
     run::MerryAgentRun,
     runtime,
 };
-use merry::{Agent, binding::wire};
+use merry::{Agent, SessionStore, binding::wire};
 use std::sync::Arc;
 
 /// Built Rust-owned agent handle exported over UniFFI.
 #[derive(uniffi::Object)]
 pub struct MerryAgent {
     inner: Arc<Agent>,
-    session_store_path: Option<String>,
+    session_store: Option<Arc<dyn SessionStore>>,
 }
 
 impl MerryAgent {
-    pub(crate) fn new(agent: Agent, session_store_path: Option<String>) -> Self {
+    pub(crate) fn new(agent: Agent, session_store: Option<Arc<dyn SessionStore>>) -> Self {
         Self {
             inner: Arc::new(agent),
-            session_store_path,
+            session_store,
         }
     }
 }
@@ -76,7 +76,7 @@ impl MerryAgent {
             .map_err(error::from_agent_error)?;
         Ok(Arc::new(MerryAgentRun::new(
             run,
-            self.session_store_path.clone(),
+            self.session_store.clone(),
         )))
     }
 
@@ -89,7 +89,7 @@ impl MerryAgent {
             .map_err(error::from_agent_error)?;
         Ok(Arc::new(MerryAgentRun::new(
             run,
-            self.session_store_path.clone(),
+            self.session_store.clone(),
         )))
     }
 

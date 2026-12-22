@@ -147,5 +147,8 @@ mod interactive;
 #[path = "agent/native_tools.rs"]
 mod native_tools;
 
+#[path = "agent/session_store.rs"]
+mod session_store;
+
 #[path = "agent/structured_output.rs"]
 mod structured_output;

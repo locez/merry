@@ -275,3 +275,170 @@ async fn root_close_cancels_and_reaps_blocking_depth2_grandchild() {
         .expect("root.close() succeeds");
     assert!(grandchild_dropped.load(Ordering::SeqCst));
 }
+
+#[derive(Debug, Clone)]
+struct JournalOnlyStore {
+    inner: Arc<dyn merry_runtime::SessionStore>,
+}
+
+impl JournalOnlyStore {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(merry_runtime::InMemorySessionStore::new()),
+        }
+    }
+}
+
+impl merry_runtime::SessionStore for JournalOnlyStore {
+    fn read_journal<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> merry_runtime::SessionStoreFuture<
+        'a,
+        Result<Option<Vec<u8>>, merry_runtime::SessionStoreError>,
+    > {
+        self.inner.read_journal(session_id)
+    }
+
+    fn append_journal<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        header: &'a [u8],
+        commit: &'a [u8],
+    ) -> merry_runtime::SessionStoreFuture<'a, Result<(), merry_runtime::SessionStoreError>> {
+        self.inner.append_journal(session_id, header, commit)
+    }
+
+    fn replace_journal<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        data: &'a [u8],
+    ) -> merry_runtime::SessionStoreFuture<'a, Result<(), merry_runtime::SessionStoreError>> {
+        self.inner.replace_journal(session_id, data)
+    }
+
+    fn delete_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> merry_runtime::SessionStoreFuture<'a, Result<(), merry_runtime::SessionStoreError>> {
+        self.inner.delete_session(session_id)
+    }
+
+    fn subagents_store(
+        &self,
+        parent_session_id: &SessionId,
+    ) -> Option<Arc<dyn merry_runtime::SessionStore>> {
+        self.inner
+            .subagents_store(parent_session_id)
+            .map(|child| Arc::new(Self { inner: child }) as Arc<dyn merry_runtime::SessionStore>)
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn coding_runtime_and_subagent_respect_explicit_history_retention_on_non_blob_store() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = JournalOnlyStore::new();
+    let root_id = SessionId::new("non-blob-coding-root").expect("id");
+    let provider: Arc<dyn ModelProvider> = Arc::new(FakeModelProvider::new_turns(vec![vec![Ok(
+        completed_text("child done"),
+    )]]));
+
+    // 1. Default (non-explicit) history_retention succeeds for both root and persisted child.
+    let root = CodingRuntimeBuilder::new(
+        CodingRuntimeInput::new(
+            root_id.clone(),
+            temp.path(),
+            Arc::clone(&provider),
+            ModelName::new("test-model").expect("model"),
+            process_backend_at(temp.path()),
+        )
+        .with_subagents(CodingSubagentsConfig::enabled(
+            SubagentConfig::new(2, 1).expect("cfg"),
+        )),
+    )
+    .session_store(store.clone())
+    .build()
+    .expect("non-explicit coding runtime should build on 4-method non-blob store")
+    .into_runtime();
+
+    let manager = root.subagent_manager().expect("root manager");
+    let root_env = manager.live_env().await.expect("live env");
+    assert!(!root_env.history_retention_explicit);
+
+    let (child_id, status) = spawn_and_wait_one(
+        manager,
+        SubagentTaskSpec::new("Run on non-blob store.", Some(4))
+            .expect("task")
+            .with_persistence(SubagentPersistencePolicy::InheritParent),
+    )
+    .await;
+    assert_eq!(status.status, SubagentStatusLabel::Completed);
+    let child_store =
+        merry_runtime::SessionStore::subagents_store(&store, &root_id).expect("child store view");
+    let child_session_id = SessionId::new(child_id.as_str()).expect("child session id");
+    assert!(
+        child_store
+            .read_journal(&child_session_id)
+            .await
+            .expect("read child journal")
+            .is_some(),
+        "child subagent must persist its journal onto the non-blob store"
+    );
+    root.close().await.expect("root closes");
+
+    // 2. Explicit HistoryRetention::archive() fails closed on root AND propagated child.
+    let explicit_err = CodingRuntimeBuilder::new(
+        CodingRuntimeInput::new(
+            SessionId::new("explicit-archive-root").expect("id"),
+            temp.path(),
+            Arc::clone(&provider),
+            ModelName::new("test-model").expect("model"),
+            process_backend_at(temp.path()),
+        )
+        .with_history_retention(HistoryRetention::archive()),
+    )
+    .session_store(store.clone())
+    .build()
+    .err()
+    .expect("explicit archive on non-blob store must fail closed");
+    assert!(matches!(
+        explicit_err,
+        CodingRuntimeBuildError::RuntimeBuild {
+            source: RuntimeError::SessionStore {
+                source: merry_runtime::SessionStoreError::Unsupported {
+                    operation: "archive",
+                },
+            },
+        }
+    ));
+
+    let mut explicit_env = live_env_for(
+        temp.path(),
+        provider,
+        "test-model",
+        Vec::new(),
+        default_governance(),
+    );
+    explicit_env.history_retention = HistoryRetention::archive();
+    explicit_env.history_retention_explicit = true;
+    explicit_env.child_session_store = Some(Arc::new(store));
+    let factory = CodingChildAgentFactory {
+        host: host_for_test(temp.path(), SubagentRoleCatalog::builtin(), 1),
+    };
+    let task = SubagentTaskSpec::new("Should fail closed.", Some(4))
+        .expect("task")
+        .with_persistence(SubagentPersistencePolicy::InheritParent);
+    let child_err = factory
+        .build_child_with_overrides(child_input_with_env(
+            "explicit-archive-child",
+            task,
+            Vec::new(),
+            explicit_env,
+        ))
+        .err()
+        .expect("child inheriting explicit archive on non-blob store must fail closed");
+    assert!(
+        matches!(&child_err, RuntimeError::ChildRuntimeBuild { message } if message.contains("archive")),
+        "expected child fail-closed archive error, got {child_err:?}"
+    );
+}
