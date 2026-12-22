@@ -496,8 +496,20 @@ impl RuntimeError {
             Self::Checkpoint { .. } => "checkpoint_error",
             Self::Compaction { .. } => "compaction_error",
             Self::SessionStore {
+                source: SessionStoreError::SessionNotFound { .. },
+            } => "session_not_found",
+            Self::SessionStore {
                 source: SessionStoreError::SessionAlreadyReserved { .. },
             } => "session_already_reserved",
+            Self::SessionStore {
+                source: SessionStoreError::LockUnsupported,
+            } => "session_lock_unsupported",
+            Self::SessionStore {
+                source: SessionStoreError::AsyncLockRequired { .. },
+            } => "session_async_lock_required",
+            Self::SessionStore {
+                source: SessionStoreError::Unsupported { .. },
+            } => "session_store_unsupported",
             Self::SessionStore { .. } => "session_store",
             Self::MissingModelProvider { .. } => "missing_model_provider",
             Self::CompactionModelRequest { .. } => "compaction_model_request",

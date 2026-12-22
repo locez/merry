@@ -284,7 +284,7 @@ async fn session_state_rejects_unsupported_format_before_body_decode() {
             path,
             actual: 99,
             ..
-        } if path == &expected_path
+        } if path.as_deref() == Some(expected_path.as_path())
     ));
     assert!(
         error

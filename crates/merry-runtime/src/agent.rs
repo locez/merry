@@ -37,8 +37,8 @@ use self::{
     settings::apply_settings_to_runtime,
 };
 use crate::{
-    CitationCompactionPolicy, CompactionOutcome, FileSessionStore, FinalOutputContract,
-    HookDecision, HookInvocationId, Runtime, RuntimeError, StepContext, ToolExecutionOutcome,
+    CitationCompactionPolicy, CompactionOutcome, FinalOutputContract, HookDecision,
+    HookInvocationId, IntoSessionStore, Runtime, RuntimeError, StepContext, ToolExecutionOutcome,
 };
 use merry_core::{RuntimeEvent, SessionId, ToolCallBatchId, ToolCallId};
 use merry_llm::GenerationConfig;
@@ -224,7 +224,7 @@ impl Agent {
     }
 
     /// Persists the current resume-safe session state to an explicit store while idle.
-    pub async fn save_to(&self, store: FileSessionStore) -> Result<(), AgentError> {
+    pub async fn save_to(&self, store: impl IntoSessionStore) -> Result<(), AgentError> {
         self.runtime
             .save_session_to(store)
             .await

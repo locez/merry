@@ -19,8 +19,8 @@ impl Runtime {
         self.inner.closed.load(Ordering::Acquire)
     }
 
-    /// Closes this runtime session, releasing any held OS-level session lock
-    /// and removing an untouched empty session directory from the store.
+    /// Closes this runtime session, releasing any held exclusive session
+    /// reservation lock and running backend-defined release cleanup.
     ///
     /// Closing is idempotent once completed. Calling `close` while an active
     /// step, run, or interactive session still owns the runtime fails with
@@ -49,12 +49,8 @@ impl Runtime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        if let (Some(reservation), Some(store)) =
-            (reservation, self.inner.persistence.store.as_ref())
-        {
-            store
-                .release_empty_reservation(&self.inner.session_id, reservation)
-                .await;
+        if let Some(reservation) = reservation {
+            reservation.release().await;
         }
         Ok(())
     }
@@ -419,17 +415,19 @@ impl Runtime {
         let Some(store) = self.inner.persistence.store.as_ref() else {
             return Ok(None);
         };
-        Ok(
-            crate::session::read_archived_tool_output(store, &self.inner.session_id, call_id)
-                .await?,
+        Ok(crate::session::read_archived_tool_output(
+            store.as_ref(),
+            &self.inner.session_id,
+            call_id,
         )
+        .await?)
     }
 
     /// Reads a bounded UTF-8 preview of one resolved tool call without cloning
     /// the full output when it is still in hot memory.
     ///
-    /// Falls back to archived compacted segments on disk when a session store
-    /// is attached. Returns `Ok(None)` when `call_id` has no recorded result
+    /// Falls back to archived compacted segments when a session store is
+    /// attached. Returns `Ok(None)` when `call_id` has no recorded result
     /// in this session.
     pub async fn read_tool_output_preview(
         &self,
@@ -446,9 +444,12 @@ impl Runtime {
         let Some(store) = self.inner.persistence.store.as_ref() else {
             return Ok(None);
         };
-        let archived =
-            crate::session::read_archived_tool_output(store, &self.inner.session_id, call_id)
-                .await?;
+        let archived = crate::session::read_archived_tool_output(
+            store.as_ref(),
+            &self.inner.session_id,
+            call_id,
+        )
+        .await?;
         Ok(archived.map(|output| output.bounded_preview(max_bytes)))
     }
 
@@ -500,7 +501,10 @@ impl Runtime {
         let Some(store) = self.inner.persistence.store.as_ref() else {
             return Ok(Vec::new());
         };
-        Ok(crate::session::list_archived_segment_numbers(store, &self.inner.session_id).await?)
+        Ok(
+            crate::session::list_archived_segment_numbers(store.as_ref(), &self.inner.session_id)
+                .await?,
+        )
     }
 
     /// Reads one archived compaction segment as UI/SDK transcript items for
@@ -513,7 +517,7 @@ impl Runtime {
             return Ok(Vec::new());
         };
         Ok(crate::session::read_archived_segment_transcript(
-            store,
+            store.as_ref(),
             &self.inner.session_id,
             segment_number,
         )

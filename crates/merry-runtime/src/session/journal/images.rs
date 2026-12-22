@@ -1,24 +1,40 @@
-//! Content-addressed sidecar PNG storage for session journals.
+//! Content-addressed sidecar PNG storage for session journals via [`SessionStore`] blobs.
 //!
-//! Image bytes are written once to `<session_id>/images/<sha256>.png`; journal
-//! lines store only the image id and dimensions.
+//! Image bytes are stored at blob key `"images/<sha256>.png"`; journal lines store
+//! only the image id and dimensions.
 
 use super::wire::JournalImageRef;
 use crate::{
-    FileSessionStore, SessionStoreError, UserImageInput,
+    SessionBlobKey, SessionStore, SessionStoreError, UserImageInput,
     session::persistence::{invalid_document, runtime_error_to_invalid_document},
 };
 use merry_core::SessionId;
 use sha2::{Digest, Sha256};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug)]
 pub(crate) struct JournalImageFile {
     pub(crate) id: String,
     pub(crate) bytes: Arc<[u8]>,
+}
+
+pub(crate) fn image_blob_key(id: &str) -> Result<SessionBlobKey, SessionStoreError> {
+    if !is_image_id(id) {
+        return Err(invalid_document("session journal image id is invalid"));
+    }
+    SessionBlobKey::new(format!("images/{id}.png"))
+}
+
+pub(crate) async fn upload_journal_images(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    images: &[JournalImageFile],
+) -> Result<(), SessionStoreError> {
+    for image in images {
+        let key = image_blob_key(&image.id)?;
+        store.put_blob(session_id, &key, &image.bytes).await?;
+    }
+    Ok(())
 }
 
 pub(super) fn image_refs(
@@ -48,33 +64,37 @@ pub(super) fn image_refs(
 
 pub(super) async fn load_images(
     images: &[JournalImageRef],
-    images_dir: &Path,
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    cache: &mut HashMap<String, Arc<[u8]>>,
 ) -> Result<Vec<UserImageInput>, SessionStoreError> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut loaded = Vec::with_capacity(images.len());
     for image in images {
         if !is_image_id(&image.id) {
             return Err(invalid_document("session journal image id is invalid"));
         }
-        let path = images_dir.join(format!("{}.png", image.id));
-        let bytes = tokio::fs::read(&path)
-            .await
-            .map_err(|source| SessionStoreError::Io {
-                path: path.clone(),
-                source,
+        let shared = if let Some(cached) = cache.get(&image.id) {
+            Arc::clone(cached)
+        } else {
+            let key = image_blob_key(&image.id)?;
+            let bytes = store.get_blob(session_id, &key).await?.ok_or_else(|| {
+                invalid_document("referenced session image blob is missing from store")
             })?;
-        if image_id(&bytes) != image.id {
-            return Err(invalid_document(
-                "session image does not match its journal id",
-            ));
-        }
+            if image_id(&bytes) != image.id {
+                return Err(invalid_document(
+                    "session image does not match its journal id",
+                ));
+            }
+            let shared = Arc::<[u8]>::from(bytes);
+            cache.insert(image.id.clone(), Arc::clone(&shared));
+            shared
+        };
         loaded.push(
-            UserImageInput::png(
-                &image.label,
-                Arc::<[u8]>::from(bytes),
-                image.width,
-                image.height,
-            )
-            .map_err(runtime_error_to_invalid_document)?,
+            UserImageInput::png(&image.label, shared, image.width, image.height)
+                .map_err(runtime_error_to_invalid_document)?,
         );
     }
     Ok(loaded)
@@ -84,11 +104,7 @@ pub(crate) fn is_image_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub(crate) fn images_dir(store: &FileSessionStore, session_id: &SessionId) -> PathBuf {
-    store.session_dir(session_id).join("images")
-}
-
-fn image_id(bytes: &[u8]) -> String {
+pub(super) fn image_id(bytes: &[u8]) -> String {
     hex_encode(&Sha256::digest(bytes))
 }
 

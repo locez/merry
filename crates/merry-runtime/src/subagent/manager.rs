@@ -15,7 +15,7 @@ use super::{
     SubagentStatusLabel, SubagentStatusView, SubagentTaskSpec,
 };
 use crate::{
-    Agent, AgentControl, AgentError, AgentInput, FileSessionStore, InterruptReason, RuntimeError,
+    Agent, AgentControl, AgentError, AgentInput, InterruptReason, RuntimeError, SessionStore,
     TaskAnchor, UserMessageInput, runtime::RuntimeInner,
 };
 use merry_core::{ErrorInfo, SessionId, SubagentId, SubagentTaskId};
@@ -288,7 +288,7 @@ impl SubagentManager {
             .map(|owner| owner.subagent_event_sink())
     }
 
-    pub(super) fn attached_child_session_store(&self) -> Option<FileSessionStore> {
+    pub(super) fn attached_child_session_store(&self) -> Option<Arc<dyn SessionStore>> {
         self.upgrade_owner()
             .and_then(|owner| owner.child_session_store())
     }

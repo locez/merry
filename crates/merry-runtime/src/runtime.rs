@@ -7,10 +7,12 @@
 
 use crate::{
     CitationCompactionInput, CitationCompactionPolicy, CompactedCheckpointSummary, CompactionError,
-    CompactionOutcome, FileSessionStore, RuntimeCapabilities, RuntimeError,
+    CompactionOutcome, FileSessionStore, IntoSessionStore, RuntimeCapabilities, RuntimeError,
+    SessionStore,
     events::{
         ActiveStepPermit, RuntimeEventProjector, RuntimeEventStream, RuntimeJournalEventStream,
     },
+    session::{TrackedStoreKey, write_session_bundle},
     step::{StepContext, StepInput},
     tool::ToolExecutionContext,
 };
@@ -266,47 +268,50 @@ impl Runtime {
     /// Saves the current resume-safe session state to the provided store.
     ///
     /// The in-memory cursor tracks the runtime's configured store. Another
-    /// directory is written as a complete journal when it has no header, and
+    /// store is written as a complete journal (including all live images), and
     /// that write does not move the cursor.
-    pub async fn save_session_to(&self, store: FileSessionStore) -> Result<(), RuntimeError> {
+    pub async fn save_session_to(&self, store: impl IntoSessionStore) -> Result<(), RuntimeError> {
         let active_permit = self.acquire_active_step_permit()?;
-        self.save_session_to_with_active_permit(store, &active_permit)
+        self.save_session_to_with_active_permit(store.into_session_store(), &active_permit)
             .await
     }
 
     pub(crate) async fn save_session_to_with_active_permit(
         &self,
-        store: FileSessionStore,
+        store: Arc<dyn SessionStore>,
         _active_permit: &ActiveStepPermit,
     ) -> Result<(), RuntimeError> {
+        let _write_guard = self.inner.persistence.write_lock.lock().await;
         let has_header =
-            crate::session::journal_destination_has_header(&store, &self.inner.session_id).await?;
-        let (bundle, tracked, adopt_destination) = {
-            let session = self.inner.session.lock().await;
-            let tracked_dir = self
-                .inner
-                .persistence
-                .store
-                .as_ref()
-                .map(FileSessionStore::sessions_dir)
-                .or_else(|| session.tracked_store_dir());
-            let adopt_destination = tracked_dir.is_none();
-            let tracked = adopt_destination || tracked_dir == Some(store.sessions_dir());
-            let cursor = session.cursor_for_destination(tracked, has_header);
-            let bundle = session.persistable_bundle_with_cursor(&cursor)?;
-            (bundle, tracked, adopt_destination)
-        };
-        let cursor = bundle.cursor.clone();
-        if !bundle.document_bytes.is_empty() {
-            store.write_bundle(bundle).await?;
-        }
+            crate::session::journal_destination_has_header(store.as_ref(), &self.inner.session_id)
+                .await?;
+        let (bundle, tracked, adopt_destination) =
+            {
+                let session = self.inner.session.lock().await;
+                let configured_matches =
+                    self.inner.persistence.store.as_ref().map(|configured| {
+                        TrackedStoreKey::from_arc(configured).matches_arc(&store)
+                    });
+                let (tracked, adopt_destination) = match configured_matches {
+                    Some(matches) => (matches, false),
+                    None => match session.tracked_store() {
+                        Some(tracked_key) => (tracked_key.matches_arc(&store), false),
+                        None => (true, true),
+                    },
+                };
+                let cursor = session.cursor_for_destination(tracked, has_header);
+                let bundle = session.persistable_bundle_with_cursor(&cursor)?;
+                (bundle, tracked, adopt_destination)
+            };
+        let outcome = write_session_bundle(store.as_ref(), &bundle).await?;
         if tracked {
             let mut session = self.inner.session.lock().await;
             if adopt_destination {
-                session.set_tracked_store_dir(store.sessions_dir().to_path_buf());
+                session.set_tracked_store(TrackedStoreKey::from_arc(&store));
             }
-            session.adopt_journal_cursor(cursor);
+            session.adopt_journal_cursor(bundle.cursor);
         }
+        outcome.into_result()?;
         Ok(())
     }
 
@@ -320,9 +325,9 @@ impl Runtime {
         &self,
         active_permit: &ActiveStepPermit,
     ) -> Result<(), RuntimeError> {
-        let store = match self.inner.persistence.store.clone() {
+        let store: Arc<dyn SessionStore> = match self.inner.persistence.store.clone() {
             Some(store) => store,
-            None => FileSessionStore::default_store()?,
+            None => Arc::new(FileSessionStore::default_store()?),
         };
         self.save_session_to_with_active_permit(store, active_permit)
             .await
@@ -423,14 +428,19 @@ impl Runtime {
         let Some(store) = self.inner.persistence.store.clone() else {
             return Ok(());
         };
+        let _write_guard = self.inner.persistence.write_lock.lock().await;
         let prepared = {
             let session = self.inner.session.lock().await;
             session.persistable_bundle_if_resume_safe()?
         };
         if let Some(bundle) = prepared {
-            let cursor = bundle.cursor.clone();
-            store.write_bundle(bundle).await?;
-            self.inner.session.lock().await.adopt_journal_cursor(cursor);
+            let outcome = write_session_bundle(store.as_ref(), &bundle).await?;
+            self.inner
+                .session
+                .lock()
+                .await
+                .adopt_journal_cursor(bundle.cursor);
+            outcome.into_result()?;
         }
         Ok(())
     }
@@ -452,26 +462,6 @@ impl Runtime {
     /// Returns the current checklist items for this session.
     pub async fn todo_items(&self) -> Vec<merry_core::TodoItem> {
         self.inner.session.lock().await.todo_list().items().to_vec()
-    }
-
-    pub(super) async fn persist_resume_safe_snapshot_if_store_attached(
-        &self,
-    ) -> Result<(), RuntimeError> {
-        let Some(store) = self.inner.persistence.store.as_ref() else {
-            return Ok(());
-        };
-        let bundle = {
-            let session = self.inner.session.lock().await;
-            session.persistable_bundle_if_resume_safe()?
-        };
-        if let Some(bundle) = bundle
-            && !bundle.document_bytes.is_empty()
-        {
-            let cursor = bundle.cursor.clone();
-            store.write_bundle(bundle).await?;
-            self.inner.session.lock().await.adopt_journal_cursor(cursor);
-        }
-        Ok(())
     }
 
     /// Returns the low-level Merry-managed capabilities configured for this runtime.

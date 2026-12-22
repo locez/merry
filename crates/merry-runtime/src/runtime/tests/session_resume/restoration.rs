@@ -468,7 +468,7 @@ async fn runtime_session_lock_cleans_up_empty_directory_on_close_and_failed_resu
         .await
         .err()
         .expect("missing session resume must fail");
-    assert_eq!(missing_error.diagnostic_code(), "session_store");
+    assert_eq!(missing_error.diagnostic_code(), "session_not_found");
     assert!(
         !store.session_dir(&missing_id).exists(),
         "failed resume must not leave behind an empty session directory"

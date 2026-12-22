@@ -1,6 +1,7 @@
 //! Runtime session state and state-before-event helpers.
 
 use crate::{
+    SessionStore,
     context::{CompactedCheckpoint, ContextEntry, GlobalInstructions, ProjectRules, TaskAnchor},
     memory::{ActivatedMemory, MemoryStore},
     plan::PlanSessionState,
@@ -10,7 +11,7 @@ use crate::{
 use merry_core::{PendingToolCall, SessionId, ToolCallId};
 use std::{
     collections::BTreeSet,
-    path::{Path, PathBuf},
+    sync::{Arc, Weak},
 };
 
 mod checkpoint_window;
@@ -28,15 +29,15 @@ mod usage;
 
 pub(crate) use self::checkpoint_window::PreparedCompactionInstall;
 pub(crate) use self::journal::{
-    JournalCursor, JournalImageFile, PreparedJournalRotation, PrunedCompactionSegment,
-    civil_utc_from_epoch_secs, commit_journal_rotation, extract_search_snapshot,
-    extract_session_preview, is_image_id, list_archived_segment_numbers,
-    read_archived_segment_transcript, read_archived_tool_output,
+    JournalCursor, JournalImageFile, PreparedArchiveCommit, PrunedCompactionSegment,
+    civil_utc_from_epoch_secs, extract_search_snapshot, extract_session_preview,
+    list_archived_segment_numbers, read_archived_segment_transcript, read_archived_tool_output,
+    run_post_commit_rotation_cleanup, upload_journal_images, write_pre_commit_archive_segment,
 };
 pub use self::journal::{SessionPreview, SessionPreviewMessage, SessionPreviewRole};
 pub(crate) use self::{
     model_turns::{ModelTurn, ModelTurnId, ModelTurnStatus, PromptHistoryProjection},
-    persistence::journal_destination_has_header,
+    persistence::{journal_destination_has_header, write_session_bundle},
     transcript::{Transcript, TranscriptItem, TranscriptItemSnapshot, UserInputOrigin},
 };
 
@@ -53,6 +54,60 @@ pub(crate) enum SessionTurnPhase {
     Ready,
     /// Waiting on unresolved tool calls; blocks provider steps and compaction.
     AwaitingToolResults,
+}
+
+/// Identifies the backing [`SessionStore`] that `SessionState::journal_cursor`
+/// is currently tracking incrementally without raw pointer ABA hazards.
+#[derive(Clone)]
+pub(crate) enum TrackedStoreKey {
+    Identity(String),
+    Handle(Weak<dyn SessionStore>),
+}
+
+impl std::fmt::Debug for TrackedStoreKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Identity(id) => f.debug_tuple("Identity").field(id).finish(),
+            Self::Handle(weak) => f
+                .debug_tuple("Handle")
+                .field(&weak.as_ptr().cast::<()>())
+                .finish(),
+        }
+    }
+}
+
+impl TrackedStoreKey {
+    pub(crate) fn from_arc(store: &Arc<dyn SessionStore>) -> Self {
+        match store.store_identity() {
+            Some(identity) => Self::Identity(identity),
+            None => Self::Handle(Arc::downgrade(store)),
+        }
+    }
+
+    pub(crate) fn from_ref(store: &dyn SessionStore) -> Option<Self> {
+        store.store_identity().map(Self::Identity)
+    }
+
+    pub(crate) fn matches_arc(&self, store: &Arc<dyn SessionStore>) -> bool {
+        match (self, store.store_identity()) {
+            (Self::Identity(tracked), Some(candidate)) => tracked == &candidate,
+            (Self::Handle(tracked), None) => tracked
+                .upgrade()
+                .is_some_and(|alive| Arc::ptr_eq(&alive, store)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn matches_key(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Identity(left), Self::Identity(right)) => left == right,
+            (Self::Handle(left), Self::Handle(right)) => match (left.upgrade(), right.upgrade()) {
+                (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
 }
 
 /// Mutable runtime state for one session.
@@ -87,8 +142,8 @@ pub(crate) struct SessionState {
     topic_task: Option<crate::runtime::TopicTask>,
     /// Durable subagent summaries persisted alongside the parent journal.
     persisted_subagents: Vec<crate::subagent::PersistedSubagentRecord>,
-    /// Store directory that `journal_cursor` is currently tracking incrementally.
-    tracked_store_dir: Option<PathBuf>,
+    /// Backing store that `journal_cursor` is currently tracking incrementally.
+    tracked_store: Option<TrackedStoreKey>,
     journal_cursor: journal::JournalCursor,
 }
 
@@ -128,7 +183,7 @@ impl SessionState {
             topic: None,
             topic_task: None,
             persisted_subagents: Vec::new(),
-            tracked_store_dir: None,
+            tracked_store: None,
             journal_cursor: journal::JournalCursor::default(),
         }
     }
@@ -167,12 +222,12 @@ impl SessionState {
         }
     }
 
-    pub(crate) fn tracked_store_dir(&self) -> Option<&Path> {
-        self.tracked_store_dir.as_deref()
+    pub(crate) fn tracked_store(&self) -> Option<&TrackedStoreKey> {
+        self.tracked_store.as_ref()
     }
 
-    pub(crate) fn set_tracked_store_dir(&mut self, dir: PathBuf) {
-        self.tracked_store_dir = Some(dir);
+    pub(crate) fn set_tracked_store(&mut self, store: TrackedStoreKey) {
+        self.tracked_store = Some(store);
     }
 
     pub(crate) fn topic(&self) -> Option<&str> {

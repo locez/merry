@@ -6,7 +6,7 @@ use crate::{
         MemoryState, ModelContextState, PermissionGovernanceState, ProcessExecutionLanes,
         RuntimeInner, SessionPersistenceState, SubagentState, ToolDispatchState,
     },
-    session::SessionState,
+    session::{JournalCursor, SessionState, TrackedStoreKey},
     subagent::{ChildWorkspaceScope, SUBAGENT_WORKSPACE_SCOPE_CONTEXT_ID},
     todo::todo_registered_tool,
     tool::{ToolRegistry, ToolRegistryError},
@@ -37,6 +37,7 @@ impl RuntimeBuilder {
         self,
         reservation: &mut Option<crate::SessionReservation>,
     ) -> Result<Runtime, RuntimeError> {
+        self.validate_store_retention_compatibility(self.session_store.as_ref())?;
         let mut registered_tools = self.registered_tools;
         if self.coordinator_plan_tools {
             registered_tools
@@ -83,7 +84,14 @@ impl RuntimeBuilder {
             }
         };
         if let Some(store) = self.session_store.as_ref() {
-            session.set_tracked_store_dir(store.sessions_dir().to_path_buf());
+            let target_key = TrackedStoreKey::from_arc(store);
+            if !session
+                .tracked_store()
+                .is_some_and(|tracked| tracked.matches_key(&target_key))
+            {
+                session.replace_journal_cursor(JournalCursor::untracked());
+            }
+            session.set_tracked_store(target_key);
         }
         if session.session_id() != &self.session_id {
             return Err(RuntimeError::SessionStore {
@@ -106,18 +114,6 @@ impl RuntimeBuilder {
         for (id, text) in self.initial_context_summaries {
             session.reconcile_construction_context_seed(&id, &text)?;
         }
-        // Acquire the OS session lock only after all pure configuration and
-        // state validation succeeds so failed builds never leave behind an
-        // empty `.session.lock` directory.
-        let owned_reservation = match reservation.take() {
-            Some(existing) => Some(existing),
-            None if self.session_lock => self
-                .session_store
-                .as_ref()
-                .map(|store| store.try_reserve_session(&self.session_id))
-                .transpose()?,
-            None => None,
-        };
         let trajectory =
             RuntimeObservability::new(self.session_id.clone(), tool_registry.tool_specs());
         trajectory.seed_prompt_profile(
@@ -157,9 +153,11 @@ impl RuntimeBuilder {
         };
         let persisted_subagents = session.persisted_subagents().to_vec();
         let session = Arc::new(Mutex::new(session));
+        let write_lock = Arc::new(Mutex::new(()));
         let subagent_event_sink = crate::subagent::SubagentEventSink::new(
             Arc::clone(&session),
             self.session_store.clone(),
+            Arc::clone(&write_lock),
             Arc::clone(&trajectory),
             self.event_buffer_size.get().max(64),
         );
@@ -199,8 +197,12 @@ impl RuntimeBuilder {
             trajectory,
             persistence: SessionPersistenceState {
                 store: self.session_store,
-                reservation: std::sync::Mutex::new(owned_reservation),
+                write_lock,
+                reservation: std::sync::Mutex::new(None),
                 history_retention: self.history_retention,
+                history_retention_explicit: self.history_retention_explicit,
+                #[cfg(test)]
+                compaction_stage_pause: self.compaction_stage_pause,
             },
             models: ModelContextState {
                 prompt_cache_key: self
@@ -273,6 +275,35 @@ impl RuntimeBuilder {
             if !persisted_subagents.is_empty() {
                 manager.hydrate_persisted(persisted_subagents)?;
             }
+        }
+
+        // Transfer or acquire the exclusive session reservation only after every
+        // fallible validation and hydration step has succeeded so async callers
+        // (`open` / `resume_from_store`) can always run `reservation.release().await`
+        // on failure and sync `build` never leaks a lock directory.
+        let owned_reservation = match reservation.take() {
+            Some(existing) => Some(existing),
+            None if self.session_lock => match inner.persistence.store.as_ref() {
+                Some(store) => match store.try_reserve_session_sync(&inner.session_id) {
+                    Some(result) => Some(result?),
+                    None => {
+                        return Err(RuntimeError::SessionStore {
+                            source: crate::SessionStoreError::AsyncLockRequired {
+                                session_id: inner.session_id.clone(),
+                            },
+                        });
+                    }
+                },
+                None => None,
+            },
+            None => None,
+        };
+        if let Some(owned) = owned_reservation {
+            *inner
+                .persistence
+                .reservation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owned);
         }
 
         Ok(Runtime { inner })

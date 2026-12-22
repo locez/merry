@@ -4,7 +4,7 @@
 //! transcript items or unchanging catalogs.
 
 use super::{
-    images::{JournalImageFile, image_refs},
+    images::{JournalImageFile, image_id, image_refs},
     wire::{
         FieldPatch, JournalCompaction, JournalContextEntry, JournalItem, JournalModelTurn,
         JournalRecord, JournalStateDelta, JournalTaskAnchor, encode_header_line,
@@ -35,6 +35,7 @@ struct FlushedModelTurn {
 pub(crate) struct JournalCursor {
     committed_any: bool,
     flushed_item_ids: BTreeSet<u64>,
+    flushed_image_ids: BTreeSet<String>,
     flushed_collapsed: BTreeSet<ToolCallId>,
     flushed_summary: Option<String>,
     flushed_compacted_through: Option<ModelTurnId>,
@@ -66,11 +67,34 @@ impl JournalCursor {
         Self::default()
     }
 
+    /// Cursor for rewriting a rotated live journal on the already-tracked store:
+    /// re-emits all retained transcript items and state while skipping content-addressed
+    /// images already confirmed present on this store.
+    pub(crate) fn for_tracked_rotation(flushed_image_ids: BTreeSet<String>) -> Self {
+        Self {
+            flushed_image_ids,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn flushed_image_ids(&self) -> &BTreeSet<String> {
+        &self.flushed_image_ids
+    }
+
+    pub(crate) fn set_flushed_image_ids(&mut self, ids: BTreeSet<String>) {
+        self.flushed_image_ids = ids;
+    }
+
+    pub(crate) fn extend_flushed_image_ids(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.flushed_image_ids.extend(ids);
+    }
+
     /// Monotonically folds a newly durable commit cursor into this session's
     /// cursor so overlapping in-flight saves can never regress flushed progress.
     pub(crate) fn merge_committed(&mut self, committed: Self) {
         self.committed_any |= committed.committed_any;
         self.flushed_item_ids.extend(committed.flushed_item_ids);
+        self.flushed_image_ids.extend(committed.flushed_image_ids);
         self.flushed_collapsed.extend(committed.flushed_collapsed);
         if committed.flushed_summary.is_some() {
             self.flushed_summary = committed.flushed_summary;
@@ -152,9 +176,10 @@ pub(crate) fn prepare_journal_append(
     input: JournalAppendInput<'_>,
 ) -> Result<PreparedJournalAppend, SessionStoreError> {
     let cursor = input.cursor;
-    let mut images = Vec::new();
+    let mut raw_images = Vec::new();
     let mut items = Vec::new();
     let mut flushed_item_ids = cursor.flushed_item_ids.clone();
+    let mut flushed_image_ids = cursor.flushed_image_ids.clone();
     let mut user_message_count = 0usize;
 
     for item in input.transcript.items() {
@@ -165,8 +190,13 @@ pub(crate) fn prepare_journal_append(
         if !flushed_item_ids.insert(id) {
             continue;
         }
-        items.push(journal_item_from_transcript(item, &mut images));
+        items.push(journal_item_from_transcript(item, &mut raw_images));
     }
+
+    let images = raw_images
+        .into_iter()
+        .filter(|image| flushed_image_ids.insert(image.id.clone()))
+        .collect::<Vec<_>>();
 
     let summary = input
         .compacted_checkpoint
@@ -194,6 +224,7 @@ pub(crate) fn prepare_journal_append(
     let (delta, next_cursor) = build_state_delta(
         &input,
         flushed_item_ids,
+        flushed_image_ids,
         collapsed,
         summary,
         compacted_through,
@@ -232,16 +263,29 @@ pub(super) fn cursor_after_load(session: &SessionState) -> JournalCursor {
         .map(crate::CompactedCheckpoint::text)
         .map(str::to_owned);
     let mut flushed_item_ids = BTreeSet::new();
+    let mut flushed_image_ids = BTreeSet::new();
     let mut user_message_count = 0usize;
     for item in session.transcript.items() {
         flushed_item_ids.insert(item.id().as_u64());
-        if matches!(item, TranscriptItem::UserMessage { .. }) {
-            user_message_count += 1;
+        match item {
+            TranscriptItem::UserMessage { images, .. } => {
+                user_message_count += 1;
+                for image in images {
+                    flushed_image_ids.insert(image_id(&image.shared_png_bytes()));
+                }
+            }
+            TranscriptItem::ToolResult { payload, .. } => {
+                for image in payload.images() {
+                    flushed_image_ids.insert(image_id(&image.shared_png_bytes()));
+                }
+            }
+            _ => {}
         }
     }
     JournalCursor {
         committed_any: true,
         flushed_item_ids,
+        flushed_image_ids,
         flushed_collapsed: collapsed_call_ids(&session.transcript),
         flushed_summary: summary,
         flushed_compacted_through: session.prompt_history_projection.compacted_through(),
@@ -274,6 +318,7 @@ pub(super) fn cursor_after_load(session: &SessionState) -> JournalCursor {
 fn build_state_delta(
     input: &JournalAppendInput<'_>,
     flushed_item_ids: BTreeSet<u64>,
+    flushed_image_ids: BTreeSet<String>,
     flushed_collapsed: BTreeSet<ToolCallId>,
     flushed_summary: Option<String>,
     flushed_compacted_through: Option<ModelTurnId>,
@@ -393,6 +438,7 @@ fn build_state_delta(
     let next_cursor = JournalCursor {
         committed_any: true,
         flushed_item_ids,
+        flushed_image_ids,
         flushed_collapsed,
         flushed_summary,
         flushed_compacted_through,
@@ -462,11 +508,11 @@ pub(super) fn encode_pruned_segment_journal(
     pruned_items: &[TranscriptItem],
     compacted_through: ModelTurnId,
     summary: &str,
-) -> Result<(Vec<u8>, Vec<JournalImageFile>), SessionStoreError> {
-    let mut images = Vec::new();
+) -> Result<Vec<u8>, SessionStoreError> {
+    let mut ignored_images = Vec::new();
     let items = pruned_items
         .iter()
-        .map(|item| journal_item_from_transcript(item, &mut images))
+        .map(|item| journal_item_from_transcript(item, &mut ignored_images))
         .collect::<Vec<_>>();
     let mut bytes = encode_header_line(session_id)?;
     let commit = encode_record_line(&JournalRecord::Commit {
@@ -479,7 +525,50 @@ pub(super) fn encode_pruned_segment_journal(
         state: Box::default(),
     })?;
     bytes.extend_from_slice(&commit);
-    Ok((bytes, images))
+    Ok(bytes)
+}
+
+/// Collects all content-addressed image ids currently referenced by `transcript`.
+pub(crate) fn collect_transcript_image_ids(transcript: &Transcript) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for item in transcript.items() {
+        match item {
+            TranscriptItem::UserMessage { images, .. } => {
+                for image in images {
+                    ids.insert(image_id(&image.shared_png_bytes()));
+                }
+            }
+            TranscriptItem::ToolResult { payload, .. } => {
+                for image in payload.images() {
+                    ids.insert(image_id(&image.shared_png_bytes()));
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+/// Collects image blobs from `items` whose content id is not already in `seen_ids`.
+pub(crate) fn collect_unflushed_images_from_items(
+    items: &[TranscriptItem],
+    seen_ids: &mut BTreeSet<String>,
+    out: &mut Vec<JournalImageFile>,
+) {
+    for item in items {
+        let images: &[crate::UserImageInput] = match item {
+            TranscriptItem::UserMessage { images, .. } => images,
+            TranscriptItem::ToolResult { payload, .. } => payload.images(),
+            _ => continue,
+        };
+        for image in images {
+            let bytes = image.shared_png_bytes();
+            let id = image_id(&bytes);
+            if seen_ids.insert(id.clone()) {
+                out.push(JournalImageFile { id, bytes });
+            }
+        }
+    }
 }
 
 fn journal_item_from_transcript(

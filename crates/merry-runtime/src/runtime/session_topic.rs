@@ -148,9 +148,7 @@ async fn generate(
         return;
     };
     inner.session.lock().await.set_generated_topic(topic);
-    if let Some(cursor) = super::journal_persistence::write_resume_safe_savepoint(&inner).await {
-        inner.session.lock().await.adopt_journal_cursor(cursor);
-    }
+    super::journal_persistence::write_resume_safe_savepoint(&inner).await;
 }
 
 async fn request_topic(

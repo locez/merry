@@ -1,7 +1,7 @@
 use super::config::{CompactionConfig, HistoryRetention};
 use crate::{
-    AcceptedLocalWorkspaceProcessAdmission, FileSessionStore, ProcessRunner, RuntimeCapabilities,
-    RuntimeModelRole,
+    AcceptedLocalWorkspaceProcessAdmission, ProcessRunner, RuntimeCapabilities, RuntimeModelRole,
+    SessionStore,
     memory::MemoryActivationSource,
     model_config::{ModelProviderConfig, RuntimeModelConfigs},
     permission::{
@@ -31,9 +31,13 @@ use tokio::sync::{Mutex, RwLock};
 
 /// Session durability, locking, and history retention settings owned by the runtime.
 pub(super) struct SessionPersistenceState {
-    pub(super) store: Option<FileSessionStore>,
+    pub(super) store: Option<Arc<dyn SessionStore>>,
+    pub(super) write_lock: Arc<Mutex<()>>,
     pub(super) reservation: std::sync::Mutex<Option<crate::SessionReservation>>,
     pub(super) history_retention: HistoryRetention,
+    pub(super) history_retention_explicit: bool,
+    #[cfg(test)]
+    pub(super) compaction_stage_pause: Option<crate::session_store::SessionStoreStagePause>,
 }
 
 /// Model provider routing, prompt composition, and context-compaction controls.
@@ -365,11 +369,11 @@ impl RuntimeInner {
         self.subagents.event_sink.clone()
     }
 
-    pub(crate) fn child_session_store(&self) -> Option<FileSessionStore> {
+    pub(crate) fn child_session_store(&self) -> Option<Arc<dyn SessionStore>> {
         self.persistence
             .store
             .as_ref()
-            .map(|store| store.subagents_store(&self.session_id))
+            .and_then(|store| store.subagents_store(&self.session_id))
     }
 
     pub(crate) async fn export_live_agent_env(
@@ -418,6 +422,7 @@ impl RuntimeInner {
                 approval_review_role,
                 automatic_compaction,
                 history_retention: self.persistence.history_retention,
+                history_retention_explicit: self.persistence.history_retention_explicit,
                 permission_governance: self.permissions.governance.derive_for_child(),
                 workspace_scope,
                 delegatable_tools: self.delegatable_tool_names(),

@@ -7,10 +7,11 @@ use super::{
     settings::apply_settings_to_runtime,
 };
 use crate::{
-    CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext, FileSessionStore, StepInput,
+    CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext, SessionStore, StepInput,
     UserMessageInput,
 };
 use merry_core::{AgentRunState, PlanId, PlanReviewDecision};
+use std::sync::Arc;
 use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +81,7 @@ pub(crate) enum AgentCommand {
         ack_sender: oneshot::Sender<Result<usize, AgentError>>,
     },
     SaveSession {
-        store: Option<FileSessionStore>,
+        store: Option<Arc<dyn SessionStore>>,
         ack_sender: oneshot::Sender<Result<(), AgentError>>,
     },
     SetPlanMode {

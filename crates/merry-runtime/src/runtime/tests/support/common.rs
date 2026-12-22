@@ -121,9 +121,11 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
 ) -> RuntimeInner {
     let session = runtime_session(session_id.clone());
     let trajectory = crate::trajectory::RuntimeObservability::new(session_id.clone(), Vec::new());
+    let write_lock = Arc::new(Mutex::new(()));
     let subagent_event_sink = crate::subagent::SubagentEventSink::new(
         Arc::clone(&session),
         None,
+        Arc::clone(&write_lock),
         Arc::clone(&trajectory),
         64,
     );
@@ -141,8 +143,11 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
         trajectory,
         persistence: SessionPersistenceState {
             store: None,
+            write_lock,
             reservation: StdMutex::new(None),
             history_retention: crate::HistoryRetention::default(),
+            history_retention_explicit: false,
+            compaction_stage_pause: None,
         },
         models: ModelContextState {
             prompt_cache_key: session_id,

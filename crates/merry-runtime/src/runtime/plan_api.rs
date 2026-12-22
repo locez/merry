@@ -221,8 +221,7 @@ impl Runtime {
             (changed, event)
         };
         if changed {
-            self.persist_resume_safe_snapshot_if_store_attached()
-                .await?;
+            self.flush_attached_session_store().await?;
         }
         Ok(event)
     }
@@ -236,8 +235,7 @@ impl Runtime {
             mutate(session.plan_state_mut()).map(|payload| session.record_event(payload))
         };
         if event.is_some() {
-            self.persist_resume_safe_snapshot_if_store_attached()
-                .await?;
+            self.flush_attached_session_store().await?;
         }
         Ok(event)
     }
@@ -338,8 +336,7 @@ impl Runtime {
             });
             (doc, vec![reviewed, mode_changed])
         };
-        self.persist_resume_safe_snapshot_if_store_attached()
-            .await?;
+        self.flush_attached_session_store().await?;
         Ok((doc, events))
     }
 }

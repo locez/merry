@@ -420,7 +420,7 @@ impl SubagentManager {
             })?;
         let child_session_id = child_session_id_for_agent(agent_id);
         let loaded_session = match self.attached_child_session_store().as_ref() {
-            Some(store) => LoadedSession::load(store, &child_session_id)
+            Some(store) => LoadedSession::load(store.as_ref(), &child_session_id)
                 .await
                 .ok()
                 .map(ResumableChildSession::new),

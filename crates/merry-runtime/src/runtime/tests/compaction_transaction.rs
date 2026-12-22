@@ -41,6 +41,7 @@ async fn transactional_compaction_fixture(
     name: &str,
     durable_store: &FileSessionStore,
     runtime_store: FileSessionStore,
+    stage_pause: Option<SessionStoreStagePause>,
 ) -> (Runtime, SessionId, Vec<u8>, Vec<u8>) {
     let id = session_id(name);
     let primary = RecordingModelProvider::with_script_and_capabilities(
@@ -61,16 +62,18 @@ async fn transactional_compaction_fixture(
         ModelCapabilities::new(true, true, false, true, Some(256_000), None)
             .expect("valid compactor capabilities"),
     );
-    let runtime = Runtime::builder(id.clone())
+    let mut builder = Runtime::builder(id.clone())
         .session_store(runtime_store)
         .model_provider(Arc::new(primary), model_name())
         .model_provider_for_role(
             RuntimeModelRole::ContextCompaction,
             Arc::new(compactor),
             named_model("fake/transactional-compactor"),
-        )
-        .build()
-        .expect("runtime builds");
+        );
+    if let Some(pause) = stage_pause {
+        builder = builder.with_compaction_stage_pause_for_tests(pause);
+    }
+    let runtime = builder.build().expect("runtime builds");
     let bundle = {
         let mut session = runtime.inner.session.lock().await;
         for text in ["old turn for durable compaction", "retained raw tail"] {
@@ -86,17 +89,17 @@ async fn transactional_compaction_fixture(
             .persistable_bundle()
             .expect("fixture state is persistable")
     };
-    let cursor = bundle.cursor.clone();
-    durable_store
-        .write_bundle(bundle)
+    crate::session::write_session_bundle(durable_store, &bundle)
         .await
-        .expect("old state saves");
+        .expect("old state saves")
+        .into_result()
+        .expect("old state is durable");
     runtime
         .inner
         .session
         .lock()
         .await
-        .adopt_journal_cursor(cursor);
+        .adopt_journal_cursor(bundle.cursor);
     let before_disk = durable_store
         .read_state_bytes(&id)
         .await
@@ -129,6 +132,7 @@ async fn failed_compaction_commit_leaves_memory_and_disk_unchanged() {
         "runtime-compaction-commit-failure",
         &durable_store,
         failing_store,
+        None,
     )
     .await;
 
@@ -160,6 +164,7 @@ async fn directory_sync_failure_keeps_renamed_disk_and_memory_in_step() {
         "runtime-compaction-directory-sync-failure",
         &durable_store,
         failing_store,
+        None,
     )
     .await;
 
@@ -204,13 +209,11 @@ async fn cancellation_after_staging_keeps_old_checkpoint_and_disk_state() {
     let temp = tempfile::tempdir().expect("tempdir");
     let durable_store = FileSessionStore::new(temp.path());
     let pause = SessionStoreStagePause::new();
-    let paused_store = durable_store
-        .clone()
-        .with_stage_pause_for_tests(pause.clone());
     let (runtime, id, before_memory, before_disk) = transactional_compaction_fixture(
         "runtime-compaction-stage-cancel",
         &durable_store,
-        paused_store,
+        durable_store.clone(),
+        Some(pause.clone()),
     )
     .await;
     let token = CancellationToken::new();
@@ -254,13 +257,11 @@ async fn aborting_cancelled_compaction_while_staged_discards_temp_state() {
     let temp = tempfile::tempdir().expect("tempdir");
     let durable_store = FileSessionStore::new(temp.path());
     let pause = SessionStoreStagePause::new();
-    let paused_store = durable_store
-        .clone()
-        .with_stage_pause_for_tests(pause.clone());
     let (runtime, id, before_memory, before_disk) = transactional_compaction_fixture(
         "runtime-compaction-stage-abort",
         &durable_store,
-        paused_store,
+        durable_store.clone(),
+        Some(pause.clone()),
     )
     .await;
     let token = CancellationToken::new();
@@ -312,13 +313,11 @@ async fn stale_window_after_staging_discards_prospective_compaction() {
     let temp = tempfile::tempdir().expect("tempdir");
     let durable_store = FileSessionStore::new(temp.path());
     let pause = SessionStoreStagePause::new();
-    let paused_store = durable_store
-        .clone()
-        .with_stage_pause_for_tests(pause.clone());
     let (runtime, id, _before_memory, before_disk) = transactional_compaction_fixture(
         "runtime-compaction-stage-stale",
         &durable_store,
-        paused_store,
+        durable_store.clone(),
+        Some(pause.clone()),
     )
     .await;
     let operation =
@@ -363,6 +362,7 @@ async fn successful_compaction_commit_resumes_exact_transactional_state() {
         "runtime-compaction-transaction-success",
         &store,
         store.clone(),
+        None,
     )
     .await;
 
@@ -427,6 +427,7 @@ async fn automatic_compaction_completed_waits_for_directory_durability() {
         "runtime-auto-compaction-durable-event",
         &durable_store,
         paused_store,
+        None,
     )
     .await;
     {
@@ -520,6 +521,7 @@ async fn aborting_compaction_after_rename_still_installs_memory_state() {
         "runtime-compaction-post-rename-abort",
         &durable_store,
         paused_store,
+        None,
     )
     .await;
     let runtime_for_task = runtime.clone();

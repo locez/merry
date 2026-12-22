@@ -343,7 +343,7 @@ impl SessionState {
         input: CitationCompactionInput,
         summary: &str,
         retention: &crate::HistoryRetention,
-        has_session_store: bool,
+        can_archive: bool,
     ) -> Result<PreparedCompactionInstall, RuntimeError> {
         if !self.pending_tool_calls.is_empty() {
             return Err(CompactionError::PendingToolCalls.into());
@@ -362,7 +362,7 @@ impl SessionState {
             .prompt_history_projection
             .advanced_through(&transcript, compacted_through)?;
         let compacted_checkpoint = Some(compacted);
-        let pruned_segment = if retention.prunes_compacted_history(has_session_store) {
+        let pruned_segment = if retention.prunes_compacted_history(can_archive) {
             let (pruned_items, time_range) = transcript.prune_through(compacted_through);
             Some(super::PrunedCompactionSegment {
                 pruned_items,

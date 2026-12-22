@@ -1,27 +1,26 @@
 //! Compaction journal rotation, segmented archive retention, orphan image GC,
-//! and on-demand archived tool-output lookup.
+//! and on-demand archived tool-output lookup over [`SessionStore`] blobs.
 
 use super::{
     append::encode_pruned_segment_journal,
-    images::{JournalImageFile, images_dir},
-    markdown_archive::{PreparedSegmentMarkdown, parse_index_markdown, render_index_markdown},
+    images::is_image_id,
+    markdown_archive::{
+        IndexRow, PreparedSegmentMarkdown, parse_index_markdown, render_index_markdown,
+    },
     replay::transcript_items_from_segment_journal,
     wire::{collect_journal_image_ids, find_tool_output_in_journal_bytes},
 };
 use crate::{
-    ArchiveConfig, FileSessionStore, HistoryRetention, SessionStoreError, SessionTranscriptItem,
+    ArchiveConfig, HistoryRetention, SessionBlobKey, SessionBlobPrefix, SessionStore,
+    SessionStoreError, SessionTranscriptItem,
     session::{ModelTurnId, transcript::TranscriptItem},
 };
 use merry_core::{SessionId, ToolCallId, ToolOutput};
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-};
-use tokio::{fs::OpenOptions, io::AsyncWriteExt};
+use std::collections::{BTreeMap, BTreeSet};
 
-const ARCHIVE_DIR_NAME: &str = "archive";
-const INDEX_FILE_NAME: &str = "INDEX.md";
-const IMAGES_DIR_NAME: &str = "images";
+const ARCHIVE_PREFIX: &str = "archive/";
+const IMAGES_PREFIX: &str = "images/";
+const INDEX_BLOB_KEY: &str = "archive/INDEX.md";
 
 /// Pruned transcript slice produced when a checkpoint compaction evicts turns
 /// `<= compacted_through` under `Archive` or `ContextOnly`.
@@ -33,18 +32,59 @@ pub(crate) struct PrunedCompactionSegment {
     pub(crate) time_range: Option<(u64, u64)>,
 }
 
-/// Prepared on-disk rotation payload executed atomically under the store write lock.
+/// Prepared rotation payload executed around the atomic `replace_journal` commit point.
 #[derive(Debug)]
 pub(crate) struct PreparedJournalRotation {
     pub(crate) session_id: SessionId,
     pub(crate) archive_config: Option<ArchiveConfig>,
     pub(crate) archive_jsonl_bytes: Option<Vec<u8>>,
-    pub(crate) archive_images: Vec<JournalImageFile>,
     pub(crate) markdown: Option<PreparedSegmentMarkdown>,
 }
 
+/// Post-commit cleanup handle returned by [`write_pre_commit_archive_segment`].
+#[derive(Debug)]
+pub(crate) struct PreparedArchiveCommit {
+    archive_config: Option<ArchiveConfig>,
+    new_index_row: Option<IndexRow>,
+    written_jsonl_key: Option<SessionBlobKey>,
+    written_md_key: Option<SessionBlobKey>,
+}
+
+impl PreparedArchiveCommit {
+    pub(crate) const fn none() -> Self {
+        Self {
+            archive_config: None,
+            new_index_row: None,
+            written_jsonl_key: None,
+            written_md_key: None,
+        }
+    }
+
+    /// Best-effort deletes pre-commit archive segment blobs if compaction is
+    /// cancelled or fails before the atomic `replace_journal` commit lands.
+    pub(crate) async fn cleanup_uncommitted(
+        self,
+        store: &dyn SessionStore,
+        session_id: &SessionId,
+    ) {
+        for key in [self.written_md_key, self.written_jsonl_key]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(error) = store.delete_blob(session_id, &key).await {
+                tracing::warn!(
+                    session_id = %session_id,
+                    blob_key = %key,
+                    error = %error,
+                    "failed to clean up uncommitted pre-commit archive blob"
+                );
+            }
+        }
+    }
+}
+
 /// Prepares the optional archive payload (JSONL segment + Markdown document)
-/// for a compaction rotation before entering the store write lock.
+/// for a compaction rotation.
 pub(crate) fn prepare_journal_rotation(
     session_id: &SessionId,
     pruned: &PrunedCompactionSegment,
@@ -55,12 +95,11 @@ pub(crate) fn prepare_journal_rotation(
             session_id: session_id.clone(),
             archive_config: None,
             archive_jsonl_bytes: None,
-            archive_images: Vec::new(),
             markdown: None,
         });
     };
 
-    let (archive_jsonl_bytes, archive_images) = encode_pruned_segment_journal(
+    let archive_jsonl_bytes = encode_pruned_segment_journal(
         session_id,
         &pruned.pruned_items,
         pruned.compacted_through,
@@ -80,142 +119,160 @@ pub(crate) fn prepare_journal_rotation(
         session_id: session_id.clone(),
         archive_config: Some(archive_config),
         archive_jsonl_bytes: Some(archive_jsonl_bytes),
-        archive_images,
         markdown,
     })
 }
 
-/// Atomically rotates `journal.jsonl`, writes optional archive segment files,
-/// enforces archive retention caps, and garbage-collects unreferenced images.
+/// Performs strictly additive pre-commit archive writes (`archive/seg_NNNN.jsonl`
+/// and optional `archive/seg_NNNN.md`) before `replace_journal`.
 ///
-/// Caller must hold `FileSessionStore::write_lock`.
-pub(crate) async fn commit_journal_rotation(
-    final_journal_path: &Path,
-    header_bytes: &[u8],
-    commit_bytes: &[u8],
-    rotation: PreparedJournalRotation,
-) -> Result<(), SessionStoreError> {
-    let session_dir =
-        final_journal_path
-            .parent()
-            .ok_or_else(|| SessionStoreError::InvalidPath {
-                path: final_journal_path.to_path_buf(),
-                reason: "session journal path has no parent directory",
-            })?;
+/// Never deletes old segments or overwrites `archive/INDEX.md` prior to the
+/// atomic commit point.
+pub(crate) async fn write_pre_commit_archive_segment(
+    store: &dyn SessionStore,
+    rotation: &PreparedJournalRotation,
+) -> Result<PreparedArchiveCommit, SessionStoreError> {
+    let Some(config) = rotation.archive_config else {
+        return Ok(PreparedArchiveCommit::none());
+    };
 
-    let mut fresh_journal_bytes = Vec::with_capacity(header_bytes.len() + commit_bytes.len());
-    fresh_journal_bytes.extend_from_slice(header_bytes);
-    fresh_journal_bytes.extend_from_slice(commit_bytes);
+    let existing_segments = list_archive_segments(store, &rotation.session_id).await?;
+    let next_segment = existing_segments
+        .last()
+        .map_or(1, |seg| seg.number.saturating_add(1));
 
-    let tmp_journal_path = session_dir.join(".journal.jsonl.tmp");
-    write_and_sync_file(&tmp_journal_path, &fresh_journal_bytes).await?;
-
-    let archive_dir = session_dir.join(ARCHIVE_DIR_NAME);
-    if let Some(config) = rotation.archive_config {
-        tokio::fs::create_dir_all(&archive_dir)
-            .await
-            .map_err(|source| io_error(archive_dir.clone(), source))?;
-        let existing_segments = list_archive_segments(&archive_dir).await?;
-        let next_segment = existing_segments
-            .last()
-            .map_or(1, |seg| seg.number.saturating_add(1));
-
-        if let Some(archive_bytes) = rotation.archive_jsonl_bytes.as_deref() {
-            let seg_jsonl_path = archive_dir.join(format!("seg_{next_segment:04}.jsonl"));
-            let seg_jsonl_tmp = archive_dir.join(format!(".seg_{next_segment:04}.jsonl.tmp"));
-            write_and_sync_file(&seg_jsonl_tmp, archive_bytes).await?;
-            tokio::fs::rename(&seg_jsonl_tmp, &seg_jsonl_path)
-                .await
-                .map_err(|source| io_error(seg_jsonl_path.clone(), source))?;
-        }
-
-        let mut new_index_row = None;
-        if let Some(markdown) = rotation.markdown {
-            let doc = markdown.render_document(next_segment);
-            let seg_md_path = archive_dir.join(format!("seg_{next_segment:04}.md"));
-            let seg_md_tmp = archive_dir.join(format!(".seg_{next_segment:04}.md.tmp"));
-            write_and_sync_file(&seg_md_tmp, doc.as_bytes()).await?;
-            tokio::fs::rename(&seg_md_tmp, &seg_md_path)
-                .await
-                .map_err(|source| io_error(seg_md_path.clone(), source))?;
-            new_index_row = Some(markdown.index_row(next_segment));
-        }
-
-        let surviving_numbers = enforce_archive_retention(&archive_dir, &config).await?;
-        if config.export_markdown() {
-            update_index_markdown(
-                &archive_dir,
-                &rotation.session_id,
-                new_index_row,
-                &surviving_numbers,
-            )
+    let mut written_jsonl_key = None;
+    if let Some(archive_bytes) = rotation.archive_jsonl_bytes.as_deref() {
+        let key = segment_jsonl_key(next_segment);
+        store
+            .put_blob(&rotation.session_id, &key, archive_bytes)
             .await?;
+        written_jsonl_key = Some(key);
+    }
+
+    let mut new_index_row = None;
+    let mut written_md_key = None;
+    if let Some(markdown) = rotation.markdown.as_ref() {
+        let doc = markdown.render_document(next_segment);
+        let key = segment_md_key(next_segment);
+        if let Err(error) = store
+            .put_blob(&rotation.session_id, &key, doc.as_bytes())
+            .await
+        {
+            if let Some(jsonl_key) = written_jsonl_key.as_ref()
+                && let Err(cleanup_error) = store.delete_blob(&rotation.session_id, jsonl_key).await
+            {
+                tracing::warn!(
+                    session_id = %rotation.session_id,
+                    blob_key = %jsonl_key,
+                    error = %cleanup_error,
+                    "failed to clean up archive jsonl blob after markdown write error"
+                );
+            }
+            return Err(error);
+        }
+        written_md_key = Some(key);
+        new_index_row = Some(markdown.index_row(next_segment));
+    }
+
+    Ok(PreparedArchiveCommit {
+        archive_config: Some(config),
+        new_index_row,
+        written_jsonl_key,
+        written_md_key,
+    })
+}
+
+/// Runs best-effort post-commit cleanup after `replace_journal` has landed:
+/// evicts excess old archive segments, rewrites `archive/INDEX.md`, and GCs
+/// unreferenced images.
+///
+/// Failures are logged at `warn` and never propagated as errors to avoid
+/// split-brain reporting after the journal commit has already succeeded.
+pub(crate) async fn run_post_commit_rotation_cleanup(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    live_journal_bytes: &[u8],
+    archive_commit: PreparedArchiveCommit,
+) {
+    if let Some(config) = archive_commit.archive_config {
+        match enforce_archive_retention(store, session_id, &config).await {
+            Ok(surviving_numbers) => {
+                if config.export_markdown()
+                    && let Err(error) = update_index_markdown(
+                        store,
+                        session_id,
+                        archive_commit.new_index_row,
+                        &surviving_numbers,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        error = %error,
+                        "failed to update archive/INDEX.md after compaction rotation"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %error,
+                    "failed to enforce archive retention after compaction rotation"
+                );
+            }
         }
     }
 
-    tokio::fs::rename(&tmp_journal_path, final_journal_path)
-        .await
-        .map_err(|source| io_error(final_journal_path.to_path_buf(), source))?;
-
-    if let Err(error) = gc_orphan_images(session_dir, &fresh_journal_bytes, &archive_dir).await {
+    if store.supports_blobs()
+        && let Err(error) = gc_orphan_images(store, session_id, live_journal_bytes).await
+        && !matches!(error, SessionStoreError::Unsupported { .. })
+    {
         tracing::warn!(
-            session_id = %rotation.session_id,
+            session_id = %session_id,
             error = %error,
             "failed to garbage-collect orphan session images after rotation"
         );
     }
-
-    Ok(())
 }
 
-/// Lists surviving archived segment numbers under `<session_dir>/archive/` in
-/// ascending chronological order (`1, 2, ...`) without stat'ing segment sizes.
+/// Lists surviving archived segment numbers in ascending chronological order (`1, 2, ...`).
+///
+/// Returns `Ok(Vec::new())` when the store does not support blob operations.
 pub(crate) async fn list_archived_segment_numbers(
-    store: &FileSessionStore,
+    store: &dyn SessionStore,
     session_id: &SessionId,
 ) -> Result<Vec<u32>, SessionStoreError> {
-    let archive_dir = store.session_dir(session_id).join(ARCHIVE_DIR_NAME);
-    let mut entries = match tokio::fs::read_dir(&archive_dir).await {
+    let entries = match store.list_blobs(session_id, &archive_prefix()).await {
         Ok(entries) => entries,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => return Err(io_error(archive_dir, source)),
+        Err(SessionStoreError::Unsupported { .. }) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-    let mut numbers = Vec::new();
-    while let Some(entry) = entries
-        .next_entry()
-        .await
-        .map_err(|source| io_error(archive_dir.clone(), source))?
-    {
-        if let Some(number) = entry
-            .file_name()
-            .to_str()
-            .and_then(parse_segment_jsonl_name)
-        {
-            numbers.push(number);
-        }
-    }
+    let mut numbers = entries
+        .iter()
+        .filter_map(|entry| parse_segment_jsonl_key(&entry.key))
+        .collect::<Vec<_>>();
     numbers.sort_unstable();
+    numbers.dedup();
     Ok(numbers)
 }
 
-/// Loads one archived `seg_NNNN.jsonl` segment as UI/SDK transcript items for
-/// on-demand upward scrollback paging.
+/// Loads one archived `archive/seg_NNNN.jsonl` segment as UI/SDK transcript items
+/// for on-demand upward scrollback paging.
+///
+/// Returns `Ok(Vec::new())` when the segment is absent or blobs are unsupported.
 pub(crate) async fn read_archived_segment_transcript(
-    store: &FileSessionStore,
+    store: &dyn SessionStore,
     session_id: &SessionId,
     segment_number: u32,
 ) -> Result<Vec<SessionTranscriptItem>, SessionStoreError> {
-    let session_dir = store.session_dir(session_id);
-    let seg_path = session_dir
-        .join(ARCHIVE_DIR_NAME)
-        .join(format!("seg_{segment_number:04}.jsonl"));
-    let bytes = match tokio::fs::read(&seg_path).await {
-        Ok(bytes) => bytes,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => return Err(io_error(seg_path, source)),
+    let key = segment_jsonl_key(segment_number);
+    let bytes = match store.get_blob(session_id, &key).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) | Err(SessionStoreError::Unsupported { .. }) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-    let items =
-        transcript_items_from_segment_journal(&bytes, &images_dir(store, session_id)).await?;
+    let items = transcript_items_from_segment_journal(&bytes, store, session_id).await?;
     Ok(items
         .into_iter()
         .filter(|item| !item.is_hidden())
@@ -223,20 +280,23 @@ pub(crate) async fn read_archived_segment_transcript(
         .collect())
 }
 
-/// Scans archived `seg_NNNN.jsonl` files from newest to oldest to retrieve the
-/// full output of a pruned tool call on demand.
+/// Scans archived `archive/seg_NNNN.jsonl` blobs from newest to oldest to retrieve
+/// the full output of a pruned tool call on demand.
+///
+/// Returns `Ok(None)` when no matching output exists or blobs are unsupported.
 pub(crate) async fn read_archived_tool_output(
-    store: &FileSessionStore,
+    store: &dyn SessionStore,
     session_id: &SessionId,
     call_id: &ToolCallId,
 ) -> Result<Option<ToolOutput>, SessionStoreError> {
-    let archive_dir = store.session_dir(session_id).join(ARCHIVE_DIR_NAME);
-    let segments = list_archive_segments(&archive_dir).await?;
-    for segment in segments.into_iter().rev() {
-        let bytes = match tokio::fs::read(&segment.jsonl_path).await {
-            Ok(bytes) => bytes,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => return Err(io_error(segment.jsonl_path, source)),
+    let numbers = list_archived_segment_numbers(store, session_id).await?;
+    for number in numbers.into_iter().rev() {
+        let key = segment_jsonl_key(number);
+        let bytes = match store.get_blob(session_id, &key).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(SessionStoreError::Unsupported { .. }) => return Ok(None),
+            Err(error) => return Err(error),
         };
         if let Some(output) = find_tool_output_in_journal_bytes(&bytes, call_id) {
             return Ok(Some(output));
@@ -246,62 +306,51 @@ pub(crate) async fn read_archived_tool_output(
 }
 
 #[derive(Debug)]
-struct ArchiveSegmentFile {
+struct ArchiveSegmentInfo {
     number: u32,
-    jsonl_path: PathBuf,
-    md_path: PathBuf,
+    jsonl_key: SessionBlobKey,
+    md_key: Option<SessionBlobKey>,
     total_bytes: u64,
 }
 
 async fn list_archive_segments(
-    archive_dir: &Path,
-) -> Result<Vec<ArchiveSegmentFile>, SessionStoreError> {
-    let mut entries = match tokio::fs::read_dir(archive_dir).await {
-        Ok(entries) => entries,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => return Err(io_error(archive_dir.to_path_buf(), source)),
-    };
-    let mut segments = Vec::new();
-    while let Some(entry) = entries
-        .next_entry()
-        .await
-        .map_err(|source| io_error(archive_dir.to_path_buf(), source))?
-    {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+) -> Result<Vec<ArchiveSegmentInfo>, SessionStoreError> {
+    let entries = store.list_blobs(session_id, &archive_prefix()).await?;
+    let mut jsonl_by_num = BTreeMap::<u32, (SessionBlobKey, u64)>::new();
+    let mut md_by_num = BTreeMap::<u32, (SessionBlobKey, u64)>::new();
+
+    for entry in entries {
+        if let Some(number) = parse_segment_jsonl_key(&entry.key) {
+            jsonl_by_num.insert(number, (entry.key, entry.size_bytes));
+        } else if let Some(number) = parse_segment_md_key(&entry.key) {
+            md_by_num.insert(number, (entry.key, entry.size_bytes));
+        }
+    }
+
+    let mut segments = Vec::with_capacity(jsonl_by_num.len());
+    for (number, (jsonl_key, jsonl_bytes)) in jsonl_by_num {
+        let (md_key, md_bytes) = match md_by_num.remove(&number) {
+            Some((key, bytes)) => (Some(key), bytes),
+            None => (None, 0),
         };
-        let Some(number) = parse_segment_jsonl_name(name) else {
-            continue;
-        };
-        let jsonl_path = entry.path();
-        let jsonl_len = entry
-            .metadata()
-            .await
-            .map_err(|source| io_error(jsonl_path.clone(), source))?
-            .len();
-        let md_path = archive_dir.join(format!("seg_{number:04}.md"));
-        let md_len = match tokio::fs::metadata(&md_path).await {
-            Ok(meta) => meta.len(),
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(source) => return Err(io_error(md_path.clone(), source)),
-        };
-        segments.push(ArchiveSegmentFile {
+        segments.push(ArchiveSegmentInfo {
             number,
-            jsonl_path,
-            md_path,
-            total_bytes: jsonl_len.saturating_add(md_len),
+            jsonl_key,
+            md_key,
+            total_bytes: jsonl_bytes.saturating_add(md_bytes),
         });
     }
-    segments.sort_by_key(|segment| segment.number);
     Ok(segments)
 }
 
 async fn enforce_archive_retention(
-    archive_dir: &Path,
+    store: &dyn SessionStore,
+    session_id: &SessionId,
     config: &ArchiveConfig,
 ) -> Result<BTreeSet<u32>, SessionStoreError> {
-    let segments = list_archive_segments(archive_dir).await?;
+    let segments = list_archive_segments(store, session_id).await?;
     let mut total_bytes: u64 = segments.iter().map(|seg| seg.total_bytes).sum();
     let mut remaining = segments.len();
     let mut evicted = BTreeSet::new();
@@ -316,8 +365,10 @@ async fn enforce_archive_retention(
         if !exceeds_count && !exceeds_bytes {
             break;
         }
-        remove_if_exists(&segment.jsonl_path).await?;
-        remove_if_exists(&segment.md_path).await?;
+        if let Some(md_key) = segment.md_key.as_ref() {
+            store.delete_blob(session_id, md_key).await?;
+        }
+        store.delete_blob(session_id, &segment.jsonl_key).await?;
         total_bytes = total_bytes.saturating_sub(segment.total_bytes);
         remaining = remaining.saturating_sub(1);
         evicted.insert(segment.number);
@@ -331,16 +382,15 @@ async fn enforce_archive_retention(
 }
 
 async fn update_index_markdown(
-    archive_dir: &Path,
+    store: &dyn SessionStore,
     session_id: &SessionId,
-    new_row: Option<super::markdown_archive::IndexRow>,
+    new_row: Option<IndexRow>,
     surviving_numbers: &BTreeSet<u32>,
 ) -> Result<(), SessionStoreError> {
-    let index_path = archive_dir.join(INDEX_FILE_NAME);
-    let existing_content = match tokio::fs::read_to_string(&index_path).await {
-        Ok(content) => content,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(source) => return Err(io_error(index_path.clone(), source)),
+    let key = index_md_key();
+    let existing_content = match store.get_blob(session_id, &key).await? {
+        Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        None => String::new(),
     };
     let mut rows = parse_index_markdown(&existing_content)
         .into_iter()
@@ -354,83 +404,85 @@ async fn update_index_markdown(
     }
     rows.sort_by_key(|row| row.segment_number);
     let rendered = render_index_markdown(session_id, &rows);
-    let tmp_path = archive_dir.join(".INDEX.md.tmp");
-    write_and_sync_file(&tmp_path, rendered.as_bytes()).await?;
-    tokio::fs::rename(&tmp_path, &index_path)
-        .await
-        .map_err(|source| io_error(index_path, source))?;
+    store
+        .put_blob(session_id, &key, rendered.as_bytes())
+        .await?;
     Ok(())
 }
 
 async fn gc_orphan_images(
-    session_dir: &Path,
+    store: &dyn SessionStore,
+    session_id: &SessionId,
     live_journal_bytes: &[u8],
-    archive_dir: &Path,
 ) -> Result<(), SessionStoreError> {
-    let images_dir = session_dir.join(IMAGES_DIR_NAME);
-    let mut entries = match tokio::fs::read_dir(&images_dir).await {
-        Ok(entries) => entries,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => return Err(io_error(images_dir.clone(), source)),
-    };
+    let image_blobs = store.list_blobs(session_id, &images_prefix()).await?;
+    if image_blobs.is_empty() {
+        return Ok(());
+    }
 
     let mut referenced = collect_journal_image_ids(live_journal_bytes);
-    for segment in list_archive_segments(archive_dir).await? {
-        if let Ok(bytes) = tokio::fs::read(&segment.jsonl_path).await {
+    let segments = match list_archive_segments(store, session_id).await {
+        Ok(segments) => segments,
+        Err(SessionStoreError::Unsupported { .. }) => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    for segment in segments {
+        if let Some(bytes) = store.get_blob(session_id, &segment.jsonl_key).await? {
             referenced.extend(collect_journal_image_ids(&bytes));
         }
     }
 
-    while let Some(entry) = entries
-        .next_entry()
-        .await
-        .map_err(|source| io_error(images_dir.clone(), source))?
-    {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        let Some(stem) = name.strip_suffix(".png") else {
+    for blob in image_blobs {
+        let Some(stem) = blob
+            .key
+            .as_str()
+            .strip_prefix(IMAGES_PREFIX)
+            .and_then(|name| name.strip_suffix(".png"))
+            .filter(|stem| is_image_id(stem))
+        else {
             continue;
         };
         if !referenced.contains(stem) {
-            remove_if_exists(&entry.path()).await?;
+            store.delete_blob(session_id, &blob.key).await?;
         }
     }
     Ok(())
 }
 
-fn parse_segment_jsonl_name(name: &str) -> Option<u32> {
-    let rest = name.strip_prefix("seg_")?.strip_suffix(".jsonl")?;
+fn archive_prefix() -> SessionBlobPrefix {
+    SessionBlobPrefix::new(ARCHIVE_PREFIX).expect("static archive prefix is valid")
+}
+
+fn images_prefix() -> SessionBlobPrefix {
+    SessionBlobPrefix::new(IMAGES_PREFIX).expect("static images prefix is valid")
+}
+
+fn segment_jsonl_key(number: u32) -> SessionBlobKey {
+    SessionBlobKey::new(format!("{ARCHIVE_PREFIX}seg_{number:04}.jsonl"))
+        .expect("formatted archive segment jsonl key is valid")
+}
+
+fn segment_md_key(number: u32) -> SessionBlobKey {
+    SessionBlobKey::new(format!("{ARCHIVE_PREFIX}seg_{number:04}.md"))
+        .expect("formatted archive segment md key is valid")
+}
+
+fn index_md_key() -> SessionBlobKey {
+    SessionBlobKey::new(INDEX_BLOB_KEY).expect("static archive index key is valid")
+}
+
+fn parse_segment_jsonl_key(key: &SessionBlobKey) -> Option<u32> {
+    let rest = key
+        .as_str()
+        .strip_prefix("archive/seg_")?
+        .strip_suffix(".jsonl")?;
     rest.parse::<u32>().ok()
 }
 
-async fn write_and_sync_file(path: &Path, bytes: &[u8]) -> Result<(), SessionStoreError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options
-        .open(path)
-        .await
-        .map_err(|source| io_error(path.to_path_buf(), source))?;
-    file.write_all(bytes)
-        .await
-        .map_err(|source| io_error(path.to_path_buf(), source))?;
-    file.sync_all()
-        .await
-        .map_err(|source| io_error(path.to_path_buf(), source))?;
-    Ok(())
-}
-
-async fn remove_if_exists(path: &Path) -> Result<(), SessionStoreError> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(()),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(io_error(path.to_path_buf(), source)),
-    }
-}
-
-fn io_error(path: PathBuf, source: std::io::Error) -> SessionStoreError {
-    SessionStoreError::Io { path, source }
+fn parse_segment_md_key(key: &SessionBlobKey) -> Option<u32> {
+    let rest = key
+        .as_str()
+        .strip_prefix("archive/seg_")?
+        .strip_suffix(".md")?;
+    rest.parse::<u32>().ok()
 }

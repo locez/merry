@@ -5,7 +5,7 @@ use super::{
     commands::AgentCommand,
 };
 use crate::{
-    CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext, FileSessionStore,
+    CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext, IntoSessionStore,
     UserMessageInput,
 };
 use merry_core::{PlanId, PlanReviewDecision};
@@ -258,8 +258,9 @@ impl AgentControl {
         .await
     }
 
-    /// Saves the session to an explicit [`FileSessionStore`] at an idle boundary.
-    pub async fn save_session_to(&self, store: FileSessionStore) -> Result<(), AgentError> {
+    /// Saves the session to an explicit [`crate::SessionStore`] at an idle boundary.
+    pub async fn save_session_to(&self, store: impl IntoSessionStore) -> Result<(), AgentError> {
+        let store = store.into_session_store();
         send_command(&self.command_sender, |ack_sender| {
             AgentCommand::SaveSession {
                 store: Some(store),

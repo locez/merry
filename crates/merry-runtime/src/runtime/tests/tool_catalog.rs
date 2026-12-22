@@ -145,7 +145,7 @@ async fn resume_rejects_unsupported_formats_without_migrating_the_document() {
                     actual,
                     ..
                 }
-            }) if actual == version && error_path == path
+            }) if actual == version && error_path.as_deref() == Some(path.as_path())
         ));
         assert!(matches!(
             Runtime::builder(id.clone()).resume_from_store(store.clone()).await,
@@ -155,7 +155,7 @@ async fn resume_rejects_unsupported_formats_without_migrating_the_document() {
                     actual,
                     ..
                 }
-            }) if actual == version && error_path == path
+            }) if actual == version && error_path.as_deref() == Some(path.as_path())
         ));
         assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes.as_bytes());
     }

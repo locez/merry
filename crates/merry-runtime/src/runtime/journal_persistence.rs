@@ -2,6 +2,7 @@ use super::RuntimeInner;
 use crate::events::RuntimeJournalEventBatch;
 use crate::trajectory::TRAJECTORY_TOOL_PREVIEW_BYTES;
 use merry_core::{RuntimeJournalEvent, RuntimeJournalPayload, ToolCallId};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 impl RuntimeInner {
@@ -13,9 +14,7 @@ impl RuntimeInner {
 
     /// Refreshes the durable resume savepoint for already-recorded journal events.
     pub(super) async fn refresh_resume_savepoint(&self) {
-        if let Some(cursor) = write_resume_safe_savepoint(self).await {
-            self.session.lock().await.adopt_journal_cursor(cursor);
-        }
+        write_resume_safe_savepoint(self).await;
     }
 
     pub(super) fn project_journal_batch(&self, batch: &RuntimeJournalEventBatch) {
@@ -39,9 +38,12 @@ impl RuntimeInner {
         let mut events = Vec::new();
         batch.for_each(|event| events.push(event.clone()));
         self.project_journal_events_with_tool_outputs(&events).await;
-        let cursor = write_resume_safe_savepoint(self).await;
+        let committed = write_resume_safe_savepoint_locked(self).await;
+        // Send the already-durable batch before re-acquiring `self.session` to
+        // adopt the cursor (callers/tests may hold `session` while awaiting the
+        // terminal batch), while keeping `_write_guard` held until adoption finishes.
         permit.send(batch);
-        if let Some(cursor) = cursor {
+        if let Some((_write_guard, cursor)) = committed {
             self.session.lock().await.adopt_journal_cursor(cursor);
         }
     }
@@ -92,22 +94,29 @@ impl RuntimeInner {
     }
 }
 
-pub(super) async fn write_resume_safe_savepoint(
+pub(super) async fn write_resume_safe_savepoint(inner: &RuntimeInner) {
+    if let Some((_write_guard, cursor)) = write_resume_safe_savepoint_locked(inner).await {
+        inner.session.lock().await.adopt_journal_cursor(cursor);
+    }
+}
+
+async fn write_resume_safe_savepoint_locked(
     inner: &RuntimeInner,
-) -> Option<crate::session::JournalCursor> {
+) -> Option<(
+    tokio::sync::OwnedMutexGuard<()>,
+    crate::session::JournalCursor,
+)> {
     if inner.tools.is_batch_active() {
         return None;
     }
     let store = inner.persistence.store.clone()?;
+    let write_guard = Arc::clone(&inner.persistence.write_lock).lock_owned().await;
     let prepared = {
         let session = inner.session.lock().await;
         session.persistable_bundle_if_resume_safe()
     };
-    let (bundle, cursor) = match prepared {
-        Ok(Some(bundle)) => {
-            let cursor = bundle.cursor.clone();
-            (bundle, cursor)
-        }
+    let bundle = match prepared {
+        Ok(Some(bundle)) => bundle,
         Ok(None) => return None,
         Err(error) => {
             tracing::warn!(
@@ -118,16 +127,24 @@ pub(super) async fn write_resume_safe_savepoint(
             return None;
         }
     };
-    if bundle.document_bytes.is_empty() {
-        return Some(cursor);
+    match crate::session::write_session_bundle(store.as_ref(), &bundle).await {
+        Ok(outcome) => {
+            if let Err(error) = outcome.into_result() {
+                tracing::warn!(
+                    session_id = %inner.session_id,
+                    error = %error,
+                    "automatic session resume savepoint landed without directory sync"
+                );
+            }
+            Some((write_guard, bundle.cursor))
+        }
+        Err(error) => {
+            tracing::warn!(
+                session_id = %inner.session_id,
+                error = %error,
+                "automatic session resume savepoint failed"
+            );
+            None
+        }
     }
-    if let Err(error) = store.write_bundle(bundle).await {
-        tracing::warn!(
-            session_id = %inner.session_id,
-            error = %error,
-            "automatic session resume savepoint failed"
-        );
-        return None;
-    }
-    Some(cursor)
 }

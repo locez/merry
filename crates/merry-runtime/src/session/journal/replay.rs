@@ -10,7 +10,7 @@ use super::{
     },
 };
 use crate::{
-    ContextEntry, ContextSummary, SessionStoreError, TaskAnchor,
+    ContextEntry, ContextSummary, SessionStore, SessionStoreError, TaskAnchor,
     plan::{PersistedPlanModeState, PlanSessionState},
     session::{
         ModelTurnId, ModelTurnStatus, PromptHistoryProjection, SessionState,
@@ -28,8 +28,9 @@ use merry_core::{
     SessionId, SessionToolCatalog, SessionUsage, TodoItem, ToolCallResult, ToolOutput,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
+    sync::Arc,
 };
 
 pub(crate) struct ReplayedJournal {
@@ -133,20 +134,20 @@ impl ReplayedSideState {
 
 pub(crate) async fn session_from_journal(
     session_id: &SessionId,
-    journal_path: &Path,
+    journal_path: Option<&Path>,
     bytes: &[u8],
-    images_dir: &Path,
+    store: &dyn SessionStore,
 ) -> Result<ReplayedJournal, SessionStoreError> {
-    session_from_journal_inner(session_id, journal_path, bytes, images_dir)
+    session_from_journal_inner(session_id, journal_path, bytes, store)
         .await
-        .map_err(|error| error.with_path(journal_path))
+        .map_err(|error| error.with_optional_path(journal_path))
 }
 
 async fn session_from_journal_inner(
     session_id: &SessionId,
-    journal_path: &Path,
+    journal_path: Option<&Path>,
     bytes: &[u8],
-    images_dir: &Path,
+    store: &dyn SessionStore,
 ) -> Result<ReplayedJournal, SessionStoreError> {
     let (complete_bytes, truncate_to_len) = complete_journal_prefix(bytes);
     let records = parse_journal_records(complete_bytes)?;
@@ -162,14 +163,14 @@ async fn session_from_journal_inner(
     };
     if *format_version != CURRENT_SESSION_JOURNAL_FORMAT_VERSION {
         return Err(SessionStoreError::UnsupportedFormatVersion {
-            path: journal_path.to_path_buf(),
+            path: journal_path.map(Path::to_path_buf),
             actual: *format_version,
             expected: CURRENT_SESSION_JOURNAL_FORMAT_VERSION,
         });
     }
     if stored_id != session_id {
         return Err(SessionStoreError::SessionIdMismatch {
-            path: Some(journal_path.to_path_buf()),
+            path: journal_path.map(Path::to_path_buf),
             requested: session_id.clone(),
             actual: stored_id.clone(),
         });
@@ -180,6 +181,7 @@ async fn session_from_journal_inner(
     let mut compactions = Vec::new();
     let mut state = ReplayedSideState::default();
     let mut saw_commit = false;
+    let mut image_cache = HashMap::<String, Arc<[u8]>>::new();
 
     for record in records.into_iter().skip(1) {
         let JournalRecord::Commit {
@@ -195,7 +197,9 @@ async fn session_from_journal_inner(
             if !seen_item_ids.insert(item.id()) {
                 continue;
             }
-            transcript_items.push(transcript_item_from_journal(item, images_dir).await?);
+            transcript_items.push(
+                transcript_item_from_journal(item, store, session_id, &mut image_cache).await?,
+            );
         }
         if let Some(compaction) = compaction {
             compactions.push(compaction);
@@ -324,7 +328,7 @@ async fn session_from_journal_inner(
         topic: state.topic,
         topic_task: None,
         persisted_subagents: state.subagents,
-        tracked_store_dir: None,
+        tracked_store: None,
         journal_cursor: JournalCursor::default(),
     };
     if let Some(anchor) = state.task_anchor {
@@ -359,16 +363,16 @@ async fn session_from_journal_inner(
 pub(crate) fn journal_file_has_header(
     bytes: &[u8],
     session_id: &SessionId,
-    journal_path: &Path,
+    journal_path: Option<&Path>,
 ) -> Result<bool, SessionStoreError> {
     journal_file_has_header_inner(bytes, session_id, journal_path)
-        .map_err(|error| error.with_path(journal_path))
+        .map_err(|error| error.with_optional_path(journal_path))
 }
 
 fn journal_file_has_header_inner(
     bytes: &[u8],
     session_id: &SessionId,
-    journal_path: &Path,
+    journal_path: Option<&Path>,
 ) -> Result<bool, SessionStoreError> {
     let Some(line) = complete_journal_lines(bytes).find(|line| !line.is_empty()) else {
         if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
@@ -383,14 +387,14 @@ fn journal_file_has_header_inner(
         } => {
             if format_version != CURRENT_SESSION_JOURNAL_FORMAT_VERSION {
                 return Err(SessionStoreError::UnsupportedFormatVersion {
-                    path: journal_path.to_path_buf(),
+                    path: journal_path.map(Path::to_path_buf),
                     actual: format_version,
                     expected: CURRENT_SESSION_JOURNAL_FORMAT_VERSION,
                 });
             }
             if stored_id != *session_id {
                 return Err(SessionStoreError::SessionIdMismatch {
-                    path: Some(journal_path.to_path_buf()),
+                    path: journal_path.map(Path::to_path_buf),
                     requested: session_id.clone(),
                     actual: stored_id,
                 });
@@ -466,7 +470,7 @@ pub(crate) fn extract_search_snapshot(
 pub(crate) fn extract_session_preview(
     bytes: &[u8],
     session_id: &SessionId,
-    journal_path: &Path,
+    journal_path: Option<&Path>,
     max_messages: usize,
 ) -> Result<SessionPreview, SessionStoreError> {
     if !journal_file_has_header(bytes, session_id, journal_path)? {
@@ -480,8 +484,8 @@ pub(crate) fn extract_session_preview(
     let mut seen_item_ids = BTreeSet::new();
     let mut turn_count = 0usize;
     let mut messages = Vec::new();
-    for record in
-        parse_journal_records(complete_bytes).map_err(|error| error.with_path(journal_path))?
+    for record in parse_journal_records(complete_bytes)
+        .map_err(|error| error.with_optional_path(journal_path))?
     {
         let JournalRecord::Commit { items, .. } = record else {
             continue;
@@ -569,16 +573,18 @@ fn compact_preview_excerpt(text: &str, has_images: bool) -> String {
     bounded
 }
 
-/// Replays the transcript items from a single archived `seg_NNNN.jsonl` file
+/// Replays the transcript items from a single archived `seg_NNNN.jsonl` blob
 /// for on-demand scrollback paging in UI or SDK callers.
 pub(super) async fn transcript_items_from_segment_journal(
     bytes: &[u8],
-    images_dir: &Path,
+    store: &dyn SessionStore,
+    session_id: &SessionId,
 ) -> Result<Vec<TranscriptItem>, SessionStoreError> {
     let (complete_bytes, _) = complete_journal_prefix(bytes);
     let records = parse_journal_records(complete_bytes)?;
     let mut seen_item_ids = BTreeSet::new();
     let mut transcript_items = Vec::new();
+    let mut image_cache = HashMap::<String, Arc<[u8]>>::new();
     for record in records {
         let JournalRecord::Commit { items, .. } = record else {
             continue;
@@ -587,7 +593,9 @@ pub(super) async fn transcript_items_from_segment_journal(
             if !seen_item_ids.insert(item.id()) {
                 continue;
             }
-            transcript_items.push(transcript_item_from_journal(item, images_dir).await?);
+            transcript_items.push(
+                transcript_item_from_journal(item, store, session_id, &mut image_cache).await?,
+            );
         }
     }
     mark_hidden_tool_calls(&mut transcript_items);
@@ -632,7 +640,9 @@ fn parse_journal_records(complete_bytes: &[u8]) -> Result<Vec<JournalRecord>, Se
 
 async fn transcript_item_from_journal(
     item: JournalItem,
-    images_dir: &Path,
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    image_cache: &mut HashMap<String, Arc<[u8]>>,
 ) -> Result<TranscriptItem, SessionStoreError> {
     Ok(match item {
         JournalItem::UserMessage {
@@ -645,7 +655,7 @@ async fn transcript_item_from_journal(
             id: TranscriptItemId::new(id),
             model_turn_id,
             text: text.into(),
-            images: load_images(&images, images_dir).await?,
+            images: load_images(&images, store, session_id, image_cache).await?,
             origin: origin.into(),
         },
         JournalItem::AssistantText {
@@ -701,7 +711,7 @@ async fn transcript_item_from_journal(
                 payload: ToolResultPayload::new(
                     full_output,
                     model_output,
-                    load_images(&images, images_dir).await?,
+                    load_images(&images, store, session_id, image_cache).await?,
                 ),
                 prompt_projection: if final_output {
                     ToolResultPromptProjection::Hidden

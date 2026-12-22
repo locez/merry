@@ -1,4 +1,4 @@
-use crate::{FileSessionStore, RuntimeError, session::SessionState};
+use crate::{RuntimeError, SessionStore, session::SessionState};
 use merry_core::SessionId;
 
 /// A validated persisted session loaded once before runtime construction.
@@ -13,7 +13,7 @@ pub struct LoadedSession {
 impl LoadedSession {
     /// Loads and validates one session from the supplied store.
     pub async fn load(
-        store: &FileSessionStore,
+        store: &dyn SessionStore,
         session_id: &SessionId,
     ) -> Result<Self, RuntimeError> {
         Ok(Self {

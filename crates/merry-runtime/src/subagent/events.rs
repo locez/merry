@@ -10,9 +10,8 @@ use super::protocol::{
 };
 use super::spec::SubagentTaskSpec;
 use crate::{
-    FileSessionStore, FinalOutputContract, LoadedSession, Runtime, RuntimeError,
-    SessionTranscriptItem, StructuredOutputConfig, TaskAnchor, session::SessionState,
-    trajectory::RuntimeObservability,
+    FinalOutputContract, LoadedSession, Runtime, RuntimeError, SessionStore, SessionTranscriptItem,
+    StructuredOutputConfig, TaskAnchor, session::SessionState, trajectory::RuntimeObservability,
 };
 use merry_core::{
     ErrorInfo, ModelUsage, RuntimeJournalEvent, RuntimeJournalPayload, SessionId, SubagentId,
@@ -202,7 +201,8 @@ pub(crate) fn to_public_subagent_status(status: &SubagentStatusLabel) -> Subagen
 #[derive(Clone)]
 pub(crate) struct SubagentEventSink {
     session: Arc<Mutex<SessionState>>,
-    session_store: Option<FileSessionStore>,
+    session_store: Option<Arc<dyn SessionStore>>,
+    write_lock: Arc<Mutex<()>>,
     trajectory: Arc<RuntimeObservability>,
     event_tx: broadcast::Sender<RuntimeJournalEvent>,
 }
@@ -210,7 +210,8 @@ pub(crate) struct SubagentEventSink {
 impl SubagentEventSink {
     pub(crate) fn new(
         session: Arc<Mutex<SessionState>>,
-        session_store: Option<FileSessionStore>,
+        session_store: Option<Arc<dyn SessionStore>>,
+        write_lock: Arc<Mutex<()>>,
         trajectory: Arc<RuntimeObservability>,
         capacity: usize,
     ) -> Self {
@@ -218,6 +219,7 @@ impl SubagentEventSink {
         Self {
             session,
             session_store,
+            write_lock,
             trajectory,
             event_tx,
         }
@@ -273,27 +275,42 @@ impl SubagentEventSink {
     }
 
     /// Records or updates one persisted subagent snapshot in parent `SessionState`
-    /// and flushes a resume-safe savepoint when the parent has a `FileSessionStore`.
+    /// and flushes a resume-safe savepoint when the parent has a `SessionStore`.
     pub(crate) async fn upsert_persisted_subagent(&self, record: PersistedSubagentRecord) {
+        let Some(store) = self.session_store.as_ref() else {
+            let mut session = self.session.lock().await;
+            session.upsert_persisted_subagent(record);
+            return;
+        };
+        let _write_guard = self.write_lock.lock().await;
         let prepared = {
             let mut session = self.session.lock().await;
             session.upsert_persisted_subagent(record);
-            self.session_store
-                .as_ref()
-                .map(|_| session.persistable_bundle_if_resume_safe())
+            session.persistable_bundle_if_resume_safe()
         };
-        let (Some(store), Some(Ok(Some(bundle)))) = (self.session_store.as_ref(), prepared) else {
+        let Ok(Some(bundle)) = prepared else {
             return;
         };
-        let cursor = bundle.cursor.clone();
-        if let Err(error) = store.write_bundle(bundle).await {
-            tracing::warn!(
-                error = %error,
-                "failed to flush parent session savepoint after subagent state update"
-            );
-            return;
+        match crate::session::write_session_bundle(store.as_ref(), &bundle).await {
+            Ok(outcome) => {
+                self.session
+                    .lock()
+                    .await
+                    .adopt_journal_cursor(bundle.cursor);
+                if let Err(error) = outcome.into_result() {
+                    tracing::warn!(
+                        error = %error,
+                        "parent session savepoint after subagent update landed without directory sync"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to flush parent session savepoint after subagent state update"
+                );
+            }
         }
-        self.session.lock().await.adopt_journal_cursor(cursor);
     }
 }
 
@@ -666,7 +683,7 @@ impl SubagentManager {
         })
     }
 
-    /// Lazily loads a persisted child's transcript from `<sessions_dir>/<parent_id>/subagents/<agent_id>/journal.jsonl`.
+    /// Lazily loads a persisted child's transcript from the child-scoped session store.
     pub(super) async fn lazy_load_child_transcript(
         &self,
         agent_id: &SubagentId,
@@ -675,7 +692,7 @@ impl SubagentManager {
             return Vec::new();
         };
         let session_id = child_session_id_for_agent(agent_id);
-        match LoadedSession::load(&store, &session_id).await {
+        match LoadedSession::load(store.as_ref(), &session_id).await {
             Ok(loaded) => loaded.transcript_items(),
             Err(_) => Vec::new(),
         }

@@ -1,11 +1,10 @@
-use super::Runtime;
 use super::config::{CompactionConfig, HistoryRetention};
 use super::state::AcceptedLocalWorkspaceProcessRunner;
 use crate::{
-    AcceptedLocalWorkspaceProcessAdmission, CompactedCheckpoint, FileSessionStore,
-    GlobalInstructions, LivePermissionGovernance, LoadedSession, ProcessRunner, ProjectRules,
-    PromptProfile, RuntimeCapabilities, RuntimeError, RuntimeModelRole, RuntimeProfile,
-    SkillCatalog, TaskAnchor, ToolAdmission,
+    AcceptedLocalWorkspaceProcessAdmission, CompactedCheckpoint, GlobalInstructions,
+    LivePermissionGovernance, ProcessRunner, ProjectRules, PromptProfile, RuntimeCapabilities,
+    RuntimeError, RuntimeModelRole, RuntimeProfile, SessionStore, SkillCatalog, TaskAnchor,
+    ToolAdmission,
     memory::{MemoryActivationSource, StoredMemoryActivationSource},
     model_config::RuntimeModelConfigs,
     permission::{
@@ -29,6 +28,7 @@ use std::{
 };
 
 mod build;
+mod session;
 
 const DEFAULT_EVENT_BUFFER_SIZE: usize = 16;
 const DEFAULT_MAX_PARALLEL_TOOL_CALLS: usize = 8;
@@ -48,6 +48,7 @@ pub struct RuntimeBuilder {
     model_retry_policy_explicit: bool,
     automatic_compaction: CompactionConfig,
     history_retention: HistoryRetention,
+    history_retention_explicit: bool,
     context_window_tokens: Option<NonZeroU64>,
     capabilities: RuntimeCapabilities,
     workspace_root: Option<PathBuf>,
@@ -88,8 +89,10 @@ pub struct RuntimeBuilder {
     subagent_parent_scope: Option<ChildWorkspaceScope>,
     subagent_workspace_root: Option<PathBuf>,
     activity_hub: Arc<SubagentActivityHub>,
-    session_store: Option<FileSessionStore>,
+    session_store: Option<Arc<dyn SessionStore>>,
     session_lock: bool,
+    #[cfg(test)]
+    compaction_stage_pause: Option<crate::session_store::SessionStoreStagePause>,
     loaded_session: Option<SessionState>,
     durable_memory: Option<Arc<crate::DurableMemory>>,
     memory_maintenance: bool,
@@ -111,6 +114,7 @@ impl RuntimeBuilder {
             model_retry_policy_explicit: false,
             automatic_compaction: CompactionConfig::default(),
             history_retention: HistoryRetention::default(),
+            history_retention_explicit: false,
             context_window_tokens: None,
             capabilities: RuntimeCapabilities::default(),
             workspace_root: None,
@@ -153,6 +157,8 @@ impl RuntimeBuilder {
             activity_hub: Arc::new(SubagentActivityHub::new()),
             session_store: None,
             session_lock: false,
+            #[cfg(test)]
+            compaction_stage_pause: None,
             loaded_session: None,
             durable_memory: None,
             memory_maintenance: false,
@@ -784,100 +790,6 @@ impl RuntimeBuilder {
     pub fn subagent_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.subagent_workspace_root = Some(root.into());
         self
-    }
-
-    /// Installs the filesystem store used by explicit and automatic session savepoints.
-    #[must_use]
-    pub fn session_store(mut self, store: FileSessionStore) -> Self {
-        self.session_store = Some(store);
-        self
-    }
-
-    /// Controls whether this runtime acquires and holds an exclusive OS-level
-    /// [`crate::SessionReservation`] lock on its configured [`FileSessionStore`]
-    /// for the lifetime of the session.
-    ///
-    /// Applies to [`Self::build`] and [`Self::resume_from_store`] (and does not
-    /// affect read-only loading helpers without automatic savepoints). When
-    /// enabled, concurrent processes (and duplicate handles in the same
-    /// process) attempting to open or resume the same `session_id` fail fast
-    /// with [`crate::SessionStoreError::SessionAlreadyReserved`]. Call
-    /// [`Runtime::close`] to release the lock deterministically and remove an
-    /// untouched empty session directory.
-    #[must_use]
-    pub fn session_lock(mut self, enabled: bool) -> Self {
-        self.session_lock = enabled;
-        self
-    }
-
-    /// Configures how compacted session history is retained in memory and on disk.
-    #[must_use]
-    pub fn history_retention(mut self, retention: HistoryRetention) -> Self {
-        self.history_retention = retention;
-        self
-    }
-
-    /// Installs a session that was already loaded by the runtime boundary.
-    #[must_use]
-    pub fn with_loaded_session(mut self, loaded: LoadedSession) -> Self {
-        self.loaded_session = Some(loaded.into_state());
-        self
-    }
-
-    /// Loads persisted session state from an injected filesystem store, then builds a runtime.
-    pub async fn resume_from_store(
-        mut self,
-        store: FileSessionStore,
-    ) -> Result<Runtime, RuntimeError> {
-        let mut reservation = if self.session_lock {
-            Some(store.reserve_session(&self.session_id).await?)
-        } else {
-            None
-        };
-        let session = match SessionState::load_from(&store, &self.session_id).await {
-            Ok(session) => session,
-            Err(error) => {
-                if let Some(reservation) = reservation.take() {
-                    store
-                        .release_empty_reservation(&self.session_id, reservation)
-                        .await;
-                }
-                return Err(error.into());
-            }
-        };
-        let session_id = self.session_id.clone();
-        self.session_store = Some(store.clone());
-        self.loaded_session = Some(session);
-        match self.build_with_reservation(&mut reservation) {
-            Ok(runtime) => Ok(runtime),
-            Err(error) => {
-                if let Some(reservation) = reservation.take() {
-                    store
-                        .release_empty_reservation(&session_id, reservation)
-                        .await;
-                }
-                Err(error)
-            }
-        }
-    }
-
-    /// Loads persisted state without replaying or restarting Plan execution.
-    pub async fn resume_from_store_without_automatic_savepoints(
-        mut self,
-        store: FileSessionStore,
-    ) -> Result<Runtime, RuntimeError> {
-        self.loaded_session = Some(SessionState::load_from(&store, &self.session_id).await?);
-        let runtime = self.build()?;
-        Ok(runtime)
-    }
-
-    /// Loads persisted session state without enabling automatic savepoints.
-    pub async fn load_session_from_store(
-        mut self,
-        store: FileSessionStore,
-    ) -> Result<Self, RuntimeError> {
-        self.loaded_session = Some(SessionState::load_from(&store, &self.session_id).await?);
-        Ok(self)
     }
 
     /// Attaches durable memory and freezes its index for this runtime.

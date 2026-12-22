@@ -176,8 +176,10 @@ pub use prompt::{
 pub use runtime::{ArchiveConfig, CompactionConfig, HistoryRetention, Runtime, RuntimeBuilder};
 pub use session_projection::SessionTranscriptItem;
 pub use session_store::{
-    FileSessionStore, SessionPreview, SessionPreviewMessage, SessionPreviewRole,
-    SessionReservation, SessionStoreError,
+    FileSessionStore, InMemorySessionStore, IntoSessionStore, SessionBlobEntry, SessionBlobKey,
+    SessionBlobPrefix, SessionPreview, SessionPreviewMessage, SessionPreviewRole,
+    SessionReservation, SessionReservationGuard, SessionStore, SessionStoreError,
+    SessionStoreFuture,
 };
 pub use skill::{
     FrontmatterError, SkillCatalog, SkillError, SkillLoadWarning, SkillLoadWarningReason,

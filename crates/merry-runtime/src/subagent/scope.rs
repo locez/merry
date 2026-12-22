@@ -1,8 +1,8 @@
 use super::{SubagentActivityHub, SubagentTaskSpec};
 use crate::{
-    Agent, AgentConfig, BridgePolicy, CatalogContextWindowHint, CompactionConfig, FileSessionStore,
-    HistoryRetention, LivePermissionGovernance, LoadedSession, Runtime, RuntimeError,
-    RuntimeHookHandler, StructuredOutputRetryPolicy, TaskAnchor, ToolFailurePolicy, TurnBudget,
+    Agent, AgentConfig, BridgePolicy, CatalogContextWindowHint, CompactionConfig, HistoryRetention,
+    LivePermissionGovernance, LoadedSession, Runtime, RuntimeError, RuntimeHookHandler,
+    SessionStore, StructuredOutputRetryPolicy, TaskAnchor, ToolFailurePolicy, TurnBudget,
     model_config::ModelProviderConfig,
 };
 use merry_core::{SessionId, SubagentId, ToolName};
@@ -116,6 +116,9 @@ pub struct LiveAgentEnv {
     pub automatic_compaction: Option<CompactionConfig>,
     /// History retention policy inherited from the immediate parent.
     pub history_retention: HistoryRetention,
+    /// Whether `history_retention` was explicitly configured by the caller rather
+    /// than left at the runtime default.
+    pub history_retention_explicit: bool,
     /// Shared live permission governance handle (`review_mode`, `admission_source`,
     /// `review_rules`, `review_guidance`, `workspace_review_notes`).
     pub permission_governance: LivePermissionGovernance,
@@ -125,8 +128,8 @@ pub struct LiveAgentEnv {
     pub delegatable_tools: Vec<ToolName>,
     /// Optional native Rust lifecycle hook handler inherited by descendants.
     pub native_hooks: Option<Arc<dyn RuntimeHookHandler>>,
-    /// Optional nested child session store (`<this_session>/subagents`).
-    pub child_session_store: Option<FileSessionStore>,
+    /// Optional nested child session store returned by the parent store's `subagents_store`.
+    pub child_session_store: Option<Arc<dyn SessionStore>>,
     /// Monotonic settings epoch for detecting parent live-setting changes on wake.
     pub settings_epoch: u64,
 }
@@ -154,8 +157,8 @@ pub struct ChildAgentInput {
     pub agent_id: Option<SubagentId>,
     /// Session id owned by the child runtime.
     pub session_id: SessionId,
-    /// Optional child-scoped session store rooted under `<sessions_dir>/<parent_id>/subagents`.
-    pub session_store: Option<FileSessionStore>,
+    /// Optional child-scoped session store for this subagent.
+    pub session_store: Option<Arc<dyn SessionStore>>,
     /// Optional loaded child session when waking a persisted subagent after parent resume.
     pub loaded_session: Option<ResumableChildSession>,
     /// Control-plane task anchor installed in the child runtime.
