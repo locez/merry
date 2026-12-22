@@ -1,22 +1,25 @@
 //! PyO3 adapter for typed agent construction.
 
-use crate::{agent::PyAgent, config, error, protocol};
+use crate::{
+    agent::PyAgent,
+    config, error, protocol,
+    session_store::{self, ConfiguredStore},
+};
 use merry::{
-    AgentBuilder, AgentLoopConfig, FileSessionStore, PromptProfile, StructuredOutputRetryPolicy,
-    ToolName, ToolSpec,
+    AgentBuilder, AgentLoopConfig, PromptProfile, StructuredOutputRetryPolicy, ToolName, ToolSpec,
     binding::config::{
         self as binding_config, BindingWorkspaceProfileError, WorkspaceProfileInput,
     },
 };
 use pyo3::prelude::*;
-use pyo3_async_runtimes::tokio::future_into_py;
+use pyo3_async_runtimes::tokio::{future_into_py_with_locals, get_current_locals};
 use std::num::{NonZeroU64, NonZeroUsize};
 
 /// Mutable construction state exposed to Python before an agent is built.
 #[pyclass(name = "AgentBuilder")]
 pub(crate) struct PyAgentBuilder {
     inner: Option<AgentBuilder>,
-    session_store_path: Option<String>,
+    configured_store: Option<ConfiguredStore>,
     prompt_profile: Option<PromptProfile>,
     progress_commentary: Option<bool>,
     structured_output_retry_policy: Option<StructuredOutputRetryPolicy>,
@@ -30,7 +33,7 @@ impl PyAgentBuilder {
             .map_err(|error| error::config_message_to_py(error.to_string()))?;
         Ok(Self {
             inner: Some(AgentBuilder::new(session_id)),
-            session_store_path: None,
+            configured_store: None,
             prompt_profile: None,
             progress_commentary: None,
             structured_output_retry_policy: None,
@@ -251,11 +254,15 @@ impl PyAgentBuilder {
         Ok(())
     }
 
-    fn with_session_store(&mut self, path: String) -> PyResult<()> {
-        let session_store_path = path.clone();
+    fn with_session_store(&mut self, py: Python<'_>, store: Bound<'_, PyAny>) -> PyResult<()> {
+        if self.inner.is_none() {
+            return Err(error::builder_consumed_to_py());
+        }
+        let resolved =
+            session_store::resolve_configured_store(py, &store, self.configured_store.as_ref())?;
         let builder = self.take_builder()?;
-        self.inner = Some(builder.session_store(FileSessionStore::new(path)));
-        self.session_store_path = Some(session_store_path);
+        self.inner = Some(builder.session_store(resolved.store()));
+        self.configured_store = Some(resolved);
         Ok(())
     }
 
@@ -334,11 +341,36 @@ impl PyAgentBuilder {
         Ok(())
     }
 
-    fn build(&mut self) -> PyResult<PyAgent> {
+    fn build(&mut self, py: Python<'_>) -> PyResult<PyAgent> {
         let builder = self.take_finalized_builder()?;
-        let session_store_path = self.session_store_path.clone();
-        let agent = builder.build().map_err(error::agent_build_error_to_py)?;
-        Ok(PyAgent::new(agent, session_store_path))
+        let configured_store = self.configured_store.take();
+        let agent = py
+            .detach(move || builder.build())
+            .map_err(error::agent_build_error_to_py)?;
+        Ok(PyAgent::new(agent, configured_store))
+    }
+
+    fn open<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if self.inner.is_none() {
+            return Err(error::builder_consumed_to_py());
+        }
+        let locals = get_current_locals(py)?;
+        let builder = self.take_finalized_builder()?;
+        let configured_store = self.configured_store.take();
+        if let Some(store) = &configured_store {
+            store.set_locals(py, locals.clone());
+        }
+        future_into_py_with_locals(py, locals, async move {
+            match builder.open().await {
+                Ok(agent) => Ok(PyAgent::new(agent, configured_store)),
+                Err(err) => {
+                    if let Some(store) = &configured_store {
+                        store.clear_locals();
+                    }
+                    Err(error::agent_build_error_to_py(err))
+                }
+            }
+        })
     }
 
     #[doc(hidden)]
@@ -346,29 +378,38 @@ impl PyAgentBuilder {
         self.inner.is_none()
     }
 
+    #[pyo3(signature = (store=None))]
     fn resume<'py>(
         &mut self,
         py: Python<'py>,
-        path: Option<String>,
+        store: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let resolved_path = path
-            .or_else(|| self.session_store_path.clone())
-            .ok_or_else(|| {
+        if self.inner.is_none() {
+            return Err(error::builder_consumed_to_py());
+        }
+        let locals = get_current_locals(py)?;
+        let resolved = match store {
+            Some(obj) => {
+                session_store::resolve_configured_store(py, &obj, self.configured_store.as_ref())?
+            }
+            None => self.configured_store.clone().ok_or_else(|| {
                 error::config_message_to_py(
-                    "resume requires a path or a previously configured session store",
+                    "resume requires a store or a previously configured session store",
                 )
-            })?;
+            })?,
+        };
         let builder = self.take_finalized_builder()?;
-        let session_store_path = self
-            .session_store_path
-            .clone()
-            .or_else(|| Some(resolved_path.clone()));
-        let store = FileSessionStore::new(resolved_path);
-        future_into_py(py, async move {
-            let result = builder.resume_from_store(store).await;
-            result
-                .map(|agent| PyAgent::new(agent, session_store_path))
-                .map_err(error::agent_build_error_to_py)
+        self.configured_store = None;
+        resolved.set_locals(py, locals.clone());
+        let store_arc = resolved.store();
+        future_into_py_with_locals(py, locals, async move {
+            match builder.resume_from_store(store_arc).await {
+                Ok(agent) => Ok(PyAgent::new(agent, Some(resolved))),
+                Err(err) => {
+                    resolved.clear_locals();
+                    Err(error::agent_build_error_to_py(err))
+                }
+            }
         })
     }
 }

@@ -1,9 +1,16 @@
 //! Deterministic native factories used by Python parity tests.
 
-use crate::{agent::PyAgent, error};
+mod session_store;
+
+use crate::{
+    agent::PyAgent,
+    error,
+    session_store::{self as store_bridge, ConfiguredStore},
+};
 use merry::events::{ModelUsage, ProviderName, SessionId, ToolInputSchema, ToolName, ToolSpec};
 use merry::{
-    AgentBuilder, FileSessionStore, GenerationConfig, ModelName, ParallelToolCalls, ReasoningEffort,
+    AgentBuilder, GenerationConfig, ModelName, ParallelToolCalls, ReasoningEffort,
+    binding::config as binding_config,
 };
 use merry_llm::testing::FakeModelProvider;
 use merry_llm::{
@@ -38,6 +45,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(test_agent_echoing_request, module)?)?;
     module.add_function(wrap_pyfunction!(test_agent_with_context_and_hooks, module)?)?;
     module.add_function(wrap_pyfunction!(test_agent_for_compaction, module)?)?;
+    session_store::register(module)?;
     Ok(())
 }
 
@@ -189,13 +197,14 @@ enum ScriptedTurnSpec {
     ToolCalls { calls: Vec<ScriptedCallSpec> },
 }
 
-#[pyfunction]
-fn test_agent_with_scripted_turns(
+pub(super) fn build_scripted_turns_builder(
+    py: Python<'_>,
     session_id: String,
     turns_json: String,
     tool_names: Vec<String>,
-    session_store_path: Option<String>,
-) -> PyResult<PyAgent> {
+    session_store: Option<Bound<'_, PyAny>>,
+    session_lock: bool,
+) -> PyResult<(AgentBuilder, Option<ConfiguredStore>)> {
     let session_id = SessionId::new(&session_id)
         .map_err(|error| error::config_message_to_py(error.to_string()))?;
     let model_name = ModelName::new("fake-model")
@@ -235,7 +244,9 @@ fn test_agent_with_scripted_turns(
     }
 
     let provider = Arc::new(FakeModelProvider::new_turns(turns));
-    let mut builder = AgentBuilder::new(session_id).model_provider(provider, model_name);
+    let mut builder = AgentBuilder::new(session_id)
+        .model_provider(provider, model_name)
+        .session_lock(session_lock);
     for raw_name in tool_names {
         let tool_name = ToolName::new(&raw_name)
             .map_err(|error| error::config_message_to_py(error.to_string()))?;
@@ -248,11 +259,38 @@ fn test_agent_with_scripted_turns(
             )
             .map_err(error::agent_build_error_to_py)?;
     }
-    if let Some(path) = session_store_path.as_ref() {
-        builder = builder.session_store(FileSessionStore::new(path));
+    let configured_store = session_store
+        .as_ref()
+        .map(|obj| store_bridge::resolve_configured_store(py, obj, None))
+        .transpose()?;
+    if let Some(store) = &configured_store {
+        builder = builder.session_store(store.store());
     }
-    let agent = builder.build().map_err(error::agent_build_error_to_py)?;
-    Ok(PyAgent::new(agent, session_store_path))
+    Ok((builder, configured_store))
+}
+
+#[pyfunction]
+#[pyo3(signature = (session_id, turns_json, tool_names, session_store=None, session_lock=true))]
+fn test_agent_with_scripted_turns(
+    py: Python<'_>,
+    session_id: String,
+    turns_json: String,
+    tool_names: Vec<String>,
+    session_store: Option<Bound<'_, PyAny>>,
+    session_lock: bool,
+) -> PyResult<PyAgent> {
+    let (builder, configured_store) = build_scripted_turns_builder(
+        py,
+        session_id,
+        turns_json,
+        tool_names,
+        session_store,
+        session_lock,
+    )?;
+    let agent = py
+        .detach(move || builder.build())
+        .map_err(error::agent_build_error_to_py)?;
+    Ok(PyAgent::new(agent, configured_store))
 }
 
 // Keep test-only PyO3 factory scalar-only to mirror PyAgentBuilder's ABI.
@@ -589,7 +627,7 @@ impl ModelProvider for EchoRequestProvider {
 }
 
 #[pyclass(name = "RecordedRequests")]
-struct PyRecordedRequests {
+pub(super) struct PyRecordedRequests {
     records: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -666,12 +704,18 @@ impl ModelProvider for RecordingScriptedProvider {
             .rev()
             .find(|message| message.role() == merry_llm::ModelMessageRole::User)
             .map(|message| message.content().as_text().to_owned());
+        let image_count: usize = request
+            .messages()
+            .iter()
+            .map(|message| message.content().images().count())
+            .sum();
         let record = serde_json::json!({
             "role": role_tag,
             "model": model,
             "reasoning_effort": reasoning_effort,
             "max_output_tokens": max_output_tokens,
             "last_user_message": last_user_message,
+            "image_count": image_count,
         });
         if let Ok(mut guard) = self.records.lock() {
             guard.push(record);
@@ -703,23 +747,23 @@ impl ModelProvider for RecordingScriptedProvider {
     }
 }
 
-#[pyfunction]
-#[pyo3(signature = (
-    session_id,
-    primary_responses,
-    compaction_responses=None,
-    compaction_context_window_tokens=None,
-    explicit_context_window_tokens=None,
-    compaction_config_json=None,
-))]
-fn test_agent_for_compaction(
+// Keep test-only PyO3 compaction builder scalar-only to mirror PyAgentBuilder's ABI.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_compaction_builder(
+    py: Python<'_>,
     session_id: String,
     primary_responses: Vec<String>,
     compaction_responses: Option<Vec<String>>,
     compaction_context_window_tokens: Option<u64>,
     explicit_context_window_tokens: Option<u64>,
     compaction_config_json: Option<String>,
-) -> PyResult<(PyAgent, PyRecordedRequests)> {
+    session_store: Option<Bound<'_, PyAny>>,
+    session_lock: bool,
+    history_retention_mode: Option<String>,
+    history_retention_max_segments: Option<usize>,
+    history_retention_max_bytes: Option<u64>,
+    history_retention_export_markdown: Option<bool>,
+) -> PyResult<(AgentBuilder, PyRecordedRequests, Option<ConfiguredStore>)> {
     let session_id = SessionId::new(&session_id)
         .map_err(|error| error::config_message_to_py(error.to_string()))?;
     let primary_model = ModelName::new("primary-test-model")
@@ -732,7 +776,9 @@ fn test_agent_for_compaction(
         primary_responses,
         Arc::clone(&records),
     )?);
-    let mut builder = AgentBuilder::new(session_id).model_provider(primary_provider, primary_model);
+    let mut builder = AgentBuilder::new(session_id)
+        .model_provider(primary_provider, primary_model)
+        .session_lock(session_lock);
     if let Some(compaction_replies) = compaction_responses {
         let compaction_model = ModelName::new("compaction-test-model")
             .map_err(|error| error::config_message_to_py(error.to_string()))?;
@@ -756,6 +802,62 @@ fn test_agent_for_compaction(
             .map_err(error::config_message_to_py)?;
         builder = builder.compaction(config);
     }
-    let agent = builder.build().map_err(error::agent_build_error_to_py)?;
-    Ok((PyAgent::new(agent, None), PyRecordedRequests { records }))
+    if let Some(mode) = history_retention_mode.as_deref() {
+        let retention = binding_config::build_history_retention(
+            mode,
+            history_retention_max_segments,
+            history_retention_max_bytes,
+            history_retention_export_markdown,
+        )
+        .map_err(error::config_message_to_py)?;
+        builder = builder.history_retention(retention);
+    }
+    let configured_store = session_store
+        .as_ref()
+        .map(|obj| store_bridge::resolve_configured_store(py, obj, None))
+        .transpose()?;
+    if let Some(store) = &configured_store {
+        builder = builder.session_store(store.store());
+    }
+    Ok((builder, PyRecordedRequests { records }, configured_store))
+}
+
+// Keep test-only PyO3 factory scalar-only to mirror PyAgentBuilder's ABI.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (session_id, primary_responses, compaction_responses=None, compaction_context_window_tokens=None, explicit_context_window_tokens=None, compaction_config_json=None, session_store=None, session_lock=true, history_retention_mode=None, history_retention_max_segments=None, history_retention_max_bytes=None, history_retention_export_markdown=None))]
+fn test_agent_for_compaction(
+    py: Python<'_>,
+    session_id: String,
+    primary_responses: Vec<String>,
+    compaction_responses: Option<Vec<String>>,
+    compaction_context_window_tokens: Option<u64>,
+    explicit_context_window_tokens: Option<u64>,
+    compaction_config_json: Option<String>,
+    session_store: Option<Bound<'_, PyAny>>,
+    session_lock: bool,
+    history_retention_mode: Option<String>,
+    history_retention_max_segments: Option<usize>,
+    history_retention_max_bytes: Option<u64>,
+    history_retention_export_markdown: Option<bool>,
+) -> PyResult<(PyAgent, PyRecordedRequests)> {
+    let (builder, recorder, configured_store) = build_compaction_builder(
+        py,
+        session_id,
+        primary_responses,
+        compaction_responses,
+        compaction_context_window_tokens,
+        explicit_context_window_tokens,
+        compaction_config_json,
+        session_store,
+        session_lock,
+        history_retention_mode,
+        history_retention_max_segments,
+        history_retention_max_bytes,
+        history_retention_export_markdown,
+    )?;
+    let agent = py
+        .detach(move || builder.build())
+        .map_err(error::agent_build_error_to_py)?;
+    Ok((PyAgent::new(agent, configured_store), recorder))
 }
