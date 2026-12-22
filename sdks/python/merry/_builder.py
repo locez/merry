@@ -15,7 +15,6 @@ from ._config import (
     GenerationConfig,
     HistoryRetention,
     OpenAICompatible,
-    PathInput,
     PromptProfile,
     Provider,
     StructuredOutputRetryPolicy,
@@ -30,6 +29,7 @@ from ._errors import (
 )
 from ._hook_registry import Hooks
 from ._json import JsonObject, dump_json, require_positive_int
+from ._session_store import SessionStoreInput, resolve_store_arg
 from ._tools import Tool, ToolOutputValue, ToolRegistration
 
 if TYPE_CHECKING:
@@ -71,48 +71,28 @@ class AgentBuilder:
     def provider(self, provider: Provider) -> Self:
         """Configure the primary model provider."""
 
-        self._ensure_open()
-        try:
-            if isinstance(provider, OpenAICompatible):
-                headers_json, extra_body_json = _provider_extension_json(provider)
-                self._native.with_openai_compatible(
-                    provider.api_key,
-                    provider.model,
-                    provider.base_url,
-                    provider.protocol,
-                    provider.context_window_tokens,
-                    None
-                    if provider.service_tier is None
-                    else provider.service_tier.value,
-                    headers_json,
-                    extra_body_json,
-                )
-            elif isinstance(provider, Anthropic):
-                headers_json, extra_body_json = _provider_extension_json(provider)
-                self._native.with_anthropic(
-                    provider.api_key,
-                    provider.model,
-                    provider.base_url,
-                    provider.context_window_tokens,
-                    None if provider.speed is None else provider.speed.value,
-                    headers_json,
-                    extra_body_json,
-                )
-            else:
-                raise TypeError("provider must be OpenAICompatible or Anthropic")
-        except NativeMerryError as error:
-            self._handle_native_error(error)
+        self._apply_provider(provider, compaction=False)
         self._provider_configured = True
         return self
 
     def compaction_provider(self, provider: Provider) -> Self:
         """Configure a dedicated model provider for context compaction."""
 
+        self._apply_provider(provider, compaction=True)
+        return self
+
+    def _apply_provider(self, provider: Provider, *, compaction: bool) -> None:
         self._ensure_open()
+        label = "compaction_provider" if compaction else "provider"
         try:
             if isinstance(provider, OpenAICompatible):
                 headers_json, extra_body_json = _provider_extension_json(provider)
-                self._native.with_compaction_openai_compatible(
+                fn = (
+                    self._native.with_compaction_openai_compatible
+                    if compaction
+                    else self._native.with_openai_compatible
+                )
+                fn(
                     provider.api_key,
                     provider.model,
                     provider.base_url,
@@ -126,7 +106,12 @@ class AgentBuilder:
                 )
             elif isinstance(provider, Anthropic):
                 headers_json, extra_body_json = _provider_extension_json(provider)
-                self._native.with_compaction_anthropic(
+                fn = (
+                    self._native.with_compaction_anthropic
+                    if compaction
+                    else self._native.with_anthropic
+                )
+                fn(
                     provider.api_key,
                     provider.model,
                     provider.base_url,
@@ -136,12 +121,9 @@ class AgentBuilder:
                     extra_body_json,
                 )
             else:
-                raise TypeError(
-                    "compaction_provider must be OpenAICompatible or Anthropic"
-                )
+                raise TypeError(f"{label} must be OpenAICompatible or Anthropic")
         except NativeMerryError as error:
             self._handle_native_error(error)
-        return self
 
     def system_prompt(self, prompt: str | PromptProfile) -> Self:
         """Configure stable system instructions or a full PromptProfile."""
@@ -210,18 +192,19 @@ class AgentBuilder:
             self._handle_native_error(error)
         return self
 
-    def session_store(self, path: PathInput) -> Self:
-        """Configure the directory-backed store used by save and resume."""
+    def session_store(self, store: SessionStoreInput) -> Self:
+        """Configure the session store (path, FileSessionStore, InMemorySessionStore, or SessionStore)."""
 
         self._ensure_open()
+        resolved = resolve_store_arg(store, param_name="store")
         try:
-            self._native.with_session_store(str(path))
+            self._native.with_session_store(resolved)
         except NativeMerryError as error:
             self._handle_native_error(error)
         return self
 
     def session_lock(self, enabled: bool = True) -> Self:
-        """Control whether the session holds an exclusive OS file lock on its store."""
+        """Control whether the session holds an exclusive lock (OS, in-memory, or custom async) on its store."""
 
         self._ensure_open()
         if type(enabled) is not bool:
@@ -233,7 +216,7 @@ class AgentBuilder:
         return self
 
     def history_retention(self, retention: HistoryRetention) -> Self:
-        """Configure how compacted history is retained in memory and on disk."""
+        """Configure how compacted history is retained in memory and in the session store."""
 
         self._ensure_open()
         if not isinstance(retention, HistoryRetention):
@@ -399,30 +382,26 @@ class AgentBuilder:
         """Consume this builder and eagerly create a Rust-owned Agent."""
 
         self._ensure_open()
-        if not self._provider_configured:
-            raise MerryConfigError(
-                MerryErrorInfo(
-                    code="agent.primary_provider_missing",
-                    domain="config",
-                    message="An AgentBuilder requires a primary provider.",
-                    hint="Call .provider(...) before .build().",
-                    retryability="user_action_required",
-                )
-            )
-        from ._agent import Agent
-
+        self._require_provider_configured("build")
         try:
             native_agent = self._native.build()
         except NativeMerryError as error:
             self._handle_native_error(error)
         self._consumed = True
-        return Agent._from_native(
-            native_agent,
-            tools=tuple(self._tools.values()),
-            hooks=self._hooks,
-        )
+        return self._finish_agent(native_agent)
 
-    def resume(self, path: PathInput | None = None) -> PendingAgent:
+    def open(self) -> PendingAgent:
+        """Consume this builder and asynchronously create a new Rust-owned Agent.
+
+        Can be used either as `async with builder.open() as agent:` or
+        `agent = await builder.open()`.
+        """
+
+        from ._agent import PendingAgent
+
+        return PendingAgent(lambda: self._consume_async("open", self._native.open))
+
+    def resume(self, store: SessionStoreInput | None = None) -> PendingAgent:
         """Consume this builder and resume from its configured or explicit store.
 
         Can be used either as `async with builder.resume(...) as agent:` or
@@ -431,34 +410,49 @@ class AgentBuilder:
 
         from ._agent import PendingAgent
 
-        return PendingAgent(lambda: self._resume(path))
+        def start() -> Awaitable[_merry.Agent]:
+            resolved = (
+                None if store is None else resolve_store_arg(store, param_name="store")
+            )
+            return self._native.resume(resolved)
 
-    async def _resume(self, path: PathInput | None = None) -> Agent:
+        return PendingAgent(lambda: self._consume_async("resume", start))
+
+    async def _consume_async(
+        self,
+        operation: str,
+        start: Callable[[], Awaitable[_merry.Agent]],
+    ) -> Agent:
         self._ensure_open()
+        self._require_provider_configured(operation)
+        try:
+            awaitable = start()
+            self._consumed = True
+            native_agent = await awaitable
+        except NativeMerryError as error:
+            self._handle_native_error(error)
+        return self._finish_agent(native_agent)
+
+    def _finish_agent(self, native_agent: _merry.Agent) -> Agent:
+        from ._agent import Agent
+
+        return Agent._from_native(
+            native_agent,
+            tools=tuple(self._tools.values()),
+            hooks=self._hooks,
+        )
+
+    def _require_provider_configured(self, operation: str) -> None:
         if not self._provider_configured:
             raise MerryConfigError(
                 MerryErrorInfo(
                     code="agent.primary_provider_missing",
                     domain="config",
                     message="An AgentBuilder requires a primary provider.",
-                    hint="Call .provider(...) before .resume().",
+                    hint=f"Call .provider(...) before .{operation}().",
                     retryability="user_action_required",
                 )
             )
-        from ._agent import Agent
-
-        resolved_path = None if path is None else str(path)
-        try:
-            awaitable = self._native.resume(resolved_path)
-            self._consumed = True
-            native_agent = await awaitable
-        except NativeMerryError as error:
-            self._handle_native_error(error)
-        return Agent._from_native(
-            native_agent,
-            tools=tuple(self._tools.values()),
-            hooks=self._hooks,
-        )
 
     def _register_tool(self, tool_obj: ToolRegistration) -> None:
         if tool_obj.name in self._tools:

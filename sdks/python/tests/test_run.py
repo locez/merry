@@ -76,8 +76,8 @@ class _StubNativeRun:
     async def interrupt(self) -> None:
         raise AssertionError("unexpected interrupt")
 
-    async def save_session(self, path: str | None = None) -> None:
-        raise AssertionError(f"unexpected save_session: {path}")
+    async def save_session(self, store: object | None = None) -> None:
+        raise AssertionError(f"unexpected save_session: {store}")
 
     async def update_settings(self, settings_json: str) -> None:
         raise AssertionError(f"unexpected update_settings: {settings_json}")

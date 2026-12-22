@@ -25,8 +25,8 @@ uv build
 
 The package exposes the native extension as `merry._merry`. Application code
 should use the typed `merry` package and its focused submodules (`merry.config`,
-`merry.errors`, `merry.events`, `merry.hooks`, `merry.tools`) instead of
-constructing native objects directly.
+`merry.errors`, `merry.events`, `merry.hooks`, `merry.session_store`,
+`merry.tools`) instead of constructing native objects directly.
 
 ## Examples
 
@@ -388,37 +388,265 @@ assert result.structured_output is not None
 
 ## Save And Resume
 
-Session persistence is file-backed through Rust's `FileSessionStore`. Each
-session journal is persisted under `<store_root>/<session_id>/journal.jsonl`,
-and exclusive OS-level session locking (`session_lock=True` by default)
-prevents concurrent processes from double-writing the same session:
+Session persistence supports Rust-native built-in backends (`FileSessionStore`,
+`InMemorySessionStore`), `str | Path` shorthand for `FileSessionStore`, and
+custom async Python backends subclassing `merry.SessionStore` (grouped under
+`merry.session_store`):
+
+- **`FileSessionStore(path)`** (or passing a `str | Path` shorthand): zero-GIL
+  filesystem store persisting `<store_root>/<session_id>/journal.jsonl` with
+  OS-level exclusive locking (`session_lock=True` by default) and sync `Agent(...)`
+  fast-path construction.
+- **`InMemorySessionStore()`**: zero-GIL, zero-disk Rust in-memory store with
+  full blob and exclusive lock support for tests and ephemeral hosts.
+- **Custom `merry.SessionStore` subclasses**: implement 4 required async journal
+  methods (`read_journal`, `append_journal`, `replace_journal`, `delete_session`),
+  plus optional binary blob methods (`put_blob`, `get_blob`, `list_blobs`,
+  `delete_blob`), distributed locking (`acquire_lock`, `is_locked`),
+  `store_identity()`, and `subagents_store()`.
+- **`Agent.open(...)` / `AgentBuilder.open()`**: asynchronously create a new
+  session (required when `session_lock=True` on an async custom `SessionStore`;
+  sync `Agent(...)` fails closed with `MerryConfigError`
+  `code="session_async_lock_required"` unless `session_lock=False`).
+- **Cross-store export**: `await agent.save_session(store=...)` and
+  `await run.save_session(store=...)` persist to the configured store (default)
+  or export to another backend (for example from Redis to
+  `FileSessionStore("./backup")` or `InMemorySessionStore()`).
 
 ```python
 from pathlib import Path
 import merry
 
-store_root = Path("sessions")
+store = merry.FileSessionStore(Path("sessions"))  # or Path("sessions") shorthand
 provider = merry.OpenAICompatible(api_key="...", model="gpt-4.1-mini")
 
-async with merry.Agent(
+async with merry.Agent.open(
     session_id="demo",
     provider=provider,
-    session_store=store_root,
+    session_store=store,
 ) as agent:
     await agent.save_session()
+    # Export a snapshot to another store backend:
+    await agent.save_session(merry.InMemorySessionStore())
+
+assert await store.contains_session("demo")
 
 async with merry.Agent.resume(
     "demo",
     provider=provider,
-    session_store=store_root,
+    session_store=store,
 ) as resumed:
     result = await resumed.run("Continue from saved state.")
 ```
 
-`Agent.resume(...)` also remains directly awaitable (`agent = await merry.Agent.resume(...)`)
+Both `Agent.open(...)` and `Agent.resume(...)` return `PendingAgent` and can be
+used with `async with` or directly awaited (`agent = await merry.Agent.open(...)`)
 when managing `await agent.close()` manually. Opening a session already locked by
 another handle or process raises `MerrySessionLockedError`
 (`code="session_already_reserved"`). Pass `session_lock=False` to opt out.
+
+### Custom Async `SessionStore` (Redis Reference Recipe)
+
+Merry intentionally ships with **zero** third-party storage driver dependencies
+in `pyproject.toml`. Custom async backends only need to subclass
+`merry.SessionStore`. Notes for production backends:
+
+1. For Redis, configure `redis.asyncio.Redis` with **`decode_responses=False`**
+   (the default binary bytes mode); journal and blob payloads are opaque bytes.
+2. Hash tags (`{sid}`) keep each session's journal, blobs, and lock keys in the
+   same Redis Cluster hash slot for atomic multi-key Lua scripts.
+3. If a single model or tool turn may exceed `lock_ttl_ms`, start a background
+   lock-renewal task inside `_RedisSessionLock` and cancel it in `release()`.
+4. Raise `merry.MerrySessionLockedError.for_session(session_id)` on lock
+   contention and `merry.SessionStoreBackendError(message, retryable=True)` for
+   transient transport errors.
+5. `SessionStore.supports_blobs()` auto-detects subclasses overriding all 4 blob
+   methods; proxy/wrapper subclasses that override the 4 blob methods to forward
+   calls must also override `supports_blobs()` to return
+   `self._inner.supports_blobs()`.
+6. `delete_session` removes the current namespace's journal and blobs; child
+   namespaces returned by `subagents_store()` rely on `ttl_ms` or explicit
+   cleanup.
+
+```python
+from __future__ import annotations
+
+from collections.abc import Sequence
+from uuid import uuid4
+
+import redis.asyncio as redis  # install separately: pip install redis
+
+import merry
+
+_APPEND_LUA = """
+if redis.call('STRLEN', KEYS[1]) == 0 then
+    redis.call('SET', KEYS[1], ARGV[1] .. ARGV[2])
+else
+    redis.call('APPEND', KEYS[1], ARGV[2])
+end
+local ttl = tonumber(ARGV[3])
+if ttl > 0 then
+    redis.call('PEXPIRE', KEYS[1], ttl)
+    if redis.call('EXISTS', KEYS[2]) == 1 then
+        redis.call('PEXPIRE', KEYS[2], ttl)
+    end
+end
+return 1
+"""
+
+_DELETE_LUA = """
+if redis.call('EXISTS', KEYS[3]) == 1 then
+    return 0
+end
+redis.call('DEL', KEYS[1], KEYS[2])
+return 1
+"""
+
+_UNLOCK_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+class _RedisSessionLock:
+    def __init__(self, client: redis.Redis, key: str, token: str) -> None:
+        self._client = client
+        self._key = key
+        self._token = token
+        self._released = False
+
+    async def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        await self._client.eval(_UNLOCK_LUA, 1, self._key, self._token)
+
+
+class RedisSessionStore(merry.SessionStore):
+    """Reference Redis backend (requires `decode_responses=False`; add lock renewal for long turns)."""
+
+    def __init__(
+        self,
+        client: redis.Redis,
+        *,
+        prefix: str = "merry:sessions",
+        ttl_ms: int = 0,
+        lock_ttl_ms: int = 120_000,
+    ) -> None:
+        self._client = client
+        self._prefix = prefix
+        self._ttl_ms = ttl_ms
+        self._lock_ttl_ms = lock_ttl_ms
+
+    def _journal_key(self, sid: str) -> str:
+        # Hash tag `{sid}` keeps journal/blobs/lock in the same slot for Redis Cluster multi-key Lua.
+        return f"{self._prefix}:{{{sid}}}:journal"
+
+    def _blobs_key(self, sid: str) -> str:
+        return f"{self._prefix}:{{{sid}}}:blobs"
+
+    def _lock_key(self, sid: str) -> str:
+        return f"{self._prefix}:{{{sid}}}:lock"
+
+    def store_identity(self) -> str:
+        return f"redis:{self._prefix}"
+
+    def subagents_store(self, parent_session_id: str) -> merry.SessionStore:
+        return RedisSessionStore(
+            self._client,
+            prefix=f"{self._prefix}:{parent_session_id}:subagents",
+            ttl_ms=self._ttl_ms,
+            lock_ttl_ms=self._lock_ttl_ms,
+        )
+
+    async def read_journal(self, session_id: str) -> bytes | None:
+        return await self._client.get(self._journal_key(session_id))
+
+    async def append_journal(
+        self, session_id: str, header: bytes, commit: bytes
+    ) -> None:
+        await self._client.eval(
+            _APPEND_LUA,
+            2,
+            self._journal_key(session_id),
+            self._blobs_key(session_id),
+            header,
+            commit,
+            self._ttl_ms,
+        )
+
+    async def replace_journal(self, session_id: str, data: bytes) -> None:
+        jkey = self._journal_key(session_id)
+        bkey = self._blobs_key(session_id)
+        if self._ttl_ms > 0:
+            pipe = self._client.pipeline()
+            pipe.set(jkey, data, px=self._ttl_ms)
+            pipe.pexpire(bkey, self._ttl_ms)
+            await pipe.execute()
+        else:
+            await self._client.set(jkey, data)
+
+    async def contains_session(self, session_id: str) -> bool:
+        return bool(await self._client.exists(self._journal_key(session_id)))
+
+    async def delete_session(self, session_id: str) -> None:
+        deleted = await self._client.eval(
+            _DELETE_LUA,
+            3,
+            self._journal_key(session_id),
+            self._blobs_key(session_id),
+            self._lock_key(session_id),
+        )
+        if not deleted:
+            raise merry.MerrySessionLockedError.for_session(session_id)
+
+    async def put_blob(self, session_id: str, key: str, data: bytes) -> None:
+        hkey = self._blobs_key(session_id)
+        await self._client.hset(hkey, key, data)
+        if self._ttl_ms > 0:
+            await self._client.pexpire(hkey, self._ttl_ms)
+
+    async def get_blob(self, session_id: str, key: str) -> bytes | None:
+        return await self._client.hget(self._blobs_key(session_id), key)
+
+    async def list_blobs(
+        self, session_id: str, prefix: str = ""
+    ) -> Sequence[merry.SessionBlobEntry]:
+        hkey = self._blobs_key(session_id)
+        raw_fields: list[bytes] = await self._client.hkeys(hkey)
+        matched = [
+            name
+            for raw in raw_fields
+            if (name := raw.decode("utf-8")).startswith(prefix)
+        ]
+        if not matched:
+            return ()
+        pipe = self._client.pipeline()
+        for field in matched:
+            pipe.hstrlen(hkey, field)
+        sizes: list[int] = await pipe.execute()
+        return [
+            merry.SessionBlobEntry(key=field, size_bytes=size)
+            for field, size in zip(matched, sizes, strict=True)
+        ]
+
+    async def delete_blob(self, session_id: str, key: str) -> None:
+        await self._client.hdel(self._blobs_key(session_id), key)
+
+    async def acquire_lock(self, session_id: str) -> merry.SessionLock:
+        token = uuid4().hex
+        ok = await self._client.set(
+            self._lock_key(session_id), token, nx=True, px=self._lock_ttl_ms
+        )
+        if not ok:
+            raise merry.MerrySessionLockedError.for_session(session_id)
+        return _RedisSessionLock(self._client, self._lock_key(session_id), token)
+
+    async def is_locked(self, session_id: str) -> bool:
+        return bool(await self._client.exists(self._lock_key(session_id)))
+```
 
 ## Errors And Tests
 

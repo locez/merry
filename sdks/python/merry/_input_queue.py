@@ -13,7 +13,6 @@ from ._config import (
     EphemeralContext,
     GenerationConfig,
     InteractiveSettingsUpdate,
-    PathInput,
     Provider,
     _UnsetSentinel,
     provider_to_wire,
@@ -33,6 +32,7 @@ from ._protocol import (
     parse_interactive_input_item,
     parse_interactive_snapshot,
 )
+from ._session_store import SessionStoreInput, resolve_store_arg
 
 
 class _NativeRun(Protocol):
@@ -74,7 +74,7 @@ class _NativeRun(Protocol):
 
     def interrupt(self) -> Awaitable[None]: ...
 
-    def save_session(self, path: str | None = None) -> Awaitable[None]: ...
+    def save_session(self, store: object | None = None) -> Awaitable[None]: ...
 
     def update_settings(self, settings_json: str) -> Awaitable[None]: ...
 
@@ -324,10 +324,12 @@ class _RunControlMixin:
         except NativeMerryError as error:
             raise _decode_native_error(error) from error
 
-    async def save_session(self, path: PathInput | None = None) -> None:
-        """Persist the session at an idle boundary."""
+    async def save_session(self, store: SessionStoreInput | None = None) -> None:
+        """Persist the session at an idle boundary to its configured or explicit store."""
 
-        resolved = None if path is None else str(path)
+        resolved = (
+            None if store is None else resolve_store_arg(store, param_name="store")
+        )
         try:
             await self._native.save_session(resolved)
         except NativeMerryError as error:

@@ -186,6 +186,27 @@ class MerryRuntimeError(MerryError):
 class MerrySessionLockedError(MerryRuntimeError):
     """Another live process or handle already owns this session's exclusive lock."""
 
+    @classmethod
+    def for_session(cls, session_id: str) -> MerrySessionLockedError:
+        """Construct a lock-contention error for custom `SessionStore.acquire_lock`."""
+
+        _validate_text(
+            "session_id",
+            session_id,
+            _MAX_ERROR_CONTEXT_CHARS,
+            allow_blank=False,
+        )
+        return cls(
+            MerryErrorInfo(
+                code="session_already_reserved",
+                domain="runtime",
+                message=f"session {session_id} is already locked",
+                hint="Close the active handle or pass session_lock=False.",
+                retryability="retryable",
+                context={"session_id": session_id},
+            )
+        )
+
 
 class MerryToolError(MerryError):
     """Tool declaration, host execution, or result submission failure."""
@@ -393,7 +414,7 @@ def pending_agent_consumed_error() -> MerryRuntimeError:
             code="pending_agent_consumed",
             domain="runtime",
             message="PendingAgent has already been awaited or entered.",
-            hint="Call Agent.resume(...) again to open a new handle.",
+            hint="Call Agent.open(...) or Agent.resume(...) again to open a new handle.",
             retryability="user_action_required",
         )
     )

@@ -5,6 +5,7 @@ from . import config as config
 from . import errors as errors
 from . import events as events
 from . import hooks as hooks
+from . import session_store as session_store
 from . import tools as tools
 from ._agent import Agent, PendingAgent
 from ._builder import AgentBuilder
@@ -93,6 +94,15 @@ from ._models import (
     UsageContextWindow,
 )
 from ._run import AgentRun, ManualHookAgentRun
+from ._session_store import (
+    FileSessionStore,
+    InMemorySessionStore,
+    SessionBlobEntry,
+    SessionLock,
+    SessionStore,
+    SessionStoreBackendError,
+    SessionStoreInput,
+)
 from ._tools import Tool, ToolHandler, ToolRegistry, tool
 
 __version__ = _merry.version()
@@ -123,6 +133,7 @@ __all__ = [
     "EphemeralContextScope",
     "Event",
     "EventType",
+    "FileSessionStore",
     "FinalOutputRecord",
     "GenerationConfig",
     "HistoryRetention",
@@ -131,6 +142,7 @@ __all__ = [
     "HookPoint",
     "HookStopInfo",
     "Hooks",
+    "InMemorySessionStore",
     "InputQueue",
     "InteractiveInputItem",
     "InteractiveSettingsUpdate",
@@ -160,6 +172,11 @@ __all__ = [
     "ReasoningVisibility",
     "RunResult",
     "RunStatus",
+    "SessionBlobEntry",
+    "SessionLock",
+    "SessionStore",
+    "SessionStoreBackendError",
+    "SessionStoreInput",
     "SessionUsage",
     "StructuredOutputMode",
     "StructuredOutputOptions",
@@ -185,6 +202,7 @@ __all__ = [
     "hooks",
     "max_token_budget_hook",
     "require_condition_before_stop_hook",
+    "session_store",
     "tool",
     "tools",
 ]

@@ -18,6 +18,7 @@ from ._errors import (
     Retryability,
     ToolDomainError,
 )
+from ._session_store import SessionStoreBackendError
 
 __all__ = [
     "ErrorDomain",
@@ -35,5 +36,6 @@ __all__ = [
     "MerryToolError",
     "NativeMerryError",
     "Retryability",
+    "SessionStoreBackendError",
     "ToolDomainError",
 ]

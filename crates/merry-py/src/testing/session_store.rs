@@ -22,6 +22,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_function(wrap_pyfunction!(test_open_agent_for_compaction, module)?)?;
     module.add_function(wrap_pyfunction!(test_seed_image_session, module)?)?;
+    module.add_function(wrap_pyfunction!(test_save_via_subagents_store, module)?)?;
     Ok(())
 }
 
@@ -199,5 +200,44 @@ fn test_seed_image_session<'py>(
             .await
             .map_err(|err| error::agent_error_to_py(merry::AgentError::from(err)))?;
         Ok(())
+    })
+}
+
+#[pyfunction]
+fn test_save_via_subagents_store<'py>(
+    py: Python<'py>,
+    parent_store: Bound<'_, PyAny>,
+    parent_session_id: String,
+    child_session_id: String,
+) -> PyResult<Bound<'py, PyAny>> {
+    let parent_id = SessionId::new(&parent_session_id)
+        .map_err(|error| error::config_message_to_py(error.to_string()))?;
+    let child_id = SessionId::new(&child_session_id)
+        .map_err(|error| error::config_message_to_py(error.to_string()))?;
+    let model_name = ModelName::new("fake-model")
+        .map_err(|error| error::config_message_to_py(error.to_string()))?;
+    let locals = get_current_locals(py)?;
+    let (resolved_parent, temp_guard) =
+        session_store::resolve_store_for_operation(py, &parent_store, None, &locals)?;
+    let provider = Arc::new(FakeModelProvider::new(Vec::new()));
+    future_into_py_with_locals(py, locals, async move {
+        let _guard = temp_guard;
+        let Some(child_store) = resolved_parent.subagents_store(&parent_id) else {
+            return Ok(false);
+        };
+        let runtime = merry::runtime::Runtime::builder(child_id)
+            .model_provider(provider, model_name)
+            .session_lock(false)
+            .build()
+            .map_err(|err| error::agent_build_error_to_py(merry::AgentBuildError::from(err)))?;
+        runtime
+            .save_session_to(child_store)
+            .await
+            .map_err(|err| error::agent_error_to_py(merry::AgentError::from(err)))?;
+        runtime
+            .close()
+            .await
+            .map_err(|err| error::agent_error_to_py(merry::AgentError::from(err)))?;
+        Ok(true)
     })
 }

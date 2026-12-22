@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import merry
-from merry import config, errors, events, tools
+from merry import config, errors, events, session_store, tools
 
 
 def test_import_exposes_pythonic_agent_sdk_contract() -> None:
@@ -22,12 +22,27 @@ def test_import_exposes_pythonic_agent_sdk_contract() -> None:
     assert merry.ToolCallBatch is not None
     assert merry.PromptProfile is not None
     assert merry.GenerationConfig is not None
+    assert merry.FileSessionStore is not None
+    assert merry.InMemorySessionStore is not None
+    assert merry.SessionStore is not None
+    assert merry.SessionBlobEntry is not None
+    assert merry.SessionLock is not None
+    assert merry.SessionStoreBackendError is not None
+    assert merry.SessionStoreInput is not None
 
 
 def test_import_exposes_public_submodules_and_keeps_top_level_curated() -> None:
     assert config.OpenAICompatible is merry.OpenAICompatible
     assert errors.MerryError is merry.MerryError
+    assert errors.SessionStoreBackendError is merry.SessionStoreBackendError
     assert events.Event is merry.Event
+    assert session_store.FileSessionStore is merry.FileSessionStore
+    assert session_store.InMemorySessionStore is merry.InMemorySessionStore
+    assert session_store.SessionBlobEntry is merry.SessionBlobEntry
+    assert session_store.SessionLock is merry.SessionLock
+    assert session_store.SessionStore is merry.SessionStore
+    assert session_store.SessionStoreBackendError is merry.SessionStoreBackendError
+    assert session_store.SessionStoreInput is merry.SessionStoreInput
     assert tools.tool is merry.tool
     assert "AssistantMessagePayload" not in merry.__all__
     assert hasattr(events, "AssistantMessagePayload")

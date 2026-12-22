@@ -1,4 +1,4 @@
-"""Awaitable and async context manager wrapper for resumed agents."""
+"""Awaitable and async context manager wrapper for opened or resumed agents."""
 
 from __future__ import annotations
 
@@ -13,18 +13,20 @@ if TYPE_CHECKING:
 
 
 class PendingAgent:
-    """Awaitable and async context manager returned by `Agent.resume` and `AgentBuilder.resume`.
+    """Awaitable and async context manager returned by `Agent.open`, `AgentBuilder.open`, `Agent.resume`, and `AgentBuilder.resume`.
 
-    Supports both `async with merry.Agent.resume(...) as agent:` and
+    Supports both `async with merry.Agent.open(...) as agent:` /
+    `async with merry.Agent.resume(...) as agent:` and
+    `agent = await merry.Agent.open(...)` /
     `agent = await merry.Agent.resume(...)` with unified Rust-owned session
     locking and cleanup semantics.
     """
 
     def __init__(
         self,
-        resume: Callable[[], Coroutine[object, object, Agent]],
+        factory: Callable[[], Coroutine[object, object, Agent]],
     ) -> None:
-        self._resume = resume
+        self._factory = factory
         self._started = False
         self._agent: Agent | None = None
 
@@ -32,7 +34,7 @@ class PendingAgent:
         if self._started:
             raise pending_agent_consumed_error()
         self._started = True
-        return await self._resume()
+        return await self._factory()
 
     def __await__(self) -> Generator[object, None, Agent]:
         return self._resolve().__await__()
