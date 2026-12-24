@@ -533,7 +533,7 @@ fn optional_scope_paths_schema(_: &mut schemars::SchemaGenerator) -> schemars::S
                         { "allOf": [
                             { "not": { "pattern": "(^|/)\\.\\.?(/|$)" } },
                             { "not": { "pattern": "(^/|//|\\\\)" } },
-                            { "not": { "pattern": "[\\u0000-\\u001F\\u007F]" } }
+                            { "not": { "pattern": "[\\x00-\\x1F\\x7F]" } }
                         ] }
                     ]
                 }
