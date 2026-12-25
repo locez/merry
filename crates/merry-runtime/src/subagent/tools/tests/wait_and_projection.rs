@@ -344,6 +344,8 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
             structured_output: None,
         }),
         changed_paths: vec!["src/lib.rs".to_owned()],
+        commands_run: Vec::new(),
+        failed_tool_calls: 0,
         diagnostics: Some(ErrorInfo::new("ignored_on_completed", "should not leak").expect("v")),
         turns_used: 7,
         tool_calls: 12,
@@ -356,6 +358,7 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
         )),
         raw_output_bytes: 9876,
         active_children: 0,
+        children: Vec::new(),
     };
     let blocked = SubagentStatusView {
         agent_id: SubagentId::new("agent-2").expect("valid"),
@@ -369,6 +372,8 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
         summary: "child blocked".to_owned(),
         result: None,
         changed_paths: Vec::new(),
+        commands_run: Vec::new(),
+        failed_tool_calls: 0,
         diagnostics: Some(
             ErrorInfo::new(
                 "subagent_max_model_turns_reached",
@@ -383,6 +388,7 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
         last_output_rate: None,
         raw_output_bytes: 5432,
         active_children: 0,
+        children: Vec::new(),
     };
 
     let wait_tool = WaitSubagentsToolOutput::from(WaitSubagentsOutput::new(vec![
@@ -401,12 +407,18 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
     assert_eq!(first["conclusion"], "Fixed parser bug in lib.rs.");
     assert_eq!(first["changed_paths"], json!(["src/lib.rs"]));
     assert!(first.get("error").is_none());
+    assert!(first.get("model").is_none());
+    assert!(first.get("failed_tool_calls").is_none());
+    assert!(first.get("commands_run").is_none());
+    assert!(first.get("active_children").is_none());
+    assert!(first.get("children").is_none());
 
     let second = &serialized["agents"][1];
     assert_eq!(second["agent_id"], "agent-2");
     assert_eq!(second["name"], "explorer");
     assert_eq!(second["role"], "explore");
     assert_eq!(second["status"], "blocked");
+    assert_eq!(second["model"], "claude-haiku-4.5");
     assert!(second.get("conclusion").is_none());
     assert!(second.get("changed_paths").is_none());
     assert_eq!(second["error"]["code"], "subagent_max_model_turns_reached");
@@ -434,11 +446,13 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
     assert!(notification.contains(
         "<subagent id=\"agent-1\" name=\"auditor\" role=\"coder\" status=\"completed\">"
     ));
+    assert!(!notification.contains("claude-sonnet-4.5"));
     assert!(notification.contains("changed_paths: src/lib.rs"));
     assert!(notification.contains("Fixed parser bug in lib.rs."));
     assert!(notification.contains(
         "<subagent id=\"agent-2\" name=\"explorer\" role=\"explore\" status=\"blocked\">"
     ));
+    assert!(notification.contains("model: claude-haiku-4.5"));
     assert!(notification.contains("error: subagent_max_model_turns_reached:"));
     assert!(notification.contains("send_subagent_message(agent_id=\"agent-2\", message=...)"));
 }

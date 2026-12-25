@@ -47,7 +47,7 @@ pub(super) fn subagent_tool_specs_with_roles(
         WaitSubagentsInput::tool_spec_with(
             WAIT_SUBAGENTS_TOOL_NAME,
             format!(
-                "Inspect or wait for child agent statuses and conclusions. {WAIT_SEMANTIC_CHECKPOINT_GUIDANCE} Omit `agent_ids` to wait on all currently active children plus any unacknowledged finished children; set `mode` to `all` (default) or `any`. `timeout_secs` is an observation deadline in seconds, not a task budget; `0` returns an immediate status snapshot, while omission waits for the selected completion condition. A `timed_out=true` result is only a status snapshot, never completion. Claim completion only when `terminal=true` and the relevant statuses are terminal."
+                "Inspect or wait for child agent statuses and conclusions. {WAIT_SEMANTIC_CHECKPOINT_GUIDANCE} Omit `agent_ids` to wait on all currently active children plus any unacknowledged finished children; set `mode` to `all` (default) or `any`. `timeout_secs` is an observation deadline in seconds, not a task budget; `0` returns an immediate status snapshot, while omission waits for the selected completion condition. Set `include_settled=true` to immediately return a non-blocking read-only full-tree snapshot of all direct children (including already settled ones) with nested descendants under `children`, ignoring `mode` and blocking waits without mutating or consuming any notifications or state. A `timed_out=true` result is only a status snapshot, never completion. Claim completion only when `terminal=true` and the relevant statuses are terminal."
             ),
         )?,
         CancelSubagentsInput::tool_spec_with(

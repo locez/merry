@@ -9,11 +9,13 @@ mod manager;
 mod manager_helpers;
 mod messaging;
 mod protocol;
+mod receipt;
 mod scope;
 mod slot_pool;
 mod spawn;
 mod spec;
 mod tools;
+mod tree_control;
 
 pub use activity::{SubagentActivityHub, SubagentActivityReceiver};
 pub(crate) use events::{PersistedSubagentRecord, SubagentEventSink};
@@ -33,6 +35,7 @@ pub use protocol::{
     SubagentStatusView, SubagentToolStatusView, WaitMode, WaitSubagentsInput, WaitSubagentsOutput,
     WaitSubagentsToolOutput,
 };
+pub use receipt::SubagentCommandSummary;
 pub use scope::{
     BuiltChildAgent, ChildAgentFactory, ChildAgentInput, ChildWorkspaceScope, LiveAgentEnv,
     ResumableChildSession, RoleProviderSnapshot, child_agent_config,
@@ -76,11 +79,7 @@ pub(crate) fn completion_notification_text(statuses: &[SubagentStatusView]) -> S
         text.push_str(status.status.as_str());
         text.push_str("\">\n");
 
-        if !status.changed_paths.is_empty() {
-            text.push_str("changed_paths: ");
-            text.push_str(&status.changed_paths.join(", "));
-            text.push('\n');
-        }
+        text.push_str(&receipt::format_notification_receipt(status));
 
         if status.status != SubagentStatusLabel::Completed
             && let Some(diagnostic) = status.diagnostics.as_ref()

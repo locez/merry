@@ -34,6 +34,8 @@ mod model_exit;
 mod model_exit_guardrails;
 #[path = "handoff/permission_modes.rs"]
 mod permission_modes;
+#[path = "handoff/todos.rs"]
+mod todos;
 
 const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 

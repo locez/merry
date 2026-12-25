@@ -119,3 +119,51 @@ fn process_envelope_rejects_malformed_streams_instead_of_defaulting_to_empty() {
         .is_err()
     );
 }
+
+#[test]
+fn process_envelope_distinguishes_explicit_background_from_foreground_wait_timeout() {
+    let explicit_bg = ProcessRunnerOutput::new(
+        &intent(),
+        ProcessExitStatus::Running,
+        "listening\n",
+        false,
+        "",
+        false,
+    )
+    .expect("explicit background output");
+    let bg_envelope =
+        ProcessOutputEnvelope::new(&explicit_bg, ProcessPermissionProfileId::READ_ONLY, None);
+    let bg_json = serde_json::to_value(&bg_envelope).expect("serialize explicit background");
+    assert!(
+        bg_json.get("wait_timed_out_secs").is_none(),
+        "explicit background must omit wait_timed_out_secs: {bg_json}"
+    );
+    assert_eq!(bg_envelope.status(), Some(ProcessExitStatus::Running));
+    assert_eq!(bg_envelope.wait_timed_out_secs(), None);
+
+    let timed_out_bg = ProcessRunnerOutput::new(
+        &intent(),
+        ProcessExitStatus::Running,
+        "compiling...\n",
+        false,
+        "",
+        false,
+    )
+    .expect("timed-out foreground output")
+    .with_wait_timed_out_secs(45);
+    let to_envelope =
+        ProcessOutputEnvelope::new(&timed_out_bg, ProcessPermissionProfileId::READ_ONLY, None);
+    let to_json = serde_json::to_value(&to_envelope).expect("serialize timed-out envelope");
+    assert_eq!(to_json["wait_timed_out_secs"], json!(45));
+    let decoded: ProcessOutputEnvelope<'_> =
+        serde_json::from_value(to_json.clone()).expect("decode timed-out envelope");
+    assert_eq!(decoded.status(), Some(ProcessExitStatus::Running));
+    assert_eq!(decoded.wait_timed_out_secs(), Some(45));
+
+    let sanitized = crate::process::sanitize_process_output_for_journal(
+        &merry_core::ToolOutput::json(serde_json::to_string(&to_json).expect("json string")),
+    );
+    let after_sanitize: ProcessOutputEnvelope<'_> =
+        serde_json::from_str(sanitized.as_str()).expect("sanitized envelope decodes");
+    assert_eq!(after_sanitize.wait_timed_out_secs(), Some(45));
+}

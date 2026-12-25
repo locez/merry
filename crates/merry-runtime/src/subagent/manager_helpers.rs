@@ -84,6 +84,8 @@ impl ManagedSubagent {
             summary,
             result: None,
             changed_paths: Vec::new(),
+            commands_run: Vec::new(),
+            failed_tool_calls: 0,
             diagnostics: None,
             cancellation_token,
             completion_notification_acknowledged: false,
@@ -170,6 +172,8 @@ impl ManagedSubagent {
             summary,
             result: self.result.clone(),
             changed_paths: self.changed_paths.clone(),
+            commands_run: self.commands_run.clone(),
+            failed_tool_calls: self.failed_tool_calls,
             diagnostics: self.diagnostics.clone(),
             turns_used: self.turns_used,
             tool_calls: self.tool_calls,
@@ -178,6 +182,7 @@ impl ManagedSubagent {
             last_output_rate: self.last_output_rate,
             raw_output_bytes: self.raw_output_bytes,
             active_children,
+            children: Vec::new(),
         }
     }
 }

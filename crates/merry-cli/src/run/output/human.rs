@@ -4,9 +4,11 @@ use crate::{
     cli_error::{CliError, stdout_error},
     tool_display::format_tool_call_progress,
 };
-use merry::events::{ErrorInfo, RuntimeEvent, ToolCallResultStatus};
+use merry::events::{ErrorInfo, RuntimeEvent, SubagentId, SubagentStatus, ToolCallResultStatus};
 use merry::{AgentLoopBlockedReason, AgentLoopStatus, AgentTurnResult};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+const MAX_SUBAGENT_PROGRESS_CHARS: usize = 120;
 
 pub(super) async fn write_agent_loop_summary_to<W>(
     result: &AgentTurnResult,
@@ -189,6 +191,66 @@ where
             };
             write_human_progress_line(writer, line).await?;
         }
+        RuntimeEvent::SubagentSpawned {
+            agent_id,
+            task_anchor,
+            display_name,
+            role,
+            ..
+        } => {
+            write_human_progress_line(
+                writer,
+                format_subagent_spawned(
+                    agent_id,
+                    display_name.as_deref(),
+                    role.as_deref(),
+                    task_anchor,
+                ),
+            )
+            .await?;
+        }
+        RuntimeEvent::SubagentStatusChanged {
+            agent_id,
+            status: SubagentStatus::Blocked,
+            ..
+        } => {
+            write_human_progress_line(writer, format!("subagent blocked: {}", agent_id.as_str()))
+                .await?;
+        }
+        RuntimeEvent::SubagentCompleted {
+            agent_id,
+            summary,
+            changed_paths,
+            ..
+        } => {
+            write_human_progress_line(
+                writer,
+                format_subagent_completed(agent_id, summary, changed_paths),
+            )
+            .await?;
+        }
+        RuntimeEvent::SubagentFailed {
+            agent_id,
+            diagnostic,
+            ..
+        } => {
+            write_human_progress_line(
+                writer,
+                format_subagent_diagnostic("failed", agent_id, diagnostic),
+            )
+            .await?;
+        }
+        RuntimeEvent::SubagentCancelled {
+            agent_id,
+            diagnostic,
+            ..
+        } => {
+            write_human_progress_line(
+                writer,
+                format_subagent_diagnostic("cancelled", agent_id, diagnostic),
+            )
+            .await?;
+        }
         RuntimeEvent::StepCompleted { .. }
         | RuntimeEvent::RunFailed { .. }
         | RuntimeEvent::RunCancelled { .. }
@@ -233,6 +295,78 @@ where
         .map_err(stdout_error)?;
     writer.write_all(b"\n\n").await.map_err(stdout_error)?;
     writer.flush().await.map_err(stdout_error)
+}
+
+fn format_subagent_spawned(
+    agent_id: &SubagentId,
+    display_name: Option<&str>,
+    role: Option<&str>,
+    task_anchor: &str,
+) -> String {
+    let mut meta = Vec::new();
+    if let Some(name) = display_name.and_then(|value| compact_progress_text(value, 40))
+        && name != agent_id.as_str()
+    {
+        meta.push(name);
+    }
+    if let Some(role) = role.and_then(|value| compact_progress_text(value, 40)) {
+        meta.push(role);
+    }
+    let header = if meta.is_empty() {
+        format!("subagent spawned: {}", agent_id.as_str())
+    } else {
+        format!(
+            "subagent spawned: {} ({})",
+            agent_id.as_str(),
+            meta.join(", ")
+        )
+    };
+    match compact_progress_text(task_anchor, MAX_SUBAGENT_PROGRESS_CHARS) {
+        Some(anchor) => format!("{header}: {anchor}"),
+        None => header,
+    }
+}
+
+fn format_subagent_completed(
+    agent_id: &SubagentId,
+    summary: &str,
+    changed_paths: &[String],
+) -> String {
+    let header = match changed_paths.len() {
+        0 => format!("subagent completed: {}", agent_id.as_str()),
+        1 => format!("subagent completed: {} (1 file changed)", agent_id.as_str()),
+        count => format!(
+            "subagent completed: {} ({count} files changed)",
+            agent_id.as_str()
+        ),
+    };
+    match compact_progress_text(summary, MAX_SUBAGENT_PROGRESS_CHARS) {
+        Some(summary) => format!("{header}: {summary}"),
+        None => header,
+    }
+}
+
+fn format_subagent_diagnostic(verb: &str, agent_id: &SubagentId, diagnostic: &ErrorInfo) -> String {
+    let code = merry_app::text::without_control_chars(diagnostic.code());
+    match compact_progress_text(diagnostic.message(), MAX_SUBAGENT_PROGRESS_CHARS) {
+        Some(message) => format!("subagent {verb}: {}: {code}: {message}", agent_id.as_str()),
+        None => format!("subagent {verb}: {}: {code}", agent_id.as_str()),
+    }
+}
+
+fn compact_progress_text(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned = merry_app::text::with_control_chars_as_spaces(raw);
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut iter = collapsed.chars();
+    let truncated: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        Some(format!("{truncated}..."))
+    } else {
+        Some(truncated)
+    }
 }
 
 fn format_delay_ms(delay_ms: u64) -> String {
@@ -349,6 +483,119 @@ mod tests {
                 reason: merry::InterruptReason::UserCancel,
             }),
             "interrupted (user_cancel)"
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_lifecycle_events_render_concise_single_line_progress() {
+        let mut out = Vec::new();
+        let mut pending = Some("keep commentary".to_owned());
+        let session_id = merry::SessionId::new("test-cli-subagent").expect("valid session id");
+        let source = |seq| RuntimeEventSource::new(session_id.clone(), seq);
+        let agent = |id| SubagentId::new(id).expect("valid subagent id");
+        let task = |id| merry::events::SubagentTaskId::new(id).expect("valid task id");
+
+        let events = [
+            RuntimeEvent::SubagentSpawned {
+                agent_id: agent("agent-1"),
+                task_id: task("task-1"),
+                task_anchor: "Audit\n\tauth module\x1b[31m".to_owned(),
+                display_name: Some("auth-audit".to_owned()),
+                role: Some("explore".to_owned()),
+                source: source(1),
+            },
+            // Non-blocked status changes stay silent to avoid progress noise.
+            RuntimeEvent::SubagentStatusChanged {
+                agent_id: agent("agent-1"),
+                task_id: task("task-1"),
+                status: SubagentStatus::Running,
+                source: source(2),
+            },
+            RuntimeEvent::SubagentCompleted {
+                agent_id: agent("agent-1"),
+                task_id: task("task-1"),
+                summary: "Verified auth tokens\nand session bounds.".to_owned(),
+                changed_paths: vec!["src/auth.rs".to_owned(), "src/session.rs".to_owned()],
+                usage: None,
+                source: source(3),
+            },
+            RuntimeEvent::SubagentStatusChanged {
+                agent_id: agent("agent-2"),
+                task_id: task("task-2"),
+                status: SubagentStatus::Blocked,
+                source: source(4),
+            },
+            RuntimeEvent::SubagentFailed {
+                agent_id: agent("agent-2"),
+                task_id: task("task-2"),
+                diagnostic: ErrorInfo::new("model_error", "upstream timed out")
+                    .expect("valid error info"),
+                source: source(5),
+            },
+            RuntimeEvent::SubagentCancelled {
+                agent_id: agent("agent-3"),
+                task_id: task("task-3"),
+                diagnostic: ErrorInfo::new("user_cancelled", "stopped by parent")
+                    .expect("valid error info"),
+                source: source(6),
+            },
+        ];
+
+        for event in &events {
+            write_human_progress_event(event, &mut pending, &mut out)
+                .await
+                .expect("write subagent progress");
+        }
+
+        assert_eq!(pending.as_deref(), Some("keep commentary"));
+        let rendered = String::from_utf8(out).expect("utf-8 output");
+        let lines: Vec<&str> = rendered
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "subagent spawned: agent-1 (auth-audit, explore): Audit auth module [31m",
+                "subagent completed: agent-1 (2 files changed): Verified auth tokens and session bounds.",
+                "subagent blocked: agent-2",
+                "subagent failed: agent-2: model_error: upstream timed out",
+                "subagent cancelled: agent-3: user_cancelled: stopped by parent",
+            ]
+        );
+        assert!(!rendered.contains('\x1b'));
+    }
+
+    #[test]
+    fn subagent_progress_formatters_handle_optional_fields_and_long_utf8() {
+        let agent = SubagentId::new("agent-1.1").expect("valid id");
+        assert_eq!(
+            format_subagent_spawned(&agent, Some("agent-1.1"), None, "   "),
+            "subagent spawned: agent-1.1"
+        );
+        assert_eq!(
+            format_subagent_spawned(&agent, None, Some("coder"), "Fix parser"),
+            "subagent spawned: agent-1.1 (coder): Fix parser"
+        );
+        assert_eq!(
+            format_subagent_completed(&agent, "", &["a.rs".to_owned()]),
+            "subagent completed: agent-1.1 (1 file changed)"
+        );
+        assert_eq!(
+            format_subagent_completed(&agent, "Done", &[]),
+            "subagent completed: agent-1.1: Done"
+        );
+
+        let long_utf8 = "界".repeat(MAX_SUBAGENT_PROGRESS_CHARS + 10);
+        let formatted = format_subagent_completed(&agent, &long_utf8, &[]);
+        assert!(formatted.ends_with("..."), "{formatted}");
+        assert_eq!(
+            formatted
+                .strip_prefix("subagent completed: agent-1.1: ")
+                .expect("prefix")
+                .chars()
+                .count(),
+            MAX_SUBAGENT_PROGRESS_CHARS + 3
         );
     }
 }

@@ -3,11 +3,14 @@
 use crate::{
     AgentLoopBlockedReason, AgentLoopStatus, AgentTurnResult, Runtime,
     subagent::{
-        APPLY_PATCH_TOOL_NAME, SubagentResultView, SubagentStatusLabel, child::error_info,
-        manager::ManagedSubagent, spec::validate_scope_path,
+        APPLY_PATCH_TOOL_NAME, SubagentCommandSummary, SubagentResultView, SubagentStatusLabel,
+        child::error_info, manager::ManagedSubagent, receipt, spec::validate_scope_path,
     },
 };
-use merry_core::{RuntimeJournalEvent, RuntimeJournalPayload, ToolCallResultStatus, ToolOutput};
+use merry_core::{
+    RuntimeJournalEvent, RuntimeJournalPayload, ToolCallArguments, ToolCallResultStatus, ToolName,
+    ToolOutput,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -17,6 +20,8 @@ use std::{
 pub(in crate::subagent) struct ChildLoopProjection {
     pub(super) result: Option<SubagentResultView>,
     pub(super) changed_paths: Vec<String>,
+    pub(super) commands_run: Vec<SubagentCommandSummary>,
+    pub(super) failed_tool_calls: u32,
     pub(super) tool_calls: u32,
     pub(super) turns_used: u32,
 }
@@ -34,21 +39,14 @@ impl ChildLoopProjection {
             | AgentLoopStatus::Cancelled { .. }
             | AgentLoopStatus::Blocked { .. } => None,
         };
-        let tool_calls = result
-            .events()
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event.payload,
-                    RuntimeJournalPayload::ToolCallResolved { .. }
-                )
-            })
-            .count();
+        let evidence = collect_child_tool_evidence(runtime, result.events()).await;
 
         Self {
             result: explicit_result,
-            changed_paths: changed_paths_from_child_events(runtime, result.events()).await,
-            tool_calls: u32::try_from(tool_calls).unwrap_or(u32::MAX),
+            changed_paths: evidence.changed_paths,
+            commands_run: evidence.commands_run,
+            failed_tool_calls: evidence.failed_tool_calls,
+            tool_calls: evidence.tool_calls,
             turns_used: u32::try_from(result.model_turns_run()).unwrap_or(u32::MAX),
         }
     }
@@ -64,6 +62,15 @@ pub(super) fn merge_projection_stats(
         merged.extend(projection.changed_paths.iter().cloned());
         agent.changed_paths = merged.into_iter().collect();
     }
+    if !projection.commands_run.is_empty() {
+        agent
+            .commands_run
+            .extend(projection.commands_run.iter().cloned());
+        receipt::finalize_commands_run(&mut agent.commands_run);
+    }
+    agent.failed_tool_calls = agent
+        .failed_tool_calls
+        .saturating_add(projection.failed_tool_calls);
     let turns_delta = if projection.turns_used > 0 {
         projection.turns_used
     } else {
@@ -222,39 +229,72 @@ pub(in crate::subagent) fn apply_loop_result(
     }
 }
 
-pub(super) async fn changed_paths_from_child_events(
+struct ChildToolEvidence {
+    changed_paths: Vec<String>,
+    commands_run: Vec<SubagentCommandSummary>,
+    failed_tool_calls: u32,
+    tool_calls: u32,
+}
+
+async fn collect_child_tool_evidence(
     runtime: &Runtime,
     events: &[RuntimeJournalEvent],
-) -> Vec<String> {
-    let mut pending_tool_names = BTreeMap::new();
+) -> ChildToolEvidence {
+    let mut pending_calls: BTreeMap<_, (ToolName, ToolCallArguments)> = BTreeMap::new();
     let mut paths = BTreeSet::new();
+    let mut commands_run = Vec::new();
+    let mut tool_calls: usize = 0;
+    let mut failed_tool_calls: usize = 0;
 
     for event in events {
         match &event.payload {
             RuntimeJournalPayload::ToolCallPending { call } => {
-                pending_tool_names.insert(call.id().clone(), call.name().clone());
+                pending_calls.insert(
+                    call.id().clone(),
+                    (call.name().clone(), call.arguments().clone()),
+                );
             }
             RuntimeJournalPayload::ToolCallBatchPending { batch } => {
                 for call in batch.calls() {
-                    pending_tool_names.insert(call.id().clone(), call.name().clone());
+                    pending_calls.insert(
+                        call.id().clone(),
+                        (call.name().clone(), call.arguments().clone()),
+                    );
                 }
             }
-            RuntimeJournalPayload::ToolCallResolved { result }
-                if result.status() == ToolCallResultStatus::Succeeded
-                    && pending_tool_names
-                        .get(result.call_id())
-                        .is_some_and(|tool_name| tool_name.as_str() == APPLY_PATCH_TOOL_NAME) =>
-            {
+            RuntimeJournalPayload::ToolCallResolved { result } => {
+                tool_calls = tool_calls.saturating_add(1);
+                if result.status() == ToolCallResultStatus::Failed {
+                    failed_tool_calls = failed_tool_calls.saturating_add(1);
+                }
                 let Ok(Some(content)) = runtime.read_tool_output(result.call_id()).await else {
                     continue;
                 };
-                collect_apply_patch_changed_paths(&content, &mut paths);
+                let pending_info = pending_calls.get(result.call_id());
+                if result.status() == ToolCallResultStatus::Succeeded
+                    && pending_info
+                        .is_some_and(|(tool_name, _)| tool_name.as_str() == APPLY_PATCH_TOOL_NAME)
+                {
+                    collect_apply_patch_changed_paths(&content, &mut paths);
+                }
+                if let Some(cmd) = receipt::command_summary_from_tool_output(
+                    &content,
+                    pending_info.map(|(_, args)| args),
+                ) {
+                    commands_run.push(cmd);
+                }
             }
             _ => {}
         }
     }
 
-    paths.into_iter().collect()
+    receipt::finalize_commands_run(&mut commands_run);
+    ChildToolEvidence {
+        changed_paths: paths.into_iter().collect(),
+        commands_run,
+        failed_tool_calls: u32::try_from(failed_tool_calls).unwrap_or(u32::MAX),
+        tool_calls: u32::try_from(tool_calls).unwrap_or(u32::MAX),
+    }
 }
 
 pub(super) fn collect_apply_patch_changed_paths(

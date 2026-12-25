@@ -124,11 +124,17 @@ impl SubagentManager {
         let mut running_controls = Vec::new();
         let mut graceful_wait_ids = Vec::new();
         let mut direct_targets = Vec::new();
+        let mut guidance = Vec::new();
         {
             let mut state = self.inner.state.lock().await;
             for agent_id in &unique_ids {
                 let has_handle = state.handles.contains_key(agent_id);
                 let Some(agent) = state.agents.get_mut(agent_id) else {
+                    if let Some(hint) =
+                        super::tree_control::descendant_guidance_hint(&state.agents, agent_id)
+                    {
+                        guidance.push(hint);
+                    }
                     continue;
                 };
                 if agent.status.is_terminal() {
@@ -177,7 +183,12 @@ impl SubagentManager {
         self.notify_tree_settle();
         self.inner.completion_notify.notify_waiters();
         self.inner.notify.notify_waiters();
-        Ok(WaitSubagentsOutput::new(agents))
+        let mut output = WaitSubagentsOutput::new(agents);
+        if !guidance.is_empty() {
+            output.terminal = false;
+            output.guidance = guidance;
+        }
+        Ok(output)
     }
 
     /// Recursively cancels all non-terminal children and stops their background

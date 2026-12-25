@@ -423,6 +423,23 @@ async fn execute_wait(
         )
         .into());
     }
+    if input.include_settled == Some(true) {
+        if context.cancellation_token().is_cancelled() {
+            return Err(ToolExecutionError::Cancelled.into());
+        }
+        let mut agents = manager.snapshot_tree().await;
+        if let Some(selected) = input.agent_ids.as_deref() {
+            agents.retain(|agent| selected.contains(&agent.agent_id));
+        }
+        let terminal = agents
+            .iter()
+            .all(super::SubagentStatusView::is_tree_terminal);
+        let output = WaitSubagentsOutput::with_wait_state(agents, terminal, false);
+        return Ok(succeeded_json_output(
+            WAIT_SUBAGENTS_TOOL_NAME,
+            &WaitSubagentsToolOutput::from(output),
+        )?);
+    }
     let timeout = input.timeout_secs.map(Duration::from_secs);
     let mode = input.mode.unwrap_or(WaitMode::All);
     let output = match wait_with_guard_and_steer(

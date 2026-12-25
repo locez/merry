@@ -74,6 +74,11 @@ impl SubagentActivityHub {
                     force_publish = true;
                 } else if is_terminal_phase(previous.phase) && !is_terminal {
                     return;
+                } else if snapshot.phase != previous.phase
+                    && (snapshot.phase == SubagentActivityPhase::Waiting
+                        || previous.phase == SubagentActivityPhase::Waiting)
+                {
+                    force_publish = true;
                 }
             }
 
@@ -217,6 +222,21 @@ impl SubagentActivityReducer {
             RuntimeEvent::PlanSaved { .. } => {
                 (SubagentActivityPhase::Running, "plan saved".to_owned())
             }
+            RuntimeEvent::ModelRetryScheduled {
+                delay_ms,
+                error_kind,
+                ..
+            } => {
+                self.active_tool = false;
+                (
+                    SubagentActivityPhase::Waiting,
+                    format_retry_summary(error_kind, *delay_ms),
+                )
+            }
+            RuntimeEvent::ModelRetryAttemptStarted { attempt, .. } if *attempt > 1 => {
+                self.active_tool = false;
+                (SubagentActivityPhase::Running, "working".to_owned())
+            }
             RuntimeEvent::AgentRunStateChanged { state } => match state {
                 AgentRunState::WaitingForInput => {
                     self.active_tool = false;
@@ -257,6 +277,37 @@ impl SubagentActivityReducer {
             summary: bounded_summary(summary),
             updated_at_ms,
         }
+    }
+}
+
+fn format_retry_summary(error_kind: &str, delay_ms: u64) -> String {
+    let sanitized = super::manager_helpers::sanitize_control_chars(error_kind);
+    let reason = sanitized.trim();
+    let delay = format_retry_delay(delay_ms);
+    if reason.is_empty() {
+        format!("retrying ({delay})")
+    } else {
+        format!("retrying ({reason}, {delay})")
+    }
+}
+
+fn format_retry_delay(delay_ms: u64) -> String {
+    if delay_ms == 0 {
+        return "0s".to_owned();
+    }
+    if delay_ms < 1_000 {
+        return format!("{delay_ms}ms");
+    }
+    let total_secs = delay_ms.div_ceil(1_000);
+    if total_secs < 60 {
+        return format!("{total_secs}s");
+    }
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    if secs == 0 {
+        format!("{mins}m")
+    } else {
+        format!("{mins}m{secs}s")
     }
 }
 

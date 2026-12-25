@@ -611,7 +611,9 @@ async fn run_child_loop_body(manager: SubagentManager, mut launch: ChildLoopLaun
     let mut segment_id: u64 = 0;
     let mut accumulated_turns: u32 = 0;
     let mut accumulated_tool_calls: u32 = 0;
+    let mut accumulated_failed_tool_calls: u32 = 0;
     let mut accumulated_changed_paths = std::collections::BTreeSet::new();
+    let mut accumulated_commands_run = Vec::new();
     let (turn_result, final_result) = loop {
         segment_id = segment_id.saturating_add(1);
         let remaining_turns =
@@ -790,7 +792,10 @@ async fn run_child_loop_body(manager: SubagentManager, mut launch: ChildLoopLaun
         accumulated_turns = accumulated_turns.saturating_add(segment_projection.turns_used);
         accumulated_tool_calls =
             accumulated_tool_calls.saturating_add(segment_projection.tool_calls);
+        accumulated_failed_tool_calls =
+            accumulated_failed_tool_calls.saturating_add(segment_projection.failed_tool_calls);
         accumulated_changed_paths.extend(segment_projection.changed_paths);
+        accumulated_commands_run.extend(segment_projection.commands_run);
 
         let within_time_budget =
             total_timeout.is_none_or(|limit| epoch_started_at.elapsed() < limit);
@@ -818,9 +823,12 @@ async fn run_child_loop_body(manager: SubagentManager, mut launch: ChildLoopLaun
 
         break (segment_result, segment_projection.result);
     };
+    super::receipt::finalize_commands_run(&mut accumulated_commands_run);
     let child_projection = ChildLoopProjection {
         result: final_result,
         changed_paths: accumulated_changed_paths.into_iter().collect(),
+        commands_run: accumulated_commands_run,
+        failed_tool_calls: accumulated_failed_tool_calls,
         tool_calls: accumulated_tool_calls,
         turns_used: accumulated_turns,
     };

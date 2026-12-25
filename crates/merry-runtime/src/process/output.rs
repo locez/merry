@@ -32,6 +32,8 @@ pub struct ProcessOutputEnvelope<'a> {
     permission_profile_id: Option<Cow<'a, str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status: Option<ProcessExitStatusWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait_timed_out_secs: Option<u64>,
     #[serde(default)]
     stdout: ProcessOutputStream<'a>,
     #[serde(default)]
@@ -51,6 +53,7 @@ impl<'a> ProcessOutputEnvelope<'a> {
             ok: Some(output.ok()),
             permission_profile_id: Some(permission_profile_id.as_str().into()),
             status: Some(ProcessExitStatusWire::from(output.status())),
+            wait_timed_out_secs: output.wait_timed_out_secs(),
             stdout: ProcessOutputStream::new(
                 output.stdout_data(),
                 output.stdout_text(),
@@ -81,6 +84,19 @@ impl<'a> ProcessOutputEnvelope<'a> {
     #[must_use]
     pub fn permission_rationale(&self) -> Option<&str> {
         self.permission_review.as_ref()?.rationale.as_deref()
+    }
+
+    /// Returns the recorded process exit status, when present.
+    #[must_use]
+    pub fn status(&self) -> Option<ProcessExitStatus> {
+        self.status.map(ProcessExitStatusWire::into_status)
+    }
+
+    /// Returns the foreground wait timeout in seconds when the command timed out
+    /// waiting and was handed off to the background without being killed.
+    #[must_use]
+    pub const fn wait_timed_out_secs(&self) -> Option<u64> {
+        self.wait_timed_out_secs
     }
 
     /// Returns the normal exit code, when recorded.

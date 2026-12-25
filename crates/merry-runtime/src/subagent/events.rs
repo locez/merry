@@ -74,6 +74,10 @@ pub(crate) struct PersistedSubagentRecord {
     pub(crate) structured_output: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) changed_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) commands_run: Vec<super::SubagentCommandSummary>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub(crate) failed_tool_calls: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) diagnostic: Option<ErrorInfo>,
     #[serde(default)]
@@ -136,6 +140,10 @@ pub(crate) struct PersistedSubagentRecord {
     pub(crate) legacy_worktree: bool,
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 fn deserialize_ignored_field<'de, D>(deserializer: D) -> Result<(), D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -181,6 +189,8 @@ impl PersistedSubagentRecord {
             conclusion,
             structured_output,
             changed_paths: view.changed_paths,
+            commands_run: view.commands_run,
+            failed_tool_calls: view.failed_tool_calls,
             diagnostic: view.diagnostics,
             turns_used: view.turns_used,
             tool_calls: view.tool_calls,
@@ -657,6 +667,8 @@ impl SubagentManager {
             managed.summary = summary;
             managed.result = result;
             managed.changed_paths = record.changed_paths;
+            managed.commands_run = super::receipt::bounded_commands_run(record.commands_run);
+            managed.failed_tool_calls = record.failed_tool_calls;
             managed.diagnostics = diagnostics;
             managed.completion_notification_acknowledged = true;
             managed.turns_used = record.turns_used;

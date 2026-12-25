@@ -11,7 +11,7 @@ use crate::{
     session::{TranscriptItem, civil_utc_from_epoch_secs},
     workspace_exclude::write_synced_temp_file,
 };
-use merry_core::{SessionId, ToolCallResultStatus, ToolOutput};
+use merry_core::{SessionId, TodoItem, ToolCallResultStatus, ToolOutput};
 use merry_llm::{
     GenerationConfig, ModelContent, ModelInputItem, ModelMessage, ModelMessageRole, ModelRequest,
     ModelStreamContext, ToolChoice,
@@ -69,6 +69,9 @@ references like \"the existing template\" or \"earlier files\".
 to reuse), commands, error messages, and constraints observed in the session. Do not invent \
 paths or claim unverified checks passed.
 - Keep prose tight, high-signal, and actionable; omit chatter and redundant tool output.
+- When `## Execution Checklist (Todos)` is present in the digest, preserve its completed, \
+in-progress, and remaining items (with their statuses) under `## Current State & Already Completed` \
+and `## Suggested Slices (Merge-First)`.
 - If a user handoff focus is supplied, prioritize and scope the handoff around that focus.";
 
 /// Result of distilling the current session into a workspace handoff Markdown file.
@@ -109,6 +112,7 @@ struct SessionHandoffSnapshot {
     source_session_id: SessionId,
     source_plan: Option<String>,
     task_anchor: Option<String>,
+    todo_checklist: Option<String>,
     checkpoint_text: Option<String>,
     transcript_entries: Vec<String>,
 }
@@ -156,6 +160,7 @@ pub(crate) async fn validate_handoff_preconditions(
 
 fn session_has_handoff_content(session: &crate::session::SessionState) -> bool {
     session.compacted_checkpoint().is_some()
+        || !session.todo_list().items().is_empty()
         || session.transcript().items().iter().any(|item| match item {
             TranscriptItem::UserMessage { text, .. }
             | TranscriptItem::AssistantText { text, .. } => !text.trim().is_empty(),
@@ -180,7 +185,10 @@ pub(crate) async fn distill_handoff_inner(
         .filter(|v| !v.is_empty())
         .map(str::to_owned);
     let snapshot = snapshot_session_for_handoff(&*inner.session.lock().await);
-    if snapshot.transcript_entries.is_empty() && snapshot.checkpoint_text.is_none() {
+    if snapshot.transcript_entries.is_empty()
+        && snapshot.checkpoint_text.is_none()
+        && snapshot.todo_checklist.is_none()
+    {
         return Err(handoff_unavailable(
             "nothing to hand off in an empty session",
         ));
@@ -320,6 +328,7 @@ fn snapshot_session_for_handoff(session: &crate::session::SessionState) -> Sessi
         source_session_id: session.session_id().clone(),
         source_plan,
         task_anchor: session.task_anchor().map(|a| a.objective().to_owned()),
+        todo_checklist: format_todo_checklist(session.todo_list().items()),
         checkpoint_text: session.compacted_checkpoint().map(|c| c.text().to_owned()),
         transcript_entries: session
             .transcript()
@@ -328,6 +337,17 @@ fn snapshot_session_for_handoff(session: &crate::session::SessionState) -> Sessi
             .filter_map(format_transcript_entry)
             .collect(),
     }
+}
+
+fn format_todo_checklist(items: &[TodoItem]) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = items
+        .iter()
+        .map(|item| format!("- {} {}: {}", item.status.tag(), item.id, item.content))
+        .collect();
+    Some(lines.join("\n"))
 }
 
 fn format_transcript_entry(item: &TranscriptItem) -> Option<String> {
@@ -399,6 +419,10 @@ fn build_bounded_session_digest(snapshot: &SessionHandoffSnapshot, max_bytes: us
         (
             "## Active/Latest Plan File\n",
             snapshot.source_plan.as_deref(),
+        ),
+        (
+            "## Execution Checklist (Todos)\n",
+            snapshot.todo_checklist.as_deref(),
         ),
         (
             "## Compacted Checkpoint\n",

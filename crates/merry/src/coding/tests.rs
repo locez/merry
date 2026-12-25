@@ -386,3 +386,24 @@ async fn runtime_builder_with_profile_preserves_explicit_retry_policy() {
         "profile default retry policy must not clobber explicit provider retry policy"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn coding_session_handle_forwards_descendant_tree_inspection_and_control() {
+    let runtime = merry_runtime::Runtime::builder(
+        SessionId::new("facade-descendant-handle").expect("valid session id"),
+    )
+    .build()
+    .expect("runtime builds");
+    let handle = crate::coding::CodingSessionHandle::from_runtime(runtime);
+    let missing = merry_core::SubagentId::new("agent-1.1").expect("valid subagent id");
+
+    assert!(handle.subagent_tree_snapshot().await.is_none());
+    assert!(handle.inspect_subagent_descendant(&missing).await.is_none());
+    assert!(
+        handle
+            .send_subagent_descendant_message(&missing, "hello".to_owned())
+            .await
+            .is_err()
+    );
+    assert!(handle.cancel_subagent_descendant(&missing).await.is_err());
+}

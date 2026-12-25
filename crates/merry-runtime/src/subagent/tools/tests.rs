@@ -72,7 +72,7 @@ fn pending_call(name: &str, arguments: Value) -> PendingToolCall {
     )
 }
 
-const NOISY_STATUS_KEYS: [&str; 15] = [
+const ALWAYS_NOISY_STATUS_KEYS: [&str; 14] = [
     "display_name",
     "task_id",
     "task_anchor",
@@ -85,7 +85,6 @@ const NOISY_STATUS_KEYS: [&str; 15] = [
     "raw_output_bytes",
     "usage",
     "last_output_rate",
-    "model",
     "reasoning_effort",
     "context_window_tokens",
 ];
@@ -93,11 +92,21 @@ const NOISY_STATUS_KEYS: [&str; 15] = [
 fn assert_no_noisy_keys(payload: &Value) {
     match payload {
         Value::Object(map) => {
+            let allows_diagnostic_model = matches!(
+                map.get("status").and_then(Value::as_str),
+                Some("blocked" | "failed")
+            );
             for (key, value) in map {
                 assert!(
-                    !NOISY_STATUS_KEYS.contains(&key.as_str()),
+                    !ALWAYS_NOISY_STATUS_KEYS.contains(&key.as_str()),
                     "slim LLM tool output must not serialize key {key:?}: {payload}"
                 );
+                if key == "model" {
+                    assert!(
+                        allows_diagnostic_model,
+                        "slim LLM tool output may include `model` only on blocked/failed statuses: {payload}"
+                    );
+                }
                 assert_no_noisy_keys(value);
             }
         }

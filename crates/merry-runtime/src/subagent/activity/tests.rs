@@ -432,3 +432,168 @@ fn reducer_projects_batches_preserves_active_tool_and_truncates_paths_vs_command
         .expect("model turn resets activity");
     assert_eq!(back_to_model.summary, "working");
 }
+
+#[test]
+fn reducer_projects_model_retry_scheduled_and_clears_on_subsequent_events() {
+    let mut reducer = SubagentActivityReducer::new(agent_id("agent-1"), task_id("task-1"), 1);
+
+    // Attempt 1 start does not emit redundant noise after StepStarted.
+    assert!(
+        reducer
+            .reduce(
+                &RuntimeEvent::ModelRetryAttemptStarted {
+                    attempt: 1,
+                    max_attempts: 4,
+                    source: source(),
+                },
+                10,
+            )
+            .is_none()
+    );
+
+    let retry = reducer
+        .reduce(
+            &RuntimeEvent::ModelRetryScheduled {
+                attempt: 1,
+                next_attempt: 2,
+                max_attempts: 4,
+                delay_ms: 12_000,
+                error_kind: "rate_limited".to_owned(),
+                source: source(),
+            },
+            20,
+        )
+        .expect("retry schedule projects live activity");
+    assert_eq!(retry.phase, SubagentActivityPhase::Waiting);
+    assert_eq!(retry.summary, "retrying (rate_limited, 12s)");
+
+    // Sub-second, fractional-second, minute-scale, and blank-reason delays stay compact.
+    let fast_retry = reducer
+        .reduce(
+            &RuntimeEvent::ModelRetryScheduled {
+                attempt: 1,
+                next_attempt: 2,
+                max_attempts: 4,
+                delay_ms: 500,
+                error_kind: "unavailable".to_owned(),
+                source: source(),
+            },
+            25,
+        )
+        .expect("sub-second retry");
+    assert_eq!(fast_retry.summary, "retrying (unavailable, 500ms)");
+
+    let long_retry = reducer
+        .reduce(
+            &RuntimeEvent::ModelRetryScheduled {
+                attempt: 2,
+                next_attempt: 3,
+                max_attempts: 4,
+                delay_ms: 95_000,
+                error_kind: "  \x1b ".to_owned(),
+                source: source(),
+            },
+            30,
+        )
+        .expect("blank-reason retry");
+    assert_eq!(long_retry.summary, "retrying (1m35s)");
+
+    // Retry attempt >= 2 clears the stale retry banner back to active work.
+    let resumed = reducer
+        .reduce(
+            &RuntimeEvent::ModelRetryAttemptStarted {
+                attempt: 2,
+                max_attempts: 4,
+                source: source(),
+            },
+            40,
+        )
+        .expect("retry attempt 2 resets to working");
+    assert_eq!(resumed.phase, SubagentActivityPhase::Running);
+    assert_eq!(resumed.summary, "working");
+
+    // Subsequent tool call replaces retry activity cleanly.
+    let _ = reducer
+        .reduce(
+            &RuntimeEvent::ModelRetryScheduled {
+                attempt: 2,
+                next_attempt: 3,
+                max_attempts: 4,
+                delay_ms: 1_500,
+                error_kind: "unavailable".to_owned(),
+                source: source(),
+            },
+            50,
+        )
+        .expect("second retry");
+    let tool = reducer
+        .reduce(
+            &RuntimeEvent::ToolCallStarted {
+                call: tool_call("read_file"),
+                source: source(),
+            },
+            60,
+        )
+        .expect("tool call replaces retry");
+    assert_eq!(tool.phase, SubagentActivityPhase::Running);
+    assert_eq!(tool.summary, "tool: read_file");
+}
+
+#[test]
+fn hub_publishes_waiting_transitions_immediately_without_coalesce_blindness() {
+    let hub = SubagentActivityHub::new();
+    let mut receiver = hub.subscribe();
+    let mut reducer = SubagentActivityReducer::new(agent_id("agent-1"), task_id("task-1"), 1);
+
+    let working = reducer
+        .reduce(&RuntimeEvent::StepStarted { source: source() }, 100)
+        .expect("working");
+    hub.publish(working);
+    assert!(receiver.has_changed().expect("initial publish"));
+    let _ = receiver.borrow_and_update();
+
+    // Fast 429 within 250ms of StepStarted must still wake observers immediately.
+    let retrying = reducer
+        .reduce(
+            &RuntimeEvent::ModelRetryScheduled {
+                attempt: 1,
+                next_attempt: 2,
+                max_attempts: 4,
+                delay_ms: 12_000,
+                error_kind: "rate_limited".to_owned(),
+                source: source(),
+            },
+            150,
+        )
+        .expect("retrying");
+    hub.publish(retrying);
+    assert!(
+        receiver
+            .has_changed()
+            .expect("entering waiting publishes immediately")
+    );
+    let snap = receiver.borrow_and_update().clone();
+    assert_eq!(snap[0].phase, SubagentActivityPhase::Waiting);
+    assert_eq!(snap[0].summary, "retrying (rate_limited, 12s)");
+
+    // Leaving waiting after a short backoff also wakes observers immediately.
+    let resumed = reducer
+        .reduce(
+            &RuntimeEvent::ModelRetryAttemptStarted {
+                attempt: 2,
+                max_attempts: 4,
+                source: source(),
+            },
+            220,
+        )
+        .expect("resumed");
+    hub.publish(resumed);
+    assert!(
+        receiver
+            .has_changed()
+            .expect("leaving waiting publishes immediately")
+    );
+    let snap = receiver.borrow_and_update().clone();
+    assert_eq!(snap[0].phase, SubagentActivityPhase::Running);
+    assert_eq!(snap[0].summary, "working");
+}

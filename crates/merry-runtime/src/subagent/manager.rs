@@ -123,6 +123,8 @@ pub(super) struct ManagedSubagent {
     pub(super) summary: String,
     pub(super) result: Option<SubagentResultView>,
     pub(super) changed_paths: Vec<String>,
+    pub(super) commands_run: Vec<super::SubagentCommandSummary>,
+    pub(super) failed_tool_calls: u32,
     pub(super) diagnostics: Option<ErrorInfo>,
     pub(super) cancellation_token: CancellationToken,
     pub(super) completion_notification_acknowledged: bool,

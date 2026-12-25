@@ -45,9 +45,9 @@ pub use merry_runtime::{
     FileSessionStore, GlobalInstructionSection, GlobalInstructions, HandoffDistillOutcome,
     InputDelivery, InterruptReason, MAX_GLOBAL_INSTRUCTIONS_BYTES, MemoryLayout, RuntimeError,
     RuntimeModelRole, SessionStoreError, SessionTranscriptItem, SkillCatalog, SkillError,
-    SkillLoadWarning, SkillMetadata, SubagentActivityReceiver, SubagentConfig,
-    SubagentInspectSession, SubagentLimitBehavior, SubagentStatusView, TurnBudget, TurnRequest,
-    WaitSubagentsOutput, resolve_effective_context_window,
+    SkillLoadWarning, SkillMetadata, SubagentActivityReceiver, SubagentCommandSummary,
+    SubagentConfig, SubagentInspectSession, SubagentLimitBehavior, SubagentStatusView, TurnBudget,
+    TurnRequest, WaitSubagentsOutput, resolve_effective_context_window,
     resolve_effective_context_window_with_hint,
 };
 use std::path::{Path, PathBuf};
@@ -622,10 +622,25 @@ impl CodingSessionHandle {
         self.runtime.subagent_snapshot().await
     }
 
+    /// Returns a full read-only recursive tree snapshot of managed subagents
+    /// with nested descendants under each child's `children` field.
+    pub async fn subagent_tree_snapshot(&self) -> Option<Vec<SubagentStatusView>> {
+        self.runtime.subagent_tree_snapshot().await
+    }
+
     /// Opens an inspection handle (task, transcript, live event stream) for one
     /// subagent.
     pub async fn inspect_subagent(&self, agent_id: &SubagentId) -> Option<SubagentInspectSession> {
         self.runtime.inspect_subagent(agent_id).await
+    }
+
+    /// Opens an inspection handle (task, transcript, live event stream when hot,
+    /// or read-only transcript when cold) for a direct child or nested descendant.
+    pub async fn inspect_subagent_descendant(
+        &self,
+        agent_id: &SubagentId,
+    ) -> Option<SubagentInspectSession> {
+        self.runtime.inspect_subagent_descendant(agent_id).await
     }
 
     /// Sends a follow-up message to a managed subagent.
@@ -637,12 +652,32 @@ impl CodingSessionHandle {
         self.runtime.send_subagent_message(agent_id, message).await
     }
 
+    /// Sends a follow-up message to a direct child or hot nested descendant
+    /// (cold dormant ancestors return an actionable error instead of chained cold wake).
+    pub async fn send_subagent_descendant_message(
+        &self,
+        agent_id: &SubagentId,
+        message: String,
+    ) -> Result<(), RuntimeError> {
+        self.runtime
+            .send_subagent_descendant_message(agent_id, message)
+            .await
+    }
+
     /// Cancels a running subagent.
     pub async fn cancel_subagent(
         &self,
         agent_id: &SubagentId,
     ) -> Result<WaitSubagentsOutput, RuntimeError> {
         self.runtime.cancel_subagent(agent_id).await
+    }
+
+    /// Cancels a direct child or nested descendant (already-terminal cold nodes are a no-op).
+    pub async fn cancel_subagent_descendant(
+        &self,
+        agent_id: &SubagentId,
+    ) -> Result<WaitSubagentsOutput, RuntimeError> {
+        self.runtime.cancel_subagent_descendant(agent_id).await
     }
 
     /// Lists retained background processes owned by this session.

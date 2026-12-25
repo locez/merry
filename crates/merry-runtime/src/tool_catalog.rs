@@ -32,4 +32,8 @@ impl LoadedSession {
             .map(crate::SessionTranscriptItem::from)
             .collect()
     }
+
+    pub(crate) fn persisted_subagents(&self) -> &[crate::subagent::PersistedSubagentRecord] {
+        self.state.persisted_subagents()
+    }
 }

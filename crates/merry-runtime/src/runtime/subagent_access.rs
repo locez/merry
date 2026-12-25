@@ -28,6 +28,15 @@ impl Runtime {
         }
     }
 
+    /// Returns a full read-only recursive tree snapshot with nested descendants under
+    /// each child's `children` field (including cold read-only lazy walk).
+    pub async fn subagent_tree_snapshot(&self) -> Option<Vec<crate::SubagentStatusView>> {
+        match &self.inner.subagents.manager {
+            Some(manager) => Some(manager.snapshot_tree().await),
+            None => None,
+        }
+    }
+
     /// Opens a lazy transcript & live event inspection session for one subagent.
     pub async fn inspect_subagent(
         &self,
@@ -35,6 +44,18 @@ impl Runtime {
     ) -> Option<crate::SubagentInspectSession> {
         match &self.inner.subagents.manager {
             Some(manager) => manager.inspect(agent_id).await,
+            None => None,
+        }
+    }
+
+    /// Opens a lazy transcript & live event inspection session for a direct child
+    /// or nested `.`-separated descendant subagent (hot live stream or cold read-only walk).
+    pub async fn inspect_subagent_descendant(
+        &self,
+        agent_id: &merry_core::SubagentId,
+    ) -> Option<crate::SubagentInspectSession> {
+        match &self.inner.subagents.manager {
+            Some(manager) => manager.inspect_descendant(agent_id).await,
             None => None,
         }
     }
@@ -53,6 +74,21 @@ impl Runtime {
         }
     }
 
+    /// Sends a follow-up user message to a direct child or hot nested descendant
+    /// subagent (host/TUI only; cold dormant ancestors return an actionable error).
+    pub async fn send_subagent_descendant_message(
+        &self,
+        agent_id: &merry_core::SubagentId,
+        message: String,
+    ) -> Result<(), RuntimeError> {
+        match &self.inner.subagents.manager {
+            Some(manager) => manager.send_descendant_message(agent_id, message).await,
+            None => Err(RuntimeError::InvalidSubagentSelection {
+                operation: "send_descendant_message",
+            }),
+        }
+    }
+
     /// Cancels one managed subagent.
     pub async fn cancel_subagent(
         &self,
@@ -62,6 +98,20 @@ impl Runtime {
             Some(manager) => manager.cancel(std::slice::from_ref(agent_id)).await,
             None => Err(RuntimeError::InvalidSubagentSelection {
                 operation: "cancel_subagents",
+            }),
+        }
+    }
+
+    /// Cancels a direct child or nested descendant subagent (host/TUI only;
+    /// already-terminal cold nodes are a no-op).
+    pub async fn cancel_subagent_descendant(
+        &self,
+        agent_id: &merry_core::SubagentId,
+    ) -> Result<crate::WaitSubagentsOutput, RuntimeError> {
+        match &self.inner.subagents.manager {
+            Some(manager) => manager.cancel_descendant(agent_id).await,
+            None => Err(RuntimeError::InvalidSubagentSelection {
+                operation: "cancel_descendant",
             }),
         }
     }

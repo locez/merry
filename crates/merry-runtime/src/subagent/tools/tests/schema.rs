@@ -78,6 +78,7 @@ fn slim_subagent_schemas_expose_only_contract_fields_and_reject_removed_fields()
         object_property_names(wait_schema),
         BTreeSet::from([
             "agent_ids".to_owned(),
+            "include_settled".to_owned(),
             "mode".to_owned(),
             "timeout_secs".to_owned(),
         ])
@@ -171,6 +172,7 @@ fn wait_schema_accepts_omitted_agent_ids_and_zero_timeout_secs() {
 
     assert!(validator.is_valid(&json!({})));
     assert!(validator.is_valid(&json!({ "timeout_secs": 0 })));
+    assert!(validator.is_valid(&json!({ "include_settled": true })));
     assert!(validator.is_valid(&json!({
         "agent_ids": ["agent-1"],
         "mode": "any",
@@ -184,6 +186,7 @@ fn wait_schema_accepts_omitted_agent_ids_and_zero_timeout_secs() {
     );
     assert!(specs[2].description().contains("timeout_secs"));
     assert!(specs[2].description().contains("observation deadline"));
+    assert!(specs[2].description().contains("include_settled=true"));
 
     let cancel_validator =
         jsonschema::validator_for(specs[3].input_schema().as_schema().as_value())

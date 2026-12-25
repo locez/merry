@@ -173,12 +173,15 @@ impl SubagentManager {
                 let mut notifications = self.inner.completion_notifications.lock().await;
                 let mut state = self.inner.state.lock().await;
                 let Some(agent) = state.agents.get_mut(agent_id) else {
+                    let message =
+                        super::tree_control::descendant_guidance_hint(&state.agents, agent_id)
+                            .unwrap_or_else(|| format!("unknown subagent id: {agent_id}"));
                     return Ok((
                         send_output(
                             agent_id,
                             SendSubagentMessageOutcome::NotFoundOrNotOwned,
                             None,
-                            format!("unknown subagent id: {agent_id}"),
+                            message,
                         ),
                         lent_permit,
                     ));

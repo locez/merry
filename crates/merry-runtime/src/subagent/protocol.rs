@@ -5,6 +5,7 @@ use merry_llm::ReasoningEffort;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use super::receipt::{SubagentCommandSummary, bounded_commands_run, diagnostic_model};
 use super::spec::MAX_TASK_BYTES;
 use std::path::PathBuf;
 use tolerant::{
@@ -432,6 +433,13 @@ pub struct WaitSubagentsInput {
     )]
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// When true, immediately returns a non-blocking read-only full-tree snapshot
+    /// including already-settled children with descendants nested under `children`.
+    #[schemars(
+        description = "When true, immediately returns a non-blocking read-only full-tree snapshot of all direct children (including already settled ones) with descendants nested under each child's `children` field, ignoring `mode` and `timeout_secs` and mutating or consuming nothing. Defaults to false."
+    )]
+    #[serde(default)]
+    pub include_settled: Option<bool>,
 }
 
 impl<'de> Deserialize<'de> for WaitSubagentsInput {
@@ -450,6 +458,8 @@ impl<'de> Deserialize<'de> for WaitSubagentsInput {
             mode: Option<WaitMode>,
             #[serde(default)]
             timeout_secs: Option<u64>,
+            #[serde(default)]
+            include_settled: Option<bool>,
         }
 
         let wire = Wire::deserialize(deserializer)?;
@@ -458,6 +468,7 @@ impl<'de> Deserialize<'de> for WaitSubagentsInput {
             agent_ids,
             mode: wire.mode,
             timeout_secs: wire.timeout_secs,
+            include_settled: wire.include_settled,
         })
     }
 }
@@ -519,6 +530,10 @@ pub struct WaitSubagentsToolOutput {
     /// True when the wait yielded early because a steering message arrived.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub yielded_for_steer: bool,
+    /// Actionable guidance hints (for example when a direct-child-only operation
+    /// receives a nested descendant id).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guidance: Vec<String>,
 }
 
 impl From<WaitSubagentsOutput> for WaitSubagentsToolOutput {
@@ -534,6 +549,7 @@ impl From<WaitSubagentsOutput> for WaitSubagentsToolOutput {
             pending_agent_ids: output.pending_agent_ids,
             handoff_note: output.handoff_note,
             yielded_for_steer: output.yielded_for_steer,
+            guidance: output.guidance,
         }
     }
 }
@@ -550,6 +566,10 @@ pub struct SubagentToolStatusView {
     /// Optional specialist role name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Resolved model name, included only on non-completed error/blocked states
+    /// (`blocked` / `failed`) to aid heterogeneous failure troubleshooting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Compact lifecycle status.
     pub status: SubagentStatusLabel,
     /// Child-authored conclusion, when completed.
@@ -558,19 +578,29 @@ pub struct SubagentToolStatusView {
     /// Validated structured JSON output when a [`crate::FinalOutputContract`] completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_output: Option<serde_json::Value>,
-    /// Shared-workspace paths changed by the child.
+    /// Shared-workspace paths changed by the child (recursively aggregated).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_paths: Vec<String>,
+    /// Recent deterministic process command summaries (`<= 8`, byte-bounded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands_run: Vec<SubagentCommandSummary>,
+    /// Count of failed tool calls executed by this child (omitted when 0).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub failed_tool_calls: u32,
     /// Optional compact diagnostic when the child did not complete normally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorInfo>,
     /// Count of currently active (non-terminal) children and descendants owned by this subagent.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub active_children: usize,
+    /// Nested descendant status views (populated by `wait_subagents(include_settled: true)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<SubagentToolStatusView>,
 }
 
 impl From<SubagentStatusView> for SubagentToolStatusView {
     fn from(view: SubagentStatusView) -> Self {
+        let model = diagnostic_model(&view.status, view.model.as_deref());
         let error = (view.status != SubagentStatusLabel::Completed)
             .then_some(view.diagnostics)
             .flatten();
@@ -580,12 +610,20 @@ impl From<SubagentStatusView> for SubagentToolStatusView {
             agent_id: view.agent_id,
             name: view.display_name,
             role: view.role,
+            model,
             status: view.status,
             conclusion,
             structured_output,
             changed_paths: view.changed_paths,
+            commands_run: bounded_commands_run(view.commands_run),
+            failed_tool_calls: view.failed_tool_calls,
             error,
             active_children: view.active_children,
+            children: view
+                .children
+                .into_iter()
+                .map(SubagentToolStatusView::from)
+                .collect(),
         }
     }
 }
@@ -611,6 +649,10 @@ pub struct WaitSubagentsOutput {
     /// True when the wait yielded early because a steering message arrived.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub yielded_for_steer: bool,
+    /// Actionable guidance hints (for example when a direct-child-only operation
+    /// receives a nested descendant id).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guidance: Vec<String>,
 }
 
 impl WaitSubagentsOutput {
@@ -641,6 +683,7 @@ impl WaitSubagentsOutput {
             pending_agent_ids,
             handoff_note,
             yielded_for_steer: false,
+            guidance: Vec::new(),
         }
     }
 
@@ -728,6 +771,12 @@ pub struct SubagentStatusView {
     pub result: Option<SubagentResultView>,
     /// Shared-workspace paths changed by the child.
     pub changed_paths: Vec<String>,
+    /// Recent deterministic process command summaries (`<= 8`, byte-bounded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands_run: Vec<SubagentCommandSummary>,
+    /// Count of failed tool calls executed by this child.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub failed_tool_calls: u32,
     /// Optional compact failure/cancellation diagnostics.
     pub diagnostics: Option<ErrorInfo>,
     /// Cumulative model turns executed by this child.
@@ -752,9 +801,16 @@ pub struct SubagentStatusView {
     /// Count of currently active (non-terminal) children and descendants owned by this subagent.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub active_children: usize,
+    /// Nested descendant status views populated by recursive tree snapshots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<SubagentStatusView>,
 }
 
 fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 
@@ -779,6 +835,8 @@ impl SubagentStatusView {
             summary: summary.into(),
             result: None,
             changed_paths,
+            commands_run: Vec::new(),
+            failed_tool_calls: 0,
             diagnostics: None,
             turns_used: 0,
             tool_calls: 0,
@@ -787,11 +845,18 @@ impl SubagentStatusView {
             last_output_rate: None,
             raw_output_bytes: 0,
             active_children: 0,
+            children: Vec::new(),
         }
     }
 
     pub(super) fn is_terminal(&self) -> bool {
         self.status.is_terminal()
+    }
+
+    pub(super) fn is_tree_terminal(&self) -> bool {
+        self.is_terminal()
+            && self.active_children == 0
+            && self.children.iter().all(Self::is_tree_terminal)
     }
 
     pub(super) fn completed_result_parts(

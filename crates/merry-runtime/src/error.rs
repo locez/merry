@@ -70,6 +70,18 @@ pub enum RuntimeError {
         operation: &'static str,
     },
 
+    /// A nested descendant subagent cannot receive messages while an intermediate
+    /// ancestor is cold/dormant (no chained cold wake is performed).
+    #[error(
+        "subagent {agent_id} cannot receive messages while ancestor {ancestor_id} is dormant; wake {ancestor_id} first"
+    )]
+    SubagentAncestorDormant {
+        /// Target descendant subagent id.
+        agent_id: merry_core::SubagentId,
+        /// Dormant intermediate ancestor id that must be woken first.
+        ancestor_id: merry_core::SubagentId,
+    },
+
     /// A Plan Mode operation failed validation or referenced an unknown plan.
     #[error("plan error: {source}")]
     Plan {
@@ -462,6 +474,7 @@ impl RuntimeError {
             Self::ChildRuntimeBuild { .. } => "child_runtime_build",
             Self::InvalidSubagentSelection { .. } => "invalid_subagent_selection",
             Self::SubagentStateContention { .. } => "subagent_state_contention",
+            Self::SubagentAncestorDormant { .. } => "subagent_ancestor_dormant",
             Self::Plan { .. } => "plan_error",
             Self::InvalidUserImageInput { .. } => "invalid_user_image_input",
             Self::UnknownToolCall { .. } => "unknown_tool_call",

@@ -6,9 +6,11 @@ mod final_output;
 mod final_output_wake;
 mod persistence;
 mod policy;
+mod receipt;
 mod results;
 mod scheduler;
 mod slot_pool;
+mod tree_control;
 
 fn gated_child_factory(release: Arc<Notify>) -> Arc<dyn ChildAgentFactory> {
     Arc::new(ProviderChildFactory::new(Arc::new(

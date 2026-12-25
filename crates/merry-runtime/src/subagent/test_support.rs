@@ -438,6 +438,8 @@ pub(super) fn test_managed_subagent(
         summary: summary.to_owned(),
         result: None,
         changed_paths: Vec::new(),
+        commands_run: Vec::new(),
+        failed_tool_calls: 0,
         diagnostics: None,
         cancellation_token: CancellationToken::new(),
         completion_notification_acknowledged: false,
