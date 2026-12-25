@@ -21,7 +21,7 @@ use merry::events::{
 use ratatui::layout::{Position, Size};
 use serde_json::{Value, json};
 
-struct AgentSpec<'a> {
+pub(super) struct AgentSpec<'a> {
     id: &'a str,
     name: &'a str,
     role: &'a str,
@@ -37,7 +37,7 @@ struct AgentSpec<'a> {
 }
 
 impl<'a> AgentSpec<'a> {
-    fn new(id: &'a str, name: &'a str, role: &'a str, status: &'a str) -> Self {
+    pub(super) fn new(id: &'a str, name: &'a str, role: &'a str, status: &'a str) -> Self {
         Self {
             id,
             name,
@@ -78,7 +78,7 @@ impl<'a> AgentSpec<'a> {
         self
     }
 
-    fn build(self) -> SubagentStatusView {
+    pub(super) fn build(self) -> SubagentStatusView {
         let mut payload = json!({
             "agent_id": self.id,
             "task_id": format!("task-{}", self.id),
@@ -136,7 +136,11 @@ fn filler_lines(prefix: &str, count: usize) -> String {
         .join("\n")
 }
 
-fn spawn_crew(projector: &mut TuiProjector, state: &mut TuiState, agents: &[(&str, &str, &str)]) {
+pub(super) fn spawn_crew(
+    projector: &mut TuiProjector,
+    state: &mut TuiState,
+    agents: &[(&str, &str, &str)],
+) {
     let tasks: Vec<Value> = agents
         .iter()
         .map(|(_, name, role)| json!({ "task": format!("work on {name}"), "display_name": name, "role": role }))

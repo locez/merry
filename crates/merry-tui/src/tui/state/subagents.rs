@@ -147,6 +147,39 @@ impl TuiState {
         self.subagents.iter().any(SubagentEntry::has_active_work)
     }
 
+    /// Returns whether any subagent (or pending spawn placeholder) in `crew`
+    /// still has active work.
+    pub(crate) fn is_subagent_crew_active(&self, crew: &SubagentCrewView) -> bool {
+        if crew.agent_ids.is_empty() {
+            return !crew.pending_labels.is_empty();
+        }
+        crew.agent_ids.iter().any(|id| {
+            self.subagent_by_id(id)
+                .is_some_and(SubagentEntry::has_active_work)
+        })
+    }
+
+    /// Updates timeline cache versioning for a touched subagent/crew index and
+    /// auto-clears any transient crew notice once every agent in the crew settles.
+    fn finish_subagent_timeline_update(&mut self, index: usize) {
+        let should_clear = matches!(
+            self.timeline.get(index),
+            Some(TimelineItem::SubagentCrew(crew))
+                if crew.has_transient_notice() && !self.is_subagent_crew_active(crew)
+        );
+        if should_clear {
+            self.mutate_timeline_item(index, |slot| match slot {
+                TimelineItem::SubagentCrew(crew) if crew.has_transient_notice() => {
+                    crew.notice = None;
+                    true
+                }
+                _ => false,
+            });
+        } else {
+            self.bump_timeline_version(index);
+        }
+    }
+
     /// Marks a finished subagent closed so it no longer occupies the top Tasks dock.
     ///
     /// Its timeline card remains clickable and re-waking the subagent automatically
@@ -186,9 +219,9 @@ impl TuiState {
                 entry.role = update.role.filter(|r| !r.trim().is_empty());
             }
             if let Some(prev) = prev.filter(|&p| p != crew_timeline_index) {
-                self.bump_timeline_version(prev);
+                self.finish_subagent_timeline_update(prev);
             }
-            self.bump_timeline_version(crew_timeline_index);
+            self.finish_subagent_timeline_update(crew_timeline_index);
             return;
         }
         self.upsert_subagent(SubagentUpdate {
@@ -212,7 +245,7 @@ impl TuiState {
             move |entry| apply_subagent_update_fields(entry, update),
         );
         if let Some(index) = bumped {
-            self.bump_timeline_version(index);
+            self.finish_subagent_timeline_update(index);
         }
         self.sync_open_subagent_inspect_children();
     }
@@ -242,7 +275,7 @@ impl TuiState {
             }
         }
         for index in bumped {
-            self.bump_timeline_version(index);
+            self.finish_subagent_timeline_update(index);
         }
         self.sync_open_subagent_inspect_children();
     }
@@ -256,7 +289,7 @@ impl TuiState {
             self.apply_status_view_recursive(view, &mut bumped);
         }
         for index in bumped {
-            self.bump_timeline_version(index);
+            self.finish_subagent_timeline_update(index);
         }
         self.sync_open_subagent_inspect_children();
     }
@@ -289,7 +322,7 @@ impl TuiState {
             bumped.push(index);
         }
         for index in bumped {
-            self.bump_timeline_version(index);
+            self.finish_subagent_timeline_update(index);
         }
     }
 

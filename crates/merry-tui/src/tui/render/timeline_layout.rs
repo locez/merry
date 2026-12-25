@@ -4,7 +4,7 @@ use super::{
     activity::{rail_animation, thinking_lines, thinking_open},
     command_rows::tool_fold,
     sticky::pinned_user_index_for_scroll,
-    subagent_crew::{subagent_crew_has_active, subagent_crew_lines, subagent_crew_width_profile},
+    subagent_crew::{subagent_crew_lines, subagent_crew_width_profile},
     timeline::{
         USER_PREFIX_COLS, assistant_chrome_overhead_rows, assistant_lines, command_lines,
         diagnostic_lines, expanded_tool_lines, local_command_lines, muted_lines, patch_lines,
@@ -70,7 +70,7 @@ fn timeline_item_meta(state: &TuiState, index: usize) -> TimelineItemMeta {
                     .is_some_and(crate::tui::subagent_view::SubagentEntry::has_active_work)
         )
         || matches!(item, TimelineItem::ToolBatch(batch) if batch.has_running())
-        || matches!(item, TimelineItem::SubagentCrew(crew) if subagent_crew_has_active(state, crew));
+        || matches!(item, TimelineItem::SubagentCrew(crew) if state.is_subagent_crew_active(crew));
     let compact_pair = is_compact_activity_item(item) && next_kind == NextItemKind::Command;
     TimelineItemMeta {
         version: state.timeline_item_version(index),

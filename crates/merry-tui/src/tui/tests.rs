@@ -227,6 +227,7 @@ mod settings_workbench;
 mod status_usage;
 mod sticky_user;
 
+mod subagent_crew_notice;
 mod subagent_fractal;
 mod subagent_overhaul;
 mod submission;

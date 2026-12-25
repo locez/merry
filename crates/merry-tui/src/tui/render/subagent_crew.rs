@@ -3,7 +3,7 @@
 use super::timeline_cache::{TimelineLayoutSnapshot, WidthProfile};
 use crate::tui::{
     motion::{self, MotionClock},
-    state::{SubagentCrewView, TimelineItem, TuiState},
+    state::{SubagentCrewNoticeKind, SubagentCrewView, TimelineItem, TuiState},
     status::telemetry::{compact_model_label, format_elapsed_ms},
     subagent_view::SubagentPhase,
     text_wrap::{semantic_style, truncate_columns},
@@ -28,19 +28,12 @@ pub(super) fn subagent_crew_width_profile(crew: &SubagentCrewView) -> WidthProfi
     if crew.collapsed {
         return WidthProfile::fixed(1);
     }
-    let body = crew.agent_ids.len().max(crew.pending_labels.len()).max(1);
-    WidthProfile::fixed(2 + body + usize::from(crew.notice.is_some()))
-}
-
-pub(super) fn subagent_crew_has_active(state: &TuiState, crew: &SubagentCrewView) -> bool {
-    if crew.agent_ids.is_empty() {
-        return !crew.pending_labels.is_empty();
-    }
-    crew.agent_ids.iter().any(|id| {
-        state
-            .subagent_by_id(id)
-            .is_some_and(crate::tui::subagent_view::SubagentEntry::has_active_work)
-    })
+    let body = if !crew.agent_ids.is_empty() {
+        crew.agent_ids.len()
+    } else {
+        crew.pending_labels.len().max(1)
+    };
+    WidthProfile::fixed(2 + body + usize::from(crew.visible_notice().is_some()))
 }
 
 pub(super) fn subagent_crew_lines(
@@ -96,13 +89,18 @@ pub(super) fn subagent_crew_lines(
             SemanticColor::Muted,
         ));
     }
-    if let Some(notice) = crew
-        .notice
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-    {
-        rows.push(text_row(format!("! {notice}"), SemanticColor::Warning));
+    if let Some(notice) = crew.visible_notice() {
+        match notice.kind {
+            SubagentCrewNoticeKind::Info => {
+                rows.push(text_row(notice.text.clone(), SemanticColor::Muted));
+            }
+            SubagentCrewNoticeKind::Warning => {
+                rows.push(text_row(
+                    format!("! {}", notice.text),
+                    SemanticColor::Warning,
+                ));
+            }
+        }
     }
     let bottom = Line::from(Span::styled(
         format!("╰{}╯", "─".repeat(width.saturating_sub(2))),
@@ -126,7 +124,7 @@ fn bordered_row(border_style: Style, inner: Vec<Span<'static>>, inner_w: usize) 
 }
 
 fn crew_border_color(state: &TuiState, crew: &SubagentCrewView) -> SemanticColor {
-    if subagent_crew_has_active(state, crew) {
+    if state.is_subagent_crew_active(crew) {
         return SemanticColor::BorderFocus;
     }
     let mut color = SemanticColor::Border;
@@ -408,5 +406,148 @@ pub(crate) fn format_subagent_activity_summary(raw: &str) -> String {
         "waiting for input" => "Waiting for input".into(),
         "plan saved" => "Saved plan".into(),
         other => other.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{subagent_crew_lines, subagent_crew_width_profile};
+    use crate::tui::{
+        keymap::Keymap,
+        state::{SubagentCrewNotice, SubagentCrewView, SubagentUpdate, TimelineItem, TuiState},
+        subagent_view::SubagentPhase,
+        theme::{SemanticColor, TuiTheme},
+    };
+
+    fn crew_test_state() -> TuiState {
+        TuiState::new(
+            "/repo".into(),
+            "gpt-test".to_owned(),
+            Keymap::default(),
+            TuiTheme::default(),
+        )
+        .with_animations(false)
+    }
+
+    #[test]
+    fn width_profile_always_matches_rendered_rows_across_notice_and_settlement_states() {
+        let mut state = crew_test_state();
+        let crew_idx = state.timeline().len();
+        state.push_timeline_item(TimelineItem::SubagentCrew(SubagentCrewView {
+            agent_ids: Vec::new(),
+            pending_labels: vec!["worker-1".to_owned(), "worker-2".to_owned()],
+            notice: None,
+            collapsed: false,
+        }));
+
+        let assert_layout_matches = |state: &TuiState, idx: usize| {
+            let TimelineItem::SubagentCrew(crew) = &state.timeline()[idx] else {
+                panic!("expected SubagentCrew");
+            };
+            let profile = subagent_crew_width_profile(crew);
+            for width in [32u16, 80, 120] {
+                let estimated = profile.estimate_content_height(width, state.max_reading_width());
+                let rendered = subagent_crew_lines(state, crew, width).len();
+                assert_eq!(
+                    estimated, rendered,
+                    "width_profile estimate must equal rendered row count at width {width} for {crew:?}"
+                );
+            }
+        };
+
+        // Pending spawn placeholders before any agent attaches.
+        assert_layout_matches(&state, crew_idx);
+
+        // Partial attach: 1 agent attached while 2 pending_labels remain.
+        state.mutate_timeline_item(crew_idx, |slot| {
+            let TimelineItem::SubagentCrew(crew) = slot else {
+                return false;
+            };
+            crew.agent_ids.push("agent-1".to_owned());
+            true
+        });
+        state.bind_or_insert_crew_subagent(
+            crew_idx,
+            SubagentUpdate::new("agent-1", "task-1", SubagentPhase::Running, "working"),
+        );
+        assert_layout_matches(&state, crew_idx);
+
+        // Full attach + transient Info notice -> muted style, no `! ` prefix, +1 row.
+        state.mutate_timeline_item(crew_idx, |slot| {
+            let TimelineItem::SubagentCrew(crew) = slot else {
+                return false;
+            };
+            crew.agent_ids.push("agent-2".to_owned());
+            crew.pending_labels.clear();
+            crew.notice = SubagentCrewNotice::info("Continuing in background (2 running)");
+            true
+        });
+        state.bind_or_insert_crew_subagent(
+            crew_idx,
+            SubagentUpdate::new("agent-2", "task-2", SubagentPhase::Running, "working"),
+        );
+        assert_layout_matches(&state, crew_idx);
+        let TimelineItem::SubagentCrew(crew) = &state.timeline()[crew_idx] else {
+            panic!("expected SubagentCrew");
+        };
+        let info_rows = subagent_crew_lines(&state, crew, 80);
+        let info_notice_spans = &info_rows[info_rows.len() - 2].display.spans;
+        let info_span = info_notice_spans
+            .iter()
+            .find(|s| s.content.contains("Continuing in background (2 running)"))
+            .expect("muted info notice row");
+        assert!(!info_span.content.starts_with("! "));
+        assert_eq!(
+            info_span.style.fg,
+            state.theme().color(SemanticColor::Muted)
+        );
+
+        // Collapsed with notice -> 1 row.
+        state.toggle_command_expanded(crew_idx);
+        assert_layout_matches(&state, crew_idx);
+        state.toggle_command_expanded(crew_idx);
+
+        // Settling all agents auto-clears transient Info notice and shrinks height by 1.
+        state.upsert_subagent(SubagentUpdate::new(
+            "agent-1",
+            "task-1",
+            SubagentPhase::Completed,
+            "done",
+        ));
+        state.upsert_subagent(SubagentUpdate::new(
+            "agent-2",
+            "task-2",
+            SubagentPhase::Completed,
+            "done",
+        ));
+        let TimelineItem::SubagentCrew(crew) = &state.timeline()[crew_idx] else {
+            panic!("expected SubagentCrew");
+        };
+        assert_eq!(crew.notice, None);
+        assert_layout_matches(&state, crew_idx);
+
+        // Real Warning notice -> yellow Warning style with `! ` prefix, +1 row.
+        state.mutate_timeline_item(crew_idx, |slot| {
+            let TimelineItem::SubagentCrew(crew) = slot else {
+                return false;
+            };
+            crew.notice = SubagentCrewNotice::warning("1 rejected: max concurrency");
+            true
+        });
+        assert_layout_matches(&state, crew_idx);
+        let TimelineItem::SubagentCrew(crew) = &state.timeline()[crew_idx] else {
+            panic!("expected SubagentCrew");
+        };
+        let warn_rows = subagent_crew_lines(&state, crew, 80);
+        let warn_span = warn_rows[warn_rows.len() - 2]
+            .display
+            .spans
+            .iter()
+            .find(|s| s.content.contains("! 1 rejected: max concurrency"))
+            .expect("warning notice row");
+        assert_eq!(
+            warn_span.style.fg,
+            state.theme().color(SemanticColor::Warning)
+        );
     }
 }

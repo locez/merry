@@ -395,10 +395,75 @@ impl ToolBatchView {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubagentCrewNoticeKind {
+    /// Transient informational handoff hint (e.g., foreground wait timed out or
+    /// yielded for steering while subagents continue in the background).
+    /// Rendered muted and auto-cleared once every agent in the crew settles.
+    Info,
+    /// Persistent warning (e.g., rejected spawn, failed partial spawn, or
+    /// user-cancelled wait). Rendered with warning styling and preserved after
+    /// settlement.
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubagentCrewNotice {
+    pub(crate) kind: SubagentCrewNoticeKind,
+    pub(crate) text: String,
+}
+
+impl SubagentCrewNotice {
+    pub(crate) fn info(text: impl Into<String>) -> Option<Self> {
+        Self::new(SubagentCrewNoticeKind::Info, text)
+    }
+
+    pub(crate) fn warning(text: impl Into<String>) -> Option<Self> {
+        Self::new(SubagentCrewNoticeKind::Warning, text)
+    }
+
+    fn new(kind: SubagentCrewNoticeKind, text: impl Into<String>) -> Option<Self> {
+        let text = text.into();
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| Self {
+            kind,
+            text: trimmed.to_owned(),
+        })
+    }
+
+    pub(crate) const fn is_transient(&self) -> bool {
+        matches!(self.kind, SubagentCrewNoticeKind::Info)
+    }
+
+    pub(crate) const fn is_warning(&self) -> bool {
+        matches!(self.kind, SubagentCrewNoticeKind::Warning)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SubagentCrewView {
     pub(crate) agent_ids: Vec<String>,
     pub(crate) pending_labels: Vec<String>,
-    pub(crate) notice: Option<String>,
+    pub(crate) notice: Option<SubagentCrewNotice>,
     pub(crate) collapsed: bool,
+}
+
+impl SubagentCrewView {
+    /// Single source of truth used by both `subagent_crew_width_profile` and
+    /// `subagent_crew_lines` so cached height estimates always match rendered rows.
+    pub(crate) fn visible_notice(&self) -> Option<&SubagentCrewNotice> {
+        self.notice.as_ref().filter(|n| !n.text.trim().is_empty())
+    }
+
+    pub(crate) fn has_transient_notice(&self) -> bool {
+        self.notice
+            .as_ref()
+            .is_some_and(SubagentCrewNotice::is_transient)
+    }
+
+    pub(crate) fn has_warning_notice(&self) -> bool {
+        self.notice
+            .as_ref()
+            .is_some_and(SubagentCrewNotice::is_warning)
+    }
 }

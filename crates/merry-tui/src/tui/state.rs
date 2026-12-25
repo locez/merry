@@ -26,8 +26,8 @@ pub(crate) use timeline::TimelineAnchor;
 pub(crate) use views::{
     CommandFailure, CommandView, LiveCommandOutput, MAX_EXPANDED_PATCH_LINES, PatchChangeView,
     PatchLineKind, PatchLineView, PatchOperationView, PendingQueueEditor, QueuePreviewState,
-    SubagentCrewView, TimelineItem, ToolBatchChild, ToolBatchChildKind, ToolBatchChildStatus,
-    ToolBatchView, ToolOutputPreview,
+    SubagentCrewNotice, SubagentCrewNoticeKind, SubagentCrewView, TimelineItem, ToolBatchChild,
+    ToolBatchChildKind, ToolBatchChildStatus, ToolBatchView, ToolOutputPreview,
 };
 
 mod archive_paging;

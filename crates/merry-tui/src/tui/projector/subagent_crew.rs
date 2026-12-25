@@ -2,7 +2,7 @@
 //! (`TimelineItem::SubagentCrew`) and TUI-only human-readable activity formatting.
 
 use crate::tui::{
-    state::{SubagentCrewView, SubagentUpdate, TimelineItem, TuiState},
+    state::{SubagentCrewNotice, SubagentCrewView, SubagentUpdate, TimelineItem, TuiState},
     subagent_view::SubagentPhase,
 };
 use serde::Deserialize;
@@ -56,7 +56,6 @@ struct RejectedAgentRecord {
 struct WaitResultEnvelope {
     timed_out: bool,
     yielded_for_steer: bool,
-    handoff_note: Option<String>,
     pending_agent_ids: Vec<String>,
 }
 
@@ -120,7 +119,7 @@ pub(super) fn finish_spawn_subagents(
     if cancelled_by_user {
         mutate_crew(state, crew_idx, |crew| {
             crew.pending_labels.clear();
-            crew.notice = Some("cancelled by user".to_owned());
+            crew.notice = SubagentCrewNotice::warning("cancelled by user");
         });
         return;
     }
@@ -192,7 +191,8 @@ pub(super) fn finish_spawn_subagents(
             };
             format!("{} rejected: {reason}", envelope.rejected.len())
         })
-        .or_else(|| failed.then_some(diagnostic_body).flatten());
+        .or_else(|| failed.then_some(diagnostic_body).flatten())
+        .and_then(SubagentCrewNotice::warning);
     mutate_crew(state, crew_idx, |crew| {
         for id in &bound_ids {
             if !crew.agent_ids.iter().any(|existing| existing == id) {
@@ -206,6 +206,50 @@ pub(super) fn finish_spawn_subagents(
     });
 }
 
+fn wait_handoff_hint(env: &WaitResultEnvelope) -> Option<String> {
+    let n = env.pending_agent_ids.len();
+    if env.yielded_for_steer {
+        Some(match n {
+            0 => "Wait yielded for steering".to_owned(),
+            n => format!("Wait yielded for steering ({n} running)"),
+        })
+    } else if env.timed_out {
+        Some(match n {
+            0 => "Continuing in background".to_owned(),
+            n => format!("Continuing in background ({n} running)"),
+        })
+    } else {
+        None
+    }
+}
+
+fn wait_target_crew_indices(
+    state: &TuiState,
+    crew_idx: Option<usize>,
+    pending_agent_ids: &[String],
+) -> Vec<usize> {
+    let mut indices = Vec::new();
+    for agent_id in pending_agent_ids {
+        if let Some(idx) = state
+            .subagent_by_id(agent_id)
+            .and_then(|entry| entry.timeline_index)
+            && matches!(
+                state.timeline().get(idx),
+                Some(TimelineItem::SubagentCrew(_))
+            )
+            && !indices.contains(&idx)
+        {
+            indices.push(idx);
+        }
+    }
+    if indices.is_empty()
+        && let Some(idx) = crew_idx
+    {
+        indices.push(idx);
+    }
+    indices
+}
+
 pub(super) fn finish_wait_subagents(
     state: &mut TuiState,
     crew_idx: Option<usize>,
@@ -214,36 +258,47 @@ pub(super) fn finish_wait_subagents(
     cancelled_by_user: bool,
     diagnostic_body: Option<String>,
 ) {
-    let (title, detail) = if cancelled_by_user {
-        ("Subagents wait", "wait cancelled by user".to_owned())
-    } else if failed {
+    if cancelled_by_user {
+        let detail = "wait cancelled by user".to_owned();
+        if let Some(idx) = crew_idx {
+            mutate_crew(state, idx, |crew| {
+                crew.notice = SubagentCrewNotice::warning(detail.clone());
+            });
+        }
+        state.push_timeline_item(TimelineItem::Muted {
+            title: "Subagents wait".to_owned(),
+            detail,
+        });
+        return;
+    }
+    if failed {
         state.push_timeline_item(TimelineItem::Diagnostic {
             title: "wait_subagents failed".to_owned(),
             body: diagnostic_body.unwrap_or_else(|| output_text.to_owned()),
         });
         return;
-    } else if let Ok(env) = serde_json::from_str::<WaitResultEnvelope>(output_text) {
-        let detail = if env.timed_out {
-            env.handoff_note
-                .unwrap_or_else(|| match env.pending_agent_ids.len() {
-                    0 => "wait timed out; subagents continue in background".to_owned(),
-                    n => format!("wait timed out ({n} still running in background)"),
-                })
-        } else if env.yielded_for_steer {
-            env.handoff_note
-                .unwrap_or_else(|| "wait yielded for steering; subagents remain active".to_owned())
-        } else {
-            return;
-        };
-        ("Subagents still running", detail)
-    } else {
+    }
+    let Ok(env) = serde_json::from_str::<WaitResultEnvelope>(output_text) else {
         return;
     };
-    if let Some(idx) = crew_idx {
-        mutate_crew(state, idx, |crew| crew.notice = Some(detail.clone()));
+    let Some(detail) = wait_handoff_hint(&env) else {
+        return;
+    };
+    let target_indices = wait_target_crew_indices(state, crew_idx, &env.pending_agent_ids);
+    for idx in target_indices {
+        let should_attach = matches!(
+            state.timeline().get(idx),
+            Some(TimelineItem::SubagentCrew(crew))
+                if !crew.has_warning_notice() && state.is_subagent_crew_active(crew)
+        );
+        if should_attach {
+            mutate_crew(state, idx, |crew| {
+                crew.notice = SubagentCrewNotice::info(detail.clone());
+            });
+        }
     }
     state.push_timeline_item(TimelineItem::Muted {
-        title: title.to_owned(),
+        title: "Subagents still running".to_owned(),
         detail,
     });
 }

@@ -56,7 +56,7 @@ pub(crate) fn should_show_task_dock(
     for (index, item) in state.timeline().iter().enumerate() {
         let active = match item {
             crate::tui::state::TimelineItem::SubagentCrew(crew) => {
-                super::subagent_crew::subagent_crew_has_active(state, crew)
+                state.is_subagent_crew_active(crew)
             }
             crate::tui::state::TimelineItem::Subagent { agent_id, .. } => state
                 .subagent_by_id(agent_id)

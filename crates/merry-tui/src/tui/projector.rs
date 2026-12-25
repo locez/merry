@@ -711,7 +711,7 @@ impl TuiProjector {
                     };
                     crew.pending_labels.clear();
                     if crew.agent_ids.is_empty() && crew.notice.is_none() {
-                        crew.notice = Some(status.to_owned());
+                        crew.notice = crate::tui::state::SubagentCrewNotice::warning(status);
                     }
                     true
                 });
