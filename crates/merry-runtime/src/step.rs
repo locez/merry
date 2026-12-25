@@ -132,7 +132,7 @@ impl Default for StepContext {
 /// immediately after the immutable prefix and before `transcript`.
 /// Turn-volatile slots (`plan_control`, `compiled_context`) sit after
 /// `transcript` and before the current user input so todo updates, plan
-/// reminders, and per-turn memory activation do not invalidate the cached
+/// reminders, and context summary updates do not invalidate the cached
 /// multi-turn transcript prefix.
 pub(crate) struct DynamicContextSlots<'a> {
     pub(crate) memory_context: Option<&'a str>,

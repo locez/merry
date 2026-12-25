@@ -36,7 +36,6 @@ mod git_worktree;
 mod handoff;
 mod hooks;
 mod live_policy;
-mod memory;
 mod model_completion;
 mod model_config;
 mod network_policy;

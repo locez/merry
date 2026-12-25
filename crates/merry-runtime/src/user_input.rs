@@ -310,7 +310,7 @@ impl StepInput {
     }
 
     /// Appends a non-persisted dynamic steering note delivered in the trailing
-    /// turn-volatile segment without polluting user history or memory queries.
+    /// turn-volatile segment without polluting user history.
     pub(crate) fn append_steering_note(&mut self, text: &str) -> Result<(), RuntimeError> {
         let message = UserMessageInput::text_only(text)?;
         self.dynamic_steering_notes.push(message.text().to_owned());
@@ -391,10 +391,6 @@ impl StepInput {
             }
         }
         blocks
-    }
-
-    pub(crate) fn memory_activation_query(&self) -> Option<String> {
-        (!self.user_texts.is_empty()).then(|| self.user_texts.join("\n\n"))
     }
 }
 
@@ -492,37 +488,5 @@ pub(crate) fn validate_user_text(text: &str) -> Result<(), RuntimeError> {
 fn invalid_image(reason: impl Into<String>) -> RuntimeError {
     RuntimeError::InvalidUserImageInput {
         reason: reason.into(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::prompt::{EphemeralContextScope, EphemeralTurnContext, PromptBlock};
-
-    #[test]
-    fn memory_activation_query_excludes_ephemeral_blocks_steering_and_loop_control() {
-        let mut input = StepInput::user_text("real user query")
-            .expect("valid user text")
-            .with_ephemeral_context(
-                EphemeralTurnContext::new(
-                    vec![PromptBlock::new("ui", "volatile-ui").expect("block")],
-                    EphemeralContextScope::FirstStep,
-                )
-                .expect("ephemeral"),
-            );
-        input
-            .append_steering_note("volatile-steering")
-            .expect("steering");
-        input.append_hook_ephemeral_blocks(vec![
-            PromptBlock::new("hook", "volatile-hook").expect("block"),
-        ]);
-        assert_eq!(
-            input.memory_activation_query().as_deref(),
-            Some("real user query")
-        );
-
-        let control = StepInput::loop_control_text("internal-retry").expect("control");
-        assert_eq!(control.memory_activation_query(), None);
     }
 }

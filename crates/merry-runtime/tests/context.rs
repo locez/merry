@@ -56,7 +56,7 @@ async fn compiled_context_is_deterministic_from_session_snapshot() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn prose_checkpoint_renders_before_summary_and_memory() {
+async fn prose_checkpoint_renders_before_summary() {
     let runtime = Runtime::builder(session_id("prose-context-render-order"))
         .compacted_checkpoint(
             CompactedCheckpoint::new("Prose checkpointing is the current direction.")

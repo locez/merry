@@ -7,10 +7,6 @@ use super::journal_emission::{
     send_cancelled_event, send_compaction_completed_event, send_failed_event,
     trace_provider_step_cancelled, trace_provider_step_failed,
 };
-use super::memory_activation::{
-    ActivationProjectionGuard, clear_current_activated_memories,
-    memory_activation_seed_from_step_input,
-};
 use super::model_output::{diagnostic_from_model_error, is_cancelled_model_error};
 use super::model_turn_lifecycle::{InProgressModelTurnGuard, cancel_model_turn, fail_model_turn};
 use super::provider_request::{
@@ -26,12 +22,11 @@ use super::{DIAGNOSTIC_TOOL_CALL_RESULT_REQUIRED, RuntimeInner, diagnostic_from_
 use crate::{
     CheckpointDecision,
     events::{ActiveStepPermit, RuntimeJournalEventBatch, RuntimeRateUpdateSender},
-    memory::MemoryActivationContext,
     model_config::ModelProviderConfig,
     step::StepInput,
 };
 use merry_llm::{GenerationConfig, ModelStreamContext};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -100,78 +95,13 @@ pub(super) async fn run_provider_step(
         return;
     }
 
-    clear_current_activated_memories(inner).await;
-
     if token.is_cancelled() {
         trace_provider_step_cancelled();
         let _ = send_cancelled_event(inner, sender).await;
         return;
     }
 
-    let seed = match memory_activation_seed_from_step_input(&input) {
-        Ok(seed) => seed,
-        Err(error) => {
-            let diagnostic = diagnostic_from_text("memory_activation", error.to_string());
-            trace_provider_step_failed(&diagnostic);
-            let _ = send_failed_event(inner, sender, token, diagnostic).await;
-            return;
-        }
-    };
-
-    let activated_memories = if let Some(seed) = seed {
-        let candidates = {
-            let session = inner.session.lock().await;
-            session.memory_store().candidate_snapshot()
-        };
-        tracing::debug!(
-            category = "memory_candidate_count",
-            count = candidates.len(),
-            "runtime memory candidates collected"
-        );
-        if token.is_cancelled() {
-            trace_provider_step_cancelled();
-            let _ = send_cancelled_event(inner, sender).await;
-            return;
-        }
-
-        let activation_context = MemoryActivationContext::new(token.clone());
-        let activation_result = tokio::select! {
-            biased;
-            () = token.cancelled() => {
-                trace_provider_step_cancelled();
-                let _ = send_cancelled_event(inner, sender).await;
-                return;
-            }
-            result = inner
-                .memory
-                .activation_source
-                .activate(seed, candidates, activation_context) => result,
-        };
-        if token.is_cancelled() {
-            trace_provider_step_cancelled();
-            let _ = send_cancelled_event(inner, sender).await;
-            return;
-        }
-
-        match activation_result {
-            Ok(memories) => memories,
-            Err(error) => {
-                let diagnostic = diagnostic_from_text("memory_activation", error.to_string());
-                trace_provider_step_failed(&diagnostic);
-                let _ = send_failed_event(inner, sender, token, diagnostic).await;
-                return;
-            }
-        }
-    } else {
-        Vec::new()
-    };
-    tracing::debug!(
-        category = "activated_memory_count",
-        count = activated_memories.len(),
-        "runtime memories activated"
-    );
-
-    let (request_inputs, activation_epoch) = {
+    let request_inputs = {
         let mut session = inner.session.lock().await;
         if token.is_cancelled() {
             drop(session);
@@ -179,18 +109,10 @@ pub(super) async fn run_provider_step(
             let _ = send_cancelled_event(inner, sender).await;
             return;
         }
-        session.replace_activated_memories(activated_memories);
-        let activation_epoch = inner
-            .memory
-            .projection_epoch
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
         let request_inputs =
             match step_request_inputs_from_session(&session, inner.workspace_writable()) {
                 Ok(inputs) => inputs,
                 Err(error) => {
-                    session.replace_activated_memories(Vec::new());
-                    inner.memory.projection_epoch.fetch_add(1, Ordering::AcqRel);
                     let diagnostic = diagnostic_from_text(
                         "transcript_artifact",
                         format!("transcript artifact could not be read: {error}"),
@@ -202,18 +124,15 @@ pub(super) async fn run_provider_step(
                 }
             };
         session.plan_state_mut().record_prompt_delivered();
-        (request_inputs, activation_epoch)
+        request_inputs
     };
     let mut request_inputs =
         request_inputs.with_memory_context(inner.memory.frozen_context.clone());
-    let mut projection_guard =
-        ActivationProjectionGuard::new(Arc::clone(inner), token.clone(), activation_epoch);
     let provider = provider_config.provider();
     let generation_config =
         match generation_config.resolve_parallel_tool_calls(provider.capabilities()) {
             Ok(generation_config) => generation_config,
             Err(error) => {
-                clear_current_activated_memories(inner).await;
                 let diagnostic = diagnostic_from_text(
                     "provider_parallel_tool_calls_unsupported",
                     error.to_string(),
@@ -234,7 +153,6 @@ pub(super) async fn run_provider_step(
         Some(resolved) => match resolved.response_format() {
             Ok(format) => format,
             Err(error) => {
-                clear_current_activated_memories(inner).await;
                 let diagnostic = diagnostic_from_text("model_request", error.to_string());
                 trace_provider_step_failed(&diagnostic);
                 let _ = send_failed_event(inner, sender, token, diagnostic).await;
@@ -244,7 +162,6 @@ pub(super) async fn run_provider_step(
         None => None,
     };
     if !tool_specs.is_empty() && !provider.capabilities().supports_tool_calls() {
-        clear_current_activated_memories(inner).await;
         let diagnostic = diagnostic_from_text(
             "provider_tool_calls_unsupported",
             format!(
@@ -280,7 +197,6 @@ pub(super) async fn run_provider_step(
             request
         }
         Err(error) => {
-            clear_current_activated_memories(inner).await;
             let diagnostic = step_request_compile_diagnostic(&error);
             trace_provider_step_failed(&diagnostic);
             let _ = send_failed_event(inner, sender, token, diagnostic).await;
@@ -326,7 +242,6 @@ pub(super) async fn run_provider_step(
             error,
         );
         if automatic_compaction_enabled {
-            clear_current_activated_memories(inner).await;
             let diagnostic = diagnostic_from_text(
                 "auto_compaction",
                 format!(
@@ -390,7 +305,6 @@ pub(super) async fn run_provider_step(
             request_inputs = match refreshed {
                 Ok(inputs) => inputs.with_memory_context(inner.memory.frozen_context.clone()),
                 Err(error) => {
-                    clear_current_activated_memories(inner).await;
                     let diagnostic =
                         diagnostic_from_text("auto_compaction_projection", error.to_string());
                     trace_provider_step_failed(&diagnostic);
@@ -409,7 +323,6 @@ pub(super) async fn run_provider_step(
             ) {
                 Ok(request) => request,
                 Err(error) => {
-                    clear_current_activated_memories(inner).await;
                     let diagnostic = step_request_compile_diagnostic(&error);
                     trace_provider_step_failed(&diagnostic);
                     let _ = send_failed_event(inner, sender, token, diagnostic).await;
@@ -439,7 +352,6 @@ pub(super) async fn run_provider_step(
                         &request,
                         error,
                     );
-                    clear_current_activated_memories(inner).await;
                     let diagnostic = diagnostic_from_text(
                         "auto_compaction",
                         format!(
@@ -478,7 +390,6 @@ pub(super) async fn run_provider_step(
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(error) => {
-                    clear_current_activated_memories(inner).await;
                     let diagnostic = diagnostic_from_text("auto_compaction", error.to_string());
                     trace_provider_step_failed(&diagnostic);
                     let _ = send_failed_event(inner, sender, token, diagnostic).await;
@@ -578,7 +489,6 @@ pub(super) async fn run_provider_step(
     let stream_result = match stream_result {
         Some(result) => result,
         None => {
-            clear_current_activated_memories(inner).await;
             cancel_model_turn(inner, sender, turn_id).await;
             return;
         }
@@ -593,7 +503,6 @@ pub(super) async fn run_provider_step(
             stream
         }
         Err(error) => {
-            clear_current_activated_memories(inner).await;
             let error_kind = error.kind();
             tracing::debug!(
                 category = "provider_setup_error",
@@ -610,7 +519,6 @@ pub(super) async fn run_provider_step(
             return;
         }
     };
-    projection_guard.disarm();
 
     consume::consume_model_stream(
         inner,

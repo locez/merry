@@ -220,8 +220,6 @@ impl RuntimeBuilder {
                 progress_commentary: self.progress_commentary,
             },
             memory: MemoryState {
-                activation_source: self.memory_activation_source,
-                projection_epoch: AtomicU64::new(0),
                 durable: self.durable_memory,
                 maintenance_enabled: self.memory_maintenance,
                 frozen_context: memory_context,

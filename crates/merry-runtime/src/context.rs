@@ -67,13 +67,6 @@ pub enum ContextError {
         reason: &'static str,
     },
 
-    /// Internal memory text was provided without provenance metadata.
-    #[error("memory item {memory_id} has no provenance metadata")]
-    MemoryWithoutEvidence {
-        /// Memory identifier that failed provenance validation.
-        memory_id: String,
-    },
-
     /// A bounded context payload exceeded its maximum byte limit.
     #[error("{field} exceeds maximum size of {max_bytes} bytes")]
     PayloadTooLarge {

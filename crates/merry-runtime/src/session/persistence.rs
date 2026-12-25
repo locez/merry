@@ -305,7 +305,6 @@ impl SessionState {
     ) -> Result<(), SessionStoreError> {
         let snapshot = SessionContextSnapshot::new(
             self.context_entries.clone(),
-            Vec::new(),
             compacted_checkpoint.cloned(),
         );
         ContextCompiler::new()

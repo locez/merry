@@ -10,7 +10,6 @@ use super::super::journal_emission::{
     send_cancelled_event, send_compaction_started_event, send_failed_event,
     trace_provider_step_cancelled, trace_provider_step_failed,
 };
-use super::super::memory_activation::clear_current_activated_memories;
 use super::super::provider_request::{
     RequestContextBudget, StepRequestInputs, estimate_compaction_fixed_dynamic_tokens,
     step_request_compile_diagnostic,
@@ -349,7 +348,6 @@ async fn abort_with_diagnostic(
     token: &CancellationToken,
     diagnostic: ErrorInfo,
 ) -> CompactionPhaseOutcome {
-    clear_current_activated_memories(inner).await;
     trace_provider_step_failed(&diagnostic);
     let _ = send_failed_event(inner, sender, token, diagnostic).await;
     CompactionPhaseOutcome::Aborted
@@ -360,7 +358,6 @@ async fn abort_cancelled(
     inner: &Arc<RuntimeInner>,
     sender: &mpsc::Sender<RuntimeJournalEventBatch>,
 ) -> CompactionPhaseOutcome {
-    clear_current_activated_memories(inner).await;
     trace_provider_step_cancelled();
     let _ = send_cancelled_event(inner, sender).await;
     CompactionPhaseOutcome::Aborted

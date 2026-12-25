@@ -23,7 +23,7 @@ Merry is **runtime-first**. Ownership constrains new work without requiring unre
 |---|---|---|---|
 | **Contract** | `merry-core` | Shared IDs, errors, schemas, artifacts, journal/trajectory/event contracts | `merry-llm`, runtime, providers, composition, CLI, bindings |
 | **Model Boundary** | `merry-llm` | Provider traits, normalized requests/responses/events, capabilities, tool continuations | Runtime or concrete providers |
-| **Runtime** | `merry-runtime` | Source of truth for sessions, task ledger, artifacts, context compilation, memory activation, checkpoints, permission admission, tool execution, cancellation, lifecycle | Production deps on providers, CLI, facade, bindings, or wire types (test-only fixtures OK in dev-deps) |
+| **Runtime** | `merry-runtime` | Source of truth for sessions, task ledger, artifacts, context compilation, durable memory, checkpoints, permission admission, tool execution, cancellation, lifecycle | Production deps on providers, CLI, facade, bindings, or wire types (test-only fixtures OK in dev-deps) |
 | **Host / Resource Adapters** | `merry-process`, `merry-tools`, `merry-tools-macros`, `merry-mcp` | Platform process runners, workspace/MCP tool adapters, proc-macro boilerplate (re-exported via `merry`) | Session, ledger, artifact, or coding/permission policy state |
 | **Provider Adapters** | `merry-provider-openai`, `merry-provider-anthropic` | External protocol translation at `merry-llm` boundary; wire structs stay private | Runtime, CLI, facade, bindings, or another provider's protocol |
 | **Coding Composition** | `merry-coding` | Coding prompts, project rules, tool catalog, permission policy, validation, retry/recovery, final reporting | Parallel policy in facade/surfaces |
@@ -44,7 +44,7 @@ Merry is **runtime-first**. Ownership constrains new work without requiring unre
 ## Runtime, Context & Prompt-Cache Contracts
 
 - **Structured state**: Runtime state is the source of truth, not raw chat history. Summaries are navigation; exact evidence lives in artifacts/source reads. Tool output becomes artifacts and compact ledger updates, not permanent prompt text.
-- **Deterministic context**: Memory activation records why memory entered context; context compilation is deterministic and reproducible from stored state.
+- **Deterministic context**: Durable cross-session memory (`DurableMemory`) injects a session-frozen index (`frozen_context`) without mutating the cacheable prefix mid-session; context compilation is deterministic and reproducible from stored state.
 - **Prompt / KV cache reuse**: Any change to provider-visible request composition (system/developer text, segment order, tool names/descriptions/input schemas/order, output schemas) must assess prefix cache reuse:
   - Keep the request prefix and tool list/order stable throughout a session; place dynamic state after stable instructions and tool definitions.
   - **Never** dynamically add, remove, rename, rewrite, or reorder tools merely to reflect phase, role, permission, or UI state—enforce those via runtime admission or typed execution validation unless a genuinely different model contract requires a separate surface.

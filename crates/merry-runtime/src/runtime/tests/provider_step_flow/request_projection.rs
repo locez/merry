@@ -6,11 +6,6 @@ use crate::{
                 collect_step, completed_event_with, event_kind_names, failed_code, model_name,
                 model_tool_call, session_id,
             },
-            memory::{
-                assert_activated_memory_projection_cleared,
-                assert_activated_memory_projection_retained,
-                runtime_with_provider_and_single_memory,
-            },
             model_provider::{RecordingModelProvider, ScriptedModelProviderResponse},
             runtime_factories::runtime_with_provider,
         },
@@ -187,7 +182,7 @@ async fn user_text_burst_records_every_item_in_one_model_turn() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn dropping_step_during_provider_setup_with_held_session_lock_defers_projection_cleanup() {
+async fn dropping_step_during_provider_setup_with_held_session_lock_defers_turn_cleanup() {
     let (provider_started_tx, provider_started_rx) = oneshot::channel();
     let (provider_dropped_tx, provider_dropped_rx) = oneshot::channel();
     let provider = RecordingModelProvider::with_script(vec![
@@ -196,12 +191,9 @@ async fn dropping_step_during_provider_setup_with_held_session_lock_defers_proje
             dropped: provider_dropped_tx,
         },
     ]);
-    let (runtime, source) = runtime_with_provider_and_single_memory(
-        "runtime-memory-provider-setup-drop-spawned-cleanup",
+    let runtime = runtime_with_provider(
+        "runtime-provider-setup-drop-spawned-cleanup",
         provider.clone(),
-        "memory-provider-setup-drop-spawned",
-        "Activated memory is cleared by spawned cleanup when drop cannot lock session.",
-        "memory-provider-setup-drop-spawned-artifact",
     );
 
     let stream = runtime
@@ -214,14 +206,7 @@ async fn dropping_step_during_provider_setup_with_held_session_lock_defers_proje
         .await
         .expect("provider setup future should start");
 
-    assert_eq!(source.call_count(), 1);
     assert_eq!(provider.recorded_requests().len(), 1);
-    assert_activated_memory_projection_retained(
-        &runtime,
-        "memory-provider-setup-drop-spawned",
-        "Activated memory is cleared by spawned cleanup when drop cannot lock session.",
-    )
-    .await;
 
     let session = runtime.inner.session.lock().await;
     drop(stream);
@@ -230,14 +215,6 @@ async fn dropping_step_during_provider_setup_with_held_session_lock_defers_proje
         .expect("provider setup future should be aborted");
     tokio::task::yield_now().await;
 
-    let snapshot = crate::ContextCompiler::new()
-        .compile(&session.context_snapshot())
-        .expect("context compiles while cleanup waits for session lock")
-        .to_snapshot();
-    assert!(
-        snapshot.contains("memory:memory-provider-setup-drop-spawned"),
-        "projection should remain while spawned cleanup is waiting for session lock; snapshot:\n{snapshot}"
-    );
     assert_eq!(
         session.model_turn_status(ModelTurnId::new(1)),
         Some(ModelTurnStatus::InProgress),
@@ -259,7 +236,6 @@ async fn dropping_step_during_provider_setup_with_held_session_lock_defers_proje
         tokio::task::yield_now().await;
     }
 
-    assert_activated_memory_projection_cleared(&runtime).await;
     assert_eq!(
         runtime
             .inner

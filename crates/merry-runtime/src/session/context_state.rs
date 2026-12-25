@@ -1,13 +1,10 @@
 use super::SessionState;
-#[cfg(test)]
-use crate::memory::{MemoryError, MemoryItem};
 use crate::{
     RuntimeError,
     context::{
         ContextCompiler, ContextEntry, ContextError, ContextSummary, GlobalInstructions,
         ProjectRules, SessionContextSnapshot, TaskAnchor,
     },
-    memory::{ActivatedMemory, MemoryStore},
     skill::SkillCatalog,
 };
 
@@ -36,7 +33,6 @@ impl SessionState {
         candidate_entries.push(ContextEntry::summary(summary));
         let candidate_snapshot = SessionContextSnapshot::new(
             candidate_entries.clone(),
-            self.activated_memories.clone(),
             self.compacted_checkpoint.clone(),
         );
         ContextCompiler::new().compile(&candidate_snapshot)?;
@@ -91,44 +87,17 @@ impl SessionState {
     ) -> Result<(), ContextError> {
         let mut candidate_entries = self.context_entries.clone();
         candidate_entries.push(entry.clone());
-        let candidate_snapshot = SessionContextSnapshot::new(
-            candidate_entries,
-            self.activated_memories.clone(),
-            self.compacted_checkpoint.clone(),
-        );
+        let candidate_snapshot =
+            SessionContextSnapshot::new(candidate_entries, self.compacted_checkpoint.clone());
         ContextCompiler::new().compile(&candidate_snapshot)?;
 
         self.context_entries.push(entry);
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn record_memory_item(&mut self, item: MemoryItem) -> Result<(), MemoryError> {
-        self.memory_store.record(item)
-    }
-
-    pub(crate) fn memory_store(&self) -> &MemoryStore {
-        &self.memory_store
-    }
-
-    #[cfg(test)]
-    pub(crate) fn record_activated_memory(&mut self, memory: ActivatedMemory) {
-        self.activated_memories.push(memory);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn record_activated_memories(&mut self, memories: Vec<ActivatedMemory>) {
-        self.activated_memories.extend(memories);
-    }
-
-    pub(crate) fn replace_activated_memories(&mut self, memories: Vec<ActivatedMemory>) {
-        self.activated_memories = memories;
-    }
-
     pub(crate) fn context_snapshot(&self) -> SessionContextSnapshot {
         SessionContextSnapshot::new(
             self.context_entries.clone(),
-            self.activated_memories.clone(),
             self.compacted_checkpoint.clone(),
         )
     }

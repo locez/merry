@@ -31,7 +31,6 @@ mod handoff_tool_execution;
 mod interactive_settings;
 mod journal_emission;
 mod journal_persistence;
-mod memory_activation;
 mod memory_maintenance;
 mod model_output;
 mod model_turn_lifecycle;
@@ -72,8 +71,6 @@ use self::diagnostics::{
 };
 #[cfg(test)]
 use self::journal_emission::send_cancelled_event;
-#[cfg(test)]
-use self::memory_activation::memory_activation_seed_from_step_input;
 #[cfg(test)]
 use self::provider_request::{request_context_budget, step_usage_context_snapshot};
 pub(crate) use self::state::RuntimeInner;

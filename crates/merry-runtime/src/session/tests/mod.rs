@@ -1,13 +1,5 @@
 use super::{ModelTurnStatus, SessionState, TranscriptItem};
-use crate::{
-    CitationCompactionInput, CitationCompactionPolicy, RuntimeError, TaskAnchor,
-    context::ContextCompiler,
-    memory::{
-        ActivatedMemory, MemoryActivationProvenance, MemoryActivationReason, MemoryActivationScore,
-        MemoryActivationSourceKind, MemoryEvidence, MemoryId, MemoryItem, MemoryItemSelection,
-        MemoryScope,
-    },
-};
+use crate::{CitationCompactionInput, CitationCompactionPolicy, RuntimeError, TaskAnchor};
 use merry_core::{
     ErrorInfo, PendingToolCall, PendingToolCallBatch, RuntimeJournalPayload, SessionId,
     ToolCallArguments, ToolCallBatchId, ToolCallId, ToolCallResult, ToolName, ToolOutput,
@@ -16,7 +8,6 @@ use serde_json::json;
 
 mod checkpoint_refs;
 mod compaction;
-mod context_memory;
 mod lifecycle;
 mod model_tool_content;
 mod persistence;
@@ -115,57 +106,4 @@ impl SessionStateTestExt for SessionState {
 fn test_turn_diagnostic(error: RuntimeError) -> ErrorInfo {
     ErrorInfo::new("test_model_turn", &error.to_string())
         .expect("test model turn diagnostic should be valid")
-}
-
-fn memory_id(value: &str) -> MemoryId {
-    MemoryId::new(value).expect("valid memory id")
-}
-
-fn activated_memory(id: &str) -> ActivatedMemory {
-    activated_memory_with_details(id, format!("{id} text"), 1, 0, 0.5)
-}
-
-fn activated_memory_with_details(
-    id: &str,
-    text: impl Into<String>,
-    matches: usize,
-    priority: i32,
-    confidence: f32,
-) -> ActivatedMemory {
-    let item = MemoryItem::new(
-        memory_id(id),
-        MemoryScope::Session,
-        text,
-        vec![memory_evidence("primary source", &format!("{id}-source"))],
-        MemoryItemSelection::new(vec!["topic".to_owned()], confidence, priority, None)
-            .expect("valid memory selection"),
-    )
-    .expect("valid memory item");
-    let score =
-        MemoryActivationScore::new(matches, priority, confidence).expect("valid memory score");
-    ActivatedMemory::new(
-        item,
-        score,
-        vec![
-            MemoryActivationReason::ScopeAllowed,
-            MemoryActivationReason::trigger_matched("topic").expect("valid trigger"),
-            MemoryActivationReason::ranked(score),
-        ],
-        provenance(),
-    )
-    .expect("valid activated memory")
-}
-
-fn provenance() -> MemoryActivationProvenance {
-    MemoryActivationProvenance::new(
-        "topic",
-        vec![MemoryScope::Session, MemoryScope::Task, MemoryScope::Step],
-        MemoryActivationSourceKind::UserQuery,
-        "user request",
-    )
-    .expect("valid memory provenance")
-}
-
-fn memory_evidence(label: &str, source: &str) -> MemoryEvidence {
-    MemoryEvidence::new(label, source).expect("valid memory evidence")
 }

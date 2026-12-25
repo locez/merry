@@ -335,7 +335,7 @@ async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() 
         .expect("load");
     let transcript = loaded.provider_transcript_snapshot();
     let empty_context = ContextCompiler::new()
-        .compile(&SessionContextSnapshot::new(Vec::new(), Vec::new(), None))
+        .compile(&SessionContextSnapshot::new(Vec::new(), None))
         .expect("empty context compiles");
     let prompt_profile = PromptProfile::default();
     let compiled = compile_step_model_request(StepModelRequestParts {

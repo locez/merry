@@ -17,7 +17,6 @@ use crate::{
                 RuntimeSessionStateTestExt, completed_event_with, named_model,
                 permission_review_completed_event, session_id,
             },
-            memory::record_prior_failed_tool_result,
             model_provider::{RecordingModelProvider, ScriptedModelProviderResponse},
             process::{
                 FakeProcessRunner, RecordingPermissionedProcessRunnerFactory,
@@ -26,8 +25,8 @@ use crate::{
             tool_helpers::{
                 denied_action_content, event_kind_names_for_tool_execution,
                 invalid_permission_pending_tool_call, path_permission_pending_tool_call,
-                register_permission_pending_tool_with_builder, resolved_artifact_json,
-                resolved_tool_result,
+                record_prior_failed_tool_result, register_permission_pending_tool_with_builder,
+                resolved_artifact_json, resolved_tool_result,
             },
         },
     },

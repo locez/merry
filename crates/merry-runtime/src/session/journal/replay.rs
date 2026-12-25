@@ -302,7 +302,6 @@ async fn session_from_journal_inner(
         session_id: session_id.clone(),
         next_sequence: state.next_sequence,
         session_started,
-        memory_store: crate::memory::MemoryStore::new(),
         skill_catalog: None,
         global_instructions: None,
         project_rules: None,
@@ -316,7 +315,6 @@ async fn session_from_journal_inner(
             .map(context_entry_from_journal)
             .collect::<Result<Vec<_>, _>>()?,
         construction_context_ids: BTreeSet::new(),
-        activated_memories: Vec::new(),
         plan_state,
         todo_list,
         transcript,

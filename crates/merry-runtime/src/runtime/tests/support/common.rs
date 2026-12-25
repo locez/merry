@@ -1,6 +1,5 @@
 use crate::{
     PermissionReviewMode, RuntimeError, RuntimeModelRole, RuntimeTrustLevel,
-    memory::MemoryActivationSource,
     model_config::RuntimeModelConfigs,
     process::AcceptedLocalWorkspaceProcessAdmission,
     runtime::{
@@ -117,7 +116,6 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
     session_id: SessionId,
     event_buffer_size: NonZeroUsize,
     model_configs: RuntimeModelConfigs,
-    memory_activation_source: Arc<dyn MemoryActivationSource>,
 ) -> RuntimeInner {
     let session = runtime_session(session_id.clone());
     let trajectory = crate::trajectory::RuntimeObservability::new(session_id.clone(), Vec::new());
@@ -161,8 +159,6 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
             progress_commentary: false,
         },
         memory: MemoryState {
-            activation_source: memory_activation_source,
-            projection_epoch: AtomicU64::new(0),
             durable: None,
             maintenance_enabled: false,
             frozen_context: None,
@@ -212,7 +208,6 @@ pub(in crate::runtime::tests) fn runtime_inner() -> RuntimeInner {
         SessionId::new("runtime-send-test").expect("valid session id"),
         NonZeroUsize::new(1).expect("non-zero buffer"),
         RuntimeModelConfigs::default(),
-        Arc::new(crate::memory::StoredMemoryActivationSource),
     )
 }
 

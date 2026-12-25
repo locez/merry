@@ -6,7 +6,6 @@ use crate::{
     IntoSessionStore, LivePermissionGovernance, LoadedSession, ProcessRunner, ProjectRules,
     PromptProfile, RuntimeCapabilities, RuntimeError, RuntimeModelRole, RuntimeProfile,
     SessionReservation, SessionStore, SkillCatalog, TaskAnchor, ToolAdmission,
-    memory::{MemoryActivationSource, StoredMemoryActivationSource},
     model_config::RuntimeModelConfigs,
     permission::{
         PermissionAdmissionSource, PermissionReviewMode, PermissionReviewRules, RuntimeTrustLevel,
@@ -65,7 +64,6 @@ pub struct RuntimeBuilder {
     project_rules: Option<ProjectRules>,
     task_anchor: Option<TaskAnchor>,
     compacted_checkpoint: Option<CompactedCheckpoint>,
-    memory_activation_source: Arc<dyn MemoryActivationSource>,
     allow_bridge_tools: bool,
     allow_low_risk_apply_patches: bool,
     allow_permissioned_network_tools: bool,
@@ -131,7 +129,6 @@ impl RuntimeBuilder {
             project_rules: None,
             task_anchor: None,
             compacted_checkpoint: None,
-            memory_activation_source: Arc::new(StoredMemoryActivationSource),
             allow_bridge_tools: false,
             allow_low_risk_apply_patches: false,
             allow_permissioned_network_tools: false,

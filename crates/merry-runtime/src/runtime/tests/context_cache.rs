@@ -1,13 +1,12 @@
 use crate::{
-    CheckpointDecision, CitationCompactionPolicy, CompactedCheckpoint, GlobalInstructions,
-    RuntimeModelRole, StepContext,
+    CheckpointDecision, CitationCompactionPolicy, CompactedCheckpoint, ContextEntry,
+    ContextSummary, GlobalInstructions, RuntimeModelRole, StepContext,
     runtime::{
         CompactionConfig, Runtime, request_context_budget,
         tests::support::{
             common::{collect_step, completed_event_with, model_name, named_model, session_id},
-            memory::{ScriptedMemoryActivationSource, activated_memory},
             model_provider::{RecordingModelProvider, ScriptedModelProviderResponse},
-            runtime_factories::runtime_with_provider_and_memory_source,
+            runtime_factories::runtime_with_provider,
         },
     },
 };
@@ -91,21 +90,12 @@ async fn requests_append_to_the_actual_provider_input_until_checkpoint_replaceme
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn checkpoint_prefix_stays_byte_stable_when_activated_memory_changes() {
-    let checkpoint_text = "fixed checkpoint before changing memory";
-    let memory_text = "This memory appears in the first request only.";
-    let memory = activated_memory(
-        "memory-first-request-only",
-        memory_text,
-        "memory-first-request-only-artifact",
-    );
-    let source = ScriptedMemoryActivationSource::new(vec![vec![memory], Vec::new()]);
+async fn checkpoint_prefix_stays_byte_stable_when_dynamic_context_changes() {
+    let checkpoint_text = "fixed checkpoint before changing dynamic context";
+    let dynamic_summary_text =
+        "This dynamic context summary appears from the second request onward.";
     let provider = RecordingModelProvider::new();
-    let runtime = runtime_with_provider_and_memory_source(
-        "runtime-checkpoint-prefix-stability",
-        provider.clone(),
-        source,
-    );
+    let runtime = runtime_with_provider("runtime-checkpoint-prefix-stability", provider.clone());
     runtime
         .inner
         .session
@@ -116,19 +106,32 @@ async fn checkpoint_prefix_stays_byte_stable_when_activated_memory_changes() {
         );
 
     collect_step(&runtime, "First topic request.", StepContext::default()).await;
+    runtime
+        .record_context_entry(ContextEntry::summary(
+            ContextSummary::new("summary-second-request", dynamic_summary_text)
+                .expect("valid summary"),
+        ))
+        .await
+        .expect("dynamic context summary should record");
     collect_step(&runtime, "Second topic request.", StepContext::default()).await;
 
     let requests = provider.recorded_requests();
     assert_eq!(requests.len(), 2);
-    assert!(input_contains_text(requests[0].input(), memory_text));
-    assert!(!input_contains_text(requests[1].input(), memory_text));
+    assert!(!input_contains_text(
+        requests[0].input(),
+        dynamic_summary_text
+    ));
+    assert!(input_contains_text(
+        requests[1].input(),
+        dynamic_summary_text
+    ));
 
     let first_checkpoint = checkpoint_item_index(requests[0].input(), checkpoint_text);
     let second_checkpoint = checkpoint_item_index(requests[1].input(), checkpoint_text);
     assert_eq!(
         &requests[0].input()[..=first_checkpoint],
         &requests[1].input()[..=second_checkpoint],
-        "stable instructions and the checkpoint item must remain byte-identical even when later memory changes"
+        "stable instructions and the checkpoint item must remain byte-identical even when later dynamic context changes"
     );
     assert_eq!(requests[0].tools(), requests[1].tools());
 }
@@ -541,29 +544,10 @@ async fn compaction_preserves_native_tool_items_and_indexes_only_covered_evidenc
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn transcript_prefix_stays_byte_identical_when_plan_control_and_activated_memory_change() {
+async fn transcript_prefix_stays_byte_identical_when_plan_control_and_dynamic_context_change() {
     let checkpoint_text = "fixed checkpoint before transcript";
-    let memory_turn_two = activated_memory(
-        "memory-turn-two",
-        "Activated only on turn two.",
-        "memory-turn-two-artifact",
-    );
-    let memory_turn_three = activated_memory(
-        "memory-turn-three",
-        "Activated only on turn three.",
-        "memory-turn-three-artifact",
-    );
-    let source = ScriptedMemoryActivationSource::new(vec![
-        Vec::new(),
-        vec![memory_turn_two],
-        vec![memory_turn_three],
-    ]);
     let provider = RecordingModelProvider::new();
-    let runtime = runtime_with_provider_and_memory_source(
-        "runtime-transcript-prefix-stability",
-        provider.clone(),
-        source,
-    );
+    let runtime = runtime_with_provider("runtime-transcript-prefix-stability", provider.clone());
     runtime
         .inner
         .session
@@ -588,9 +572,16 @@ async fn transcript_prefix_stays_byte_identical_when_plan_control_and_activated_
         .activate_pending_plan_mode_for_prompt()
         .await
         .expect("plan mode activates");
+    runtime
+        .record_context_entry(ContextEntry::summary(
+            ContextSummary::new("summary-turn-two", "Dynamic summary added on turn two.")
+                .expect("valid summary"),
+        ))
+        .await
+        .expect("turn two summary records");
     collect_step(
         &runtime,
-        "Second turn with plan and memory v1.",
+        "Second turn with plan and dynamic context v1.",
         StepContext::default(),
     )
     .await;
@@ -599,9 +590,16 @@ async fn transcript_prefix_stays_byte_identical_when_plan_control_and_activated_
         .set_plan_mode(false, false)
         .await
         .expect("plan mode disables");
+    runtime
+        .record_context_entry(ContextEntry::summary(
+            ContextSummary::new("summary-turn-three", "Dynamic summary added on turn three.")
+                .expect("valid summary"),
+        ))
+        .await
+        .expect("turn three summary records");
     collect_step(
         &runtime,
-        "Third turn after plan exit and memory v2.",
+        "Third turn after plan exit and dynamic context v2.",
         StepContext::default(),
     )
     .await;
@@ -611,7 +609,7 @@ async fn transcript_prefix_stays_byte_identical_when_plan_control_and_activated_
 
     // Every request after turn 1 must preserve the exact byte-identical prefix
     // through the first turn's transcript (stable prefix + checkpoint + turn 1
-    // user/assistant messages), even though `plan_control` and per-turn
+    // user/assistant messages), even though `plan_control` and
     // `compiled_context` mutated between turns 2 and 3.
     let turn_two_input = requests[1].input();
     let turn_three_input = requests[2].input();
@@ -631,7 +629,7 @@ async fn transcript_prefix_stays_byte_identical_when_plan_control_and_activated_
     assert_eq!(
         &turn_two_input[..=turn_one_transcript_end],
         &turn_three_input[..=turn_one_transcript_end],
-        "stable prefix, checkpoint, and prior transcript must stay byte-identical when plan_control and activated memory mutate"
+        "stable prefix, checkpoint, and prior transcript must stay byte-identical when plan_control and dynamic context mutate"
     );
 
     let turn_two_context_index = turn_two_input
@@ -640,13 +638,20 @@ async fn transcript_prefix_stays_byte_identical_when_plan_control_and_activated_
             matches!(
                 item,
                 merry_llm::ModelInputItem::Message(message)
-                    if message.content().as_text().contains("Activated only on turn two.")
+                    if message
+                        .content()
+                        .as_text()
+                        .contains("Dynamic summary added on turn two.")
             )
         })
-        .expect("turn 2 should include its activated memory");
+        .expect("turn 2 should include its dynamic summary");
     assert!(
         turn_two_context_index > turn_one_transcript_end,
         "volatile compiled_context must appear after prior transcript"
+    );
+    assert!(
+        input_contains_text(turn_three_input, "Dynamic summary added on turn three."),
+        "turn 3 should include its updated dynamic summary"
     );
 }
 

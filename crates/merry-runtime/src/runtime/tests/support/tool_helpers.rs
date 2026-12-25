@@ -9,7 +9,7 @@ use crate::{
 };
 use merry_core::{
     PendingToolCall, RuntimeJournalEvent, RuntimeJournalPayload, ToolCallArguments, ToolCallId,
-    ToolInputSchema, ToolName, ToolSpec,
+    ToolCallResultStatus, ToolInputSchema, ToolName, ToolOutput, ToolSpec,
 };
 use schemars::Schema;
 use serde_json::json;
@@ -266,6 +266,38 @@ pub(in crate::runtime::tests) fn assert_sanitized_policy_denial_content(
     assert!(content.get("provider_response").is_none());
     assert!(content.get("wire").is_none());
     assert!(content.get("previous_response_id").is_none());
+}
+
+pub(in crate::runtime::tests) fn record_prior_failed_tool_result(runtime: &Runtime, content: &str) {
+    let mut session = runtime
+        .inner
+        .session
+        .try_lock()
+        .expect("session lock is free");
+    let call = PendingToolCall::new(
+        ToolCallId::new("call-prior-process").expect("valid tool call id"),
+        ToolName::new("process_command").expect("valid tool name"),
+        ToolCallArguments::try_from(serde_json::json!({
+            "command": "cargo test",
+            "cwd": "."
+        }))
+        .expect("valid arguments"),
+    );
+    session
+        .record_test_tool_call_pending(call.clone())
+        .expect("prior pending call records");
+    session
+        .submit_tool_execution_outcome(
+            call.id(),
+            ToolCallResultStatus::Failed,
+            ToolOutput::json(content.to_owned()),
+            Some(
+                merry_core::ErrorInfo::new("process_action_failed", "process action failed")
+                    .expect("valid diagnostic"),
+            ),
+            None,
+        )
+        .expect("prior failed tool result records");
 }
 
 pub(in crate::runtime::tests) fn event_kind_names_for_tool_execution(

@@ -230,7 +230,7 @@ mod tests {
         };
 
         let empty_ctx = ContextCompiler::new()
-            .compile(&SessionContextSnapshot::new(Vec::new(), Vec::new(), None))
+            .compile(&SessionContextSnapshot::new(Vec::new(), None))
             .unwrap();
         let request = compile_step_model_request(StepModelRequestParts {
             input: &StepInput::user_text("hello").unwrap(),

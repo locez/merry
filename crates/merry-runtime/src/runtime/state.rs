@@ -2,7 +2,6 @@ use super::config::{CompactionConfig, HistoryRetention};
 use crate::{
     AcceptedLocalWorkspaceProcessAdmission, ProcessRunner, RuntimeCapabilities, RuntimeModelRole,
     SessionStore,
-    memory::MemoryActivationSource,
     model_config::{ModelProviderConfig, RuntimeModelConfigs},
     permission::{
         LivePermissionGovernance, MAX_RECORDED_PERMISSION_DECISIONS, PermissionActor,
@@ -114,10 +113,8 @@ impl ModelContextState {
     }
 }
 
-/// Ephemeral memory activation and durable memory maintenance state.
+/// Durable memory and background maintenance state.
 pub(super) struct MemoryState {
-    pub(super) activation_source: Arc<dyn MemoryActivationSource>,
-    pub(super) projection_epoch: AtomicU64,
     pub(super) durable: Option<Arc<crate::DurableMemory>>,
     pub(super) maintenance_enabled: bool,
     pub(super) frozen_context: Option<Arc<str>>,

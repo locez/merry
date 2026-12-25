@@ -1,5 +1,4 @@
 use super::ContextError;
-use crate::memory::ActivatedMemory;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
@@ -59,29 +58,22 @@ pub(crate) fn stable_content_hash(bytes: &[u8]) -> String {
 #[derive(Debug, Clone)]
 pub struct SessionContextSnapshot {
     entries: Vec<ContextEntry>,
-    memories: Vec<ActivatedMemory>,
     compacted_checkpoint: Option<CompactedCheckpoint>,
 }
 
 impl SessionContextSnapshot {
     pub(crate) fn new(
         entries: Vec<ContextEntry>,
-        memories: Vec<ActivatedMemory>,
         compacted_checkpoint: Option<CompactedCheckpoint>,
     ) -> Self {
         Self {
             entries,
-            memories,
             compacted_checkpoint,
         }
     }
 
     pub(super) fn entries(&self) -> &[ContextEntry] {
         &self.entries
-    }
-
-    pub(super) fn memories(&self) -> &[ActivatedMemory] {
-        &self.memories
     }
 
     pub(super) fn compacted_checkpoint(&self) -> Option<&CompactedCheckpoint> {
@@ -96,9 +88,9 @@ impl SessionContextSnapshot {
 
 /// Structured input item for the public context compiler view.
 ///
-/// The MVP public view has only summary/note entries. Crate-internal projections,
-/// including activated memory, are carried by [`SessionContextSnapshot`] rather
-/// than exposed as public entries.
+/// The MVP public view has only summary/note entries. Crate-internal projections
+/// are carried by [`SessionContextSnapshot`] rather than exposed as public
+/// entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextEntry {
     /// A compact runtime context summary or dynamic note.
