@@ -30,8 +30,8 @@ pub(super) fn subagent_tool_specs_with_roles(
         format!("Use `role` to pick an enabled specialist role ({list}).")
     };
     let spawn_description = format!(
-        "Spawn one or more bounded child agents for independent, parallel, or context-heavy tasks. \
-         Terminal child results are delivered automatically on the next model turn as a `<subagent-notification>` block with inlined conclusions and changed_paths; set `wait` to `all` or `any` only when you need results inline before continuing (if the foreground wait budget expires or the turn is interrupted, children keep running in the background — do not spawn duplicates). \
+        "Spawn one or more bounded child agents for independent, parallel, or context-heavy tasks. Never spawn one child to check on another. \
+         Terminal child results are delivered automatically on the next model turn as a `<subagent-notification>` block with inlined conclusions, changed_paths, and executed command receipts; set `wait` to `all` or `any` only when you need results inline before continuing (if the foreground wait budget expires or the turn is interrupted, children keep running in the background — do not spawn duplicates). \
          {roles_clause} \
          {CHILD_BLOCKED_RESUME_GUIDANCE} \
          Keep `tasks[].task` self-contained with the objective, key file paths/line numbers, ruled-out paths, and desired report format; use optional `name` for a short label and `reasoning_effort` to override reasoning effort. \

@@ -223,6 +223,16 @@ fn spawn_schema_validates_task_length() {
 fn subagent_tool_descriptions_explain_slimmed_contract_and_anti_micromanagement() {
     let specs = subagent_tool_specs().expect("subagent tools build");
     assert!(specs[0].description().contains("<subagent-notification>"));
+    assert!(
+        specs[0]
+            .description()
+            .contains("inlined conclusions, changed_paths, and executed command receipts")
+    );
+    assert!(
+        specs[0]
+            .description()
+            .contains("Never spawn one child to check on another.")
+    );
     assert!(specs[0].description().contains("send_subagent_message"));
     assert!(specs[0].description().contains("explore"));
     assert!(specs[0].description().contains("coder"));
@@ -236,6 +246,9 @@ fn subagent_tool_descriptions_explain_slimmed_contract_and_anti_micromanagement(
     );
     let schema = serde_json::to_string(specs[0].input_schema()).expect("schema serializes");
     assert!(schema.contains("read-only roles remain read-only"));
+    assert!(schema.contains("lower effort for mechanical bounded lookups"));
+    assert!(schema.contains("higher effort for hard root-cause diagnosis"));
+    assert!(schema.contains("omit by default"));
 }
 
 #[test]

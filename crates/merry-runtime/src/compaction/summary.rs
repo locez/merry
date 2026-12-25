@@ -202,7 +202,8 @@ pub(crate) fn is_degenerate_summary(raw_summary: &str) -> bool {
 pub(crate) fn format_continuation(cleaned_summary: &str, segment_hint: Option<&str>) -> String {
     let mut text = format!(
         "This session is being continued from a previous conversation that ran out of context. \
-         The summary below covers the earlier portion of the conversation.\n\n{cleaned_summary}"
+         The summary below covers the earlier portion of the conversation. \
+         Resume seamlessly from this state without re-narrating or apologizing for the compaction break.\n\n{cleaned_summary}"
     );
     if let Some(hint) = segment_hint {
         text.push_str("\n\n");
@@ -295,6 +296,7 @@ mod tests {
     fn continuation_names_the_segment_directory_when_one_was_written() {
         let text = format_continuation("kept the auth decision", Some("read /tmp/compaction"));
         assert!(text.contains("continued from a previous conversation"));
+        assert!(text.contains("Resume seamlessly from this state without re-narrating"));
         assert!(text.contains("kept the auth decision"));
         assert!(text.contains("read /tmp/compaction"));
     }

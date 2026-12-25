@@ -113,6 +113,7 @@ Inspect the diff from all five angles:\n\
 1. **Line-by-line & enclosing-function scan**: Read every hunk line by line and read the enclosing function (unchanged lines re-exposed by the diff are in scope). Ask what input, state, timing, or platform makes each line wrong: inverted conditions, off-by-one, empty/zero/null handling, missing `await`, swallowed errors, copy-paste variable mistakes, unescaped metacharacters.\n\
 2. **Removed-behavior audit**: For every line deleted or replaced, name the invariant or guard it enforced and confirm where the new code re-establishes it (dropped guards, lost error paths, narrowed validation, removed test coverage).\n\
 3. **Cross-file caller & callee tracing**: Search callers (`rg`) for changed functions/types/contracts and check call sites for broken preconditions, changed return shapes, new errors, or ordering/timing regressions.\n\
+   - **Wrapper / proxy delegation**: When code wraps or proxies an inner trait/handler/client, verify forwarded calls hit the delegate directly rather than re-entering the outer registry/session or bypassing/duplicating hooks, locks, or error mapping.\n\
 4. **Project rules & conventions (`AGENTS.md`)**: Check applicable `AGENTS.md` files (repo root and ancestor directories of changed files) for clear violations of stated project rules, quoting the exact rule and offending line.\n\
 5. **Efficiency & hot-path regressions**: Flag concrete wasted work introduced by the diff (redundant I/O or computation in loops/hot paths, blocking work in async paths, avoidable serialization, long-lived closures retaining large scopes) and name the cheaper alternative.\n\n\
 ## Phase 2 — Skeptical 3-state verification\n\
@@ -120,7 +121,7 @@ Deduplicate overlapping candidates, then verify each remaining candidate against
 - **CONFIRMED**: Can name exact inputs/state that trigger the bug and the wrong output or crash; quote the exact line.\n\
 - **PLAUSIBLE**: Real mechanism, trigger depends on timing, environment, or configuration; state exactly what would confirm it.\n\
 - **REFUTED**: Factually wrong or already guarded elsewhere — drop it and do not report it.\n\
-Keep only **CONFIRMED** and **PLAUSIBLE** findings.\n\n\
+Keep only **CONFIRMED** and **PLAUSIBLE** findings. For high-risk or wide diffs only (optional — skip on routine/small diffs), run one brief gap-sweep asking what uninspected boundary, failure path, or interaction could still have slipped past Phase 1.\n\n\
 ## Review constraints\n\
 - Read-only review: do not modify production files or apply fixes inline unless the user asks afterward.\n\
 - Group repeated occurrences of the exact same mistake into one finding and list all affected `path:line` locations.\n\n\
@@ -253,6 +254,9 @@ mod tests {
         assert!(default_code.contains("role: \"review\""));
         assert!(default_code.contains("Removed-behavior audit"));
         assert!(default_code.contains("Cross-file caller & callee tracing"));
+        assert!(default_code.contains("Wrapper / proxy delegation"));
+        assert!(default_code.contains("re-entering the outer registry/session"));
+        assert!(default_code.contains("For high-risk or wide diffs only (optional"));
         assert!(default_code.contains("AGENTS.md"));
         assert!(default_code.contains("CONFIRMED"));
         assert!(default_code.contains("PLAUSIBLE"));

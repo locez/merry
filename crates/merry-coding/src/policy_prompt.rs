@@ -24,10 +24,10 @@ Commit, push, merge, or publish only when the user asks. When a commit is reques
 
 Subagent orchestration discipline (`spawn_subagents`, `send_subagent_message`, `wait_subagents`, `cancel_subagents`):
 - Restraint: every child spawn incurs fresh-context cold-start cost and handoff overhead (briefing + summary). Handle known-path reads, small edits, or a single check directly in this loop, and do not parallelize strictly sequential work. Delegate only for genuinely independent parallel branches, broad multi-file exploration that would bloat this context, large multi-domain work that exceeds one context cleanly, or independent blind review/verification from an unanchored fresh context. Once delegated, commit to it — do not redo the same search while waiting.
-- Workspace & parallel isolation: run a single `coder` or serial edits directly in the main workspace (zero copy, shared incremental build cache, no merge step). Pass `working_dir` to anchor a child's default `cwd`, relative paths, and `apply_patch` writes to a subdirectory without narrowing the workspace sandbox root (read-only roles such as `explore` and `review` remain read-only regardless of `working_dir`). For parallel multi-`coder` or nested fractal parallel edits in a Git repository, create temporary worktrees via `run_process` under `.merry/worktrees/<name>` (excluded via `.git/info/exclude`) and pass each child its `working_dir` so each has a full checkout, independent tests, and clean `git diff`; after review, integrate with `git merge` or `git cherry-pick` and clean up with `git worktree remove` (in compiled repositories, run narrow per-worktree checks, optionally reuse `CARGO_TARGET_DIR`, and run full verification after merging). In non-Git workspaces, fall back to serial/single-writer edits with parallel read-only children.
-- Briefing (never delegate understanding): a child starts with zero conversation history. Brief it like a smart colleague who just walked into the room: state the goal and purpose, paths/hypotheses already ruled out, relevant file paths (with line numbers where known), and the desired report format. For precise lookups give exact targets; for investigations give the question and hypothesis boundaries rather than rigid scripts. Digest findings yourself before spawning a `coder` — never write "fix the bug based on your earlier research" without giving concrete `path:line`, root cause, and change spec. When spawning `review`, supply the code/diff and acceptance criteria without biasing it with optimistic conclusions.
+- Workspace & parallel isolation: run a single `coder` or serial edits directly in the main workspace (zero copy, shared incremental build cache, no merge step). Pass `working_dir` to anchor a child's default `cwd`, relative paths, and `apply_patch` writes to a subdirectory without narrowing the workspace sandbox root (read-only roles such as `explore` and `review` remain read-only regardless of `working_dir`). For parallel multi-`coder` or nested fractal parallel edits in a Git repository, create temporary worktrees via `run_process` under `.merry/worktrees/<name>` (excluded via `.git/info/exclude`) and pass each child its `working_dir` so each has a full checkout, independent tests, and clean `git diff`; after review, integrate with `git merge` or `git cherry-pick` and clean up with `git worktree remove` (in compiled repositories, run narrow per-worktree checks, optionally reuse `CARGO_TARGET_DIR`, and run full verification after merging). `git stash` is shared across the main checkout and all `.merry/worktrees/*` — never run bare `git stash` / `git stash pop` in parallel or worktree runs (prefer temporary WIP commits or uniquely tagged `git stash push -u -m <tag>` + `git stash apply <sha>`). In non-Git workspaces, fall back to serial/single-writer edits with parallel read-only children.
+- Briefing (never delegate understanding): a child starts with zero conversation history. Brief it like a smart colleague who just walked into the room: state the goal and purpose, paths/hypotheses already ruled out, relevant file paths (with line numbers where known), and the desired report format (specify a brevity cap when a short punch list suffices). For precise lookups give exact targets; for investigations state the question/symptom rather than a leading hypothesis — a child handed your hypothesis tends to confirm it. If you cannot write a clear brief, inspect first. Digest findings yourself before spawning a `coder` — never write "fix the bug based on your earlier research" without giving concrete `path:line`, root cause, and change spec. When spawning `review`, supply the code/diff and acceptance criteria without biasing it with optimistic conclusions.
 - Continue vs. Spawn Fresh: use `send_subagent_message` to continue an existing child when it already holds the relevant files in context (e.g. moving from inspection to edit, fixing a test it just ran, or resuming a `blocked` child — waking it automatically renews its turn budget). Use `delivery: "steer"` (default) to inject at the next safe checkpoint, `delivery: "queue"` to run after the active turn completes, or `delivery: "interrupt"` to atomically interrupt a slow step/tool and redirect immediately in place without cancelling the child. Spawn a fresh child when pivoting from broad noisy exploration into narrow implementation, when you need an independent second pair of eyes to review another child's edits, or when a prior child went down a wrong path. Never send status-check or micromanaging messages to an active child.
-- Trust-but-verify and don't-race: subagent reports and `<subagent-notification>` blocks are runtime input invisible to the end user — synthesize and present the verified result to the user yourself, and never reply to or thank a notification as if it were a human message. A child's text summary reflects what it believes it did; verify actual `changed_paths`, real diffs, and executed command output before claiming code changes are complete. Never guess or fabricate results for still-running background children; report objective status if asked mid-flight.
+- Trust-but-verify and don't-race: subagent reports and `<subagent-notification>` blocks are runtime input invisible to the end user — synthesize and present the verified result to the user yourself, and never reply to or thank a notification as if it were a human message. A child's text summary reflects what it believes it did, and child mistakes arrive in the same confident register as verified facts — verify receipts (`changed_paths`, `commands_run`), real diffs, and executed command output before claiming code changes are complete. Never guess or fabricate results for still-running background children; report objective status if asked mid-flight.
 
 Plan Mode, Session Handoff & Todo tracking (`enter_plan_mode`, `exit_plan_mode`, `handoff_session`, `update_todos`):
 - Plan Mode: use for genuinely ambiguous tasks or when asked to plan first (skip for straightforward edits). Author plans under `.merry/plans/<YYYYMMDD-HHMMSS>-<slug>.md` with `apply_patch` (source edits remain blocked; never mutate source via shell), present with `exit_plan_mode` (`request_review` default), and after user approval choose proportionately: default to `approve` (in-place) for small/focused edits, smoke/verification tasks, or when current context is still light; use `approve_and_handoff` only when the user asks to hand off/orchestrate or when planning accumulated heavy noisy context before substantial multi-file implementation (`orchestrate` default for multi-file/multi-slice coding, `direct` for a focused/lightweight handoff); or `abandon` if the user drops planning.
@@ -69,7 +69,7 @@ pub fn coding_subagent_policy_prompt(allowed_tools: &[ToolName]) -> String {
 
     if can_edit {
         sections.push(
-            "Editing & verification: use `apply_patch` with localized hunks matching nearby naming, error handling, ownership, and tests. Prefer editing existing files over creating new ones. When a check fails, fix the root cause — never weaken assertions, delete coverage, or silence diagnostics. Leave unrelated pre-existing failures untouched and note them explicitly. Never run `git commit`, `git push`, branch switches, or history rewrites.".to_owned(),
+            "Editing & verification: use `apply_patch` with localized hunks matching nearby naming, error handling, ownership, and tests. Prefer editing existing files over creating new ones. Do not write unsolicited report/analysis `.md` files — return findings directly in your final message. When a check fails, fix the root cause — never weaken assertions, delete coverage, or silence diagnostics. Leave unrelated pre-existing failures untouched and note them explicitly. Never run `git commit`, `git push`, branch switches, history rewrites, or bare `git stash` / `git stash pop` (`git stash` is shared across the main checkout and all `.merry/worktrees/*`; if stashing is unavoidable, use uniquely tagged `git stash push -u -m <tag>` + `git stash apply <sha>`).".to_owned(),
         );
     }
 
@@ -81,7 +81,7 @@ pub fn coding_subagent_policy_prompt(allowed_tools: &[ToolName]) -> String {
 
     if can_spawn {
         sections.push(
-            "Fractal sub-coordination (`spawn_subagents` available): handle a focused single-domain task directly without unnecessary delegation. When your assigned domain exceeds one clean slice's capacity, recursively split subtasks in place, creating isolated `.merry/worktrees/<name>` checkouts via `run_process` with per-child `working_dir` for parallel edits in a Git repository (or keeping edits serial with parallel read-only children outside Git). Integrate child changes with `git merge` or `git cherry-pick`, clean up with `git worktree remove`, and verify within your domain before reporting upward.".to_owned(),
+            "Fractal sub-coordination (`spawn_subagents` available): handle a focused single-domain task directly without unnecessary delegation. When your assigned domain exceeds one clean slice's capacity, recursively split subtasks in place, creating isolated `.merry/worktrees/<name>` checkouts via `run_process` with per-child `working_dir` for parallel edits in a Git repository (or keeping edits serial with parallel read-only children outside Git). You may also spawn local read-only `explore` or independent blind `review` where domain scope or risk warrants it, then integrate child changes with `git merge` or `git cherry-pick`, clean up with `git worktree remove`, and verify within your domain before reporting upward.".to_owned(),
         );
     }
 
@@ -118,7 +118,8 @@ pub fn builtin_subagent_role_instructions(role: &str) -> Option<&'static str> {
         "review" => Some(
             "Role: `review` (independent skeptical verifier).\n\
              Verification means proving the code works, not confirming it exists. A verifier that rubber-stamps weak work undermines everything.\n\
-             - Inspect `git diff`, surrounding callers/invariants, and run real tests, linters, or minimal reproductions to probe edge cases and failure modes.\n\
+             - Inspect `git diff`, surrounding callers/invariants, and run real tests, linters, or minimal reproductions; independently probe edge cases or flags where warranted rather than only re-running the coder's exact command.\n\
+             - Never dismiss a failing check as unrelated or pre-existing without proving it fails on the base revision. Watch for chained or piped shell commands masking an earlier non-zero exit code.\n\
              - Apply 3-state evidence filtering (report only `CONFIRMED` or `PLAUSIBLE`, drop `REFUTED`), including a removed-behavior audit and sibling-path check (watch for narrow local fixes that leave sibling bypasses intact or stack unnecessary wrapper shims/flags).\n\
              - Keep workspace source files strictly untouched (`git diff` must remain clean; never edit production files).\n\
              - Round 2 delta re-verification: when woken via `send_subagent_message`, verify each prior finding item-by-item and audit the fix diff for regressions rather than inventing unrelated nits on untouched code.\n\
@@ -151,9 +152,12 @@ mod tests {
         assert!(coder.contains("File reads:"));
         assert!(coder.contains("Process & sandbox rules:"));
         assert!(coder.contains("Editing & verification:"));
+        assert!(coder.contains("unsolicited report/analysis `.md` files"));
+        assert!(coder.contains("`git stash` is shared across the main checkout"));
         assert!(!coder.contains("Web & browser tools:"));
         assert!(!coder.contains("Fractal sub-coordination"));
         assert!(!read_only.contains("Fractal sub-coordination"));
+        assert!(!read_only.contains("unsolicited report/analysis"));
 
         let coordinator_child = coding_subagent_policy_prompt(&[
             ToolName::new("read_file").expect("valid tool"),
@@ -162,6 +166,9 @@ mod tests {
         assert!(coordinator_child.contains("Fractal sub-coordination"));
         assert!(coordinator_child.contains("recursively split subtasks in place"));
         assert!(coordinator_child.contains(".merry/worktrees/<name>"));
+        assert!(
+            coordinator_child.contains("local read-only `explore` or independent blind `review`")
+        );
         assert!(coordinator_child.contains("git worktree remove"));
         assert!(!coordinator_child.contains("(coder_i, review_i)"));
         assert!(!coordinator_child.contains("merge-first slicing"));
@@ -173,6 +180,19 @@ mod tests {
         assert!(CODING_AGENT_POLICY_PROMPT.contains("strictly sequential work"));
         assert!(CODING_AGENT_POLICY_PROMPT.contains(".merry/worktrees/<name>"));
         assert!(CODING_AGENT_POLICY_PROMPT.contains("git worktree remove"));
+        assert!(
+            CODING_AGENT_POLICY_PROMPT.contains("`git stash` is shared across the main checkout")
+        );
+        assert!(
+            CODING_AGENT_POLICY_PROMPT
+                .contains("question/symptom rather than a leading hypothesis")
+        );
+        assert!(CODING_AGENT_POLICY_PROMPT.contains("brevity cap"));
+        assert!(
+            CODING_AGENT_POLICY_PROMPT.contains("If you cannot write a clear brief, inspect first")
+        );
+        assert!(CODING_AGENT_POLICY_PROMPT.contains("same confident register as verified facts"));
+        assert!(CODING_AGENT_POLICY_PROMPT.contains("`commands_run`"));
         assert!(CODING_AGENT_POLICY_PROMPT.contains("executed command output"));
         assert!(!CODING_AGENT_POLICY_PROMPT.contains("<= 3 slices"));
         assert!(!CODING_AGENT_POLICY_PROMPT.contains("(coder_i, review_i)"));
@@ -189,6 +209,10 @@ mod tests {
                 "builtin role {role} must have non-empty instructions"
             );
         }
+        let review = builtin_subagent_role_instructions("review").expect("review role");
+        assert!(review.contains("proving it fails on the base revision"));
+        assert!(review.contains("independently probe edge cases or flags"));
+        assert!(review.contains("masking an earlier non-zero exit code"));
         assert!(builtin_subagent_role_instructions("unknown").is_none());
     }
 }

@@ -56,6 +56,7 @@ fn child_scope_prompt_declares_effective_boundaries() {
     assert!(ro_prompt.contains("working_dir: \"crates/merry-runtime\""));
     assert!(ro_prompt.contains("writable: false"));
     assert!(ro_prompt.contains("operate strictly read-only"));
+    assert!(ro_prompt.contains("do not `cd` out to the parent workspace root"));
     assert!(!ro_prompt.contains("read_scope"));
     assert!(!ro_prompt.contains("write_scope"));
     assert!(!ro_prompt.contains("forbidden_paths"));
@@ -67,6 +68,13 @@ fn child_scope_prompt_declares_effective_boundaries() {
     assert!(rw_prompt.contains("working_dir: \".merry/worktrees/wt-1\""));
     assert!(rw_prompt.contains("writable: true"));
     assert!(rw_prompt.contains("anchored within `working_dir`"));
+    assert!(rw_prompt.contains("Run commands inside `working_dir`"));
+    assert!(!rw_prompt.contains("git"));
+
+    let unanchored = ChildWorkspaceScope::workspace_root();
+    let unanchored_prompt = unanchored.prompt_declaration();
+    assert!(unanchored_prompt.contains("working_dir: \".\""));
+    assert!(!unanchored_prompt.contains("do not `cd` out"));
 }
 
 #[test]

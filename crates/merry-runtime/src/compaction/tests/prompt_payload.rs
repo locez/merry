@@ -38,6 +38,14 @@ fn compaction_directive_asks_for_sections_without_rejecting_prose() {
         assert!(prompt.contains(section), "missing {section}");
     }
     assert!(prompt.contains("Do NOT call or use any tools"));
+    assert!(prompt.contains("user security or safety constraints verbatim"));
+    assert!(prompt.contains("executed verification commands and their pass/fail outcomes"));
+    assert!(
+        prompt
+            .contains("Never guess or fabricate the contents of cleared or truncated tool outputs")
+    );
+    assert!(prompt.contains("Include only real user-role messages"));
+    assert!(prompt.contains("subagent notifications as user requests or approvals"));
     assert!(prompt.contains("**User-provided context for this compaction:**\nfocus on auth"));
     assert!(prompt.contains("<summary>"));
 }

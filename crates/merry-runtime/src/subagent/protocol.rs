@@ -130,7 +130,7 @@ pub struct SpawnSubagentTaskInput {
     )]
     pub working_dir: Option<PathBuf>,
     #[schemars(
-        description = "Optional child model reasoning-effort override supported by the configured provider."
+        description = "Optional child model reasoning-effort override supported by the configured provider. Use lower effort for mechanical bounded lookups/grep-and-report, higher effort for hard root-cause diagnosis, tricky invariants, or high-stakes blind review; omit by default."
     )]
     #[serde(default, deserialize_with = "deserialize_optional_string_tolerant")]
     pub reasoning_effort: Option<String>,
