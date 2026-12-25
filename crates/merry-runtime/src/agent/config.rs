@@ -223,6 +223,14 @@ pub enum AgentLoopBlockedReason {
         /// Reason the turn was interrupted.
         reason: super::InterruptReason,
     },
+    /// Model provider reported quota exhaustion (`model_quota_exceeded`).
+    ///
+    /// Session transcript remains intact and recoverable after switching models
+    /// or waiting for quota to replenish.
+    QuotaExceeded {
+        /// Underlying provider diagnostic preserving the `model_quota_exceeded` code.
+        diagnostic: ErrorInfo,
+    },
 }
 
 /// Message emitted by an [`super::AgentRun`] stream.

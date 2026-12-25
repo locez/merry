@@ -528,6 +528,8 @@ mod tests {
                 pending_tool_names: Vec::new(),
                 is_final_turn: true,
                 session_usage: None,
+                actor: crate::PermissionActor::MainAgent,
+                depth: 0,
             },
             CancellationToken::new(),
         )

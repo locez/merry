@@ -6,8 +6,8 @@ use super::{
     clock::{ActiveBudgetClock, BudgetTrip},
     commands::{AgentCommand, CommandAction, CommandMode},
     helpers::{
-        TurnEphemeralState, classify_step_events, final_assistant_output_from_step,
-        take_subagent_notification_input,
+        StepOutcome, TurnEphemeralState, classify_step_events, final_assistant_output_from_step,
+        peek_subagent_notification,
     },
     hooks::{ActiveHandoffs, AfterStepOutcome, HookBridgeState, run_after_model_hook},
     outcome::PhaseControl,
@@ -22,7 +22,7 @@ use crate::{
     final_output::ResolvedFinalOutputContract,
     hooks::bridge::HookDecisionCommand,
 };
-use merry_core::{AgentRunState, RuntimeEvent, RuntimeJournalEvent};
+use merry_core::{AgentRunState, RuntimeEvent, RuntimeJournalEvent, SubagentId};
 use merry_llm::GenerationConfig;
 use std::{pin::Pin, sync::Arc};
 use tokio::sync::{Notify, broadcast, futures::Notified, mpsc, watch};
@@ -44,31 +44,38 @@ pub(crate) struct InterruptRequest {
 pub(crate) enum BackgroundEvent {
     Command(AgentCommand),
     SubagentEvent(Result<RuntimeJournalEvent, broadcast::error::RecvError>),
+    SubagentUsage(RuntimeJournalEvent),
 }
 
-/// Disjointly borrowable background channels (commands + subagent events) polled while running.
+/// Disjointly borrowable background channels (commands + subagent lifecycle + subagent usage) polled while running.
 pub(crate) struct ActorBackground {
     pub(crate) command_receiver: mpsc::Receiver<AgentCommand>,
     pub(crate) subagent_event_receiver: broadcast::Receiver<RuntimeJournalEvent>,
+    pub(crate) subagent_usage_receiver: watch::Receiver<Option<RuntimeJournalEvent>>,
     commands_open: bool,
     subagent_events_open: bool,
+    subagent_usage_open: bool,
 }
 
 impl ActorBackground {
     fn new(
         command_receiver: mpsc::Receiver<AgentCommand>,
         subagent_event_receiver: broadcast::Receiver<RuntimeJournalEvent>,
+        mut subagent_usage_receiver: watch::Receiver<Option<RuntimeJournalEvent>>,
     ) -> Self {
+        subagent_usage_receiver.borrow_and_update();
         Self {
             command_receiver,
             subagent_event_receiver,
+            subagent_usage_receiver,
             commands_open: true,
             subagent_events_open: true,
+            subagent_usage_open: true,
         }
     }
 
     pub(crate) fn is_open(&self) -> bool {
-        self.commands_open || self.subagent_events_open
+        self.commands_open || self.subagent_events_open || self.subagent_usage_open
     }
 
     /// Cancel-safe biased wait giving live commands priority over subagent events.
@@ -91,6 +98,17 @@ impl ActorBackground {
                     }
                     return Some(BackgroundEvent::SubagentEvent(event));
                 }
+                changed = self.subagent_usage_receiver.changed(), if self.subagent_usage_open => {
+                    match changed {
+                        Ok(()) => {
+                            let latest = self.subagent_usage_receiver.borrow_and_update().clone();
+                            if let Some(event) = latest {
+                                return Some(BackgroundEvent::SubagentUsage(event));
+                            }
+                        }
+                        Err(_) => self.subagent_usage_open = false,
+                    }
+                }
             }
         }
     }
@@ -106,6 +124,7 @@ pub(crate) struct AgentActorInput {
     pub(crate) is_session_mode: bool,
     pub(crate) command_receiver: mpsc::Receiver<AgentCommand>,
     pub(crate) subagent_event_receiver: broadcast::Receiver<RuntimeJournalEvent>,
+    pub(crate) subagent_usage_receiver: watch::Receiver<Option<RuntimeJournalEvent>>,
     pub(crate) subagent_completion_notify: Option<Arc<Notify>>,
     pub(crate) message_sender: mpsc::Sender<AgentRunMessage>,
     pub(crate) rate_sender: watch::Sender<Option<RuntimeEvent>>,
@@ -140,6 +159,7 @@ pub(crate) struct AgentActor {
     pub(crate) cancel_requested: bool,
     pub(crate) close_requested: bool,
     pub(crate) handoff_parked: bool,
+    pub(crate) subagent_auto_wake_paused: bool,
     pub(crate) budget_trip: Option<BudgetTrip>,
     pub(crate) active_budget: TurnBudget,
     pub(crate) effective_max_model_turns: Option<usize>,
@@ -148,6 +168,7 @@ pub(crate) struct AgentActor {
     pub(crate) structured_output_retries: usize,
     pub(crate) retained_events: Vec<RuntimeJournalEvent>,
     pub(crate) deferred_user_input: Option<StepInput>,
+    pub(crate) pending_notification_acks: Vec<(SubagentId, u64)>,
 }
 
 impl AgentActor {
@@ -167,7 +188,11 @@ impl AgentActor {
             is_session_mode: input.is_session_mode,
             in_active_turn: false,
             queue: AgentInputQueue::default(),
-            background: ActorBackground::new(input.command_receiver, input.subagent_event_receiver),
+            background: ActorBackground::new(
+                input.command_receiver,
+                input.subagent_event_receiver,
+                input.subagent_usage_receiver,
+            ),
             subagent_completion_notify: input.subagent_completion_notify,
             message_sender: input.message_sender,
             rate_sender: input.rate_sender,
@@ -187,6 +212,7 @@ impl AgentActor {
             cancel_requested: false,
             close_requested: false,
             handoff_parked: false,
+            subagent_auto_wake_paused: false,
             budget_trip: None,
             active_budget: default_budget,
             effective_max_model_turns,
@@ -195,6 +221,7 @@ impl AgentActor {
             structured_output_retries: 0,
             retained_events: Vec::new(),
             deferred_user_input: None,
+            pending_notification_acks: Vec::new(),
         }
     }
 
@@ -212,6 +239,7 @@ impl AgentActor {
                 self.background.subagent_events_open = open;
                 Ok(())
             }
+            BackgroundEvent::SubagentUsage(event) => self.forward_subagent_usage_event(event).await,
         }
     }
 
@@ -239,9 +267,22 @@ impl AgentActor {
     }
 
     pub(crate) async fn run_session_turn(&mut self, input: StepInput) -> Result<(), AgentError> {
+        self.run_session_turn_with_acks(input, Vec::new()).await
+    }
+
+    async fn run_session_turn_with_acks(
+        &mut self,
+        input: StepInput,
+        initial_pending_acks: Vec<(SubagentId, u64)>,
+    ) -> Result<(), AgentError> {
         let budget = self.config.default_budget.clone();
-        let turn_result = Box::pin(self.run_turn_loop(input, budget)).await?;
-        if (self.handoff_parked || !matches!(turn_result.status(), AgentLoopStatus::Completed))
+        let turn_result =
+            Box::pin(self.run_turn_loop_with_acks(input, budget, initial_pending_acks)).await?;
+        let non_completed = !matches!(turn_result.status(), AgentLoopStatus::Completed);
+        if non_completed && !self.loop_token.is_cancelled() && !self.close_requested {
+            self.subagent_auto_wake_paused = true;
+        }
+        if (self.handoff_parked || non_completed)
             && !self.loop_token.is_cancelled()
             && !self.close_requested
             && self.queue.set_paused(true)
@@ -272,14 +313,18 @@ impl AgentActor {
                 fut.as_mut().enable();
             }
             if !self.handoff_parked
+                && !self.subagent_auto_wake_paused
                 && self.runtime.has_subagent_completion_notifications().await
-                && let Some(input) = take_subagent_notification_input(&self.runtime).await
+                && let Some((input, _text, ack_keys)) =
+                    peek_subagent_notification(&self.runtime).await
             {
-                self.run_session_turn(input).await?;
+                self.run_session_turn_with_acks(input, ack_keys).await?;
                 continue;
             }
 
             let subagent_events_open = self.background.subagent_events_open;
+            let subagent_usage_open = self.background.subagent_usage_open;
+            let allow_auto_wake = !self.handoff_parked && !self.subagent_auto_wake_paused;
             let command = tokio::select! {
                 _ = self.loop_token.cancelled() => break,
                 command = self.background.command_receiver.recv() => command,
@@ -287,7 +332,19 @@ impl AgentActor {
                     self.background.subagent_events_open = self.forward_subagent_event(subagent_event).await?;
                     continue;
                 }
-                () = wait_notified_opt(&mut subagent_notified), if !self.handoff_parked && subagent_notified.is_some() => {
+                changed = self.background.subagent_usage_receiver.changed(), if subagent_usage_open => {
+                    match changed {
+                        Ok(()) => {
+                            let latest = self.background.subagent_usage_receiver.borrow_and_update().clone();
+                            if let Some(event) = latest {
+                                self.forward_subagent_usage_event(event).await?;
+                            }
+                        }
+                        Err(_) => self.background.subagent_usage_open = false,
+                    }
+                    continue;
+                }
+                () = wait_notified_opt(&mut subagent_notified), if allow_auto_wake && subagent_notified.is_some() => {
                     continue;
                 }
             };
@@ -298,6 +355,7 @@ impl AgentActor {
                 CommandAction::Continue => {}
                 CommandAction::Close => break,
                 CommandAction::RunPending => {
+                    self.subagent_auto_wake_paused = false;
                     if std::mem::take(&mut self.handoff_parked) {
                         self.runtime.clear_pending_session_handoff();
                     }
@@ -306,6 +364,7 @@ impl AgentActor {
                     }
                 }
                 CommandAction::RunDirect(input) => {
+                    self.subagent_auto_wake_paused = false;
                     if std::mem::take(&mut self.handoff_parked) {
                         self.runtime.clear_pending_session_handoff();
                     }
@@ -328,6 +387,16 @@ impl AgentActor {
         initial_input: StepInput,
         budget: TurnBudget,
     ) -> Result<AgentTurnResult, AgentError> {
+        self.run_turn_loop_with_acks(initial_input, budget, Vec::new())
+            .await
+    }
+
+    async fn run_turn_loop_with_acks(
+        &mut self,
+        initial_input: StepInput,
+        budget: TurnBudget,
+        initial_pending_acks: Vec<(SubagentId, u64)>,
+    ) -> Result<AgentTurnResult, AgentError> {
         self.in_active_turn = true;
         tracing::info!(
             event = "runtime.loop.start",
@@ -335,8 +404,10 @@ impl AgentActor {
             max_model_turns = budget.effective_max_model_turns().unwrap_or(0),
             "runtime loop start"
         );
-        let result = Box::pin(self.run_turn_loop_inner(initial_input, budget)).await;
+        let result =
+            Box::pin(self.run_turn_loop_inner(initial_input, budget, initial_pending_acks)).await;
         self.in_active_turn = false;
+        self.pending_notification_acks.clear();
         let (status, model_turns_run, diagnostic_code) = match &result {
             Ok(turn_result) => {
                 let (status, code) = match turn_result.status() {
@@ -384,22 +455,36 @@ impl AgentActor {
         &mut self,
         initial_input: StepInput,
         budget: TurnBudget,
+        initial_pending_acks: Vec<(SubagentId, u64)>,
     ) -> Result<AgentTurnResult, AgentError> {
         self.reset_turn_state(budget).await;
+        self.pending_notification_acks = initial_pending_acks;
         let wait_tracker = self.runtime.wait_tracker();
         let mut clock = ActiveBudgetClock::new(wait_tracker, &self.active_budget);
         let mut next_input = Some(initial_input);
-        if !self.is_session_mode
+        if self.pending_notification_acks.is_empty()
             && self.runtime.has_subagent_completion_notifications().await
-            && let Some(notif) = take_subagent_notification_input(&self.runtime).await
+            && let Some((notif_input, notif_text, ack_keys)) =
+                peek_subagent_notification(&self.runtime).await
         {
-            if next_input
-                .as_ref()
-                .is_some_and(|input| !input.user_messages().is_empty())
+            if !self.is_session_mode {
+                if next_input
+                    .as_ref()
+                    .is_some_and(|input| !input.user_messages().is_empty())
+                {
+                    self.deferred_user_input = next_input.take();
+                }
+                next_input = Some(notif_input);
+                self.pending_notification_acks = ack_keys;
+            } else if let Some(input) = next_input.as_mut()
+                && !input.user_messages().is_empty()
             {
-                self.deferred_user_input = next_input.take();
+                input.append_loop_control_text(&notif_text)?;
+                self.pending_notification_acks = ack_keys;
+            } else {
+                next_input = Some(notif_input);
+                self.pending_notification_acks = ack_keys;
             }
-            next_input = Some(notif);
         }
 
         macro_rules! apply_phase_control {
@@ -436,6 +521,14 @@ impl AgentActor {
             }
 
             let outcome = classify_step_events(&step_events, self.resolved_final_output.as_ref());
+            if !self.pending_notification_acks.is_empty() {
+                let acks = std::mem::take(&mut self.pending_notification_acks);
+                if step_outcome_acknowledges_notifications(&outcome) {
+                    self.runtime
+                        .acknowledge_subagent_completion_notifications(&acks)
+                        .await;
+                }
+            }
             let assistant_text = final_assistant_output_from_step(&step_events);
 
             match Box::pin(run_after_model_hook(
@@ -479,6 +572,18 @@ impl AgentActor {
             .finish_blocked(AgentLoopBlockedReason::StepEndedWithoutTerminalEvent)
             .await)
     }
+}
+
+fn step_outcome_acknowledges_notifications(outcome: &StepOutcome) -> bool {
+    !matches!(
+        outcome,
+        StepOutcome::Failed(_)
+            | StepOutcome::Cancelled(_)
+            | StepOutcome::Blocked(
+                AgentLoopBlockedReason::QuotaExceeded { .. }
+                    | AgentLoopBlockedReason::StepEndedWithoutTerminalEvent
+            )
+    )
 }
 
 async fn wait_notified_opt(fut: &mut Option<Pin<Box<Notified<'_>>>>) {

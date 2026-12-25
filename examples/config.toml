@@ -197,7 +197,7 @@ export_markdown = true
 # Enabled by default when omitted (or when `enabled` is omitted); set `enabled = false` to disable.
 enabled = true
 max_threads = 6
-max_depth = 1
+max_depth = 2
 # Foreground wait budget in seconds before `wait = "all" | "any"` hands active children off to background.
 foreground_budget_secs = 120
 # Admission behavior when `max_threads` is full: "queue" (default) or "fail".

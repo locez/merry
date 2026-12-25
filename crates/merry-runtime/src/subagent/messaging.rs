@@ -3,10 +3,11 @@
 use super::{
     LiveAgentEnv, ResumableChildSession, SubagentManager, SubagentPersistencePolicy,
     SubagentStatusLabel, SubagentStatusView, SubagentTaskSpec,
-    child::{ChildLoopLaunch, ChildSpawnPayload, PreparedChildBuild},
+    child::{ChildLoopLaunch, ChildSlotSource, ChildSpawnPayload, PreparedChildBuild},
     events::child_session_id_for_agent,
     manager::{ActiveChildRun, ChildRunState, ManagedSubagent},
     protocol::{SendSubagentMessageOutcome, SendSubagentMessageOutput, SubagentMessageDelivery},
+    slot_pool::{ClaimedWakePermit, LentTreeSlotPermit},
     spec::validate_task_max_model_turns,
 };
 use crate::{
@@ -53,21 +54,28 @@ struct ColdWakeRollbackState {
     cancellation_token: CancellationToken,
 }
 
+struct ColdWakeDispatch {
+    task_id: SubagentTaskId,
+    run_epoch: u64,
+    token: CancellationToken,
+    wake_task: SubagentTaskSpec,
+    task_anchor: TaskAnchor,
+    previous_state: ColdWakeRollbackState,
+    claimed_permit: Option<ClaimedWakePermit>,
+}
+
 enum MessageDispatch {
     Immediate(SendSubagentMessageOutput),
     DrainingWait(SubagentStatusLabel, u64),
     LiveDelivery(ActiveChildRun, SubagentStatusLabel, u64),
-    HotWake(Box<ChildLoopLaunch>, bool, Option<ReasoningEffort>, u64),
-    ColdWake(
-        Box<(
-            SubagentTaskId,
-            u64,
-            CancellationToken,
-            SubagentTaskSpec,
-            TaskAnchor,
-            ColdWakeRollbackState,
-        )>,
+    HotWake(
+        Box<ChildLoopLaunch>,
+        Option<ClaimedWakePermit>,
+        bool,
+        Option<ReasoningEffort>,
+        u64,
     ),
+    ColdWake(Box<ColdWakeDispatch>),
 }
 
 fn send_output(
@@ -116,17 +124,34 @@ impl SubagentManager {
         message: String,
         options: SendSubagentMessageOptions,
     ) -> Result<SendSubagentMessageOutput, RuntimeError> {
+        let (output, leftover) = self
+            .send_message_with_options_and_lent_permit(agent_id, message, options, None)
+            .await?;
+        debug_assert!(leftover.is_none());
+        Ok(output)
+    }
+
+    pub(super) async fn send_message_with_options_and_lent_permit(
+        &self,
+        agent_id: &SubagentId,
+        message: String,
+        options: SendSubagentMessageOptions,
+        mut lent_permit: Option<LentTreeSlotPermit>,
+    ) -> Result<(SendSubagentMessageOutput, Option<LentTreeSlotPermit>), RuntimeError> {
         let validated = UserMessageInput::text_only(message.trim()).map_err(|_| {
             RuntimeError::InvalidSubagentSelection {
                 operation: "send_subagent_message",
             }
         })?;
         if self.inner.session_token.is_cancelled() {
-            return Ok(send_output(
-                agent_id,
-                SendSubagentMessageOutcome::SessionClosing,
-                None,
-                "parent session is closing; subagent cannot accept new messages",
+            return Ok((
+                send_output(
+                    agent_id,
+                    SendSubagentMessageOutcome::SessionClosing,
+                    None,
+                    "parent session is closing; subagent cannot accept new messages",
+                ),
+                lent_permit,
             ));
         }
         if let Some(extra_turns) = options.extra_model_turns {
@@ -148,11 +173,14 @@ impl SubagentManager {
                 let mut notifications = self.inner.completion_notifications.lock().await;
                 let mut state = self.inner.state.lock().await;
                 let Some(agent) = state.agents.get_mut(agent_id) else {
-                    return Ok(send_output(
-                        agent_id,
-                        SendSubagentMessageOutcome::NotFoundOrNotOwned,
-                        None,
-                        format!("unknown subagent id: {agent_id}"),
+                    return Ok((
+                        send_output(
+                            agent_id,
+                            SendSubagentMessageOutcome::NotFoundOrNotOwned,
+                            None,
+                            format!("unknown subagent id: {agent_id}"),
+                        ),
+                        lent_permit,
                     ));
                 };
                 if !agent.status.is_terminal() {
@@ -209,6 +237,13 @@ impl SubagentManager {
                         options.extra_model_turns,
                     );
                     agent.emit_wake_input_accepted(message.clone());
+                    let claimed_permit =
+                        lent_permit.take().map(ClaimedWakePermit::Lent).or_else(|| {
+                            self.inner
+                                .tree_slot_pool
+                                .try_acquire_tree()
+                                .map(ClaimedWakePermit::Fresh)
+                        });
                     MessageDispatch::HotWake(
                         Box::new(ChildLoopLaunch {
                             agent_id: agent_id.clone(),
@@ -221,7 +256,10 @@ impl SubagentManager {
                             generation_config,
                             activity_hub: self.attached_activity_hub(),
                             event_tx: agent.event_tx.clone(),
+                            slot_controller: None,
+                            reported_usage_baseline: agent.usage,
                         }),
+                        claimed_permit,
                         agent.inherits_parent_primary_model,
                         agent.pinned_reasoning_effort.clone(),
                         agent.synced_parent_settings_epoch,
@@ -245,14 +283,22 @@ impl SubagentManager {
                         "waking persisted subagent",
                         options.extra_model_turns,
                     );
-                    MessageDispatch::ColdWake(Box::new((
-                        agent.task_id.clone(),
+                    let claimed_permit =
+                        lent_permit.take().map(ClaimedWakePermit::Lent).or_else(|| {
+                            self.inner
+                                .tree_slot_pool
+                                .try_acquire_tree()
+                                .map(ClaimedWakePermit::Fresh)
+                        });
+                    MessageDispatch::ColdWake(Box::new(ColdWakeDispatch {
+                        task_id: agent.task_id.clone(),
                         run_epoch,
                         token,
                         wake_task,
-                        agent.task_anchor.clone(),
+                        task_anchor: agent.task_anchor.clone(),
                         previous_state,
-                    )))
+                        claimed_permit,
+                    }))
                 } else {
                     let msg = if agent.task.persistence() == SubagentPersistencePolicy::Ephemeral {
                         format!(
@@ -273,7 +319,7 @@ impl SubagentManager {
             };
 
             match dispatch {
-                MessageDispatch::Immediate(output) => return Ok(output),
+                MessageDispatch::Immediate(output) => return Ok((output, lent_permit)),
                 MessageDispatch::DrainingWait(status, observed_epoch) => {
                     if attempt == 0
                         && self
@@ -282,21 +328,27 @@ impl SubagentManager {
                     {
                         continue;
                     }
-                    return Ok(send_output(
-                        agent_id,
-                        SendSubagentMessageOutcome::SessionClosing,
-                        Some(status),
-                        "child agent run closed before message was delivered",
+                    return Ok((
+                        send_output(
+                            agent_id,
+                            SendSubagentMessageOutcome::SessionClosing,
+                            Some(status),
+                            "child agent run closed before message was delivered",
+                        ),
+                        lent_permit,
                     ));
                 }
                 MessageDispatch::LiveDelivery(active_run, status, run_epoch) => {
                     match active_run.deliver(options.delivery, &message).await {
                         Ok(()) => {
-                            return Ok(send_output(
-                                agent_id,
-                                SendSubagentMessageOutcome::Accepted,
-                                Some(status),
-                                delivery_accepted_message(options.delivery),
+                            return Ok((
+                                send_output(
+                                    agent_id,
+                                    SendSubagentMessageOutcome::Accepted,
+                                    Some(status),
+                                    delivery_accepted_message(options.delivery),
+                                ),
+                                lent_permit,
                             ));
                         }
                         Err(AgentError::RunClosed)
@@ -312,17 +364,21 @@ impl SubagentManager {
                             continue;
                         }
                         Err(_) => {
-                            return Ok(send_output(
-                                agent_id,
-                                SendSubagentMessageOutcome::SessionClosing,
-                                Some(status),
-                                "child agent run closed before message was delivered",
+                            return Ok((
+                                send_output(
+                                    agent_id,
+                                    SendSubagentMessageOutcome::SessionClosing,
+                                    Some(status),
+                                    "child agent run closed before message was delivered",
+                                ),
+                                lent_permit,
                             ));
                         }
                     }
                 }
                 MessageDispatch::HotWake(
                     mut launch,
+                    claimed_permit,
                     inherits_primary,
                     pinned_effort,
                     synced_epoch,
@@ -347,24 +403,36 @@ impl SubagentManager {
                             ));
                         }
                     }
-                    let spawned = self
+                    let (spawned, returned_lent) = self
                         .commit_and_spawn_child(ChildSpawnPayload::HotResume {
                             launch,
+                            claimed_permit,
                             synced_epoch_update,
                             synced_model_update,
                         })
                         .await;
-                    return Ok(self.wake_outcome(
-                        agent_id,
-                        spawned,
-                        format!(
-                            "woke subagent {agent_id} with its retained transcript and context"
+                    return Ok((
+                        self.wake_outcome(
+                            agent_id,
+                            spawned,
+                            format!(
+                                "woke subagent {agent_id} with its retained transcript and context"
+                            ),
+                            "parent session closed while waking subagent",
                         ),
-                        "parent session closed while waking subagent",
+                        returned_lent.or(lent_permit),
                     ));
                 }
                 MessageDispatch::ColdWake(cold) => {
-                    let (task_id, run_epoch, token, wake_task, task_anchor, previous_state) = *cold;
+                    let ColdWakeDispatch {
+                        task_id,
+                        run_epoch,
+                        token,
+                        wake_task,
+                        task_anchor,
+                        previous_state,
+                        claimed_permit,
+                    } = *cold;
                     let prepared = match self
                         .prepare_cold_wake(agent_id, wake_task, task_anchor)
                         .await
@@ -378,10 +446,14 @@ impl SubagentManager {
                                 previous_state,
                             )
                             .await;
+                            // Dropping `ClaimedWakePermit::Lent` yields temporarily (never
+                            // deducting `shrink_debt`); dropping `Fresh` permanently releases.
+                            drop(claimed_permit);
+                            drop(lent_permit);
                             return Err(error);
                         }
                     };
-                    let spawned = self
+                    let (spawned, returned_lent) = self
                         .commit_and_spawn_child(ChildSpawnPayload::Prepared {
                             agent_id: agent_id.clone(),
                             task_id,
@@ -389,16 +461,22 @@ impl SubagentManager {
                             token,
                             prepared: Box::new(prepared),
                             cold_wake_prompt: Some(message),
+                            slot_source: ChildSlotSource::Wake(claimed_permit),
                         })
                         .await;
                     if !spawned {
                         self.mark_cancelled_and_schedule(agent_id, run_epoch).await;
                     }
-                    return Ok(self.wake_outcome(
-                        agent_id,
-                        spawned,
-                        format!("woke persisted subagent {agent_id} from its saved child journal"),
-                        "parent session closed while waking persisted subagent",
+                    return Ok((
+                        self.wake_outcome(
+                            agent_id,
+                            spawned,
+                            format!(
+                                "woke persisted subagent {agent_id} from its saved child journal"
+                            ),
+                            "parent session closed while waking persisted subagent",
+                        ),
+                        returned_lent.or(lent_permit),
                     ));
                 }
             }
@@ -432,18 +510,21 @@ impl SubagentManager {
 
     fn claim_wake_epoch_locked(
         &self,
-        notifications: &mut VecDeque<SubagentStatusView>,
+        notifications: &mut VecDeque<(u64, SubagentStatusView)>,
         agent: &mut ManagedSubagent,
         summary: &str,
         extra_model_turns: Option<u32>,
     ) -> (u64, CancellationToken, SubagentTaskSpec) {
-        notifications.retain(|status| status.agent_id != agent.agent_id);
+        notifications.retain(|(_, status)| status.agent_id != agent.agent_id);
         let previous_status = agent.status.clone();
         let previous_diagnostic = agent.diagnostics.take();
         let token = self.inner.session_token.child_token();
         agent.cancellation_token = token.clone();
         agent.run_epoch = agent.run_epoch.saturating_add(1);
         agent.run_state = ChildRunState::PendingStart;
+        agent.active_guard = Some(Arc::new(
+            self.inner.tree_slot_pool.reserve_active_for_wake(),
+        ));
         agent.status = SubagentStatusLabel::Running;
         agent.summary = summary.to_owned();
         agent.result = None;
@@ -499,7 +580,7 @@ impl SubagentManager {
         token: &CancellationToken,
         previous_state: ColdWakeRollbackState,
     ) {
-        let (restored, to_start) = {
+        let restored = {
             let mut state = self.inner.state.lock().await;
             if let Some(agent) = state.agents.get_mut(agent_id)
                 && agent.status == SubagentStatusLabel::Running
@@ -508,6 +589,7 @@ impl SubagentManager {
                 && !self.inner.session_token.is_cancelled()
             {
                 agent.run_state = ChildRunState::PendingStart;
+                agent.active_guard = None;
                 agent.pending_queued_messages.clear();
                 agent.status = previous_state.status;
                 agent.summary = previous_state.summary;
@@ -517,15 +599,15 @@ impl SubagentManager {
                     previous_state.completion_notification_acknowledged;
                 agent.run_epoch = previous_state.run_epoch;
                 agent.cancellation_token = previous_state.cancellation_token;
-                (true, self.reserve_queued_starts_locked(&mut state))
+                true
             } else {
-                (false, Vec::new())
+                false
             }
         };
         if restored {
+            self.notify_tree_settle();
             self.inner.completion_notify.notify_waiters();
             self.inner.notify.notify_waiters();
-            self.start_reserved_children(to_start).await;
         }
     }
 

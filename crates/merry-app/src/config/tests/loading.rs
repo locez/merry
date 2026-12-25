@@ -495,7 +495,7 @@ fn example_config_toml_matches_current_schema_and_resolves_user_defaults() {
         .expect("example [subagents] config should validate");
     assert!(subagents.is_enabled());
     assert_eq!(subagents.limits().max_threads(), 6);
-    assert_eq!(subagents.limits().max_depth(), 1);
+    assert_eq!(subagents.limits().max_depth(), 2);
     assert_eq!(subagents.limits().foreground_wait_budget_secs(), 120);
     assert_eq!(
         subagents.limits().limit_behavior(),

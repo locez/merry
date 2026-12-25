@@ -1,4 +1,5 @@
 mod fractal_and_persistence;
+mod fractal_slice1;
 mod governance_and_tools;
 mod roles;
 mod support;

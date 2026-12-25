@@ -8,6 +8,7 @@ mod persistence;
 mod policy;
 mod results;
 mod scheduler;
+mod slot_pool;
 
 fn gated_child_factory(release: Arc<Notify>) -> Arc<dyn ChildAgentFactory> {
     Arc::new(ProviderChildFactory::new(Arc::new(

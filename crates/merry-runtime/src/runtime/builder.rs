@@ -39,6 +39,8 @@ const DEFAULT_MAX_PARALLEL_TOOL_CALLS: usize = 8;
 /// Provider integrations stay outside this crate behind [`ModelProvider`].
 pub struct RuntimeBuilder {
     session_id: SessionId,
+    root_session_id: Option<SessionId>,
+    delegation_depth: u8,
     prompt_cache_key: Option<SessionId>,
     event_buffer_size: NonZeroUsize,
     max_parallel_tool_calls: NonZeroUsize,
@@ -102,6 +104,8 @@ impl RuntimeBuilder {
     pub(super) fn new(session_id: SessionId) -> Self {
         Self {
             session_id,
+            root_session_id: None,
+            delegation_depth: 0,
             prompt_cache_key: None,
             event_buffer_size: NonZeroUsize::new(DEFAULT_EVENT_BUFFER_SIZE)
                 .expect("default event buffer size is non-zero"),
@@ -778,6 +782,20 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn subagent_parent_scope(mut self, scope: ChildWorkspaceScope) -> Self {
         self.subagent_parent_scope = Some(scope);
+        self
+    }
+
+    /// Sets the root session id (`depth == 0`) shared across fractal descendants.
+    #[must_use]
+    pub fn root_session_id(mut self, root_session_id: SessionId) -> Self {
+        self.root_session_id = Some(root_session_id);
+        self
+    }
+
+    /// Sets this runtime's delegation depth (`0` for root, `>= 1` for child/descendant).
+    #[must_use]
+    pub fn delegation_depth(mut self, depth: u8) -> Self {
+        self.delegation_depth = depth;
         self
     }
 

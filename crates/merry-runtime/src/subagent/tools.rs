@@ -14,10 +14,12 @@ use super::{
         WaitSubagentsOutput, WaitSubagentsToolOutput,
     },
     sanitize_diagnostic_message,
+    slot_pool::{LentTreeSlotPermit, TreeSlotYieldGuard},
 };
 use crate::{
     RegisteredTool, ToolActionKind, ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome,
-    ToolExecutionResult, ToolExecutor, ToolExecutorFuture, runtime::ExternalWaitGuard,
+    ToolExecutionResult, ToolExecutor, ToolExecutorFuture,
+    runtime::{ExternalWaitGuard, ExternalWaitTracker},
 };
 use merry_core::{ErrorInfo, PendingToolCall, SubagentId};
 use serde::{Serialize, de::DeserializeOwned};
@@ -167,46 +169,93 @@ async fn execute_spawn(
     if context.cancellation_token().is_cancelled() {
         return Err(ToolExecutionError::Cancelled.into());
     }
-    let mut output = manager
-        .spawn(tasks, None, manager.session_token().clone())
-        .await
-        .map_err(infrastructure_error)?;
-
     let wait_target_mode = match wait_mode {
         SpawnWaitMode::None => None,
         SpawnWaitMode::All => Some(WaitMode::All),
         SpawnWaitMode::Any => Some(WaitMode::Any),
     };
+    let wait_tracker = manager.owner_wait_tracker();
+    let (mut parent_yield_guard, lent_permit) =
+        match (wait_target_mode.is_some(), manager.owner_slot_controller()) {
+            (true, Some(ctrl)) => {
+                let (guard, permit) = ctrl.begin_yield_or_lend();
+                (Some(guard), permit)
+            }
+            _ => (None, None),
+        };
+    let (mut output, unused_lent_permit) = match manager
+        .spawn_with_lent_permit(tasks, None, manager.session_token().clone(), lent_permit)
+        .await
+        .map_err(infrastructure_error)
+    {
+        Ok(res) => res,
+        Err(err) => {
+            finish_parent_yield(
+                parent_yield_guard.take(),
+                None,
+                false,
+                &context,
+                wait_tracker.as_ref(),
+            )
+            .await?;
+            return Err(err.into());
+        }
+    };
+
     if let Some(mode) = wait_target_mode
         && !output.spawned.is_empty()
     {
+        drop(unused_lent_permit);
         let spawned_ids = output
             .spawned
             .iter()
             .map(|view| view.agent_id.clone())
             .collect::<Vec<_>>();
-        let (wait_result, handoff_reason) = match wait_with_guard_and_steer(
+        let wait_outcome = match wait_with_guard_and_steer(
             manager,
             Some(&spawned_ids),
             mode,
             Some(foreground_budget),
             &context,
         )
-        .await?
+        .await
         {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                finish_parent_yield(
+                    parent_yield_guard.take(),
+                    None,
+                    false,
+                    &context,
+                    wait_tracker.as_ref(),
+                )
+                .await?;
+                return Err(err.into());
+            }
+        };
+        let (wait_result, handoff_reason, was_cancelled) = match wait_outcome {
             SubagentWaitOutcome::Completed(wait_output) => {
                 let reason = (wait_output.timed_out && !wait_output.terminal)
                     .then_some("foreground_budget_elapsed");
-                (wait_output, reason)
+                (wait_output, reason, false)
             }
             SubagentWaitOutcome::YieldedForSteer(wait_output) => {
-                (wait_output, Some("yielded_for_steer"))
+                (wait_output, Some("yielded_for_steer"), false)
             }
             SubagentWaitOutcome::Cancelled(snapshot) => (
                 WaitSubagentsOutput::with_wait_state(snapshot, false, true),
                 Some("parent_turn_interrupted"),
+                true,
             ),
         };
+        finish_parent_yield(
+            parent_yield_guard.take(),
+            None,
+            was_cancelled,
+            &context,
+            wait_tracker.as_ref(),
+        )
+        .await?;
         if let Some(reason) = handoff_reason
             && !wait_result.pending_agent_ids.is_empty()
         {
@@ -217,6 +266,15 @@ async fn execute_spawn(
             });
         }
         output.wait_result = Some(wait_result);
+    } else {
+        finish_parent_yield(
+            parent_yield_guard.take(),
+            unused_lent_permit,
+            false,
+            &context,
+            wait_tracker.as_ref(),
+        )
+        .await?;
     }
 
     let tool_output = SpawnSubagentsToolOutput::from(output);
@@ -251,38 +309,100 @@ async fn execute_send_message(
         delivery: input.delivery.unwrap_or(SubagentMessageDelivery::Steer),
         extra_model_turns: None,
     };
-    let mut output = manager
-        .send_message_with_options(&input.agent_id, input.message, options)
+    let wait_requested = input.wait.unwrap_or(false);
+    let wait_tracker = manager.owner_wait_tracker();
+    let (mut parent_yield_guard, lent_permit) =
+        match (wait_requested, manager.owner_slot_controller()) {
+            (true, Some(ctrl)) => {
+                let (guard, permit) = ctrl.begin_yield_or_lend();
+                (Some(guard), permit)
+            }
+            _ => (None, None),
+        };
+    let (mut output, unused_lent_permit) = match manager
+        .send_message_with_options_and_lent_permit(
+            &input.agent_id,
+            input.message,
+            options,
+            lent_permit,
+        )
         .await
-        .map_err(infrastructure_error)?;
+        .map_err(infrastructure_error)
+    {
+        Ok(res) => res,
+        Err(err) => {
+            finish_parent_yield(
+                parent_yield_guard.take(),
+                None,
+                false,
+                &context,
+                wait_tracker.as_ref(),
+            )
+            .await?;
+            return Err(err.into());
+        }
+    };
 
-    if input.wait.unwrap_or(false)
+    if wait_requested
         && matches!(
             output.outcome,
             SendSubagentMessageOutcome::Accepted | SendSubagentMessageOutcome::Woken
         )
     {
+        drop(unused_lent_permit);
         let ids = [input.agent_id.clone()];
         let timeout = manager.foreground_wait_budget();
-        let wait_result = match wait_with_guard_and_steer(
+        let wait_outcome = match wait_with_guard_and_steer(
             manager,
             Some(&ids),
             WaitMode::All,
             Some(timeout),
             &context,
         )
-        .await?
+        .await
         {
-            SubagentWaitOutcome::Completed(wait_output)
-            | SubagentWaitOutcome::YieldedForSteer(wait_output) => wait_output,
-            SubagentWaitOutcome::Cancelled(snapshot) => {
-                WaitSubagentsOutput::with_wait_state(snapshot, false, true)
+            Ok(outcome) => outcome,
+            Err(err) => {
+                finish_parent_yield(
+                    parent_yield_guard.take(),
+                    None,
+                    false,
+                    &context,
+                    wait_tracker.as_ref(),
+                )
+                .await?;
+                return Err(err.into());
             }
         };
+        let (wait_result, was_cancelled) = match wait_outcome {
+            SubagentWaitOutcome::Completed(wait_output)
+            | SubagentWaitOutcome::YieldedForSteer(wait_output) => (wait_output, false),
+            SubagentWaitOutcome::Cancelled(snapshot) => (
+                WaitSubagentsOutput::with_wait_state(snapshot, false, true),
+                true,
+            ),
+        };
+        finish_parent_yield(
+            parent_yield_guard.take(),
+            None,
+            was_cancelled,
+            &context,
+            wait_tracker.as_ref(),
+        )
+        .await?;
         if let Some(first) = wait_result.agents.first() {
             output.status = Some(first.status.clone());
         }
         output.wait_result = Some(wait_result);
+    } else {
+        finish_parent_yield(
+            parent_yield_guard.take(),
+            unused_lent_permit,
+            false,
+            &context,
+            wait_tracker.as_ref(),
+        )
+        .await?;
     }
 
     Ok(succeeded_json_output(
@@ -349,22 +469,53 @@ async fn execute_cancel(
     )?)
 }
 
-enum SubagentWaitOutcome {
+async fn finish_parent_yield(
+    guard: Option<TreeSlotYieldGuard>,
+    unused_lent: Option<LentTreeSlotPermit>,
+    was_cancelled: bool,
+    context: &ToolExecutionContext,
+    wait_tracker: Option<&Arc<ExternalWaitTracker>>,
+) -> Result<(), ToolExecutionError> {
+    let Some(guard) = guard else {
+        drop(unused_lent);
+        return Ok(());
+    };
+    if was_cancelled || context.cancellation_token().is_cancelled() {
+        drop(unused_lent);
+        guard.finish_without_reacquire();
+        return Ok(());
+    }
+    if let Some(lent) = unused_lent {
+        guard.restore_lent_permit(lent);
+        return Ok(());
+    }
+    if !guard
+        .finish_and_reacquire(context.cancellation_token(), wait_tracker)
+        .await
+    {
+        return Err(ToolExecutionError::Cancelled);
+    }
+    Ok(())
+}
+
+pub(super) enum SubagentWaitOutcome {
     Completed(WaitSubagentsOutput),
     YieldedForSteer(WaitSubagentsOutput),
     Cancelled(Vec<super::SubagentStatusView>),
 }
 
-async fn wait_with_guard_and_steer(
+pub(super) async fn wait_with_guard_and_steer(
     manager: &SubagentManager,
     agent_ids: Option<&[SubagentId]>,
     mode: WaitMode,
     timeout: Option<Duration>,
     context: &ToolExecutionContext,
 ) -> Result<SubagentWaitOutcome, ToolExecutionError> {
-    let _wait_guard = manager
-        .owner_wait_tracker()
-        .map(|tracker| ExternalWaitGuard::enter(&tracker));
+    let wait_tracker = manager.owner_wait_tracker();
+    let _wait_guard = wait_tracker.as_ref().map(ExternalWaitGuard::enter);
+    let slot_yield = manager
+        .owner_slot_controller()
+        .map(|ctrl| ctrl.begin_yield());
     let steer_token = context.steer_notify();
     let wait = async {
         match agent_ids {
@@ -372,7 +523,7 @@ async fn wait_with_guard_and_steer(
             None => manager.wait_default(mode, timeout).await,
         }
     };
-    tokio::select! {
+    let outcome = tokio::select! {
         biased;
         () = context.cancellation_token().cancelled() => {
             let snapshot = snapshot_subagents(manager, agent_ids).await;
@@ -388,6 +539,38 @@ async fn wait_with_guard_and_steer(
         result = wait => result
             .map(SubagentWaitOutcome::Completed)
             .map_err(infrastructure_error),
+    };
+    match outcome {
+        Ok(SubagentWaitOutcome::Cancelled(snapshot)) => {
+            if let Some(guard) = slot_yield {
+                guard.finish_without_reacquire();
+            }
+            Ok(SubagentWaitOutcome::Cancelled(snapshot))
+        }
+        Ok(other) => {
+            if let Some(guard) = slot_yield
+                && !guard
+                    .finish_and_reacquire(context.cancellation_token(), wait_tracker.as_ref())
+                    .await
+            {
+                let snapshot = snapshot_subagents(manager, agent_ids).await;
+                return Ok(SubagentWaitOutcome::Cancelled(snapshot));
+            }
+            Ok(other)
+        }
+        Err(err) => {
+            if let Some(guard) = slot_yield {
+                if context.cancellation_token().is_cancelled() {
+                    guard.finish_without_reacquire();
+                } else if !guard
+                    .finish_and_reacquire(context.cancellation_token(), wait_tracker.as_ref())
+                    .await
+                {
+                    return Err(ToolExecutionError::Cancelled);
+                }
+            }
+            Err(err)
+        }
     }
 }
 

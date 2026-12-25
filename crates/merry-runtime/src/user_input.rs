@@ -317,6 +317,14 @@ impl StepInput {
         Ok(())
     }
 
+    /// Appends a non-persisted loop-control message delivered in the trailing
+    /// turn-volatile segment without polluting durable user history.
+    pub(crate) fn append_loop_control_text(&mut self, text: &str) -> Result<(), RuntimeError> {
+        let message = UserMessageInput::text_only(text)?;
+        self.loop_control_texts.push(message.text().to_owned());
+        Ok(())
+    }
+
     pub(crate) fn set_ephemeral_context(&mut self, context: EphemeralTurnContext) {
         self.ephemeral_context = (!context.is_empty()).then_some(context);
     }

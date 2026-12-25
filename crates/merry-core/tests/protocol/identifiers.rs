@@ -87,6 +87,16 @@ fn subagent_ids_validate_and_round_trip_as_json_strings() {
     assert_json_round_trip(&agent);
     assert_json_round_trip(&task);
 
+    for valid in ["agent-1", "agent-1.1", "agent-1.1.2"] {
+        let hierarchical = SubagentId::new(valid).expect("valid hierarchical subagent id");
+        assert_eq!(hierarchical.as_str(), valid);
+        assert_json_round_trip(&hierarchical);
+        assert!(
+            SessionId::new(hierarchical.as_str()).is_ok(),
+            "every valid SubagentId must also be a filesystem-safe SessionId: {valid}"
+        );
+    }
+
     for invalid in ["", "   ", " has-leading", "has-trailing ", "has\nnewline"] {
         assert!(
             SubagentId::new(invalid).is_err(),
@@ -95,6 +105,26 @@ fn subagent_ids_validate_and_round_trip_as_json_strings() {
         assert!(
             serde_json::from_value::<SubagentTaskId>(json!(invalid)).is_err(),
             "{invalid:?} should reject during deserialize"
+        );
+    }
+
+    for invalid in [
+        ".",
+        "..",
+        "../agent-1",
+        "agent/1",
+        "agent\\1",
+        "agent-1/../agent-2",
+        "agent:1",
+        "agent 1",
+    ] {
+        assert!(
+            SubagentId::new(invalid).is_err(),
+            "{invalid:?} should reject as a filesystem-safe subagent id"
+        );
+        assert!(
+            serde_json::from_value::<SubagentId>(json!(invalid)).is_err(),
+            "{invalid:?} should reject during SubagentId deserialize"
         );
     }
 

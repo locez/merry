@@ -681,6 +681,12 @@ fn expand_and_orchestrate_slash_commands_complete_and_submit_workflow_prompts() 
     assert_eq!(orch.items()[0].value(), "/orchestrate");
     assert_eq!(orch.replacement_text(), Some("/orchestrate ".to_owned()));
 
+    let swarm = sources
+        .menu_for_input("/sw", 3, None)
+        .expect("swarm alias completion");
+    assert_eq!(swarm.items()[0].value(), "/orchestrate");
+    assert_eq!(swarm.replacement_text(), Some("/orchestrate ".to_owned()));
+
     for input in [
         "/expand build cache metrics",
         "/prompt-expand build cache metrics",
@@ -698,16 +704,22 @@ fn expand_and_orchestrate_slash_commands_complete_and_submit_workflow_prompts() 
         }
     }
 
-    let mut s = state();
-    s.insert_input_str("/orchestrate ship slice 1");
-    match handle_key_action(KeyAction::Submit, &mut s) {
-        ControllerEffect::Submit(submission) => {
-            assert_eq!(submission.history_text, "/orchestrate ship slice 1");
-            assert!(submission.text.contains("Tech Lead / Orchestrator"));
-            assert!(submission.text.contains("ship slice 1"));
-            assert!(submission.text.contains("Paired Parallel Review"));
+    for input in ["/orchestrate ship slice 1", "/swarm ship slice 1"] {
+        let mut s = state();
+        s.insert_input_str(input);
+        match handle_key_action(KeyAction::Submit, &mut s) {
+            ControllerEffect::Submit(submission) => {
+                assert_eq!(submission.history_text, input);
+                assert!(
+                    submission
+                        .text
+                        .contains("lifting default single-agent restraint")
+                );
+                assert!(submission.text.contains("ship slice 1"));
+                assert!(submission.text.contains(".merry/worktrees/<name>"));
+            }
+            other => panic!("expected workflow Submit for {input}, got {other:?}"),
         }
-        other => panic!("expected workflow Submit for /orchestrate, got {other:?}"),
     }
 
     // Palette execution dispatches the same workflow submission cleanly.
@@ -715,7 +727,11 @@ fn expand_and_orchestrate_slash_commands_complete_and_submit_workflow_prompts() 
     match run_palette_command(PaletteCommand::Orchestrate, &mut palette_state) {
         ControllerEffect::Submit(submission) => {
             assert_eq!(submission.history_text, "/orchestrate");
-            assert!(submission.text.contains("Tech Lead / Orchestrator"));
+            assert!(
+                submission
+                    .text
+                    .contains("lifting default single-agent restraint")
+            );
         }
         other => panic!("expected workflow Submit from palette, got {other:?}"),
     }

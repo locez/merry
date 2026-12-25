@@ -134,6 +134,9 @@ enum NativeBlockedReason {
     Interrupted {
         reason: &'static str,
     },
+    QuotaExceeded {
+        diagnostic: ErrorInfo,
+    },
 }
 
 #[derive(Serialize)]
@@ -236,6 +239,11 @@ fn blocked_reason_to_wire(
         AgentLoopBlockedReason::Interrupted { reason } => Ok(NativeBlockedReason::Interrupted {
             reason: reason.as_str(),
         }),
+        AgentLoopBlockedReason::QuotaExceeded { diagnostic } => {
+            Ok(NativeBlockedReason::QuotaExceeded {
+                diagnostic: diagnostic.clone(),
+            })
+        }
         _ => Err(unsupported_protocol_variant("agent loop blocked reason")),
     }
 }

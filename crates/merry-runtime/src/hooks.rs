@@ -319,10 +319,14 @@ pub struct AfterModelStepContext {
     pub assistant_text: Option<String>,
     /// Ordered tool names requested by the model in this step (empty if final).
     pub pending_tool_names: Vec<ToolName>,
-    /// Whether the model completed without requesting further tool calls.
+    /// Whether the model completed or submitted final output without requesting regular tools.
     pub is_final_turn: bool,
     /// Latest recorded session usage snapshot, when available.
     pub session_usage: Option<SessionUsage>,
+    /// Actor identity (`MainAgent` or `Subagent`) that executed this model step.
+    pub actor: crate::PermissionActor,
+    /// Delegation depth of the owning runtime (`0` for root, `>= 1` for child/descendant).
+    pub depth: u8,
 }
 
 /// Decision returned by an `after_model_step` hook.

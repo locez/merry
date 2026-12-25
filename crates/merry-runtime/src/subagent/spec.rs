@@ -16,7 +16,7 @@ pub const DEFAULT_MIN_MODEL_TURNS: u32 = 1;
 /// Default maximum number of concurrent child agents.
 pub(crate) const DEFAULT_MAX_THREADS: usize = 6;
 /// Default child delegation depth.
-pub(crate) const DEFAULT_MAX_DEPTH: u8 = 1;
+pub(crate) const DEFAULT_MAX_DEPTH: u8 = 2;
 
 /// Validation errors for subagent task contracts and configuration.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

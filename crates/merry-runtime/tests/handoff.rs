@@ -635,22 +635,20 @@ async fn cancel_during_plan_handoff_approval_leaves_session_state_unmodified() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn distill_handoff_uses_compaction_role_is_read_only_writes_file_and_handles_collisions() {
+async fn distill_handoff_uses_primary_role_is_read_only_writes_file_and_handles_collisions() {
     let workspace = tempdir().expect("workspace");
     init_fake_git_repo(workspace.path());
 
     let primary = Arc::new(RecordingProvider::new(
         "primary-provider",
-        vec![text_response("Implemented step 1 in `src/auth.rs:42`.")],
-    ));
-    let compactor = Arc::new(RecordingProvider::new(
-        "compactor-provider",
         vec![
+            text_response("Implemented step 1 in `src/auth.rs:42`."),
             text_response(&sample_distilled_markdown("Auth Refactor")),
             text_response(&sample_distilled_markdown("Auth Refactor")),
             text_response(&sample_distilled_markdown("认证模块重构")),
         ],
     ));
+    let compactor = Arc::new(RecordingProvider::new("compactor-provider", vec![]));
 
     let session_id = SessionId::new("session-a-distill").expect("session id");
     let runtime = Runtime::builder(session_id.clone())
@@ -680,10 +678,13 @@ async fn distill_handoff_uses_compaction_role_is_read_only_writes_file_and_handl
         .await
         .expect("first distillation succeeds");
 
-    assert_eq!(primary.recorded_requests().len(), 1);
-    let compactor_requests = compactor.recorded_requests();
-    assert_eq!(compactor_requests.len(), 1);
-    let distill_req_json = serde_json::to_string(&compactor_requests[0]).expect("request json");
+    let primary_requests = primary.recorded_requests();
+    assert_eq!(primary_requests.len(), 2);
+    assert!(
+        compactor.recorded_requests().is_empty(),
+        "handoff distillation must use Primary rather than ContextCompaction"
+    );
+    let distill_req_json = serde_json::to_string(&primary_requests[1]).expect("request json");
     assert!(
         distill_req_json.contains("Use the user's language"),
         "handoff system prompt should instruct using the user's language: {distill_req_json}"
@@ -750,16 +751,18 @@ async fn distill_handoff_uses_compaction_role_is_read_only_writes_file_and_handl
         localized.relative_path
     );
     assert!(workspace.path().join(&localized.relative_path).is_file());
+    assert_eq!(primary.recorded_requests().len(), 4);
+    assert!(compactor.recorded_requests().is_empty());
 
-    // Fallback to Primary when ContextCompaction role is omitted.
+    // Primary-only runtime without ContextCompaction configured also distills cleanly.
     let primary_only = Arc::new(RecordingProvider::new(
-        "primary-fallback",
+        "primary-only",
         vec![
             text_response("Ready."),
-            text_response(&sample_distilled_markdown("Fallback Title")),
+            text_response(&sample_distilled_markdown("Primary Only Title")),
         ],
     ));
-    let fallback_runtime = Runtime::builder(SessionId::new("fallback-ses").expect("id"))
+    let primary_only_runtime = Runtime::builder(SessionId::new("primary-only-ses").expect("id"))
         .model_provider(
             primary_only.clone(),
             ModelName::new("test/primary").expect("m"),
@@ -767,13 +770,13 @@ async fn distill_handoff_uses_compaction_role_is_read_only_writes_file_and_handl
         .workspace_root(workspace.path())
         .workspace_writable(true)
         .build()
-        .expect("fallback runtime builds");
-    run_one_text_step(&fallback_runtime, "Hello").await;
-    let fallback_outcome = fallback_runtime
+        .expect("primary-only runtime builds");
+    run_one_text_step(&primary_only_runtime, "Hello").await;
+    let primary_only_outcome = primary_only_runtime
         .distill_handoff(None, CancellationToken::new())
         .await
-        .expect("fallback distillation succeeds");
-    assert_eq!(fallback_outcome.title, "Fallback Title");
+        .expect("primary-only distillation succeeds");
+    assert_eq!(primary_only_outcome.title, "Primary Only Title");
     assert_eq!(primary_only.recorded_requests().len(), 2);
 }
 
@@ -822,26 +825,25 @@ async fn distill_handoff_enforces_writable_non_empty_and_cancellation_boundaries
     ));
 
     let started = Arc::new(Notify::new());
-    let primary = Arc::new(RecordingProvider::new(
-        "primary-cancel",
-        vec![text_response("Turn complete.")],
-    ));
-    let blocking_compactor = Arc::new(RecordingProvider::blocking_until_cancelled(
-        "blocking-compactor",
+    let blocking_primary = Arc::new(RecordingProvider::blocking_until_cancelled(
+        "blocking-primary",
         Arc::clone(&started),
     ));
+    let unused_compactor = Arc::new(RecordingProvider::new("unused-compactor", vec![]));
     let cancel_runtime = Runtime::builder(SessionId::new("cancel-ses").expect("id"))
-        .model_provider(primary, ModelName::new("test/primary").expect("m"))
+        .model_provider(blocking_primary, ModelName::new("test/primary").expect("m"))
         .model_provider_for_role(
             RuntimeModelRole::ContextCompaction,
-            blocking_compactor,
+            unused_compactor.clone(),
             ModelName::new("test/compactor").expect("m"),
+        )
+        .compacted_checkpoint(
+            CompactedCheckpoint::new("Some work to distill.").expect("checkpoint"),
         )
         .workspace_root(workspace.path())
         .workspace_writable(true)
         .build()
         .expect("runtime builds");
-    run_one_text_step(&cancel_runtime, "Some work to distill").await;
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -851,12 +853,13 @@ async fn distill_handoff_enforces_writable_non_empty_and_cancellation_boundaries
     });
     timeout(EVENT_TIMEOUT, started.notified())
         .await
-        .expect("blocking compactor started");
+        .expect("blocking primary started");
     cancel_token.cancel();
     assert!(matches!(
         task.await.expect("task joins"),
         Err(RuntimeError::HandoffCancelled)
     ));
+    assert!(unused_compactor.recorded_requests().is_empty());
     assert!(!workspace.path().join(".merry/handoffs").exists());
 }
 

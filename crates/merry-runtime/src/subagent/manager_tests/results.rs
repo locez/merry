@@ -308,9 +308,6 @@ async fn startup_error_after_terminal_claim_does_not_republish_terminal_activity
     let token = CancellationToken::new();
     {
         let mut state = manager.inner.state.lock().await;
-        state
-            .batches
-            .insert(1, SubagentBatch { max_concurrency: 1 });
         let mut managed = test_managed_subagent(
             agent_id.clone(),
             task_id.clone(),
@@ -349,6 +346,8 @@ async fn startup_error_after_terminal_claim_does_not_republish_terminal_activity
         agent: wrap_child_agent(runtime),
         activity_hub: Some(Arc::clone(&hub)),
         event_tx: tokio::sync::broadcast::channel(16).0,
+        slot_controller: None,
+        reported_usage_baseline: None,
     };
     let mut reducer = SubagentActivityReducer::new(agent_id.clone(), task_id, 1);
 

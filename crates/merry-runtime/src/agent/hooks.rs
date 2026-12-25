@@ -370,7 +370,9 @@ fn outcome_allows_after_model_hook(outcome: &StepOutcome) -> bool {
         outcome,
         StepOutcome::Completed
             | StepOutcome::Pending(
-                PendingLoopToolCall::Runtime(_) | PendingLoopToolCall::Bridge(_)
+                PendingLoopToolCall::Runtime(_)
+                    | PendingLoopToolCall::Bridge(_)
+                    | PendingLoopToolCall::FinalOutput(_)
             )
             | StepOutcome::PendingBatch(_)
     )
@@ -379,7 +381,9 @@ fn outcome_allows_after_model_hook(outcome: &StepOutcome) -> bool {
 fn pending_tool_names_for_outcome(outcome: &StepOutcome) -> Vec<ToolName> {
     match outcome {
         StepOutcome::Pending(
-            PendingLoopToolCall::Runtime(call) | PendingLoopToolCall::Bridge(call),
+            PendingLoopToolCall::Runtime(call)
+            | PendingLoopToolCall::Bridge(call)
+            | PendingLoopToolCall::FinalOutput(call),
         ) => vec![call.name().clone()],
         StepOutcome::PendingBatch(calls) => calls
             .iter()
@@ -440,8 +444,14 @@ pub(crate) async fn run_after_model_hook(
                     max_model_turns: owned.max_model_turns,
                     assistant_text: assistant_text.clone(),
                     pending_tool_names: pending_tool_names_for_outcome(outcome),
-                    is_final_turn: matches!(outcome, StepOutcome::Completed),
+                    is_final_turn: matches!(
+                        outcome,
+                        StepOutcome::Completed
+                            | StepOutcome::Pending(PendingLoopToolCall::FinalOutput(_))
+                    ),
                     session_usage: owned.runtime.usage().await,
+                    actor: owned.runtime.permission_actor(),
+                    depth: owned.runtime.delegation_depth(),
                 };
                 let (runtime, token) = (owned.runtime.clone(), owned.token.clone());
                 let decision = {

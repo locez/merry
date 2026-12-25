@@ -1,32 +1,26 @@
-use super::events::{PersistedSubagentRecord, SubagentEventSink, to_public_subagent_status};
+use super::events::SubagentEventSink;
 use super::manager_helpers::{
-    ReservedChildStart, batch_running_child_count, default_wait_target_ids,
-    reserve_queued_starts_locked, running_child_count, selected_statuses, wait_mode_satisfied,
+    default_wait_target_ids, selected_status_entries, wait_mode_satisfied,
 };
-use super::protocol::{
-    RejectedSubagentView, SpawnSubagentsOutput, SpawnedSubagentStatusLabel, SpawnedSubagentView,
-    WaitMode, WaitSubagentsOutput,
-};
+use super::protocol::{WaitMode, WaitSubagentsOutput};
+use super::slot_pool::{ChildSlotController, TreeActiveGuard, TreeSlotPool};
 use super::{
     ChildAgentFactory, ChildWorkspaceScope, LiveAgentEnv, SubagentActivityHub, SubagentConfig,
-    SubagentError, SubagentLimitBehavior, SubagentMessageDelivery, SubagentResultView,
-    SubagentStatusLabel, SubagentStatusView, SubagentTaskSpec,
+    SubagentError, SubagentMessageDelivery, SubagentResultView, SubagentStatusLabel,
+    SubagentStatusView, SubagentTaskSpec,
 };
 use crate::{
-    Agent, AgentControl, AgentError, AgentInput, InterruptReason, RuntimeError, SessionStore,
-    TaskAnchor, UserMessageInput, runtime::RuntimeInner,
+    Agent, AgentControl, AgentError, AgentInput, InterruptReason, PermissionActor, RuntimeError,
+    SessionStore, TaskAnchor, UserMessageInput, runtime::RuntimeInner,
 };
 use merry_core::{ErrorInfo, SessionId, SubagentId, SubagentTaskId};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex as StdMutex, OnceLock, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex as StdMutex, OnceLock, Weak, atomic::AtomicU64},
     time::Duration,
 };
-use tokio::sync::{Mutex, Notify, broadcast};
+use tokio::sync::{Mutex, Notify, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const SUBAGENT_EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -46,6 +40,7 @@ pub struct SubagentInspectSession {
 /// Shared runtime-owned state backing a [`SubagentManager`].
 pub(super) struct SubagentManagerInner {
     pub(super) parent_session_id: SessionId,
+    pub(super) owner_agent_id: OnceLock<SubagentId>,
     pub(super) depth: u8,
     pub(super) max_depth: u8,
     pub(super) owner_runtime: OnceLock<Weak<RuntimeInner>>,
@@ -53,13 +48,14 @@ pub(super) struct SubagentManagerInner {
     pub(super) workspace_root: OnceLock<PathBuf>,
     pub(super) effective_working_dir: OnceLock<PathBuf>,
     pub(super) policy: StdMutex<(bool, SubagentConfig)>,
+    pub(super) tree_slot_pool: Arc<TreeSlotPool>,
+    pub(super) tree_settle_tx: Arc<watch::Sender<u64>>,
     pub(super) factory: Arc<dyn ChildAgentFactory>,
     pub(super) state: Mutex<SubagentManagerState>,
     pub(super) notify: Notify,
-    pub(super) completion_notifications: Mutex<VecDeque<SubagentStatusView>>,
+    pub(super) completion_notifications: Mutex<VecDeque<(u64, SubagentStatusView)>>,
     pub(super) completion_notify: Arc<Notify>,
     pub(super) next_id: AtomicU64,
-    pub(super) next_batch_id: AtomicU64,
     pub(super) session_token: CancellationToken,
 }
 
@@ -72,13 +68,7 @@ pub struct SubagentManager {
 #[derive(Default)]
 pub(super) struct SubagentManagerState {
     pub(super) agents: BTreeMap<SubagentId, ManagedSubagent>,
-    pub(super) batches: BTreeMap<u64, SubagentBatch>,
     pub(super) handles: BTreeMap<SubagentId, tokio::task::JoinHandle<()>>,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct SubagentBatch {
-    pub(super) max_concurrency: usize,
 }
 
 /// Live input/control handles mounted while a child [`Agent`] turn is running.
@@ -125,7 +115,6 @@ pub(super) enum ChildRunState {
 
 #[derive(Clone)]
 pub(super) struct ManagedSubagent {
-    pub(super) batch_id: u64,
     pub(super) agent_id: SubagentId,
     pub(super) task_id: SubagentTaskId,
     pub(super) task: SubagentTaskSpec,
@@ -139,6 +128,7 @@ pub(super) struct ManagedSubagent {
     pub(super) completion_notification_acknowledged: bool,
     pub(super) agent: Option<Agent>,
     pub(super) run_state: ChildRunState,
+    pub(super) active_guard: Option<Arc<TreeActiveGuard>>,
     pub(super) generation_config: Option<merry_llm::GenerationConfig>,
     pub(super) resolved_model: Option<merry_llm::ModelName>,
     pub(super) context_window_tokens: Option<u64>,
@@ -188,9 +178,34 @@ impl SubagentManager {
         enabled: bool,
         depth: u8,
     ) -> Self {
+        let (tree_settle_tx, _) = watch::channel(0);
+        Self::runtime_controlled_in_tree(
+            parent_session_id,
+            config,
+            factory,
+            enabled,
+            depth,
+            Arc::new(TreeSlotPool::new(config.max_threads())),
+            Arc::new(tree_settle_tx),
+        )
+    }
+
+    /// Creates a manager participating in an existing root tree's slot pool and
+    /// settlement notifier.
+    #[must_use]
+    pub fn runtime_controlled_in_tree(
+        parent_session_id: SessionId,
+        config: SubagentConfig,
+        factory: Arc<dyn ChildAgentFactory>,
+        enabled: bool,
+        depth: u8,
+        tree_slot_pool: Arc<TreeSlotPool>,
+        tree_settle_tx: Arc<watch::Sender<u64>>,
+    ) -> Self {
         Self {
             inner: Arc::new(SubagentManagerInner {
                 parent_session_id,
+                owner_agent_id: OnceLock::new(),
                 depth,
                 max_depth: config.max_depth(),
                 owner_runtime: OnceLock::new(),
@@ -198,16 +213,59 @@ impl SubagentManager {
                 workspace_root: OnceLock::new(),
                 effective_working_dir: OnceLock::new(),
                 policy: StdMutex::new((enabled, config)),
+                tree_slot_pool,
+                tree_settle_tx,
                 factory,
                 state: Mutex::new(SubagentManagerState::default()),
                 notify: Notify::new(),
                 completion_notifications: Mutex::new(VecDeque::new()),
                 completion_notify: Arc::new(Notify::new()),
                 next_id: AtomicU64::new(1),
-                next_batch_id: AtomicU64::new(1),
                 session_token: CancellationToken::new(),
             }),
         }
+    }
+
+    /// Records the owning child subagent ID for hierarchical descendant ID naming
+    /// (`{parent}.{n}` / `task-{parent_suffix}.{n}`).
+    #[must_use]
+    pub fn with_owner_agent_id(self, owner_agent_id: Option<SubagentId>) -> Self {
+        if let Some(id) = owner_agent_id {
+            let _ = self.inner.owner_agent_id.set(id);
+        }
+        self
+    }
+
+    /// Returns this manager's delegation depth (`0` for root).
+    #[must_use]
+    pub(crate) fn depth(&self) -> u8 {
+        self.inner.depth
+    }
+
+    /// Returns the tree-shared concurrency slot pool owned or inherited by this manager.
+    #[must_use]
+    pub(crate) fn tree_slot_pool(&self) -> &Arc<TreeSlotPool> {
+        &self.inner.tree_slot_pool
+    }
+
+    /// Returns the tree-shared settlement counter sender owned or inherited by this manager.
+    #[must_use]
+    pub(crate) fn tree_settle_tx(&self) -> &Arc<watch::Sender<u64>> {
+        &self.inner.tree_settle_tx
+    }
+
+    /// Subscribes to monotonic tree-wide descendant settlement notifications.
+    #[must_use]
+    pub(crate) fn subscribe_tree_settle(&self) -> watch::Receiver<u64> {
+        self.inner.tree_settle_tx.subscribe()
+    }
+
+    /// Bumps the tree-shared monotonic settlement counter so ancestors awaiting
+    /// active descendants wake immediately.
+    pub(super) fn notify_tree_settle(&self) {
+        self.inner
+            .tree_settle_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
     }
 
     /// One-time attachment of the owning `RuntimeInner` weak pointer and
@@ -222,6 +280,11 @@ impl SubagentManager {
             .working_dir()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
+        if let Some(upgraded) = owner.upgrade()
+            && let PermissionActor::Subagent { agent_id, .. } = upgraded.permission_actor()
+        {
+            let _ = self.inner.owner_agent_id.set(agent_id);
+        }
         let attached = self.inner.owner_runtime.set(owner).is_ok();
         debug_assert!(
             attached,
@@ -232,6 +295,10 @@ impl SubagentManager {
             let _ = self.inner.workspace_root.set(root);
         }
         let _ = self.inner.effective_working_dir.set(effective_dir);
+    }
+
+    pub(super) fn owner_slot_controller(&self) -> Option<Arc<ChildSlotController>> {
+        self.upgrade_owner()?.slot_controller()
     }
 
     fn upgrade_owner(&self) -> Option<Arc<RuntimeInner>> {
@@ -246,7 +313,7 @@ impl SubagentManager {
             .unwrap_or_else(ChildWorkspaceScope::workspace_root)
     }
 
-    fn policy(&self) -> (bool, SubagentConfig) {
+    pub(super) fn policy(&self) -> (bool, SubagentConfig) {
         *self
             .inner
             .policy
@@ -313,13 +380,97 @@ impl SubagentManager {
         &self.inner.session_token
     }
 
-    /// Returns true while any managed child is queued or running.
+    /// Returns true while any managed direct child is queued or running.
     pub async fn has_active_agents(&self) -> bool {
         let state = self.inner.state.lock().await;
         state
             .agents
             .values()
             .any(|agent| !agent.status.is_terminal())
+    }
+
+    /// Returns true while any direct child or nested descendant is non-terminal.
+    pub async fn has_active_descendants(&self) -> bool {
+        let (has_direct, child_managers) = {
+            let state = self.inner.state.lock().await;
+            let has_direct = state
+                .agents
+                .values()
+                .any(|agent| !agent.status.is_terminal());
+            let child_managers = state
+                .agents
+                .values()
+                .filter_map(|agent| {
+                    agent
+                        .agent
+                        .as_ref()
+                        .and_then(|child| child.runtime().subagent_manager().cloned())
+                })
+                .collect::<Vec<_>>();
+            (has_direct, child_managers)
+        };
+        if has_direct {
+            return true;
+        }
+        for child_mgr in child_managers {
+            if Box::pin(child_mgr.has_active_descendants()).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Counts all non-terminal children and nested descendants owned under this manager.
+    pub async fn active_descendant_count(&self) -> usize {
+        let (direct, child_managers) = {
+            let state = self.inner.state.lock().await;
+            let direct = state
+                .agents
+                .values()
+                .filter(|agent| !agent.status.is_terminal())
+                .count();
+            let child_managers = state
+                .agents
+                .values()
+                .filter_map(|agent| {
+                    agent
+                        .agent
+                        .as_ref()
+                        .and_then(|child| child.runtime().subagent_manager().cloned())
+                })
+                .collect::<Vec<_>>();
+            (direct, child_managers)
+        };
+        let mut total = direct;
+        for child_mgr in child_managers {
+            total = total.saturating_add(Box::pin(child_mgr.active_descendant_count()).await);
+        }
+        total
+    }
+
+    /// Collects the deduplicated union of `changed_paths` across all direct children
+    /// and nested descendants owned under this manager.
+    pub(crate) async fn descendant_changed_paths(&self) -> Vec<String> {
+        let (mut paths, child_managers) = {
+            let state = self.inner.state.lock().await;
+            let mut paths = BTreeSet::new();
+            let mut child_managers = Vec::new();
+            for agent in state.agents.values() {
+                paths.extend(agent.changed_paths.iter().cloned());
+                if let Some(child_mgr) = agent
+                    .agent
+                    .as_ref()
+                    .and_then(|child| child.runtime().subagent_manager().cloned())
+                {
+                    child_managers.push(child_mgr);
+                }
+            }
+            (paths, child_managers)
+        };
+        for child_mgr in child_managers {
+            paths.extend(Box::pin(child_mgr.descendant_changed_paths()).await);
+        }
+        paths.into_iter().collect()
     }
 
     /// Returns whether the requested role resolves to a read-only workspace policy.
@@ -411,27 +562,28 @@ impl SubagentManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = (enabled, config);
         if enabled {
-            let mut state = self.inner.state.lock().await;
-            let starts = self.reserve_queued_starts_locked(&mut state);
-            drop(state);
-            self.start_reserved_children(starts).await;
+            self.inner.tree_slot_pool.resize(config.max_threads()).await;
         }
         Ok(())
     }
 
-    pub(super) fn effective_max_threads(&self) -> usize {
-        let (enabled, config) = self.policy();
-        if enabled { config.max_threads() } else { 0 }
-    }
-
     /// Returns compact status views for all managed children.
     pub async fn snapshot(&self) -> Vec<SubagentStatusView> {
-        let state = self.inner.state.lock().await;
-        state
-            .agents
-            .values()
-            .map(ManagedSubagent::status_view)
-            .collect()
+        let entries = {
+            let state = self.inner.state.lock().await;
+            state
+                .agents
+                .values()
+                .map(|agent| {
+                    let child_mgr = agent
+                        .agent
+                        .as_ref()
+                        .and_then(|child| child.runtime().subagent_manager().cloned());
+                    (agent.status_view(), child_mgr)
+                })
+                .collect::<Vec<_>>()
+        };
+        populate_active_children(entries).await
     }
 
     /// Returns the optional configured maximum model-turn budget for explicit
@@ -446,21 +598,63 @@ impl SubagentManager {
         Arc::clone(&self.inner.completion_notify)
     }
 
-    /// Drains terminal child notifications for delivery to the parent model.
-    pub(crate) async fn take_completion_notifications(&self) -> Vec<SubagentStatusView> {
-        let mut notifications = self.inner.completion_notifications.lock().await;
-        let statuses = notifications.drain(..).collect::<Vec<_>>();
-        if statuses.is_empty() {
-            return statuses;
+    /// Peeks unread terminal child notifications without consuming or acknowledging them,
+    /// returning both the status views and their exact `(agent_id, run_epoch)` ack keys.
+    pub(crate) async fn peek_completion_notifications(
+        &self,
+    ) -> (Vec<SubagentStatusView>, Vec<(SubagentId, u64)>) {
+        let notifications = self.inner.completion_notifications.lock().await;
+        let mut views = Vec::with_capacity(notifications.len());
+        let mut keys = Vec::with_capacity(notifications.len());
+        for (epoch, view) in notifications.iter() {
+            views.push(view.clone());
+            keys.push((view.agent_id.clone(), *epoch));
         }
+        (views, keys)
+    }
 
+    /// Transactionally acknowledges terminal child notifications strictly matching
+    /// `(agent_id, run_epoch)` under canonical lock order (`completion_notifications` -> `state`).
+    pub(crate) async fn acknowledge_completion_notifications(&self, keys: &[(SubagentId, u64)]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut notifications = self.inner.completion_notifications.lock().await;
+        notifications.retain(|(epoch, status)| {
+            !keys
+                .iter()
+                .any(|(id, expected_epoch)| status.agent_id == *id && *epoch == *expected_epoch)
+        });
         let mut state = self.inner.state.lock().await;
-        for status in &statuses {
-            if let Some(agent) = state.agents.get_mut(&status.agent_id)
+        for (agent_id, expected_epoch) in keys {
+            if let Some(agent) = state.agents.get_mut(agent_id)
+                && agent.run_epoch == *expected_epoch
                 && agent.status.is_terminal()
             {
                 agent.completion_notification_acknowledged = true;
             }
+        }
+    }
+
+    /// Immediately consumes and acknowledges all queued terminal child notifications
+    /// (used on `FinalOutput` preemption where the notification is durably written into
+    /// the tool result).
+    pub(crate) async fn take_completion_notifications(&self) -> Vec<SubagentStatusView> {
+        let mut notifications = self.inner.completion_notifications.lock().await;
+        let drained = notifications.drain(..).collect::<Vec<_>>();
+        if drained.is_empty() {
+            return Vec::new();
+        }
+        let mut state = self.inner.state.lock().await;
+        let mut statuses = Vec::with_capacity(drained.len());
+        for (expected_epoch, status) in drained {
+            if let Some(agent) = state.agents.get_mut(&status.agent_id)
+                && agent.run_epoch == expected_epoch
+                && agent.status.is_terminal()
+            {
+                agent.completion_notification_acknowledged = true;
+            }
+            statuses.push(status);
         }
         statuses
     }
@@ -469,9 +663,12 @@ impl SubagentManager {
         !self.inner.completion_notifications.lock().await.is_empty()
     }
 
-    async fn acknowledge_completion_notifications(&self, agent_ids: &[SubagentId]) {
+    async fn acknowledge_waited_agent_ids(&self, agent_ids: &[SubagentId]) {
+        if agent_ids.is_empty() {
+            return;
+        }
         let mut notifications = self.inner.completion_notifications.lock().await;
-        notifications.retain(|status| !agent_ids.contains(&status.agent_id));
+        notifications.retain(|(_, status)| !agent_ids.contains(&status.agent_id));
 
         let mut state = self.inner.state.lock().await;
         for agent_id in agent_ids {
@@ -481,177 +678,6 @@ impl SubagentManager {
                 agent.completion_notification_acknowledged = true;
             }
         }
-    }
-
-    /// Accepts a batch of child tasks, starting only the initial bounded slice.
-    pub async fn spawn(
-        &self,
-        tasks: Vec<SubagentTaskSpec>,
-        max_concurrency: Option<usize>,
-        parent_token: CancellationToken,
-    ) -> Result<SpawnSubagentsOutput, RuntimeError> {
-        if self.inner.depth >= self.inner.max_depth {
-            return Ok(SpawnSubagentsOutput::reject_all(
-                tasks.len(),
-                "maximum subagent delegation depth reached",
-            ));
-        }
-        let (enabled, config) = self.policy();
-        if !enabled {
-            return Ok(SpawnSubagentsOutput::reject_all(
-                tasks.len(),
-                "subagent spawning is disabled",
-            ));
-        }
-        let mut inherited_tasks = Vec::with_capacity(tasks.len());
-        let mut rejected = Vec::new();
-        for (task_index, task) in tasks.into_iter().enumerate() {
-            if let Err(error) = super::spec::validate_task_max_model_turns(
-                task.max_model_turns(),
-                config.min_model_turns(),
-                config.max_model_turns(),
-            ) {
-                rejected.push(RejectedSubagentView {
-                    task_index,
-                    reason: error.to_string(),
-                });
-                continue;
-            }
-            match self.apply_parent_capabilities(task) {
-                Ok(task) => inherited_tasks.push((task_index, task)),
-                Err(error) => rejected.push(RejectedSubagentView {
-                    task_index,
-                    reason: error.to_string(),
-                }),
-            }
-        }
-        let task_inputs = inherited_tasks
-            .into_iter()
-            .map(|(task_index, task)| {
-                TaskAnchor::new(task.task())
-                    .map(|task_anchor| (task_index, task, task_anchor))
-                    .map_err(RuntimeError::from)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut accepted_tasks = Vec::with_capacity(task_inputs.len());
-        let batch_id = self.inner.next_batch_id.fetch_add(1, Ordering::SeqCst);
-        for (task_index, task, task_anchor) in task_inputs {
-            let number = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-            let agent_id = SubagentId::new(&format!("agent-{number}"))?;
-            let task_id = SubagentTaskId::new(&format!("task-{number}"))?;
-            accepted_tasks.push((task_index, agent_id, task_id, task, task_anchor));
-        }
-
-        if accepted_tasks.is_empty() {
-            return Ok(SpawnSubagentsOutput::immediate(Vec::new(), rejected));
-        }
-
-        let batch_max_concurrency = max_concurrency
-            .unwrap_or(accepted_tasks.len())
-            .min(accepted_tasks.len());
-        let mut spawned = Vec::with_capacity(accepted_tasks.len());
-        let mut to_start = Vec::new();
-        let mut state = self.inner.state.lock().await;
-        let (enabled, config) = self.policy();
-        let max_threads = if enabled { config.max_threads() } else { 0 };
-        let limit_behavior = config.limit_behavior();
-        state.batches.insert(
-            batch_id,
-            SubagentBatch {
-                max_concurrency: batch_max_concurrency,
-            },
-        );
-
-        for (task_index, agent_id, task_id, task, task_anchor) in accepted_tasks {
-            let child_token = parent_token.child_token();
-            let starts_now = running_child_count(&state) < max_threads
-                && batch_running_child_count(&state, batch_id) < batch_max_concurrency;
-            if !starts_now && limit_behavior == SubagentLimitBehavior::Fail {
-                rejected.push(RejectedSubagentView {
-                    task_index,
-                    reason: format!(
-                        "maximum concurrent subagents ({max_threads}) reached (limit_behavior = fail)"
-                    ),
-                });
-                continue;
-            }
-            let managed_status = if starts_now {
-                SubagentStatusLabel::Running
-            } else {
-                SubagentStatusLabel::Queued
-            };
-
-            let managed = ManagedSubagent::new(
-                batch_id,
-                agent_id.clone(),
-                task_id.clone(),
-                task.clone(),
-                task_anchor.clone(),
-                managed_status,
-                child_token.clone(),
-            );
-            state.agents.insert(agent_id.clone(), managed);
-
-            spawned.push(SpawnedSubagentView {
-                agent_id: agent_id.clone(),
-                task_id: task_id.clone(),
-                display_name: task.display_name().map(str::to_owned),
-                role: task.role().map(str::to_owned),
-                status: if starts_now {
-                    SpawnedSubagentStatusLabel::Running
-                } else {
-                    SpawnedSubagentStatusLabel::Queued
-                },
-                task_anchor: task.task().to_owned(),
-            });
-
-            if starts_now {
-                to_start.push(ReservedChildStart {
-                    agent_id,
-                    task_id,
-                    run_epoch: 1,
-                    task,
-                    task_anchor,
-                    cancellation_token: child_token,
-                });
-            }
-        }
-        let spawned_records = spawned
-            .iter()
-            .filter_map(|view| {
-                let agent = state.agents.get(&view.agent_id)?;
-                Some((view.clone(), PersistedSubagentRecord::from_managed(agent)))
-            })
-            .collect::<Vec<_>>();
-        drop(state);
-
-        if let Some(sink) = self.attached_event_sink() {
-            for (view, record) in spawned_records {
-                sink.emit_journal_payload(merry_core::RuntimeJournalPayload::SubagentSpawned {
-                    agent_id: view.agent_id.clone(),
-                    task_id: view.task_id.clone(),
-                    task_anchor: view.task_anchor.clone(),
-                    display_name: view.display_name.clone(),
-                    role: view.role.clone(),
-                })
-                .await;
-                if matches!(view.status, SpawnedSubagentStatusLabel::Queued) {
-                    sink.emit_journal_payload(
-                        merry_core::RuntimeJournalPayload::SubagentStatusChanged {
-                            agent_id: view.agent_id.clone(),
-                            task_id: view.task_id.clone(),
-                            status: to_public_subagent_status(&SubagentStatusLabel::Queued),
-                        },
-                    )
-                    .await;
-                }
-                sink.upsert_persisted_subagent(record).await;
-            }
-        }
-
-        self.start_reserved_children(to_start).await;
-
-        Ok(SpawnSubagentsOutput::immediate(spawned, rejected))
     }
 
     /// Waits for all active children plus any terminal children whose completion
@@ -719,25 +745,21 @@ impl SubagentManager {
         }
     }
 
-    pub(super) fn reserve_queued_starts_locked(
-        &self,
-        state: &mut SubagentManagerState,
-    ) -> Vec<ReservedChildStart> {
-        if self.inner.session_token.is_cancelled() {
-            return Vec::new();
-        }
-        reserve_queued_starts_locked(state, self.effective_max_threads())
-    }
-
     pub(super) async fn status_for(&self, agent_ids: &[SubagentId]) -> Vec<SubagentStatusView> {
-        let state = self.inner.state.lock().await;
-        selected_statuses(&state, agent_ids)
+        let entries = {
+            let state = self.inner.state.lock().await;
+            selected_status_entries(&state, agent_ids)
+        };
+        populate_active_children(entries).await
     }
 
     pub(super) async fn status_for_default(&self) -> Vec<SubagentStatusView> {
-        let state = self.inner.state.lock().await;
-        let ids = default_wait_target_ids(&state);
-        selected_statuses(&state, &ids)
+        let entries = {
+            let state = self.inner.state.lock().await;
+            let ids = default_wait_target_ids(&state);
+            selected_status_entries(&state, &ids)
+        };
+        populate_active_children(entries).await
     }
 
     pub(super) fn owner_wait_tracker(&self) -> Option<Arc<crate::runtime::ExternalWaitTracker>> {
@@ -751,7 +773,7 @@ impl SubagentManager {
             .filter(|agent| agent.is_terminal())
             .map(|agent| agent.agent_id.clone())
             .collect::<Vec<_>>();
-        self.acknowledge_completion_notifications(&agent_ids).await;
+        self.acknowledge_waited_agent_ids(&agent_ids).await;
     }
 
     #[cfg(test)]
@@ -765,4 +787,17 @@ impl SubagentManager {
             .get(agent_id)
             .map(|agent| agent.cancellation_token.clone())
     }
+}
+
+async fn populate_active_children(
+    entries: Vec<(SubagentStatusView, Option<SubagentManager>)>,
+) -> Vec<SubagentStatusView> {
+    let mut views = Vec::with_capacity(entries.len());
+    for (mut view, child_mgr) in entries {
+        if let Some(mgr) = child_mgr {
+            view.active_children = mgr.active_descendant_count().await;
+        }
+        views.push(view);
+    }
+    views
 }

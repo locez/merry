@@ -24,7 +24,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 /// Durable representation of a child's [`FinalOutputContract`] persisted inside
@@ -229,7 +229,8 @@ pub(crate) struct SubagentEventSink {
     session_store: Option<Arc<dyn SessionStore>>,
     write_lock: Arc<Mutex<()>>,
     trajectory: Arc<RuntimeObservability>,
-    event_tx: broadcast::Sender<RuntimeJournalEvent>,
+    lifecycle_tx: broadcast::Sender<RuntimeJournalEvent>,
+    usage_tx: watch::Sender<Option<RuntimeJournalEvent>>,
 }
 
 impl SubagentEventSink {
@@ -240,22 +241,31 @@ impl SubagentEventSink {
         trajectory: Arc<RuntimeObservability>,
         capacity: usize,
     ) -> Self {
-        let (event_tx, _) = broadcast::channel(capacity.max(64));
+        let (lifecycle_tx, _) = broadcast::channel(capacity.max(256));
+        let (usage_tx, _) = watch::channel(None);
         Self {
             session,
             session_store,
             write_lock,
             trajectory,
-            event_tx,
+            lifecycle_tx,
+            usage_tx,
         }
     }
 
-    /// Subscribes to live journal events emitted asynchronously by managed subagents.
+    /// Subscribes to low-frequency live lifecycle journal events emitted by managed subagents.
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<RuntimeJournalEvent> {
-        self.event_tx.subscribe()
+        self.lifecycle_tx.subscribe()
     }
 
-    /// Appends one journal payload onto the parent session and broadcasts it live.
+    /// Subscribes to latest-value overwrite `SessionUsageUpdated` telemetry from subagents.
+    pub(crate) fn subscribe_usage(&self) -> watch::Receiver<Option<RuntimeJournalEvent>> {
+        let mut rx = self.usage_tx.subscribe();
+        rx.borrow_and_update();
+        rx
+    }
+
+    /// Appends one lifecycle journal payload onto the parent session and broadcasts it live.
     pub(crate) async fn emit_journal_payload(
         &self,
         payload: RuntimeJournalPayload,
@@ -265,12 +275,12 @@ impl SubagentEventSink {
             session.record_event(payload)
         };
         self.trajectory.observe_journal_event(&event);
-        let _ = self.event_tx.send(event.clone());
+        let _ = self.lifecycle_tx.send(event.clone());
         event
     }
 
     /// Folds incremental subagent token usage into the parent session's usage ledger
-    /// and broadcasts the updated `SessionUsageUpdated` event.
+    /// and publishes the latest `SessionUsageUpdated` event over the overwrite `watch` channel.
     pub(crate) async fn record_subagent_usage(
         &self,
         delta: ModelUsage,
@@ -285,7 +295,7 @@ impl SubagentEventSink {
         match recorded {
             Ok(event) => {
                 self.trajectory.observe_journal_event(&event);
-                let _ = self.event_tx.send(event.clone());
+                self.usage_tx.send_replace(Some(event.clone()));
                 Some(event)
             }
             Err(diagnostic) => {
@@ -302,15 +312,27 @@ impl SubagentEventSink {
     /// Records or updates one persisted subagent snapshot in parent `SessionState`
     /// and flushes a resume-safe savepoint when the parent has a `SessionStore`.
     pub(crate) async fn upsert_persisted_subagent(&self, record: PersistedSubagentRecord) {
+        self.upsert_persisted_subagents(vec![record]).await;
+    }
+
+    /// Coalesces a batch of persisted subagent snapshots into a single parent savepoint flush.
+    pub(crate) async fn upsert_persisted_subagents(&self, records: Vec<PersistedSubagentRecord>) {
+        if records.is_empty() {
+            return;
+        }
         let Some(store) = self.session_store.as_ref() else {
             let mut session = self.session.lock().await;
-            session.upsert_persisted_subagent(record);
+            for record in records {
+                session.upsert_persisted_subagent(record);
+            }
             return;
         };
         let _write_guard = self.write_lock.lock().await;
         let prepared = {
             let mut session = self.session.lock().await;
-            session.upsert_persisted_subagent(record);
+            for record in records {
+                session.upsert_persisted_subagent(record);
+            }
             session.persistable_bundle_if_resume_safe()
         };
         let Ok(Some(bundle)) = prepared else {
@@ -523,13 +545,20 @@ impl SubagentManager {
         let mut hydrated = Vec::with_capacity(records.len());
         let mut seen_ids = std::collections::HashSet::with_capacity(records.len());
         for record in records {
-            if let Some(num) = record
+            let local_seq = record
                 .agent_id
                 .as_str()
-                .strip_prefix("agent-")
-                .or_else(|| record.agent_id.as_str().strip_prefix("subagent-"))
-                .and_then(|suffix| suffix.parse::<u64>().ok())
-            {
+                .rsplit_once('.')
+                .map(|(_, suffix)| suffix)
+                .or_else(|| {
+                    record
+                        .agent_id
+                        .as_str()
+                        .strip_prefix("agent-")
+                        .or_else(|| record.agent_id.as_str().strip_prefix("subagent-"))
+                })
+                .and_then(|suffix| suffix.parse::<u64>().ok());
+            if let Some(num) = local_seq {
                 max_numeric_id = max_numeric_id.max(num);
             }
             if state.agents.contains_key(&record.agent_id)
@@ -618,7 +647,6 @@ impl SubagentManager {
                 })
                 .flatten();
             let mut managed = ManagedSubagent::new(
-                0,
                 record.agent_id,
                 record.task_id,
                 task_spec,
@@ -655,7 +683,7 @@ impl SubagentManager {
 
     /// Returns a lazy transcript snapshot and live event subscription for one subagent.
     pub async fn inspect(&self, agent_id: &SubagentId) -> Option<SubagentInspectSession> {
-        let (status, task, child_agent, persistence, events) = {
+        let (mut status, task, child_agent, persistence, events) = {
             let state = self.inner.state.lock().await;
             let agent = state.agents.get(agent_id)?;
             (
@@ -666,6 +694,12 @@ impl SubagentManager {
                 agent.event_tx.subscribe(),
             )
         };
+        if let Some(child_mgr) = child_agent
+            .as_ref()
+            .and_then(|child| child.runtime().subagent_manager())
+        {
+            status.active_children = child_mgr.active_descendant_count().await;
+        }
         let transcript = match child_agent {
             Some(child_agent) => child_agent
                 .runtime()

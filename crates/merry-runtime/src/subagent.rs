@@ -10,6 +10,8 @@ mod manager_helpers;
 mod messaging;
 mod protocol;
 mod scope;
+mod slot_pool;
+mod spawn;
 mod spec;
 mod tools;
 
@@ -35,6 +37,8 @@ pub use scope::{
     BuiltChildAgent, ChildAgentFactory, ChildAgentInput, ChildWorkspaceScope, LiveAgentEnv,
     ResumableChildSession, RoleProviderSnapshot, child_agent_config,
 };
+pub(crate) use slot_pool::{ChildSlotController, TreeSlotYieldGuard};
+pub use slot_pool::{TreeSettleSender, TreeSlotPool};
 pub use spec::{
     DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DEFAULT_MIN_MODEL_TURNS, SubagentConfig, SubagentError,
     SubagentLimitBehavior, SubagentTaskSpec,

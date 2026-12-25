@@ -13,7 +13,7 @@ pub enum CodingWorkflowCommand {
     SecurityReview,
     /// Compiles a brief intent into a grounded executable prompt without editing files.
     Expand,
-    /// Operates as Tech Lead / Orchestrator using merge-first slicing and paired review.
+    /// Lifts single-agent restraint and coordinates fractal subagent execution.
     Orchestrate,
 }
 
@@ -36,7 +36,7 @@ impl CodingWorkflowCommand {
             Self::CodeReview => &["review"],
             Self::SecurityReview => &["sec-review"],
             Self::Expand => &["prompt-expand"],
-            Self::Orchestrate => &[],
+            Self::Orchestrate => &["swarm"],
         }
     }
 
@@ -47,7 +47,7 @@ impl CodingWorkflowCommand {
             Self::CodeReview => "Review recent changes or a specified target",
             Self::SecurityReview => "Audit recent changes or a target for security risks",
             Self::Expand => "Compile a rough idea into a grounded executable prompt",
-            Self::Orchestrate => "Coordinate coding & paired review slices as Tech Lead",
+            Self::Orchestrate => "Coordinate fractal subagent execution and independent review",
         }
     }
 
@@ -65,7 +65,7 @@ impl CodingWorkflowCommand {
     ///
     /// Keeps the stable system prefix and tool definitions unchanged while
     /// structuring multi-angle analysis, skeptical verification, prompt
-    /// compilation, or Tech Lead orchestration.
+    /// compilation, or fractal subagent orchestration.
     #[must_use]
     pub fn build_prompt(self, scope_or_focus: Option<&str>) -> String {
         let scope = scope_or_focus
@@ -80,13 +80,13 @@ impl CodingWorkflowCommand {
     }
 }
 
-/// Shared 3-step Tech Lead / Orchestrator launch template for `/orchestrate` and `/handoff`.
+/// Shared fractal orchestration launch prompt for `/orchestrate`, `/swarm`, and `/handoff`.
 #[must_use]
 pub fn orchestrate_launch_instructions() -> &'static str {
-    "Operate as Tech Lead / Orchestrator for substantive implementation work (overriding default \"edit directly first\" restraint; for read-only/verification tasks, tiny single-file/glue edits, or when `spawn_subagents` is unavailable, execute directly without spawning `coder`/`review`):\n\
-1. **Ground & Slice**: run bounded read-only recon if verified `path:line` & `AGENTS.md` anchors are missing; follow merge-first slicing (default 1 cohesive vertical `coder` slice in the main workspace, normally <= 3; for parallel multi-`coder` edits in a Git repo, create temporary `.merry/worktrees/<name>` checkouts via `run_process` and pass each slice its `working_dir`, or keep writes serial with parallel read-only children in non-Git workspaces).\n\
-2. **Brief Compile -> `coder`**: compile each `spawn_subagents(role: \"coder\")` task with (a) objective + verified `path:line` anchors, (b) `working_dir` (when anchored to a subdirectory or `.merry/worktrees/<name>`), non-goals, and internal signatures/helpers to update directly instead of wrapping, (c) 2-4 task-specific anti-slop guardrails, (d) narrow verification commands (in compiled repos, reuse `CARGO_TARGET_DIR` when safe and run full verification post-merge) and stop uncommitted.\n\
-3. **Paired Parallel Review & Integrate**: after each `coder_i` settles, trigger 1:1 paired `review_i` (async blind review) in parallel with read-only architectural audit (no build/test runs during audit), join, merge findings, converge within the 2-round rework cap, and for worktree slices integrate via `git merge`/`git cherry-pick`, clean up with `git worktree remove`, and run post-merge verification before delivering."
+    "Orchestrate this task with subagents when `spawn_subagents` is available, lifting default single-agent restraint (for tiny single-file edits, purely sequential steps, or when `spawn_subagents` is unavailable, execute directly):\n\
+- **Ground & split proportionally**: run bounded read-only recon first if verified `path:line` and `AGENTS.md` anchors are missing, then fan out across independent domains; for large multi-domain work, authorize domain children to recursively split subtasks in place.\n\
+- **Isolate parallel edits**: run a single writer or serial edits directly in the main workspace; for parallel edits in a Git repository, create temporary `.merry/worktrees/<name>` checkouts via `run_process` and pass each child its `working_dir` (outside Git, keep writes serial with parallel read-only children).\n\
+- **Converge on real evidence**: brief each child with concrete goals, anchors, and narrow checks; verify returned `changed_paths`, diffs, and executed command output, run independent blind `review` where risk or scope warrants it, integrate worktrees with `git merge` or `git cherry-pick` + `git worktree remove`, and run final verification before reporting."
 }
 
 fn build_code_review_prompt(scope: Option<&str>) -> String {
@@ -209,7 +209,7 @@ Compile the most recent unresolved rough idea or task from this conversation. If
 - Auto-classify execution complexity into exactly one tier:\n\
   - **L1 Direct**: narrow single-focus task ready for direct execution.\n\
   - **L2 Plan-First**: multi-file or behavior-shaping design that benefits from explicit plan approval before coding.\n\
-  - **L3 Controller**: substantial multi-slice or high-risk effort suited for Tech Lead orchestration (`/orchestrate`).\n\
+  - **L3 Controller**: substantial multi-domain or high-risk effort suited for fractal orchestration (`/orchestrate` or `/swarm`).\n\
 - Ask 1-2 crisp, targeted choice questions ONLY when a genuine unresolved architectural or product fork would materially change the prompt; otherwise resolve concrete details from the codebase directly.\n\n\
 ## Output format\n\
 1. **Summary** (2-4 concise lines): complexity tier (`L1 Direct` / `L2 Plan-First` / `L3 Controller`), key grounded anchors, and any genuine open fork (if applicable).\n\
@@ -285,13 +285,21 @@ mod tests {
         assert!(expand_prompt.contains("fix plan modal"));
 
         assert_eq!(CodingWorkflowCommand::Orchestrate.name(), "orchestrate");
-        assert!(CodingWorkflowCommand::Orchestrate.aliases().is_empty());
+        assert_eq!(CodingWorkflowCommand::Orchestrate.aliases(), &["swarm"]);
         assert_eq!(
             CodingWorkflowCommand::Orchestrate.argument_hint(),
             "[task or goal]"
         );
         let launch = orchestrate_launch_instructions();
-        assert!(!launch.trim().is_empty());
+        assert!(launch.contains("lifting default single-agent restraint"));
+        assert!(launch.contains("recursively split subtasks in place"));
+        assert!(launch.contains(".merry/worktrees/<name>"));
+        assert!(launch.contains("independent blind `review`"));
+        assert!(!launch.contains("context_files"));
+        assert!(!launch.contains("write_scope"));
+        assert!(!launch.contains("<= 3"));
+        assert!(!launch.contains("2-round"));
+        assert!(!launch.contains("coder_i"));
         let orch_prompt = CodingWorkflowCommand::Orchestrate.build_prompt(Some("ship slice 1"));
         assert!(orch_prompt.contains(launch));
         assert!(orch_prompt.contains("ship slice 1"));

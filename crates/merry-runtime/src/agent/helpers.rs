@@ -7,7 +7,7 @@ use crate::{
     subagent::completion_notification_text,
 };
 use merry_core::{
-    ErrorInfo, PendingToolCall, RuntimeJournalEvent, RuntimeJournalPayload, ToolCallId,
+    ErrorInfo, PendingToolCall, RuntimeJournalEvent, RuntimeJournalPayload, SubagentId, ToolCallId,
 };
 use std::collections::BTreeSet;
 
@@ -129,6 +129,9 @@ pub(crate) fn classify_step_events(
         RuntimeJournalPayload::Failed { diagnostic } => Some(diagnostic.clone()),
         _ => None,
     }) {
+        if diagnostic.code() == "model_quota_exceeded" {
+            return StepOutcome::Blocked(AgentLoopBlockedReason::QuotaExceeded { diagnostic });
+        }
         return StepOutcome::Failed(diagnostic);
     }
 
@@ -207,6 +210,29 @@ pub(crate) fn final_assistant_output_from_step(events: &[RuntimeJournalEvent]) -
     None
 }
 
+/// Peeks unread terminal subagent notifications without consuming them so the
+/// caller can acknowledge `(agent_id, run_epoch)` only after a non-failed step.
+pub(crate) async fn peek_subagent_notification(
+    runtime: &Runtime,
+) -> Option<(StepInput, String, Vec<(SubagentId, u64)>)> {
+    let (statuses, ack_keys) = runtime.peek_subagent_completion_notifications().await;
+    if statuses.is_empty() {
+        return None;
+    }
+    let text = completion_notification_text(&statuses);
+    let input = match StepInput::loop_control_text(&text) {
+        Ok(input) => input,
+        Err(error) => {
+            tracing::warn!(%error, "discarding invalid subagent completion notification");
+            runtime
+                .acknowledge_subagent_completion_notifications(&ack_keys)
+                .await;
+            return None;
+        }
+    };
+    Some((input, text, ack_keys))
+}
+
 pub(crate) async fn take_subagent_notification(runtime: &Runtime) -> Option<(StepInput, String)> {
     let statuses = runtime.take_subagent_completion_notifications().await;
     if statuses.is_empty() {
@@ -221,12 +247,6 @@ pub(crate) async fn take_subagent_notification(runtime: &Runtime) -> Option<(Ste
         }
     };
     Some((input, text))
-}
-
-pub(crate) async fn take_subagent_notification_input(runtime: &Runtime) -> Option<StepInput> {
-    take_subagent_notification(runtime)
-        .await
-        .map(|(input, _)| input)
 }
 
 pub(crate) fn agent_loop_cancelled_diagnostic() -> ErrorInfo {

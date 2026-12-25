@@ -338,7 +338,8 @@ impl std::fmt::Display for HostFallbackReason {
 
 /// Identifies whether a permission review request originated from the main
 /// session or a managed subagent.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PermissionActor {
     /// Request originated directly from the primary/main agent session.
     #[default]

@@ -193,10 +193,10 @@ pub(crate) async fn distill_handoff_inner(
     inner.ensure_merry_git_excludes().await;
 
     let provider_config = inner
-        .model_config_with_primary_fallback(RuntimeModelRole::ContextCompaction)
+        .model_config_with_primary_fallback(RuntimeModelRole::Primary)
         .await
         .ok_or(RuntimeError::MissingModelProvider {
-            role: RuntimeModelRole::ContextCompaction.as_str(),
+            role: RuntimeModelRole::Primary.as_str(),
         })?;
 
     let provider = provider_config.provider();

@@ -1,28 +1,33 @@
 //! Thin subagent supervisor driving unified [`crate::Agent::start_turn`] runs.
 
 use crate::{
-    Agent, AgentRunMessage, StepContext, StepInput, TaskAnchor, TurnBudget, TurnRequest,
+    Agent, AgentRunMessage, Runtime, StepContext, StepInput, TaskAnchor, TurnBudget, TurnRequest,
     subagent::{
         BuiltChildAgent, ChildAgentFactory, ChildAgentInput, ChildWorkspaceScope,
         SubagentActivityHub, SubagentManager, SubagentPersistencePolicy, SubagentStatusLabel,
         SubagentTaskSpec,
         activity::SubagentActivityReducer,
         manager::{ActiveChildRun, ChildRunState},
-        manager_helpers::ReservedChildStart,
+        manager_helpers::{QueuedChildStart, ReservedChildStart},
+        slot_pool::{ChildSlotController, ClaimedWakePermit, LentTreeSlotPermit, TreeAcquireKind},
     },
 };
-use merry_core::{SubagentId, SubagentTaskId};
+use merry_core::{ModelUsage, SubagentId, SubagentTaskId};
 use merry_llm::{GenerationConfig, ModelName, ReasoningEffort};
 pub(super) use projection::{ChildLoopProjection, apply_loop_result};
-#[cfg(test)]
-pub(super) use settle::finish_child_with_status;
+use queued::spawn_queued_child_waiter;
 pub(super) use settle::publish_terminal_activity_snapshot;
-use settle::{commit_terminal_transition, finish_start_failure, settle_child_loop_outcome};
+#[cfg(not(test))]
+use settle::settle_child_loop_outcome;
+use settle::{commit_terminal_transition, finish_start_failure};
+#[cfg(test)]
+pub(super) use settle::{finish_child_with_status, settle_child_loop_outcome};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 mod projection;
+mod queued;
 mod settle;
 
 pub(super) struct ChildLoopLaunch {
@@ -36,6 +41,32 @@ pub(super) struct ChildLoopLaunch {
     pub(super) generation_config: GenerationConfig,
     pub(super) activity_hub: Option<Arc<SubagentActivityHub>>,
     pub(super) event_tx: broadcast::Sender<merry_core::RuntimeEvent>,
+    pub(super) slot_controller: Option<Arc<ChildSlotController>>,
+    pub(super) reported_usage_baseline: Option<ModelUsage>,
+}
+
+/// RAII scope attaching a [`ChildSlotController`] onto a child [`Runtime`] for
+/// one epoch and permanently releasing its `(batch, tree)` permits on drop.
+struct RuntimeSlotScope {
+    runtime: Runtime,
+    slot_controller: Arc<ChildSlotController>,
+}
+
+impl RuntimeSlotScope {
+    fn attach(runtime: Runtime, slot_controller: Arc<ChildSlotController>) -> Self {
+        runtime.set_slot_controller(Some(Arc::clone(&slot_controller)));
+        Self {
+            runtime,
+            slot_controller,
+        }
+    }
+}
+
+impl Drop for RuntimeSlotScope {
+    fn drop(&mut self) {
+        self.runtime.set_slot_controller(None);
+        self.slot_controller.release_permanently();
+    }
 }
 
 pub(super) struct PreparedChildBuild {
@@ -63,6 +94,11 @@ pub(super) async fn build_child_offloaded(
         })?
 }
 
+pub(super) enum ChildSlotSource {
+    Controller(Arc<ChildSlotController>),
+    Wake(Option<ClaimedWakePermit>),
+}
+
 pub(super) enum ChildSpawnPayload {
     Prepared {
         agent_id: SubagentId,
@@ -71,9 +107,11 @@ pub(super) enum ChildSpawnPayload {
         token: CancellationToken,
         prepared: Box<PreparedChildBuild>,
         cold_wake_prompt: Option<String>,
+        slot_source: ChildSlotSource,
     },
     HotResume {
         launch: Box<ChildLoopLaunch>,
+        claimed_permit: Option<ClaimedWakePermit>,
         synced_epoch_update: Option<u64>,
         synced_model_update: Option<(ModelName, Option<u64>)>,
     },
@@ -128,6 +166,10 @@ impl SubagentManager {
             },
         )
         .await?;
+        built
+            .agent
+            .runtime()
+            .set_delegation_depth_if_zero(self.inner.depth.saturating_add(1));
         let task = apply_built_task_overrides(
             task,
             &built,
@@ -164,7 +206,10 @@ impl SubagentManager {
     /// Atomically verifies liveness/epoch under `state`, commits a freshly built
     /// or hot-resumed child [`Agent`], spawns its supervisor, and inserts the task
     /// handle inside the same critical section (zero TOCTOU window with `cancel()`/`shutdown()`).
-    pub(super) async fn commit_and_spawn_child(&self, payload: ChildSpawnPayload) -> bool {
+    pub(super) async fn commit_and_spawn_child(
+        &self,
+        payload: ChildSpawnPayload,
+    ) -> (bool, Option<LentTreeSlotPermit>) {
         let mut state = self.inner.state.lock().await;
         let (agent_id, run_epoch, token_cancelled) = match &payload {
             ChildSpawnPayload::Prepared {
@@ -187,29 +232,60 @@ impl SubagentManager {
         let can_spawn =
             !self.inner.session_token.is_cancelled() && !token_cancelled && still_running;
         if !can_spawn {
-            match payload {
-                ChildSpawnPayload::Prepared { prepared, .. } => {
+            let unused_lent = match payload {
+                ChildSpawnPayload::Prepared {
+                    prepared,
+                    slot_source,
+                    ..
+                } => {
                     drop(state);
                     let _ = Box::pin(prepared.agent.close()).await;
+                    match slot_source {
+                        ChildSlotSource::Controller(ctrl) => {
+                            ctrl.release_permanently();
+                            None
+                        }
+                        ChildSlotSource::Wake(claimed) => {
+                            claimed.and_then(ClaimedWakePermit::into_unused_lent)
+                        }
+                    }
                 }
-                ChildSpawnPayload::HotResume { .. } => {
-                    let to_start = if still_running {
-                        Vec::new()
-                    } else {
-                        self.reserve_queued_starts_locked(&mut state)
-                    };
+                ChildSpawnPayload::HotResume {
+                    launch,
+                    claimed_permit,
+                    ..
+                } => {
                     drop(state);
                     if still_running {
                         Box::pin(self.mark_cancelled_and_schedule(&agent_id, run_epoch)).await;
-                    } else {
-                        Box::pin(self.start_reserved_children(to_start)).await;
                     }
+                    if let Some(ctrl) = launch.slot_controller {
+                        ctrl.release_permanently();
+                    }
+                    claimed_permit.and_then(ClaimedWakePermit::into_unused_lent)
                 }
-            }
-            return false;
+            };
+            return (false, unused_lent);
         }
         let Some(agent) = state.agents.get_mut(&agent_id) else {
-            return false;
+            let unused_lent = match payload {
+                ChildSpawnPayload::Prepared {
+                    slot_source: ChildSlotSource::Wake(claimed),
+                    ..
+                }
+                | ChildSpawnPayload::HotResume {
+                    claimed_permit: claimed,
+                    ..
+                } => claimed.and_then(ClaimedWakePermit::into_unused_lent),
+                ChildSpawnPayload::Prepared {
+                    slot_source: ChildSlotSource::Controller(ctrl),
+                    ..
+                } => {
+                    ctrl.release_permanently();
+                    None
+                }
+            };
+            return (false, unused_lent);
         };
         let launch = match payload {
             ChildSpawnPayload::Prepared {
@@ -219,6 +295,7 @@ impl SubagentManager {
                 token,
                 prepared,
                 cold_wake_prompt,
+                slot_source,
             } => {
                 let prompt = match cold_wake_prompt {
                     Some(prompt) => {
@@ -244,6 +321,11 @@ impl SubagentManager {
                 agent.inherits_parent_primary_model = prepared.inherits_parent_primary_model;
                 agent.pinned_reasoning_effort = prepared.pinned_reasoning_effort;
                 agent.synced_parent_settings_epoch = prepared.synced_parent_settings_epoch;
+                let slot_controller = match slot_source {
+                    ChildSlotSource::Controller(ctrl) => Some(ctrl),
+                    ChildSlotSource::Wake(claimed) => claimed
+                        .map(|p| p.into_slot_controller(Arc::clone(&self.inner.tree_slot_pool))),
+                };
                 ChildLoopLaunch {
                     agent_id,
                     task_id,
@@ -255,10 +337,13 @@ impl SubagentManager {
                     generation_config: prepared.generation_config,
                     activity_hub: prepared.activity_hub,
                     event_tx: agent.event_tx.clone(),
+                    slot_controller,
+                    reported_usage_baseline: agent.usage,
                 }
             }
             ChildSpawnPayload::HotResume {
-                launch,
+                mut launch,
+                claimed_permit,
                 synced_epoch_update,
                 synced_model_update,
             } => {
@@ -272,23 +357,27 @@ impl SubagentManager {
                     agent.resolved_model = Some(model);
                     agent.context_window_tokens = context_window;
                 }
+                if launch.slot_controller.is_none() {
+                    launch.slot_controller = claimed_permit
+                        .map(|p| p.into_slot_controller(Arc::clone(&self.inner.tree_slot_pool)));
+                }
                 *launch
             }
         };
         let handle_id = launch.agent_id.clone();
         let handle = spawn_child_loop(self.clone(), launch);
         state.handles.insert(handle_id, handle);
-        true
+        (true, None)
     }
 
-    async fn commit_pre_start_status(
+    pub(super) async fn commit_pre_start_status(
         &self,
         agent_id: &SubagentId,
         expected_run_epoch: u64,
         status: SubagentStatusLabel,
         summary: &str,
         diagnostics: merry_core::ErrorInfo,
-    ) -> Vec<ReservedChildStart> {
+    ) {
         let sink = self.attached_event_sink();
         commit_terminal_transition(
             self,
@@ -296,7 +385,7 @@ impl SubagentManager {
             expected_run_epoch,
             sink.as_ref(),
             None,
-            true,
+            0,
             |agent, elapsed_ms| {
                 agent.elapsed_ms = elapsed_ms;
                 agent.status = status.clone();
@@ -304,7 +393,7 @@ impl SubagentManager {
                 agent.diagnostics = Some(diagnostics.clone());
             },
         )
-        .await
+        .await;
     }
 
     #[cfg(test)]
@@ -315,16 +404,14 @@ impl SubagentManager {
         summary: &str,
         diagnostics: merry_core::ErrorInfo,
     ) {
-        let to_start = self
-            .commit_pre_start_status(
-                agent_id,
-                expected_run_epoch,
-                SubagentStatusLabel::Failed,
-                summary,
-                diagnostics,
-            )
-            .await;
-        self.start_reserved_children(to_start).await;
+        self.commit_pre_start_status(
+            agent_id,
+            expected_run_epoch,
+            SubagentStatusLabel::Failed,
+            summary,
+            diagnostics,
+        )
+        .await;
     }
 
     pub(super) async fn mark_cancelled_and_schedule(
@@ -332,25 +419,47 @@ impl SubagentManager {
         agent_id: &SubagentId,
         expected_run_epoch: u64,
     ) {
-        let to_start = self
-            .commit_pre_start_status(
-                agent_id,
-                expected_run_epoch,
-                SubagentStatusLabel::Cancelled,
-                "child cancelled before runtime start",
-                error_info(
-                    "subagent_cancelled",
-                    "child cancellation requested before runtime start",
-                ),
-            )
-            .await;
-        self.start_reserved_children(to_start).await;
+        self.commit_pre_start_status(
+            agent_id,
+            expected_run_epoch,
+            SubagentStatusLabel::Cancelled,
+            "child cancelled before runtime start",
+            error_info(
+                "subagent_cancelled",
+                "child cancellation requested before runtime start",
+            ),
+        )
+        .await;
+    }
+
+    pub(super) async fn spawn_queued_waiters(&self, queued: Vec<QueuedChildStart>) {
+        if queued.is_empty() {
+            return;
+        }
+        let mut state = self.inner.state.lock().await;
+        for item in queued {
+            let can_wait = !self.inner.session_token.is_cancelled()
+                && !item.cancellation_token.is_cancelled()
+                && state.agents.get(&item.agent_id).is_some_and(|agent| {
+                    agent.status == SubagentStatusLabel::Queued
+                        && agent.run_epoch == item.run_epoch
+                        && matches!(agent.run_state, ChildRunState::PendingStart)
+                });
+            if !can_wait {
+                drop(item);
+                continue;
+            }
+            let agent_id = item.agent_id.clone();
+            let handle = spawn_queued_child_waiter(self.clone(), item);
+            state.handles.insert(agent_id, handle);
+        }
     }
 
     pub(super) async fn start_reserved_children(&self, starts: Vec<ReservedChildStart>) {
-        let mut pending = VecDeque::from(starts);
-        while let Some(start) = pending.pop_front() {
-            let (status, summary, diagnostics) = match self.try_spawn_reserved_child(&start).await {
+        for start in starts {
+            let agent_id = start.agent_id.clone();
+            let run_epoch = start.run_epoch;
+            let (status, summary, diagnostics) = match self.try_spawn_reserved_child(start).await {
                 Ok(true) => continue,
                 Ok(false) => (
                     SubagentStatusLabel::Cancelled,
@@ -366,44 +475,46 @@ impl SubagentManager {
                     error_info("subagent_start_error", error.to_string()),
                 ),
             };
-            pending.extend(
-                self.commit_pre_start_status(
-                    &start.agent_id,
-                    start.run_epoch,
-                    status,
-                    summary,
-                    diagnostics,
-                )
-                .await,
-            );
+            self.commit_pre_start_status(&agent_id, run_epoch, status, summary, diagnostics)
+                .await;
         }
     }
 
     async fn try_spawn_reserved_child(
         &self,
-        start: &ReservedChildStart,
+        start: ReservedChildStart,
     ) -> Result<bool, crate::RuntimeError> {
         if self.inner.session_token.is_cancelled() || start.cancellation_token.is_cancelled() {
+            start.slot_controller.release_permanently();
             return Ok(false);
         }
-        let prepared = self
+        let prepared = match self
             .build_child_agent_prepared(
                 &start.agent_id,
                 start.task.clone(),
                 start.task_anchor.clone(),
                 None,
             )
-            .await?;
-        Ok(self
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                start.slot_controller.release_permanently();
+                return Err(error);
+            }
+        };
+        let (spawned, _unused) = self
             .commit_and_spawn_child(ChildSpawnPayload::Prepared {
-                agent_id: start.agent_id.clone(),
-                task_id: start.task_id.clone(),
+                agent_id: start.agent_id,
+                task_id: start.task_id,
                 run_epoch: start.run_epoch,
-                token: start.cancellation_token.clone(),
+                token: start.cancellation_token,
                 prepared: Box::new(prepared),
                 cold_wake_prompt: None,
+                slot_source: ChildSlotSource::Controller(start.slot_controller),
             })
-            .await)
+            .await;
+        Ok(spawned)
     }
 }
 
@@ -429,267 +540,301 @@ fn spawn_child_loop(
     manager: SubagentManager,
     launch: ChildLoopLaunch,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut activity_reducer = SubagentActivityReducer::new(
-            launch.agent_id.clone(),
-            launch.task_id.clone(),
-            launch.run_epoch,
-        );
-        if let Some(hub) = launch.activity_hub.as_deref() {
-            hub.publish(activity_reducer.starting(crate::plan::unix_time_ms()));
-        }
-        let sink = manager.attached_event_sink();
-        if let Some(sink) = sink.as_ref() {
-            sink.emit_journal_payload(merry_core::RuntimeJournalPayload::SubagentStarted {
-                agent_id: launch.agent_id.clone(),
-                task_id: launch.task_id.clone(),
-            })
-            .await;
-        }
-        let mut reported_usage = launch.agent.runtime().usage().await.map(|u| u.total);
-        let initial_tokens = reported_usage.map_or(0, |u| u.total_tokens);
-        let epoch_started_at = tokio::time::Instant::now();
+    tokio::spawn(run_child_loop_body(manager, launch))
+}
 
-        let total_max_turns = launch.task.max_model_turns();
-        let total_timeout = launch.task.timeout_secs().map(Duration::from_secs);
-        let total_max_tokens = launch.task.max_total_tokens();
-        let mut current_prompt = launch.prompt.clone();
-        let mut remaining_buffered = VecDeque::new();
-        let mut segment_id: u64 = 0;
-        let mut accumulated_turns: u32 = 0;
-        let mut accumulated_tool_calls: u32 = 0;
-        let mut accumulated_changed_paths = std::collections::BTreeSet::new();
-        let (turn_result, final_result) = loop {
-            segment_id = segment_id.saturating_add(1);
-            let remaining_turns =
-                total_max_turns.map(|limit| limit.saturating_sub(accumulated_turns).max(1));
-            let remaining_timeout = total_timeout.map(|t| {
-                t.saturating_sub(epoch_started_at.elapsed())
-                    .max(Duration::from_millis(1))
-            });
-            let used_tokens = reported_usage
-                .map_or(0, |u| u.total_tokens)
-                .saturating_sub(initial_tokens);
-            let remaining_tokens = total_max_tokens.map(|t| t.saturating_sub(used_tokens).max(1));
-            let started_run = StepInput::user_text(&current_prompt)
-                .map_err(|error| {
+async fn run_child_loop_body(manager: SubagentManager, mut launch: ChildLoopLaunch) {
+    let mut activity_reducer = SubagentActivityReducer::new(
+        launch.agent_id.clone(),
+        launch.task_id.clone(),
+        launch.run_epoch,
+    );
+    let slot_controller = match launch.slot_controller.take() {
+        Some(ctrl) => ctrl,
+        None => {
+            let wait_tracker = launch.agent.runtime().wait_tracker();
+            let Some(tree_permit) = manager
+                .inner
+                .tree_slot_pool
+                .acquire_tree_cancellable(
+                    &launch.token,
+                    Some(&manager.inner.session_token),
+                    Some(&wait_tracker),
+                    TreeAcquireKind::NonStartup,
+                )
+                .await
+            else {
+                finish_start_failure(
+                    manager,
+                    &launch,
+                    &mut activity_reducer,
+                    "child cancelled while waiting for execution slot",
+                    "subagent_cancelled",
+                    "child cancellation requested while waiting for execution slot".to_owned(),
+                )
+                .await;
+                return;
+            };
+            ChildSlotController::new(Arc::clone(&manager.inner.tree_slot_pool), None, tree_permit)
+        }
+    };
+    let _slot_scope = RuntimeSlotScope::attach(launch.agent.runtime().clone(), slot_controller);
+
+    if let Some(hub) = launch.activity_hub.as_deref() {
+        hub.publish(activity_reducer.starting(crate::plan::unix_time_ms()));
+    }
+    let sink = manager.attached_event_sink();
+    if let Some(sink) = sink.as_ref() {
+        sink.emit_journal_payload(merry_core::RuntimeJournalPayload::SubagentStarted {
+            agent_id: launch.agent_id.clone(),
+            task_id: launch.task_id.clone(),
+        })
+        .await;
+    }
+    // Seed from the parent's last reported usage baseline (not `runtime().usage()`)
+    // so delayed descendant usage accumulated while this child was idle/Blocked
+    // is reconciled into the parent on wake rather than evaporated.
+    let mut reported_usage = launch.reported_usage_baseline;
+    let initial_tokens = launch
+        .agent
+        .runtime()
+        .usage()
+        .await
+        .map_or(0, |u| u.total.total_tokens);
+    let epoch_started_at = tokio::time::Instant::now();
+
+    let total_max_turns = launch.task.max_model_turns();
+    let total_timeout = launch.task.timeout_secs().map(Duration::from_secs);
+    let total_max_tokens = launch.task.max_total_tokens();
+    let mut current_prompt = launch.prompt.clone();
+    let mut remaining_buffered = VecDeque::new();
+    let mut segment_id: u64 = 0;
+    let mut accumulated_turns: u32 = 0;
+    let mut accumulated_tool_calls: u32 = 0;
+    let mut accumulated_changed_paths = std::collections::BTreeSet::new();
+    let (turn_result, final_result) = loop {
+        segment_id = segment_id.saturating_add(1);
+        let remaining_turns =
+            total_max_turns.map(|limit| limit.saturating_sub(accumulated_turns).max(1));
+        let remaining_timeout = total_timeout.map(|t| {
+            t.saturating_sub(epoch_started_at.elapsed())
+                .max(Duration::from_millis(1))
+        });
+        let used_tokens = reported_usage
+            .map_or(0, |u| u.total_tokens)
+            .saturating_sub(initial_tokens);
+        let remaining_tokens = total_max_tokens.map(|t| t.saturating_sub(used_tokens).max(1));
+        let started_run = StepInput::user_text(&current_prompt)
+            .map_err(|error| {
+                (
+                    crate::AgentError::from(error),
+                    "child task input was rejected",
+                    "subagent_input_error",
+                )
+            })
+            .and_then(|input| {
+                let mut step_context = StepContext::new(launch.token.clone())
+                    .with_generation_config(launch.generation_config.clone());
+                if let Some(contract) = launch.task.final_output_contract() {
+                    step_context = step_context.with_final_output_contract(contract.clone());
+                }
+                let turn_request = TurnRequest::new(input, step_context).with_budget(
+                    turn_budget_for_segment(remaining_turns, remaining_timeout, remaining_tokens),
+                );
+                launch.agent.start_turn(turn_request).map_err(|error| {
                     (
-                        crate::AgentError::from(error),
-                        "child task input was rejected",
-                        "subagent_input_error",
+                        error,
+                        "child agent run failed to start",
+                        "subagent_stream_start_error",
                     )
                 })
-                .and_then(|input| {
-                    let mut step_context = StepContext::new(launch.token.clone())
-                        .with_generation_config(launch.generation_config.clone());
-                    if let Some(contract) = launch.task.final_output_contract() {
-                        step_context = step_context.with_final_output_contract(contract.clone());
-                    }
-                    let turn_request =
-                        TurnRequest::new(input, step_context).with_budget(turn_budget_for_segment(
-                            remaining_turns,
-                            remaining_timeout,
-                            remaining_tokens,
-                        ));
-                    launch.agent.start_turn(turn_request).map_err(|error| {
-                        (
-                            error,
-                            "child agent run failed to start",
-                            "subagent_stream_start_error",
-                        )
-                    })
-                });
-            let (mut stream, active_run) = match started_run {
-                Ok(run) => {
-                    let (stream, input, control) = run.split();
-                    (
-                        stream,
-                        ActiveChildRun {
-                            input,
-                            control,
-                            segment_id,
-                        },
+            });
+        let (mut stream, active_run) = match started_run {
+            Ok(run) => {
+                let (stream, input, control) = run.split();
+                (
+                    stream,
+                    ActiveChildRun {
+                        input,
+                        control,
+                        segment_id,
+                    },
+                )
+            }
+            Err((error, summary, code)) => {
+                if segment_id == 1 {
+                    finish_start_failure(
+                        manager,
+                        &launch,
+                        &mut activity_reducer,
+                        summary,
+                        code,
+                        error.to_string(),
                     )
-                }
-                Err((error, summary, code)) => {
-                    if segment_id == 1 {
-                        finish_start_failure(
-                            manager,
-                            &launch,
-                            &mut activity_reducer,
-                            summary,
-                            code,
-                            error.to_string(),
-                        )
-                        .await;
-                        return;
-                    }
-                    break (Err(error), None);
-                }
-            };
-
-            let mounted = {
-                let mut state = manager.inner.state.lock().await;
-                if let Some(agent) = state.agents.get_mut(&launch.agent_id)
-                    && agent.run_epoch == launch.run_epoch
-                    && !agent.status.is_terminal()
-                    && !matches!(agent.run_state, ChildRunState::CommittingTerminal)
-                {
-                    agent.run_state = ChildRunState::Active(active_run.clone());
-                    remaining_buffered.extend(std::mem::take(&mut agent.pending_queued_messages));
-                    true
-                } else {
-                    false
-                }
-            };
-            if !mounted {
-                stream.request_cancel();
-                stream
-                    .cancel_and_wait_with_grace(Duration::from_secs(1))
                     .await;
-                return;
+                    return;
+                }
+                break (Err(error), None);
             }
-            if segment_id > 1 {
-                manager.inner.notify.notify_waiters();
-            }
+        };
 
-            let mut stream_error = None;
+        let mounted = {
+            let mut state = manager.inner.state.lock().await;
+            if let Some(agent) = state.agents.get_mut(&launch.agent_id)
+                && agent.run_epoch == launch.run_epoch
+                && !agent.status.is_terminal()
+                && !matches!(agent.run_state, ChildRunState::CommittingTerminal)
             {
-                let mut delivery_done = remaining_buffered.is_empty();
-                let deliver_buffered = async {
-                    while let Some((delivery, msg)) = remaining_buffered.front() {
-                        match active_run.deliver(*delivery, msg).await {
-                            Err(crate::AgentError::RunClosed) => break,
-                            Ok(()) | Err(_) => {
-                                remaining_buffered.pop_front();
-                            }
+                agent.run_state = ChildRunState::Active(active_run.clone());
+                remaining_buffered.extend(std::mem::take(&mut agent.pending_queued_messages));
+                true
+            } else {
+                false
+            }
+        };
+        if !mounted {
+            stream.request_cancel();
+            stream
+                .cancel_and_wait_with_grace(Duration::from_secs(1))
+                .await;
+            return;
+        }
+        if segment_id > 1 {
+            manager.inner.notify.notify_waiters();
+        }
+
+        let mut stream_error = None;
+        {
+            let mut delivery_done = remaining_buffered.is_empty();
+            let deliver_buffered = async {
+                while let Some((delivery, msg)) = remaining_buffered.front() {
+                    match active_run.deliver(*delivery, msg).await {
+                        Err(crate::AgentError::RunClosed) => break,
+                        Ok(()) | Err(_) => {
+                            remaining_buffered.pop_front();
                         }
                     }
-                };
-                tokio::pin!(deliver_buffered);
+                }
+            };
+            tokio::pin!(deliver_buffered);
 
-                loop {
-                    let next = tokio::select! {
-                        biased;
-                        () = &mut deliver_buffered, if !delivery_done => {
-                            delivery_done = true;
-                            continue;
-                        }
-                        msg = stream.next_message() => msg,
-                    };
-                    match next {
-                        Ok(Some(message)) => {
-                            if let AgentRunMessage::Event(event) = message {
-                                if let merry_core::RuntimeEvent::UsageUpdated { usage, .. } = &event
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    () = &mut deliver_buffered, if !delivery_done => {
+                        delivery_done = true;
+                        continue;
+                    }
+                    msg = stream.next_message() => msg,
+                };
+                match next {
+                    Ok(Some(message)) => {
+                        if let AgentRunMessage::Event(event) = message {
+                            if let merry_core::RuntimeEvent::UsageUpdated { usage, .. } = &event {
+                                super::events::fold_incremental_child_usage(
+                                    sink.as_ref(),
+                                    &mut reported_usage,
+                                    usage.total,
+                                )
+                                .await;
+                            }
+                            let measurable_rate = match &event {
+                                merry_core::RuntimeEvent::ModelOutputRateUpdated {
+                                    rate: Some(rate),
+                                    ..
+                                } if rate.tokens_per_second().is_some() => Some(*rate),
+                                _ => None,
+                            };
+                            let delta_bytes = observed_event_output_bytes(&event);
+                            if delta_bytes > 0 || measurable_rate.is_some() {
+                                let mut guard = manager.inner.state.lock().await;
+                                if let Some(agent) = guard.agents.get_mut(&launch.agent_id)
+                                    && agent.run_epoch == launch.run_epoch
+                                    && !agent.status.is_terminal()
                                 {
-                                    super::events::fold_incremental_child_usage(
-                                        sink.as_ref(),
-                                        &mut reported_usage,
-                                        usage.total,
-                                    )
-                                    .await;
-                                }
-                                let measurable_rate = match &event {
-                                    merry_core::RuntimeEvent::ModelOutputRateUpdated {
-                                        rate: Some(rate),
-                                        ..
-                                    } if rate.tokens_per_second().is_some() => Some(*rate),
-                                    _ => None,
-                                };
-                                let delta_bytes = observed_event_output_bytes(&event);
-                                if delta_bytes > 0 || measurable_rate.is_some() {
-                                    let mut guard = manager.inner.state.lock().await;
-                                    if let Some(agent) = guard.agents.get_mut(&launch.agent_id)
-                                        && agent.run_epoch == launch.run_epoch
-                                        && !agent.status.is_terminal()
-                                    {
-                                        if delta_bytes > 0 {
-                                            agent.raw_output_bytes =
-                                                agent.raw_output_bytes.saturating_add(delta_bytes);
-                                        }
-                                        if let Some(rate) = measurable_rate {
-                                            agent.last_output_rate = Some(rate);
-                                        }
+                                    if delta_bytes > 0 {
+                                        agent.raw_output_bytes =
+                                            agent.raw_output_bytes.saturating_add(delta_bytes);
+                                    }
+                                    if let Some(rate) = measurable_rate {
+                                        agent.last_output_rate = Some(rate);
                                     }
                                 }
-                                let _ = launch.event_tx.send(event.clone());
-                                if let Some(hub) = launch.activity_hub.as_deref()
-                                    && let Some(snapshot) =
-                                        activity_reducer.reduce(&event, crate::plan::unix_time_ms())
-                                {
-                                    hub.publish(snapshot);
-                                }
+                            }
+                            let _ = launch.event_tx.send(event.clone());
+                            if let Some(hub) = launch.activity_hub.as_deref()
+                                && let Some(snapshot) =
+                                    activity_reducer.reduce(&event, crate::plan::unix_time_ms())
+                            {
+                                hub.publish(snapshot);
                             }
                         }
-                        Ok(None) => break,
-                        Err(error) => {
-                            stream_error = Some(error);
-                            break;
-                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        stream_error = Some(error);
+                        break;
                     }
                 }
             }
+        }
 
-            let segment_result = match stream_error {
-                Some(error) => Err(error),
-                None => stream.result().await,
-            };
-            let segment_projection = match segment_result.as_ref() {
-                Ok(result) => {
-                    ChildLoopProjection::from_result(launch.agent.runtime(), result).await
-                }
-                Err(_) => ChildLoopProjection::default(),
-            };
-            accumulated_turns = accumulated_turns.saturating_add(segment_projection.turns_used);
-            accumulated_tool_calls =
-                accumulated_tool_calls.saturating_add(segment_projection.tool_calls);
-            accumulated_changed_paths.extend(segment_projection.changed_paths);
-
-            let within_time_budget =
-                total_timeout.is_none_or(|limit| epoch_started_at.elapsed() < limit);
-            let within_token_budget = total_max_tokens.is_none_or(|limit| {
-                reported_usage
-                    .map_or(0, |u| u.total_tokens)
-                    .saturating_sub(initial_tokens)
-                    < limit
-            });
-            let should_continue = segment_result.as_ref().is_ok_and(|result| {
-                matches!(
-                    result.status(),
-                    crate::AgentLoopStatus::Completed
-                        | crate::AgentLoopStatus::StoppedByHook { .. }
-                )
-            }) && !launch.token.is_cancelled()
-                && !remaining_buffered.is_empty()
-                && total_max_turns.is_none_or(|limit| limit > accumulated_turns)
-                && within_time_budget
-                && within_token_budget;
-
-            if should_continue && let Some((_delivery, next_msg)) = remaining_buffered.pop_front() {
-                current_prompt = next_msg;
-                continue;
-            }
-
-            break (segment_result, segment_projection.result);
+        let segment_result = match stream_error {
+            Some(error) => Err(error),
+            None => stream.result().await,
         };
-        let child_projection = ChildLoopProjection {
-            result: final_result,
-            changed_paths: accumulated_changed_paths.into_iter().collect(),
-            tool_calls: accumulated_tool_calls,
-            turns_used: accumulated_turns,
+        let segment_projection = match segment_result.as_ref() {
+            Ok(result) => ChildLoopProjection::from_result(launch.agent.runtime(), result).await,
+            Err(_) => ChildLoopProjection::default(),
         };
+        accumulated_turns = accumulated_turns.saturating_add(segment_projection.turns_used);
+        accumulated_tool_calls =
+            accumulated_tool_calls.saturating_add(segment_projection.tool_calls);
+        accumulated_changed_paths.extend(segment_projection.changed_paths);
 
-        settle_child_loop_outcome(
-            manager,
-            &launch,
-            &mut activity_reducer,
-            sink.as_ref(),
-            reported_usage,
-            turn_result,
-            child_projection,
-        )
-        .await;
-    })
+        let within_time_budget =
+            total_timeout.is_none_or(|limit| epoch_started_at.elapsed() < limit);
+        let within_token_budget = total_max_tokens.is_none_or(|limit| {
+            reported_usage
+                .map_or(0, |u| u.total_tokens)
+                .saturating_sub(initial_tokens)
+                < limit
+        });
+        let should_continue = segment_result.as_ref().is_ok_and(|result| {
+            matches!(
+                result.status(),
+                crate::AgentLoopStatus::Completed | crate::AgentLoopStatus::StoppedByHook { .. }
+            )
+        }) && !launch.token.is_cancelled()
+            && !remaining_buffered.is_empty()
+            && total_max_turns.is_none_or(|limit| limit > accumulated_turns)
+            && within_time_budget
+            && within_token_budget;
+
+        if should_continue && let Some((_delivery, next_msg)) = remaining_buffered.pop_front() {
+            current_prompt = next_msg;
+            continue;
+        }
+
+        break (segment_result, segment_projection.result);
+    };
+    let child_projection = ChildLoopProjection {
+        result: final_result,
+        changed_paths: accumulated_changed_paths.into_iter().collect(),
+        tool_calls: accumulated_tool_calls,
+        turns_used: accumulated_turns,
+    };
+
+    settle_child_loop_outcome(
+        manager,
+        &launch,
+        &mut activity_reducer,
+        sink.as_ref(),
+        reported_usage,
+        turn_result,
+        child_projection,
+    )
+    .await;
 }
 
 pub(super) use super::manager_helpers::{

@@ -178,6 +178,7 @@ fn format_optional_path(path: &Option<PathBuf>) -> String {
 pub struct FileSessionStore {
     sessions_dir: PathBuf,
     write_lock: Arc<Mutex<()>>,
+    search_index_enabled: bool,
     #[cfg(test)]
     commit_pause: Option<SessionStoreCommitPause>,
     #[cfg(test)]
@@ -270,6 +271,7 @@ impl FileSessionStore {
         Self {
             sessions_dir: root.as_ref().to_path_buf(),
             write_lock: Arc::new(Mutex::new(())),
+            search_index_enabled: true,
             #[cfg(test)]
             commit_pause: None,
             #[cfg(test)]
@@ -288,10 +290,14 @@ impl FileSessionStore {
     ///
     /// Storing child journals under a nested `subagents/` directory keeps them
     /// durably paired with the parent session without polluting top-level
-    /// session discovery listings.
+    /// session discovery listings. Full-text search indexing is disabled on
+    /// subagent stores so concurrent child saves do not contend on an unused
+    /// `session_search.sqlite`.
     #[must_use]
     pub fn subagents_store(&self, parent_session_id: &SessionId) -> Self {
-        Self::new(self.session_dir(parent_session_id).join("subagents"))
+        let mut store = Self::new(self.session_dir(parent_session_id).join("subagents"));
+        store.search_index_enabled = false;
+        store
     }
 
     /// Synchronously reserves exclusive write ownership of a session id until
@@ -754,6 +760,9 @@ impl SessionStore for FileSessionStore {
         id: &'a SessionId,
         text: &'a str,
     ) -> SessionStoreFuture<'a, ()> {
+        if !self.search_index_enabled {
+            return Box::pin(std::future::ready(()));
+        }
         let update = search::SessionSearchUpdate {
             sessions_dir: self.sessions_dir.clone(),
             session_id: id.clone(),

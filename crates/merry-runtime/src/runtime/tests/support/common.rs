@@ -129,6 +129,8 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
     );
     RuntimeInner {
         session_id: session_id.clone(),
+        root_session_id: session_id.clone(),
+        delegation_depth: std::sync::atomic::AtomicU8::new(0),
         session,
         active_step: Arc::new(AtomicBool::new(false)),
         active_step_released: Arc::new(tokio::sync::Notify::new()),
@@ -196,6 +198,8 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
             activity_hub: Arc::new(crate::SubagentActivityHub::new()),
             event_sink: subagent_event_sink,
         },
+        tree_settle_tx: Arc::new(tokio::sync::watch::channel(0).0),
+        slot_controller: std::sync::Mutex::new(None),
         pending_handoff: std::sync::Mutex::new(
             crate::runtime::state::PendingHandoffLatch::default(),
         ),

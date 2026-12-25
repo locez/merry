@@ -1,4 +1,4 @@
-use super::{SubagentActivityHub, SubagentTaskSpec};
+use super::{SubagentActivityHub, SubagentTaskSpec, TreeSlotPool};
 use crate::{
     Agent, AgentConfig, BridgePolicy, CatalogContextWindowHint, CompactionConfig, HistoryRetention,
     LivePermissionGovernance, LoadedSession, Runtime, RuntimeError, RuntimeHookHandler,
@@ -89,6 +89,8 @@ impl RoleProviderSnapshot {
 pub struct LiveAgentEnv {
     /// Session id owned by the immediate parent runtime.
     pub owner_session_id: SessionId,
+    /// Root session id at `depth == 0` shared across all fractal descendants.
+    pub root_session_id: SessionId,
     /// Delegation depth of the immediate parent runtime (`0` for root).
     pub depth: u8,
     /// OS sandbox workspace root (always preserved across depths).
@@ -129,6 +131,10 @@ pub struct LiveAgentEnv {
     pub native_hooks: Option<Arc<dyn RuntimeHookHandler>>,
     /// Optional nested child session store (`<this_session>/subagents`).
     pub child_session_store: Option<Arc<dyn SessionStore>>,
+    /// Tree-shared concurrency slot pool and active safety valve coordinator.
+    pub tree_slot_pool: Arc<TreeSlotPool>,
+    /// Tree-shared monotonic settlement counter bumped on any descendant terminal transition.
+    pub tree_settle_tx: Arc<tokio::sync::watch::Sender<u64>>,
     /// Monotonic settings epoch for detecting parent live-setting changes on wake.
     pub settings_epoch: u64,
 }

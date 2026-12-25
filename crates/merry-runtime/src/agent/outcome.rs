@@ -7,7 +7,7 @@ use super::{
     clock::ActiveBudgetClock,
     helpers::{
         PendingLoopToolCall, StepOutcome, agent_loop_cancelled_diagnostic,
-        take_subagent_notification_input,
+        peek_subagent_notification,
     },
     output::PendingSettlementKind,
     step::{
@@ -38,6 +38,16 @@ impl PhaseControl {
 impl AgentActor {
     pub(crate) fn has_stop_signal(&self) -> bool {
         self.active_interrupt.is_some()
+            || self.budget_trip.is_some()
+            || self.cancel_requested
+            || self.close_requested
+            || self.loop_token.is_cancelled()
+    }
+
+    fn has_terminal_stop_signal(&self) -> bool {
+        self.active_interrupt
+            .as_ref()
+            .is_some_and(|interrupt| interrupt.redirect.is_none())
             || self.budget_trip.is_some()
             || self.cancel_requested
             || self.close_requested
@@ -103,6 +113,7 @@ impl AgentActor {
         self.structured_output_retries = 0;
         self.retained_events.clear();
         self.deferred_user_input = None;
+        self.pending_notification_acks.clear();
         self.turn_baseline_tokens = self
             .runtime
             .usage()
@@ -253,6 +264,16 @@ impl AgentActor {
                 Ok(PhaseControl::finish(self.finish_blocked(reason).await))
             }
             StepOutcome::Pending(PendingLoopToolCall::FinalOutput(call)) => {
+                if !self.is_session_mode
+                    && !self.queue.has_delivery(InputDelivery::NextBoundary)
+                    && !self.runtime.has_subagent_completion_notifications().await
+                    && self.runtime.has_active_subagent_descendants().await
+                {
+                    let control = self.wait_for_active_subagents(clock, true).await?;
+                    if !matches!(control, PhaseControl::Proceed) {
+                        return Ok(control);
+                    }
+                }
                 let outcome = evaluate_final_output_tool_phase(self, call).await?;
                 self.handle_final_output_outcome(outcome).await
             }
@@ -320,8 +341,9 @@ impl AgentActor {
             return Ok(PhaseControl::finish(self.finish_blocked(reason).await));
         }
         if self.runtime.has_subagent_completion_notifications().await
-            && let Some(notif) = take_subagent_notification_input(&self.runtime).await
+            && let Some((notif, _text, ack_keys)) = peek_subagent_notification(&self.runtime).await
         {
+            self.pending_notification_acks = ack_keys;
             return Ok(PhaseControl::NextStep(notif));
         }
         if let Some(steer) = self
@@ -397,8 +419,8 @@ impl AgentActor {
         if !matches!(control, PhaseControl::Proceed) {
             return Ok(control);
         }
-        if !self.is_session_mode && self.runtime.has_active_subagents().await {
-            let control = self.wait_for_active_subagents(clock).await?;
+        if !self.is_session_mode && self.runtime.has_active_subagent_descendants().await {
+            let control = self.wait_for_active_subagents(clock, false).await?;
             if !matches!(control, PhaseControl::Proceed) {
                 return Ok(control);
             }
@@ -426,7 +448,10 @@ impl AgentActor {
         if let Some(reason) = self.continuation_budget_blocked().await {
             return Ok(PhaseControl::finish(self.finish_blocked(reason).await));
         }
-        if has_subagent && let Some(notif) = take_subagent_notification_input(&self.runtime).await {
+        if has_subagent
+            && let Some((notif, _text, ack_keys)) = peek_subagent_notification(&self.runtime).await
+        {
+            self.pending_notification_acks = ack_keys;
             return Ok(PhaseControl::NextStep(notif));
         }
         if let Some(deferred) = self.deferred_user_input.take() {
@@ -442,36 +467,146 @@ impl AgentActor {
         Ok(PhaseControl::Proceed)
     }
 
+    async fn reacquire_tree_slot_or_stop(
+        &mut self,
+        guard: crate::subagent::TreeSlotYieldGuard,
+        clock: &mut ActiveBudgetClock,
+        wait_tracker: &std::sync::Arc<crate::runtime::ExternalWaitTracker>,
+    ) -> Result<bool, AgentError> {
+        if self.has_terminal_stop_signal() {
+            guard.finish_without_reacquire();
+            return Ok(false);
+        }
+        let reacquire_token = self.loop_token.child_token();
+        let reacquire_fut = guard.finish_and_reacquire(&reacquire_token, Some(wait_tracker));
+        tokio::pin!(reacquire_fut);
+        loop {
+            let poll_signals = !reacquire_token.is_cancelled();
+            let clock_armed = poll_signals && self.budget_trip.is_none();
+            tokio::select! {
+                biased;
+                acquired = &mut reacquire_fut => {
+                    return Ok(acquired && !self.has_stop_signal());
+                }
+                trip = clock.wait_for_trip(), if clock_armed => {
+                    self.budget_trip = Some(trip);
+                    reacquire_token.cancel();
+                }
+                bg = self.background.next_running(), if poll_signals && self.background.is_open() => {
+                    if let Some(bg) = bg {
+                        self.handle_background_running(bg).await?;
+                        if self.has_terminal_stop_signal() {
+                            reacquire_token.cancel();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     async fn wait_for_active_subagents(
         &mut self,
         clock: &mut ActiveBudgetClock,
+        for_final_output: bool,
     ) -> Result<PhaseControl, AgentError> {
         let Some(notify) = self.subagent_completion_notify.clone() else {
             return Ok(PhaseControl::Proceed);
         };
+        let Some(mut tree_settle_rx) = self.runtime.subscribe_tree_settle() else {
+            return Ok(PhaseControl::Proceed);
+        };
         let wait_tracker = self.runtime.wait_tracker();
         let _wait_guard = crate::runtime::ExternalWaitGuard::enter(&wait_tracker);
+        let mut slot_yield = self
+            .runtime
+            .slot_controller()
+            .map(|ctrl| ctrl.begin_yield());
+        let mut tree_settle_open = true;
+
         loop {
             let control = self.resolve_post_phase_stop().await?;
             if !matches!(control, PhaseControl::Proceed) {
-                return Ok(control);
-            }
-            let control = self.try_take_completion_continuation().await?;
-            if !matches!(control, PhaseControl::Proceed) {
-                return Ok(control);
-            }
-            if !self.runtime.has_active_subagents().await {
-                while let Ok(event) = self.background.subagent_event_receiver.try_recv() {
-                    self.project_and_send_event(event).await?;
+                if let Some(guard) = slot_yield.take() {
+                    guard.finish_without_reacquire();
                 }
-                return self.try_take_completion_continuation().await;
+                return Ok(control);
             }
+            if for_final_output {
+                if self.queue.has_delivery(InputDelivery::NextBoundary)
+                    || self.runtime.has_subagent_completion_notifications().await
+                {
+                    if let Some(guard) = slot_yield.take()
+                        && !self
+                            .reacquire_tree_slot_or_stop(guard, clock, &wait_tracker)
+                            .await?
+                    {
+                        return self.resolve_post_phase_stop().await;
+                    }
+                    return Ok(PhaseControl::Proceed);
+                }
+            } else {
+                let control = self.try_take_completion_continuation().await?;
+                match control {
+                    PhaseControl::Proceed => {}
+                    PhaseControl::NextStep(step) => {
+                        if let Some(guard) = slot_yield.take()
+                            && !self
+                                .reacquire_tree_slot_or_stop(guard, clock, &wait_tracker)
+                                .await?
+                        {
+                            self.pending_notification_acks.clear();
+                            return self.resolve_post_phase_stop().await;
+                        }
+                        return Ok(PhaseControl::NextStep(step));
+                    }
+                    PhaseControl::Finish(res) => {
+                        if let Some(guard) = slot_yield.take() {
+                            guard.finish_without_reacquire();
+                        }
+                        return Ok(PhaseControl::Finish(res));
+                    }
+                }
+            }
+
+            // Advance the tree watch cursor BEFORE inspecting `has_active_subagent_descendants`
+            // so no descendant settlement in the check-to-wait window can be missed.
+            let _ = tree_settle_rx.borrow_and_update();
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.runtime.has_subagent_completion_notifications().await
-                || !self.runtime.has_active_subagents().await
-            {
+
+            if !self.runtime.has_active_subagent_descendants().await {
+                while let Ok(event) = self.background.subagent_event_receiver.try_recv() {
+                    self.project_and_send_event(event).await?;
+                }
+                if self
+                    .background
+                    .subagent_usage_receiver
+                    .has_changed()
+                    .unwrap_or(false)
+                {
+                    let latest = self
+                        .background
+                        .subagent_usage_receiver
+                        .borrow_and_update()
+                        .clone();
+                    if let Some(event) = latest {
+                        self.forward_subagent_usage_event(event).await?;
+                    }
+                }
+                if let Some(guard) = slot_yield.take()
+                    && !self
+                        .reacquire_tree_slot_or_stop(guard, clock, &wait_tracker)
+                        .await?
+                {
+                    return self.resolve_post_phase_stop().await;
+                }
+                if for_final_output {
+                    return Ok(PhaseControl::Proceed);
+                }
+                return self.try_take_completion_continuation().await;
+            }
+            if self.runtime.has_subagent_completion_notifications().await {
                 continue;
             }
             let clock_armed = self.budget_trip.is_none();
@@ -484,6 +619,11 @@ impl AgentActor {
                 bg = self.background.next_running(), if self.background.is_open() => {
                     if let Some(bg) = bg {
                         self.handle_background_running(bg).await?;
+                    }
+                }
+                changed = tree_settle_rx.changed(), if tree_settle_open => {
+                    if changed.is_err() {
+                        tree_settle_open = false;
                     }
                 }
                 () = notified.as_mut() => {}

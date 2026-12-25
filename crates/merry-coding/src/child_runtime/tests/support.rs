@@ -86,8 +86,11 @@ pub(crate) fn live_env_for(
     delegatable_tools: Vec<ToolName>,
     governance: LivePermissionGovernance,
 ) -> LiveAgentEnv {
+    let owner_session_id = SessionId::new("parent-session").expect("parent valid");
+    let (tree_settle_tx, _) = tokio::sync::watch::channel(0);
     LiveAgentEnv {
-        owner_session_id: SessionId::new("parent-session").expect("parent valid"),
+        root_session_id: owner_session_id.clone(),
+        owner_session_id,
         depth: 0,
         workspace_root: root.to_path_buf(),
         effective_working_dir: PathBuf::from("."),
@@ -107,6 +110,10 @@ pub(crate) fn live_env_for(
         delegatable_tools,
         native_hooks: None,
         child_session_store: None,
+        tree_slot_pool: Arc::new(merry_runtime::TreeSlotPool::new(
+            SubagentConfig::default().max_threads(),
+        )),
+        tree_settle_tx: Arc::new(tree_settle_tx),
         settings_epoch: 0,
     }
 }

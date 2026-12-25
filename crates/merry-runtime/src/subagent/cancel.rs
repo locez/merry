@@ -174,13 +174,9 @@ impl SubagentManager {
 
         let agents = self.status_for(agent_ids).await;
         self.acknowledge_waited_statuses(&agents).await;
+        self.notify_tree_settle();
         self.inner.completion_notify.notify_waiters();
         self.inner.notify.notify_waiters();
-        let to_start = {
-            let mut state = self.inner.state.lock().await;
-            self.reserve_queued_starts_locked(&mut state)
-        };
-        self.start_reserved_children(to_start).await;
         Ok(WaitSubagentsOutput::new(agents))
     }
 
@@ -253,6 +249,7 @@ impl SubagentManager {
         self.publish_cancelled_outcomes(sink.as_ref(), claimed)
             .await;
         if any_claimed {
+            self.notify_tree_settle();
             self.inner.completion_notify.notify_waiters();
             self.inner.notify.notify_waiters();
         }
@@ -268,6 +265,7 @@ impl SubagentManager {
             for agent in state.agents.values_mut() {
                 if !agent.status.is_terminal() {
                     agent.run_state = ChildRunState::PendingStart;
+                    agent.active_guard = None;
                     agent.pending_queued_messages.clear();
                     agent.cancellation_token.cancel();
                     agent.status = SubagentStatusLabel::Cancelled;
@@ -282,6 +280,7 @@ impl SubagentManager {
                 .into_iter()
                 .collect::<Vec<_>>()
         };
+        self.notify_tree_settle();
         self.inner.notify.notify_waiters();
         self.inner.completion_notify.notify_waiters();
 
@@ -360,7 +359,9 @@ impl SubagentManager {
                     && agent.run_epoch == *expected_epoch
                 {
                     agent.completion_notification_acknowledged = true;
-                    notifications.retain(|status| status.agent_id != *agent_id);
+                    notifications.retain(|(epoch, status)| {
+                        !(status.agent_id == *agent_id && *epoch == *expected_epoch)
+                    });
                 }
             }
         }
@@ -370,13 +371,16 @@ impl SubagentManager {
                 && !agent.status.is_terminal()
             {
                 agent.run_state = ChildRunState::PendingStart;
+                agent.active_guard = None;
                 agent.pending_queued_messages.clear();
                 agent.elapsed_ms = target.elapsed_ms;
                 agent.status = SubagentStatusLabel::Cancelled;
                 agent.summary = "child cancelled by parent".to_owned();
                 agent.diagnostics = Some(diagnostic.clone());
                 agent.completion_notification_acknowledged = true;
-                notifications.retain(|status| status.agent_id != target.agent_id);
+                notifications.retain(|(epoch, status)| {
+                    !(status.agent_id == target.agent_id && *epoch == target.expected_epoch)
+                });
                 claimed.push((agent.status_view(), agent.run_epoch));
             }
         }

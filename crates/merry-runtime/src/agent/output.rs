@@ -210,9 +210,27 @@ impl AgentActor {
                 self.project_and_send_event(event).await?;
                 Ok(true)
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => Ok(true),
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(
+                    session_id = self.runtime.session_id().as_str(),
+                    skipped,
+                    "subagent lifecycle event receiver lagged; some live events were dropped"
+                );
+                Ok(true)
+            }
             Err(broadcast::error::RecvError::Closed) => Ok(false),
         }
+    }
+
+    pub(crate) async fn forward_subagent_usage_event(
+        &mut self,
+        event: RuntimeJournalEvent,
+    ) -> Result<(), AgentError> {
+        // Latest-value overwrite telemetry: never enter `retained_events`.
+        if let Some(projected) = self.projector.project(event, &self.runtime).await? {
+            self.send_event(projected).await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn send_queue_changed(&self) -> Result<(), AgentError> {
@@ -244,7 +262,9 @@ impl AgentActor {
     pub(crate) async fn send_waiting_if_open(&self) -> Result<(), AgentError> {
         if !self.loop_token.is_cancelled()
             && !self.close_requested
-            && (self.handoff_parked || !self.runtime.has_subagent_completion_notifications().await)
+            && (self.handoff_parked
+                || self.subagent_auto_wake_paused
+                || !self.runtime.has_subagent_completion_notifications().await)
         {
             self.send_state(AgentRunState::WaitingForInput).await?;
         }
@@ -377,6 +397,7 @@ mod tests {
             is_session_mode: false,
             command_receiver,
             subagent_event_receiver: runtime.subscribe_subagent_events(),
+            subagent_usage_receiver: runtime.subscribe_subagent_usage(),
             subagent_completion_notify: runtime.subagent_completion_notify(),
             message_sender,
             rate_sender,

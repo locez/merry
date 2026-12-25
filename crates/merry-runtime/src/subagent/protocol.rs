@@ -564,6 +564,9 @@ pub struct SubagentToolStatusView {
     /// Optional compact diagnostic when the child did not complete normally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorInfo>,
+    /// Count of currently active (non-terminal) children and descendants owned by this subagent.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub active_children: usize,
 }
 
 impl From<SubagentStatusView> for SubagentToolStatusView {
@@ -582,6 +585,7 @@ impl From<SubagentStatusView> for SubagentToolStatusView {
             structured_output,
             changed_paths: view.changed_paths,
             error,
+            active_children: view.active_children,
         }
     }
 }
@@ -745,6 +749,13 @@ pub struct SubagentStatusView {
     /// (progress signature for polling loops).
     #[serde(default)]
     pub raw_output_bytes: u64,
+    /// Count of currently active (non-terminal) children and descendants owned by this subagent.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub active_children: usize,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 impl SubagentStatusView {
@@ -775,6 +786,7 @@ impl SubagentStatusView {
             usage: None,
             last_output_rate: None,
             raw_output_bytes: 0,
+            active_children: 0,
         }
     }
 

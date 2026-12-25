@@ -2,7 +2,7 @@ pub(super) use super::{
     SubagentManager,
     activity::SubagentActivityHub,
     child::{ChildLoopProjection, apply_loop_result},
-    manager::{ManagedSubagent, SubagentBatch},
+    manager::ManagedSubagent,
     protocol::{
         SpawnedSubagentStatusLabel, SpawnedSubagentView, SubagentStatusLabel, SubagentStatusView,
         WaitMode, WaitSubagentsOutput,
@@ -430,7 +430,6 @@ pub(super) fn test_managed_subagent(
 ) -> ManagedSubagent {
     let task_anchor = TaskAnchor::new(task.task()).expect("valid task anchor");
     ManagedSubagent {
-        batch_id: 1,
         agent_id,
         task_id,
         task,
@@ -444,6 +443,7 @@ pub(super) fn test_managed_subagent(
         completion_notification_acknowledged: false,
         agent: None,
         run_state: super::manager::ChildRunState::PendingStart,
+        active_guard: None,
         generation_config: None,
         resolved_model: None,
         context_window_tokens: None,

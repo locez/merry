@@ -10,29 +10,30 @@ use super::{
             flush_and_teardown_child_runtime, persist_terminal_record,
         },
         manager::{ChildRunState, ManagedSubagent},
-        manager_helpers::{ReservedChildStart, error_info, terminal_activity_for_agent},
+        manager_helpers::{error_info, terminal_activity_for_agent},
     },
     ChildLoopLaunch, ChildLoopProjection, apply_loop_result,
     projection::merge_projection_stats,
 };
 use merry_core::{ErrorInfo, ModelUsage, SubagentActivityPhase, SubagentId, SubagentTaskId};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 /// Runs the canonical 3-phase single-child terminal transition:
 /// 1. Claim exclusive `CommittingTerminal` under `state` and persist preview record off-lock.
-/// 2. Atomically commit terminal status, remove handle, enqueue notification, and reserve queued
-///    starts under canonical lock order (`completion_notifications` then `state`).
-/// 3. Emit journal event, publish terminal activity, and wake waiters if this call claimed terminal.
+/// 2. Atomically commit terminal status, remove handle, release tree safety-valve guard, and
+///    enqueue `(run_epoch, view)` notification under canonical lock order
+///    (`completion_notifications` then `state`).
+/// 3. Emit journal event, publish terminal activity, bump tree settlement watch, and wake waiters.
 pub(super) async fn commit_terminal_transition(
     manager: &SubagentManager,
     agent_id: &SubagentId,
     expected_run_epoch: u64,
     sink: Option<&SubagentEventSink>,
     activity_target: Option<(Option<&SubagentActivityHub>, &mut SubagentActivityReducer)>,
-    reserve_if_unclaimed: bool,
+    active_children: usize,
     apply: impl Fn(&mut ManagedSubagent, u64),
-) -> Vec<ReservedChildStart> {
+) {
     let preview = {
         let mut state = manager.inner.state.lock().await;
         if let Some(agent) = state.agents.get_mut(agent_id)
@@ -53,11 +54,11 @@ pub(super) async fn commit_terminal_transition(
         }
     };
     let Some((elapsed_ms, record)) = preview else {
-        return Vec::new();
+        return;
     };
     persist_terminal_record(sink, record).await;
 
-    let (claimed, terminal_activity, terminal_view, to_start) = {
+    let (claimed, terminal_activity, terminal_view) = {
         let mut notifications = manager.inner.completion_notifications.lock().await;
         let mut state = manager.inner.state.lock().await;
         let mut claimed = false;
@@ -71,24 +72,20 @@ pub(super) async fn commit_terminal_transition(
             agent.run_state = ChildRunState::PendingStart;
             agent.pending_queued_messages.clear();
             apply(agent, elapsed_ms);
-            terminal_activity = terminal_activity_for_agent(agent);
             if agent.status.is_terminal() {
-                let view = agent.status_view();
+                agent.active_guard = None;
+                let view = agent.status_view_with_active_children(active_children);
                 if !agent.completion_notification_acknowledged {
-                    notifications.push_back(view.clone());
+                    notifications.push_back((agent.run_epoch, view.clone()));
                 }
                 terminal_view = Some(view);
             }
+            terminal_activity = terminal_activity_for_agent(agent);
         }
         if claimed {
             state.handles.remove(agent_id);
         }
-        let to_start = if claimed || reserve_if_unclaimed {
-            manager.reserve_queued_starts_locked(&mut state)
-        } else {
-            Vec::new()
-        };
-        (claimed, terminal_activity, terminal_view, to_start)
+        (claimed, terminal_activity, terminal_view)
     };
 
     if claimed {
@@ -108,10 +105,10 @@ pub(super) async fn commit_terminal_transition(
                 ),
             }
         }
+        manager.notify_tree_settle();
         manager.inner.completion_notify.notify_waiters();
         manager.inner.notify.notify_waiters();
     }
-    to_start
 }
 
 pub(in crate::subagent) async fn finish_child_with_status(
@@ -126,13 +123,13 @@ pub(in crate::subagent) async fn finish_child_with_status(
         cascade_cancel_runtime(launch.agent.runtime()).await;
     }
     let sink = manager.attached_event_sink();
-    let to_start = commit_terminal_transition(
+    commit_terminal_transition(
         &manager,
         &launch.agent_id,
         launch.run_epoch,
         sink.as_ref(),
         Some((launch.activity_hub.as_deref(), reducer)),
-        false,
+        0,
         |agent, elapsed_ms| {
             agent.elapsed_ms = elapsed_ms;
             agent.status = status.clone();
@@ -141,7 +138,6 @@ pub(in crate::subagent) async fn finish_child_with_status(
         },
     )
     .await;
-    manager.start_reserved_children(to_start).await;
 }
 
 pub(super) fn publish_terminal_activity(
@@ -170,14 +166,35 @@ pub(in crate::subagent) fn publish_terminal_activity_snapshot(
     publish_terminal_activity(Some(&hub), &mut reducer, phase, summary);
 }
 
-pub(super) async fn settle_child_loop_outcome(
+/// Only soft, recoverable blocked states keep healthy active grandchildren alive;
+/// cancelled/completed/failed and hard-limit states always cancel active children.
+fn should_preserve_active_grandchildren(
+    token: &CancellationToken,
+    turn_result: &Result<crate::AgentTurnResult, crate::AgentError>,
+) -> bool {
+    if token.is_cancelled() {
+        return false;
+    }
+    matches!(
+        turn_result.as_ref().map(crate::AgentTurnResult::status),
+        Ok(crate::AgentLoopStatus::Blocked {
+            reason: crate::AgentLoopBlockedReason::QuotaExceeded { .. }
+                | crate::AgentLoopBlockedReason::MaxModelTurnsReached { .. }
+                | crate::AgentLoopBlockedReason::ActiveTimeout { .. }
+                | crate::AgentLoopBlockedReason::Interrupted { .. }
+                | crate::AgentLoopBlockedReason::FinalOutputToolNotCalled,
+        })
+    )
+}
+
+pub(in crate::subagent) async fn settle_child_loop_outcome(
     manager: SubagentManager,
     launch: &ChildLoopLaunch,
     activity_reducer: &mut SubagentActivityReducer,
     sink: Option<&SubagentEventSink>,
     reported_usage: Option<ModelUsage>,
     turn_result: Result<crate::AgentTurnResult, crate::AgentError>,
-    child_projection: ChildLoopProjection,
+    mut child_projection: ChildLoopProjection,
 ) {
     // Enter `Draining` while keeping `status` non-terminal and `state.handles`
     // intact so callers (`cancel()`, `wait()`, `send_message`) wait for teardown below.
@@ -196,14 +213,22 @@ pub(super) async fn settle_child_loop_outcome(
     };
 
     // Execute pre-terminal resource teardown BEFORE committing observable terminal status.
-    let is_cancelled = launch.token.is_cancelled()
-        || matches!(
-            turn_result.as_ref().map(crate::AgentTurnResult::status),
-            Ok(crate::AgentLoopStatus::Cancelled { .. })
-        );
-    if is_cancelled && let Some(child_manager) = launch.agent.runtime().subagent_manager() {
+    if !should_preserve_active_grandchildren(&launch.token, &turn_result)
+        && let Some(child_manager) = launch.agent.runtime().subagent_manager()
+    {
         Box::pin(child_manager.cancel_active_children()).await;
     }
+    let active_children = if let Some(child_manager) = launch.agent.runtime().subagent_manager() {
+        let descendant_paths = child_manager.descendant_changed_paths().await;
+        if !descendant_paths.is_empty() {
+            let mut merged: BTreeSet<String> = child_projection.changed_paths.into_iter().collect();
+            merged.extend(descendant_paths);
+            child_projection.changed_paths = merged.into_iter().collect();
+        }
+        child_manager.active_descendant_count().await
+    } else {
+        0
+    };
     let runtime_usage = launch.agent.runtime().usage().await.map(|u| u.total);
     let final_usage = turn_result
         .as_ref()
@@ -220,25 +245,25 @@ pub(super) async fn settle_child_loop_outcome(
     )
     .await;
 
-    let to_start = commit_terminal_transition(
+    commit_terminal_transition(
         &manager,
         &launch.agent_id,
         launch.run_epoch,
         sink,
         Some((launch.activity_hub.as_deref(), activity_reducer)),
-        false,
+        active_children,
         |agent, elapsed_ms| {
             apply_child_turn_outcome(
                 agent,
                 &launch.token,
                 &turn_result,
                 &child_projection,
+                final_usage,
                 elapsed_ms,
             );
         },
     )
     .await;
-    manager.start_reserved_children(to_start).await;
 }
 
 fn apply_child_turn_outcome(
@@ -246,6 +271,7 @@ fn apply_child_turn_outcome(
     token: &CancellationToken,
     turn_result: &Result<crate::AgentTurnResult, crate::AgentError>,
     child_projection: &ChildLoopProjection,
+    final_usage: Option<ModelUsage>,
     elapsed_ms: u64,
 ) {
     agent.elapsed_ms = elapsed_ms;
@@ -253,6 +279,9 @@ fn apply_child_turn_outcome(
         Ok(result) => apply_loop_result(agent, result, child_projection),
         Err(error) => {
             merge_projection_stats(agent, child_projection, 0);
+            if let Some(usage) = final_usage {
+                agent.usage = Some(usage);
+            }
             agent.result = None;
             if token.is_cancelled() {
                 agent.status = SubagentStatusLabel::Cancelled;

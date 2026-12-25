@@ -188,7 +188,12 @@ define_id!(
     MAX_IDENTIFIER_LEN,
     validate_session_id
 );
-define_id!(SubagentId, "SubagentId");
+define_id!(
+    SubagentId,
+    "SubagentId",
+    MAX_IDENTIFIER_LEN,
+    validate_session_id
+);
 define_id!(SubagentTaskId, "SubagentTaskId");
 define_id!(PlanId, "PlanId");
 define_id!(TrajectoryRecordId, "TrajectoryRecordId");

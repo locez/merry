@@ -23,10 +23,10 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
 };
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, watch};
 
 /// Session durability, locking, and history retention settings owned by the runtime.
 pub(super) struct SessionPersistenceState {
@@ -285,6 +285,8 @@ pub(super) struct SubagentState {
 
 pub(crate) struct RuntimeInner {
     pub(crate) session_id: SessionId,
+    pub(crate) root_session_id: SessionId,
+    pub(crate) delegation_depth: AtomicU8,
     pub(crate) session: Arc<Mutex<SessionState>>,
     pub(super) active_step: Arc<AtomicBool>,
     #[cfg(test)]
@@ -304,11 +306,44 @@ pub(crate) struct RuntimeInner {
     pub(super) background_control: Option<Arc<dyn BackgroundProcessControl>>,
     pub(super) permissions: PermissionGovernanceState,
     pub(super) subagents: SubagentState,
+    pub(super) tree_settle_tx: Arc<watch::Sender<u64>>,
+    pub(super) slot_controller: std::sync::Mutex<Option<Arc<crate::subagent::ChildSlotController>>>,
     pub(crate) pending_handoff: std::sync::Mutex<PendingHandoffLatch>,
     pub(crate) wait_tracker: Arc<super::wait_tracker::ExternalWaitTracker>,
 }
 
 impl RuntimeInner {
+    pub(crate) fn permission_actor(&self) -> PermissionActor {
+        self.permissions.actor.clone()
+    }
+
+    pub(crate) fn delegation_depth(&self) -> u8 {
+        self.delegation_depth.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_delegation_depth_if_zero(&self, depth: u8) {
+        let _ =
+            self.delegation_depth
+                .compare_exchange(0, depth, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub(crate) fn slot_controller(&self) -> Option<Arc<crate::subagent::ChildSlotController>> {
+        self.slot_controller
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_slot_controller(
+        &self,
+        controller: Option<Arc<crate::subagent::ChildSlotController>>,
+    ) {
+        *self
+            .slot_controller
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = controller;
+    }
+
     pub(crate) fn workspace_root(&self) -> Option<&std::path::Path> {
         self.workspace_root.as_deref()
     }
@@ -395,17 +430,42 @@ impl RuntimeInner {
             let compaction_role = self
                 .models
                 .config_sync(RuntimeModelRole::ContextCompaction)
-                .map(crate::RoleProviderSnapshot::from_model_config);
+                .map(|cfg| {
+                    let mut snap = crate::RoleProviderSnapshot::from_model_config(cfg);
+                    snap.retry_policy = snap.retry_policy.without_quota_wait();
+                    snap
+                });
             let approval_review_role = self
                 .models
                 .config_sync(RuntimeModelRole::ApprovalReview)
-                .map(crate::RoleProviderSnapshot::from_model_config);
+                .map(|cfg| {
+                    let mut snap = crate::RoleProviderSnapshot::from_model_config(cfg);
+                    snap.retry_policy = snap.retry_policy.without_quota_wait();
+                    snap
+                });
             // Never export RuntimeModelRole::SummaryMemory to descendants.
             if self.models.settings_epoch() != start_epoch && attempt + 1 < MAX_SNAPSHOT_ATTEMPTS {
                 continue;
             }
+            let tree_slot_pool = self
+                .subagents
+                .manager
+                .as_ref()
+                .map(|mgr| Arc::clone(mgr.tree_slot_pool()))
+                .unwrap_or_else(|| {
+                    Arc::new(crate::TreeSlotPool::new(
+                        crate::SubagentConfig::default().max_threads(),
+                    ))
+                });
+            let tree_settle_tx = self
+                .subagents
+                .manager
+                .as_ref()
+                .map(|mgr| Arc::clone(mgr.tree_settle_tx()))
+                .unwrap_or_else(|| Arc::clone(&self.tree_settle_tx));
             return Some(crate::LiveAgentEnv {
                 owner_session_id: self.session_id.clone(),
+                root_session_id: self.root_session_id.clone(),
                 depth,
                 workspace_root,
                 effective_working_dir,
@@ -413,7 +473,7 @@ impl RuntimeInner {
                 primary_model: primary.model().clone(),
                 primary_context_window,
                 primary_catalog_context_window: primary.catalog_context_window(),
-                primary_retry_policy: primary.retry_policy(),
+                primary_retry_policy: primary.retry_policy().without_quota_wait(),
                 primary_generation_config,
                 compaction_role,
                 approval_review_role,
@@ -425,6 +485,8 @@ impl RuntimeInner {
                 delegatable_tools: self.delegatable_tool_names(),
                 native_hooks: self.tools.hook_handler.clone(),
                 child_session_store: self.child_session_store(),
+                tree_slot_pool,
+                tree_settle_tx,
                 settings_epoch: start_epoch,
             });
         }

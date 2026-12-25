@@ -774,10 +774,15 @@ impl CodingRuntimeBuilder {
                 merry_runtime::ChildWorkspaceScope::read_only_workspace_root()
             }
         });
+        let root_session_id = session_id.clone();
         let spec = ResolvedAgentSpec {
             session_id,
+            root_session_id,
+            owner_agent_id: None,
             prompt_cache_key: None,
             depth: 0,
+            tree_slot_pool: None,
+            tree_settle_tx: None,
             workspace_root: root,
             default_working_dir: None,
             workspace_writable,

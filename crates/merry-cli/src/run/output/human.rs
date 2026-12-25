@@ -105,6 +105,9 @@ fn format_blocked_reason(reason: &AgentLoopBlockedReason) -> String {
         AgentLoopBlockedReason::Interrupted { reason } => {
             format!("interrupted ({reason})")
         }
+        AgentLoopBlockedReason::QuotaExceeded { diagnostic } => {
+            format!("model quota exceeded: {}", diagnostic.message())
+        }
         _ => format!("{reason:?}"),
     }
 }

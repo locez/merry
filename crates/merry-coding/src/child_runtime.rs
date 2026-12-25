@@ -11,7 +11,7 @@ use crate::{
     CodingPermissionPolicy, CodingRuntimeBuildError, SubagentResolutionInput, SubagentRoleCatalog,
     coding_agent, coding_subagent_policy_prompt, resolve_subagent_runtime,
 };
-use merry_core::{HostPathPolicy, SessionId, ToolName};
+use merry_core::{HostPathPolicy, SessionId, SubagentId, ToolName};
 use merry_llm::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
 use merry_process::{ProcessBackend, ProcessSessionRequest};
 use merry_runtime::{
@@ -22,9 +22,9 @@ use merry_runtime::{
     ProcessSessionPermissionView, ProjectRules, PromptBlock, PromptProfile, RegisteredTool,
     Runtime, RuntimeBuilder, RuntimeError, RuntimeHookHandler, RuntimeModelRole,
     SUBAGENT_HANDOFF_CONTEXT_ID, SessionStore, SkillCatalog, SubagentActivityHub, SubagentConfig,
-    SubagentManager, SubagentPersistencePolicy, ToolAdmission, ToolRunner, WorkspaceReviewNotes,
-    child_agent_config, preload_context_files, render_subagent_handoff,
-    subagent_registered_tools_with_roles,
+    SubagentManager, SubagentPersistencePolicy, ToolAdmission, ToolRunner, TreeSettleSender,
+    TreeSlotPool, WorkspaceReviewNotes, child_agent_config, preload_context_files,
+    render_subagent_handoff, subagent_registered_tools_with_roles,
 };
 use merry_tools::{BrowserProcessLauncher, WorkspaceToolLimits};
 use std::{
@@ -80,8 +80,12 @@ pub(crate) struct ResolvedSubagentInstall {
 /// `depth = 0` (root) or `depth >= 1` (child / grandchild).
 pub(crate) struct ResolvedAgentSpec {
     pub(crate) session_id: SessionId,
+    pub(crate) root_session_id: SessionId,
+    pub(crate) owner_agent_id: Option<SubagentId>,
     pub(crate) prompt_cache_key: Option<SessionId>,
     pub(crate) depth: u8,
+    pub(crate) tree_slot_pool: Option<Arc<TreeSlotPool>>,
+    pub(crate) tree_settle_tx: Option<Arc<TreeSettleSender>>,
     pub(crate) workspace_root: PathBuf,
     pub(crate) default_working_dir: Option<PathBuf>,
     pub(crate) workspace_writable: bool,
@@ -235,22 +239,24 @@ impl ResolvedAgentSpec {
                 .allowed_tools
                 .iter()
                 .any(|tool| tool.as_str() == "spawn_subagents");
-        // Structurally mount subagent tools whenever `depth < max_depth` so
-        // siblings sharing a role `prompt_cache_key` keep identical tool tables;
-        // `ToolAdmission` and `enabled: can_delegate` enforce delegation rights.
-        let subagent_install =
-            (depth < host.subagent_config.max_depth()).then_some(ResolvedSubagentInstall {
-                enabled: can_delegate,
-                config: host.subagent_config,
-            });
+        let subagent_install = can_delegate.then_some(ResolvedSubagentInstall {
+            enabled: true,
+            config: host.subagent_config,
+        });
 
         Ok(Self {
             session_id: input.session_id.clone(),
+            root_session_id: parent_env.root_session_id.clone(),
+            owner_agent_id: input.agent_id.clone(),
             prompt_cache_key: Some(shared_child_prompt_cache_key(
-                &parent_env.owner_session_id,
+                &parent_env.root_session_id,
                 &resolved.role_name,
+                &resolved.allowed_tools,
+                can_delegate,
             )),
             depth,
+            tree_slot_pool: Some(Arc::clone(&parent_env.tree_slot_pool)),
+            tree_settle_tx: Some(Arc::clone(&parent_env.tree_settle_tx)),
             workspace_root,
             default_working_dir: effective_working_dir,
             workspace_writable: child_workspace_writable,
@@ -298,6 +304,8 @@ pub(crate) fn assemble_coding_runtime(
     spec: ResolvedAgentSpec,
 ) -> Result<(RuntimeBuilder, CodingAgentProfile), CodingRuntimeBuildError> {
     let mut builder = Runtime::builder(spec.session_id.clone())
+        .root_session_id(spec.root_session_id.clone())
+        .delegation_depth(spec.depth)
         .automatic_compaction(spec.automatic_compaction)
         .model_provider(Arc::clone(&spec.provider), spec.model.clone())
         .session_lock(spec.session_lock)
@@ -499,13 +507,27 @@ pub(crate) fn assemble_coding_runtime(
             let child_factory: Arc<dyn ChildAgentFactory> = Arc::new(CodingChildAgentFactory {
                 host: Arc::clone(&host_for_children),
             });
-            let manager = SubagentManager::runtime_controlled_at_depth(
-                spec.session_id.clone(),
-                install.config,
-                child_factory,
-                install.enabled,
-                spec.depth,
-            );
+            let manager = match (spec.tree_slot_pool, spec.tree_settle_tx) {
+                (Some(tree_slot_pool), Some(tree_settle_tx)) => {
+                    SubagentManager::runtime_controlled_in_tree(
+                        spec.session_id.clone(),
+                        install.config,
+                        child_factory,
+                        install.enabled,
+                        spec.depth,
+                        tree_slot_pool,
+                        tree_settle_tx,
+                    )
+                    .with_owner_agent_id(spec.owner_agent_id.clone())
+                }
+                _ => SubagentManager::runtime_controlled_at_depth(
+                    spec.session_id.clone(),
+                    install.config,
+                    child_factory,
+                    install.enabled,
+                    spec.depth,
+                ),
+            };
             let [spawn_tool, send_tool, wait_tool, cancel_tool] =
                 subagent_registered_tools_with_roles(manager.clone(), &role_summaries)?;
             builder = builder.subagent_manager(manager);
@@ -659,25 +681,54 @@ fn build_child_prompt_profile(
     Ok(profile)
 }
 
-fn shared_child_prompt_cache_key(parent_session_id: &SessionId, effective_role: &str) -> SessionId {
+/// Encodes the 5 prefix-sensitive capability bits (`read_file`, `apply_patch`,
+/// `run_process`, `web`, `spawn_subagents`) into a deterministic 2-char hex suffix.
+fn capability_bits_code(allowed_tools: &[ToolName], can_delegate: bool) -> String {
+    let has = |name: &str| allowed_tools.iter().any(|tool| tool.as_str() == name);
+    let mut bits = 0u8;
+    if has("read_file") {
+        bits |= 1 << 0;
+    }
+    if has("apply_patch") {
+        bits |= 1 << 1;
+    }
+    if has("run_process") {
+        bits |= 1 << 2;
+    }
+    if has("web_fetch") || has("browser_tab") || has("browser_network") {
+        bits |= 1 << 3;
+    }
+    if can_delegate {
+        bits |= 1 << 4;
+    }
+    format!("{bits:02x}")
+}
+
+fn shared_child_prompt_cache_key(
+    root_session_id: &SessionId,
+    effective_role: &str,
+    allowed_tools: &[ToolName],
+    can_delegate: bool,
+) -> SessionId {
     let sanitized_role: String = effective_role
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
         .take(32)
         .collect();
-    let suffix = if sanitized_role.is_empty() {
-        "-role-default".to_owned()
+    let role_part = if sanitized_role.is_empty() {
+        "default"
     } else {
-        format!("-role-{sanitized_role}")
+        sanitized_role.as_str()
     };
-    let max_parent_chars = 128usize.saturating_sub(suffix.len());
-    let parent_prefix: String = parent_session_id
+    let cap_bits = capability_bits_code(allowed_tools, can_delegate);
+    let suffix = format!("-role-{role_part}-{cap_bits}");
+    let max_root_chars = 128usize.saturating_sub(suffix.len());
+    let root_prefix: String = root_session_id
         .as_str()
         .chars()
-        .take(max_parent_chars)
+        .take(max_root_chars)
         .collect();
-    SessionId::new(&format!("{parent_prefix}{suffix}"))
-        .unwrap_or_else(|_| parent_session_id.clone())
+    SessionId::new(&format!("{root_prefix}{suffix}")).unwrap_or_else(|_| root_session_id.clone())
 }
 
 #[cfg(test)]

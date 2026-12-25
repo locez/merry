@@ -28,10 +28,7 @@ async fn handoff_session_tool_distills_under_auto_and_rejects_invalid_states() {
             r#"{"schema_version":"permission_review.v1","decision":"approve","risk":"medium","user_authorization":"high","rationale":"User asked to hand off cleanly."}"#,
         )],
     ));
-    let compactor_provider = Arc::new(RecordingProvider::new(
-        "handoff-tool-compactor",
-        vec![text_response(&sample_distilled_markdown("Cache Layer"))],
-    ));
+    let compactor_provider = Arc::new(RecordingProvider::new("handoff-tool-compactor", vec![]));
     let (perm_source, mut perm_rx) = ChannelPermissionAdmissionSource::channel(2);
     let provider = Arc::new(RecordingProvider::new(
         "handoff-tool-primary",
@@ -51,6 +48,7 @@ async fn handoff_session_tool_distills_under_auto_and_rejects_invalid_states() {
                     "reason": "Clean context for orchestrated execution"
                 }),
             )]),
+            text_response(&sample_distilled_markdown("Cache Layer")),
             text_response("UNEXPECTED_POST_HANDOFF_TURN"),
         ],
     ));
@@ -116,9 +114,9 @@ async fn handoff_session_tool_distills_under_auto_and_rejects_invalid_states() {
             && review_prompt.contains("Great, hand off this cache exploration")
             && !review_prompt.contains("<no retained runtime context>")
     );
-    assert_eq!(compactor_provider.recorded_requests().len(), 1);
+    assert!(compactor_provider.recorded_requests().is_empty());
     assert!(perm_rx.try_recv().is_err());
-    assert_eq!(provider.recorded_requests().len(), 3);
+    assert_eq!(provider.recorded_requests().len(), 4);
 
     let staged = runtime.take_pending_session_handoff().expect("staged");
     assert!(staged.source_file.starts_with(".merry/handoffs/"));

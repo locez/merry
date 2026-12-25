@@ -72,12 +72,47 @@ impl Runtime {
         self.inner.subagents.event_sink.subscribe()
     }
 
+    pub(crate) fn subscribe_subagent_usage(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<RuntimeJournalEvent>> {
+        self.inner.subagents.event_sink.subscribe_usage()
+    }
+
     pub(crate) fn subagent_completion_notify(&self) -> Option<Arc<Notify>> {
         self.inner
             .subagents
             .manager
             .as_ref()
             .map(SubagentManager::completion_notify)
+    }
+
+    pub(crate) fn subscribe_tree_settle(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.inner
+            .subagents
+            .manager
+            .as_ref()
+            .map(SubagentManager::subscribe_tree_settle)
+    }
+
+    pub(crate) async fn peek_subagent_completion_notifications(
+        &self,
+    ) -> (
+        Vec<crate::SubagentStatusView>,
+        Vec<(merry_core::SubagentId, u64)>,
+    ) {
+        match &self.inner.subagents.manager {
+            Some(manager) => manager.peek_completion_notifications().await,
+            None => (Vec::new(), Vec::new()),
+        }
+    }
+
+    pub(crate) async fn acknowledge_subagent_completion_notifications(
+        &self,
+        keys: &[(merry_core::SubagentId, u64)],
+    ) {
+        if let Some(manager) = &self.inner.subagents.manager {
+            manager.acknowledge_completion_notifications(keys).await;
+        }
     }
 
     pub(crate) async fn take_subagent_completion_notifications(
@@ -96,11 +131,34 @@ impl Runtime {
         }
     }
 
-    pub(crate) async fn has_active_subagents(&self) -> bool {
+    pub(crate) async fn has_active_subagent_descendants(&self) -> bool {
         match &self.inner.subagents.manager {
-            Some(manager) => manager.has_active_agents().await,
+            Some(manager) => manager.has_active_descendants().await,
             None => false,
         }
+    }
+
+    pub(crate) fn permission_actor(&self) -> crate::PermissionActor {
+        self.inner.permission_actor()
+    }
+
+    pub(crate) fn delegation_depth(&self) -> u8 {
+        self.inner.delegation_depth()
+    }
+
+    pub(crate) fn set_delegation_depth_if_zero(&self, depth: u8) {
+        self.inner.set_delegation_depth_if_zero(depth);
+    }
+
+    pub(crate) fn slot_controller(&self) -> Option<Arc<crate::subagent::ChildSlotController>> {
+        self.inner.slot_controller()
+    }
+
+    pub(crate) fn set_slot_controller(
+        &self,
+        controller: Option<Arc<crate::subagent::ChildSlotController>>,
+    ) {
+        self.inner.set_slot_controller(controller);
     }
 
     /// Cancels all live subagents owned by this runtime and awaits their task handles.

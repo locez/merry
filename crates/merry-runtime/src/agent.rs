@@ -330,6 +330,7 @@ impl Agent {
             is_session_mode,
             command_receiver,
             subagent_event_receiver: self.runtime.subscribe_subagent_events(),
+            subagent_usage_receiver: self.runtime.subscribe_subagent_usage(),
             subagent_completion_notify: self.runtime.subagent_completion_notify(),
             message_sender,
             rate_sender,

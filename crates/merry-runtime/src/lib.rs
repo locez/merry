@@ -197,9 +197,10 @@ pub use subagent::{
     SubagentActivityHub, SubagentActivityReceiver, SubagentConfig, SubagentError,
     SubagentInspectSession, SubagentLimitBehavior, SubagentManager, SubagentMessageDelivery,
     SubagentPersistencePolicy, SubagentResultView, SubagentStatusLabel, SubagentStatusView,
-    SubagentTaskSpec, SubagentToolStatusView, WaitMode, WaitSubagentsInput, WaitSubagentsOutput,
-    WaitSubagentsToolOutput, child_agent_config, preload_context_files, render_subagent_handoff,
-    subagent_registered_tools, subagent_registered_tools_with_roles, subagent_tool_specs,
+    SubagentTaskSpec, SubagentToolStatusView, TreeSettleSender, TreeSlotPool, WaitMode,
+    WaitSubagentsInput, WaitSubagentsOutput, WaitSubagentsToolOutput, child_agent_config,
+    preload_context_files, render_subagent_handoff, subagent_registered_tools,
+    subagent_registered_tools_with_roles, subagent_tool_specs,
 };
 pub use tool::{
     ActionExecutionEvidence, ActionProposal, ActionProposalError, ActionProposalEvidence,

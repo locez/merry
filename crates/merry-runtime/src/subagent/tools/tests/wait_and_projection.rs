@@ -355,6 +355,7 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
             merry_core::OutputTokenSource::ProviderUsage,
         )),
         raw_output_bytes: 9876,
+        active_children: 0,
     };
     let blocked = SubagentStatusView {
         agent_id: SubagentId::new("agent-2").expect("valid"),
@@ -381,6 +382,7 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
         usage: Some(ModelUsage::new(2000, 400)),
         last_output_rate: None,
         raw_output_bytes: 5432,
+        active_children: 0,
     };
 
     let wait_tool = WaitSubagentsToolOutput::from(WaitSubagentsOutput::new(vec![

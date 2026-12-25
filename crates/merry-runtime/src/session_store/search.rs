@@ -88,6 +88,9 @@ impl FileSessionStore {
     /// An empty or unusable query returns no rows. Index failures are logged
     /// and also return no rows; they do not affect resume.
     pub async fn search_session_ids(&self, query: &str) -> Vec<SessionId> {
+        if !self.search_index_enabled {
+            return Vec::new();
+        }
         let Some(fts_query) = fts_query(query) else {
             return Vec::new();
         };
@@ -110,6 +113,9 @@ impl FileSessionStore {
 
     /// Updates list labels without replacing indexed user text.
     pub async fn update_session_search_labels(&self, session_id: &SessionId, topic: Option<&str>) {
+        if !self.search_index_enabled {
+            return;
+        }
         let path = self.search_index_path();
         let sessions_dir = self.sessions_dir.clone();
         let session_id = session_id.as_str().to_owned();
@@ -134,6 +140,9 @@ impl FileSessionStore {
 
     /// Removes a deleted session from the search index when the index exists.
     pub async fn delete_session_search_entry(&self, session_id: &SessionId) {
+        if !self.search_index_enabled {
+            return;
+        }
         let path = self.search_index_path();
         if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
             return;
@@ -514,6 +523,79 @@ mod tests {
         assert_eq!(
             store.search_session_ids("recover-me").await,
             vec![session_id]
+        );
+    }
+
+    #[tokio::test]
+    async fn subagents_store_disables_fts_index_while_root_store_indexes_normally() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root_store = FileSessionStore::new(temp.path());
+        let parent_id = SessionId::new("root-session").expect("valid parent id");
+        let child_id = SessionId::new("agent-1").expect("valid child id");
+        let grandchild_id = SessionId::new("agent-1.1").expect("valid grandchild id");
+
+        async fn save_user_turn(store: &FileSessionStore, id: &SessionId, text: &str) {
+            let mut session = SessionState::new(id.clone());
+            let turn_id = session.begin_model_turn().expect("turn begins");
+            session
+                .record_user_message_body(turn_id, text)
+                .expect("user message records");
+            session
+                .close_model_response(turn_id, false)
+                .expect("turn closes");
+            session.save_to(store).await.expect("session saves");
+        }
+
+        save_user_turn(&root_store, &parent_id, "root-indexed-token").await;
+        assert!(temp.path().join(INDEX_FILE_NAME).is_file());
+        assert_eq!(
+            root_store.search_session_ids("root-indexed-token").await,
+            vec![parent_id.clone()]
+        );
+
+        let child_store = root_store.subagents_store(&parent_id);
+        save_user_turn(&child_store, &child_id, "child-unindexed-token").await;
+        child_store
+            .update_session_search_labels(&child_id, Some("child-topic"))
+            .await;
+        assert!(
+            child_store
+                .search_session_ids("child-unindexed-token")
+                .await
+                .is_empty()
+        );
+        assert!(!child_store.sessions_dir().join(INDEX_FILE_NAME).exists());
+
+        let grandchild_store = child_store.subagents_store(&child_id);
+        save_user_turn(
+            &grandchild_store,
+            &grandchild_id,
+            "grandchild-unindexed-token",
+        )
+        .await;
+        assert!(
+            !grandchild_store
+                .sessions_dir()
+                .join(INDEX_FILE_NAME)
+                .exists()
+        );
+
+        let reloaded_child = SessionState::load_from(&child_store, &child_id)
+            .await
+            .expect("child journal remains loadable");
+        assert_eq!(
+            reloaded_child.transcript_items_for_tests(),
+            vec!["user:child-unindexed-token"]
+        );
+
+        child_store
+            .delete_session(&child_id)
+            .await
+            .expect("child session deletes cleanly");
+        assert!(!child_store.sessions_dir().join(INDEX_FILE_NAME).exists());
+        assert_eq!(
+            root_store.search_session_ids("root-indexed-token").await,
+            vec![parent_id]
         );
     }
 

@@ -16,10 +16,10 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize},
     },
 };
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, watch};
 
 impl RuntimeBuilder {
     /// Builds the runtime.
@@ -182,8 +182,24 @@ impl RuntimeBuilder {
             .or_else(|| self.workspace_root.clone())
             .or_else(|| self.permission_review_workspace_root.clone());
 
+        let effective_delegation_depth = self
+            .subagent_manager
+            .as_ref()
+            .map_or(self.delegation_depth, |mgr| {
+                self.delegation_depth.max(mgr.depth())
+            });
+        let tree_settle_tx = self
+            .subagent_manager
+            .as_ref()
+            .map(|mgr| Arc::clone(mgr.tree_settle_tx()))
+            .unwrap_or_else(|| Arc::new(watch::channel(0).0));
+
         let inner = Arc::new(RuntimeInner {
             session_id: self.session_id.clone(),
+            root_session_id: self
+                .root_session_id
+                .unwrap_or_else(|| self.session_id.clone()),
+            delegation_depth: AtomicU8::new(effective_delegation_depth),
             session,
             active_step: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -256,6 +272,8 @@ impl RuntimeBuilder {
                 activity_hub: self.activity_hub,
                 event_sink: subagent_event_sink,
             },
+            tree_settle_tx,
+            slot_controller: std::sync::Mutex::new(None),
             pending_handoff: std::sync::Mutex::new(
                 super::super::state::PendingHandoffLatch::default(),
             ),

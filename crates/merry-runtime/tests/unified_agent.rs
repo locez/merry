@@ -2,6 +2,8 @@ mod unified_agent {
     mod bridge_and_failures;
     mod budgets;
     mod entrypoints_and_lifecycle;
+    mod fractal_slice1;
+    mod fractal_slot_regressions;
     mod hooks;
     mod input_queue_and_settings;
     mod session_lifecycle;

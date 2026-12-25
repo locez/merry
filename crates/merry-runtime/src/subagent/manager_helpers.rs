@@ -5,12 +5,13 @@ use super::{
         ChildRunState, ManagedSubagent, SUBAGENT_EVENT_CHANNEL_CAPACITY, SubagentManagerState,
     },
     protocol::{SubagentStatusLabel, SubagentStatusView, WaitMode},
+    slot_pool::{ChildSlotController, TreeActiveGuard, TreeWaiterGuard},
     spec::SubagentTaskSpec,
 };
 use crate::TaskAnchor;
 use merry_core::{SubagentActivityPhase, SubagentId, SubagentTaskId};
-use std::collections::VecDeque;
-use tokio::sync::broadcast;
+use std::{collections::VecDeque, sync::Arc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
@@ -21,77 +22,20 @@ pub(super) struct ReservedChildStart {
     pub(super) task: SubagentTaskSpec,
     pub(super) task_anchor: TaskAnchor,
     pub(super) cancellation_token: CancellationToken,
+    pub(super) slot_controller: Arc<ChildSlotController>,
 }
 
-pub(super) fn reserve_queued_starts_locked(
-    state: &mut SubagentManagerState,
-    max_threads: usize,
-) -> Vec<ReservedChildStart> {
-    let mut global_available = max_threads.saturating_sub(running_child_count(state));
-    if global_available == 0 {
-        return Vec::new();
-    }
-
-    let queued_ids = state
-        .agents
-        .values()
-        .filter(|agent| {
-            agent.status == SubagentStatusLabel::Queued
-                && matches!(agent.run_state, super::manager::ChildRunState::PendingStart)
-        })
-        .map(|agent| agent.agent_id.clone())
-        .collect::<Vec<_>>();
-    let mut starts = Vec::new();
-
-    for agent_id in queued_ids {
-        if global_available == 0 {
-            break;
-        }
-        let Some(agent) = state.agents.get(&agent_id) else {
-            continue;
-        };
-        let batch_id = agent.batch_id;
-        let batch_max_concurrency = state
-            .batches
-            .get(&batch_id)
-            .map(|batch| batch.max_concurrency)
-            .unwrap_or(0);
-        if batch_running_child_count(state, batch_id) >= batch_max_concurrency {
-            continue;
-        }
-        let Some(agent) = state.agents.get_mut(&agent_id) else {
-            continue;
-        };
-        agent.status = SubagentStatusLabel::Running;
-        agent.summary = initial_summary(SubagentStatusLabel::Running);
-        starts.push(ReservedChildStart {
-            agent_id: agent.agent_id.clone(),
-            task_id: agent.task_id.clone(),
-            run_epoch: agent.run_epoch,
-            task: agent.task.clone(),
-            task_anchor: agent.task_anchor.clone(),
-            cancellation_token: agent.cancellation_token.clone(),
-        });
-        global_available -= 1;
-    }
-
-    starts
-}
-
-pub(super) fn running_child_count(state: &SubagentManagerState) -> usize {
-    state
-        .agents
-        .values()
-        .filter(|agent| agent.status == SubagentStatusLabel::Running)
-        .count()
-}
-
-pub(super) fn batch_running_child_count(state: &SubagentManagerState, batch_id: u64) -> usize {
-    state
-        .agents
-        .values()
-        .filter(|agent| agent.batch_id == batch_id && agent.status == SubagentStatusLabel::Running)
-        .count()
+#[derive(Debug)]
+pub(super) struct QueuedChildStart {
+    pub(super) agent_id: SubagentId,
+    pub(super) task_id: SubagentTaskId,
+    pub(super) run_epoch: u64,
+    pub(super) task: SubagentTaskSpec,
+    pub(super) task_anchor: TaskAnchor,
+    pub(super) cancellation_token: CancellationToken,
+    pub(super) batch_sem: Option<Arc<Semaphore>>,
+    pub(super) held_batch_permit: Option<OwnedSemaphorePermit>,
+    pub(super) waiter_guard: Option<TreeWaiterGuard>,
 }
 
 pub(super) fn terminal_activity_for_agent(
@@ -121,7 +65,6 @@ pub(super) fn wait_mode_satisfied(mode: WaitMode, agents: &[SubagentStatusView])
 
 impl ManagedSubagent {
     pub(super) fn new(
-        batch_id: u64,
         agent_id: SubagentId,
         task_id: SubagentTaskId,
         task: SubagentTaskSpec,
@@ -133,7 +76,6 @@ impl ManagedSubagent {
         let started_at = (status == SubagentStatusLabel::Running).then(tokio::time::Instant::now);
         let summary = initial_summary(status.clone());
         Self {
-            batch_id,
             agent_id,
             task_id,
             task,
@@ -147,6 +89,7 @@ impl ManagedSubagent {
             completion_notification_acknowledged: false,
             agent: None,
             run_state: ChildRunState::PendingStart,
+            active_guard: None,
             generation_config: None,
             resolved_model: None,
             context_window_tokens: None,
@@ -164,6 +107,11 @@ impl ManagedSubagent {
             raw_output_bytes: 0,
             run_epoch: 1,
         }
+    }
+
+    pub(super) fn with_active_guard(mut self, guard: Option<Arc<TreeActiveGuard>>) -> Self {
+        self.active_guard = guard;
+        self
     }
 
     pub(super) fn current_elapsed_ms(&self) -> u64 {
@@ -185,6 +133,13 @@ impl ManagedSubagent {
     }
 
     pub(super) fn status_view(&self) -> SubagentStatusView {
+        self.status_view_with_active_children(0)
+    }
+
+    pub(super) fn status_view_with_active_children(
+        &self,
+        active_children: usize,
+    ) -> SubagentStatusView {
         let summary = if self.summary.is_empty() {
             fallback_summary(self.status.clone(), &self.task)
         } else {
@@ -222,19 +177,26 @@ impl ManagedSubagent {
             usage: self.usage,
             last_output_rate: self.last_output_rate,
             raw_output_bytes: self.raw_output_bytes,
+            active_children,
         }
     }
 }
 
-pub(super) fn selected_statuses(
+pub(super) fn selected_status_entries(
     state: &SubagentManagerState,
     agent_ids: &[SubagentId],
-) -> Vec<SubagentStatusView> {
+) -> Vec<(SubagentStatusView, Option<super::SubagentManager>)> {
     state
         .agents
         .values()
         .filter(|agent| agent_ids.contains(&agent.agent_id))
-        .map(ManagedSubagent::status_view)
+        .map(|agent| {
+            let child_mgr = agent
+                .agent
+                .as_ref()
+                .and_then(|child| child.runtime().subagent_manager().cloned());
+            (agent.status_view(), child_mgr)
+        })
         .collect()
 }
 

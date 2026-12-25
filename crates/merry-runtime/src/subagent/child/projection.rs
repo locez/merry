@@ -205,6 +205,14 @@ pub(in crate::subagent) fn apply_loop_result(
                         ),
                     ));
                 }
+                AgentLoopBlockedReason::QuotaExceeded { diagnostic } => {
+                    agent.summary = format!(
+                        "child hit model quota limit ({}); resume with send_subagent_message(agent_id=\"{}\", message=...)",
+                        diagnostic.message(),
+                        agent.agent_id.as_str()
+                    );
+                    agent.diagnostics = Some(diagnostic.clone());
+                }
                 _ => {
                     agent.summary = format!("child blocked: {reason:?}");
                     agent.diagnostics = Some(error_info("subagent_blocked", format!("{reason:?}")));
