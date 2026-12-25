@@ -257,6 +257,13 @@ pub(super) fn overlay_key_effect(
             | crate::tui::provider_overlay::ProviderOverlayAction::Back,
         ) => ControllerEffect::None,
         OverlayKeyResult::Provider(action) => ControllerEffect::Provider(action),
+        OverlayKeyResult::SubagentBack => match state.pop_subagent_inspect() {
+            crate::tui::subagent_view::SubagentNavOutcome::Navigated => {
+                ControllerEffect::RefreshSubagents
+            }
+            crate::tui::subagent_view::SubagentNavOutcome::Closed
+            | crate::tui::subagent_view::SubagentNavOutcome::Unchanged => ControllerEffect::None,
+        },
         OverlayKeyResult::SubagentPrevious => {
             state.step_subagent_inspect(-1);
             ControllerEffect::RefreshSubagents

@@ -7,6 +7,8 @@ mod permissions;
 mod sandbox;
 #[path = "runtime_tests/steering_and_exit.rs"]
 mod steering_and_exit;
+#[path = "runtime_tests/subagent_fractal.rs"]
+mod subagent_fractal;
 
 use super::*;
 use crate::coding::HeadlessCodingRuntimeInput;

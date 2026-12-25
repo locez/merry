@@ -428,74 +428,31 @@ pub(super) async fn dispatch_effect(
             Ok(None)
         }
         ControllerEffect::ShowTasks => {
-            let processes = session.handle().background_processes();
-            state.sync_background_processes(processes.clone());
-            let subagents = session.handle().subagent_snapshot().await;
-            if let Some(views) = subagents.as_deref() {
-                state.apply_subagent_status_views(views);
-            }
-            state.push_timeline_item(TimelineItem::LocalCommand {
-                title: "Tasks".to_owned(),
-                body: crate::tui::tasks::tasks_body(&processes, subagents.as_deref()),
-            });
+            super::subagent_effects::dispatch_show_tasks(session, state).await;
             Ok(None)
         }
         ControllerEffect::RefreshSubagents => {
-            state.sync_background_processes(session.handle().background_processes());
-            if let Some(views) = session.handle().subagent_snapshot().await {
-                state.apply_subagent_status_views(&views);
-            }
-            if let Some(agent_id) = state.inspected_subagent_id()
-                && let Ok(id) = merry::events::SubagentId::new(&agent_id)
-                && let Some(inspect) = session.handle().inspect_subagent(&id).await
-            {
-                state.load_subagent_inspect_transcript(
-                    &agent_id,
-                    &inspect.task,
-                    &inspect.transcript,
-                );
-                *subagent_live_stream = Some((agent_id, inspect.events));
-            }
+            super::subagent_effects::dispatch_refresh_subagents(
+                session,
+                state,
+                subagent_live_stream,
+            )
+            .await;
             Ok(None)
         }
         ControllerEffect::SendSubagentMessage { agent_id, message } => {
-            if let Ok(id) = merry::events::SubagentId::new(&agent_id) {
-                let already_subscribed = subagent_live_stream
-                    .as_ref()
-                    .is_some_and(|(current_id, _)| current_id == &agent_id);
-                if !already_subscribed
-                    && let Some(inspect) = session.handle().inspect_subagent(&id).await
-                {
-                    *subagent_live_stream = Some((agent_id.clone(), inspect.events));
-                }
-                if let Err(error) = session.handle().send_subagent_message(&id, message).await {
-                    state.apply_subagent_live_event(
-                        &agent_id,
-                        merry::events::RuntimeEvent::RunFailed {
-                            diagnostic: merry::events::ErrorInfo::new(
-                                "subagent_message_failed",
-                                &error.to_string(),
-                            )
-                            .expect("static diagnostic code is valid"),
-                            source: merry::events::RuntimeEventSource::new(
-                                session.metadata.session_id.clone(),
-                                0,
-                            ),
-                        },
-                    );
-                } else if let Some(views) = session.handle().subagent_snapshot().await {
-                    state.apply_subagent_status_views(&views);
-                }
-            }
+            super::subagent_effects::dispatch_send_subagent_message(
+                session,
+                state,
+                agent_id,
+                message,
+                subagent_live_stream,
+            )
+            .await;
             Ok(None)
         }
         ControllerEffect::CancelSubagent(agent_id) => {
-            if let Ok(id) = merry::events::SubagentId::new(&agent_id) {
-                let _ = session.handle().cancel_subagent(&id).await;
-                if let Some(views) = session.handle().subagent_snapshot().await {
-                    state.apply_subagent_status_views(&views);
-                }
-            }
+            super::subagent_effects::dispatch_cancel_subagent(session, state, agent_id).await;
             Ok(None)
         }
         ControllerEffect::InspectBackgroundProcess(process_id) => {

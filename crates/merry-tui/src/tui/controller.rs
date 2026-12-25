@@ -57,6 +57,7 @@ mod pointer;
 mod pointer_overlay;
 mod scroll;
 mod session_picker;
+pub(in crate::tui) mod subagent_effects;
 
 use crate::tui::session_picker::{SessionPickerAsyncEvent, spawn_preview_load};
 use coalesce::{CoalescedTerminalEvent, coalesce_terminal_events};
@@ -233,7 +234,7 @@ pub(crate) async fn run_controller(
                             }
                         }
                         if !state.subagents().is_empty()
-                            && let Some(views) = session.handle().subagent_snapshot().await
+                            && let Some(views) = session.handle().subagent_tree_snapshot().await
                         {
                             state.apply_subagent_status_views(&views);
                             state_changed = true;
@@ -640,7 +641,9 @@ async fn apply_agent_run_message(
                     | merry::events::RuntimeEvent::SubagentCancelled { .. }
             );
             projector.apply(event, state);
-            if subagent_lifecycle && let Some(views) = session.handle().subagent_snapshot().await {
+            if subagent_lifecycle
+                && let Some(views) = session.handle().subagent_tree_snapshot().await
+            {
                 state.apply_subagent_status_views(&views);
             }
             if tool_finished {

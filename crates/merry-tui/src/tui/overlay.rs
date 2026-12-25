@@ -173,6 +173,7 @@ pub(crate) enum OverlayKeyResult {
     ConfirmHandoff(super::handoff_launch::HandoffLaunchSpec),
     SessionPicker(super::session_picker::SessionPickerCommand),
     Provider(ProviderOverlayAction),
+    SubagentBack,
     SubagentPrevious,
     SubagentNext,
     SubagentRefresh,
@@ -520,7 +521,9 @@ impl Overlay {
                 super::subagent_view::SubagentTakeoverAction::Consumed => {
                     OverlayKeyResult::Consumed
                 }
-                super::subagent_view::SubagentTakeoverAction::Back => OverlayKeyResult::Close,
+                super::subagent_view::SubagentTakeoverAction::Back => {
+                    OverlayKeyResult::SubagentBack
+                }
                 super::subagent_view::SubagentTakeoverAction::Previous => {
                     OverlayKeyResult::SubagentPrevious
                 }

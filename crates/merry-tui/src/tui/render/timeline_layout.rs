@@ -67,7 +67,7 @@ fn timeline_item_meta(state: &TuiState, index: usize) -> TimelineItemMeta {
             TimelineItem::Subagent { agent_id, .. }
                 if state
                     .subagent_by_id(agent_id)
-                    .is_some_and(|entry| entry.phase.is_active())
+                    .is_some_and(crate::tui::subagent_view::SubagentEntry::has_active_work)
         )
         || matches!(item, TimelineItem::ToolBatch(batch) if batch.has_running())
         || matches!(item, TimelineItem::SubagentCrew(crew) if subagent_crew_has_active(state, crew));

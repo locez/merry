@@ -223,11 +223,25 @@ pub(super) fn overlay_pointer_effect(
             ControllerEffect::None
         }
         OverlayPointer::Subagent(pointer) => {
-            use crate::tui::subagent_view::SubagentTakeoverPointer;
+            use crate::tui::subagent_view::{SubagentNavOutcome, SubagentTakeoverPointer};
             match pointer {
-                SubagentTakeoverPointer::Back => {
+                SubagentTakeoverPointer::Back => match state.pop_subagent_inspect() {
+                    SubagentNavOutcome::Navigated => ControllerEffect::RefreshSubagents,
+                    SubagentNavOutcome::Closed | SubagentNavOutcome::Unchanged => {
+                        ControllerEffect::None
+                    }
+                },
+                SubagentTakeoverPointer::Close => {
                     state.close_overlay();
                     ControllerEffect::None
+                }
+                SubagentTakeoverPointer::PopToDepth(depth) => {
+                    match state.pop_subagent_inspect_to_depth(depth) {
+                        SubagentNavOutcome::Navigated => ControllerEffect::RefreshSubagents,
+                        SubagentNavOutcome::Closed | SubagentNavOutcome::Unchanged => {
+                            ControllerEffect::None
+                        }
+                    }
                 }
                 SubagentTakeoverPointer::Previous => {
                     state.step_subagent_inspect(-1);
@@ -245,6 +259,14 @@ pub(super) fn overlay_pointer_effect(
                 SubagentTakeoverPointer::SelectAgent(agent_id) => {
                     state.select_subagent_inspect(agent_id);
                     ControllerEffect::RefreshSubagents
+                }
+                SubagentTakeoverPointer::DrillIntoAgent(agent_id) => {
+                    match state.drill_into_subagent_inspect(&agent_id) {
+                        SubagentNavOutcome::Navigated => ControllerEffect::RefreshSubagents,
+                        SubagentNavOutcome::Closed | SubagentNavOutcome::Unchanged => {
+                            ControllerEffect::None
+                        }
+                    }
                 }
                 SubagentTakeoverPointer::Composer => ControllerEffect::None,
                 SubagentTakeoverPointer::TimelineToggleCommand(index) => {

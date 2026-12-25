@@ -427,12 +427,15 @@ impl TuiProjector {
                 role,
                 ..
             } => {
-                let crew = self.active_crew_index.filter(|&idx| {
-                    matches!(
-                        state.timeline().get(idx),
-                        Some(TimelineItem::SubagentCrew(_))
-                    )
-                });
+                let crew = (!state.is_descendant_subagent_id(agent_id.as_str()))
+                    .then_some(self.active_crew_index)
+                    .flatten()
+                    .filter(|&idx| {
+                        matches!(
+                            state.timeline().get(idx),
+                            Some(TimelineItem::SubagentCrew(_))
+                        )
+                    });
                 if let Some(crew_index) = crew {
                     attach_agent_to_crew(state, crew_index, agent_id.as_str());
                 }

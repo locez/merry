@@ -5,7 +5,7 @@
 //! projects live snapshots into a compact 1-row summary bar that expands into
 //! a bounded, scrollable drawer (scaling cleanly to 30+ concurrent tasks).
 
-use crate::tui::subagent_view::{SubagentEntry, SubagentPhase};
+use crate::tui::subagent_view::{DescendantRollup, SubagentEntry, SubagentPhase};
 use crossterm::event::{KeyCode, KeyEvent};
 use merry::process::{BackgroundProcessOutput, BackgroundProcessState, BackgroundProcessSummary};
 
@@ -33,6 +33,7 @@ pub(crate) enum TaskDockEntry {
         task_id: String,
         phase: SubagentPhase,
         summary: String,
+        descendants: DescendantRollup,
     },
 }
 
@@ -42,7 +43,9 @@ impl TaskDockEntry {
             Self::Background(summary) => {
                 matches!(summary.state(), BackgroundProcessState::Running { .. })
             }
-            Self::Subagent { phase, .. } => phase.is_active(),
+            Self::Subagent {
+                phase, descendants, ..
+            } => phase.is_active() || descendants.active > 0,
         }
     }
 
@@ -154,7 +157,7 @@ impl TaskDockState {
         let subagents_total = subagents.iter().filter(|entry| !entry.closed).count();
         let subagents_running = subagents
             .iter()
-            .filter(|entry| !entry.closed && entry.phase.is_active())
+            .filter(|entry| !entry.closed && entry.has_active_work())
             .count();
         TaskDockCounts {
             total: background_total + subagents_total,
@@ -188,6 +191,7 @@ impl TaskDockState {
                 task_id: subagent.task_id.clone(),
                 phase: subagent.phase,
                 summary: crate::tui::render::format_subagent_activity_summary(&subagent.summary),
+                descendants: subagent.descendants,
             });
         }
         all.retain(|entry| match filter {

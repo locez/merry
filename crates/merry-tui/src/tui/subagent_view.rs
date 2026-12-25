@@ -5,6 +5,7 @@
 //! `SubagentActivitySnapshot`, and `SubagentStatusView` snapshots into a
 //! navigable, clickable inspection surface inspired by `.merry/grok-build`.
 
+mod nav;
 mod render;
 #[cfg(test)]
 mod tests;
@@ -23,9 +24,9 @@ use super::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::events::{
-    RuntimeEvent, SubagentActivityPhase, SubagentActivitySnapshot, SubagentStatus,
+    RuntimeEvent, SessionTranscriptItem, SubagentActivityPhase, SubagentActivitySnapshot,
+    SubagentId, SubagentStatus, SubagentStatusLabel, SubagentStatusView,
 };
-use merry::events::{SessionTranscriptItem, SubagentStatusLabel, SubagentStatusView};
 use std::time::Duration;
 
 const MAX_ACTIVITY_LOG_PER_SUBAGENT: usize = 64;
@@ -129,6 +130,50 @@ pub(crate) struct SubagentLogEntry {
     pub(crate) summary: String,
 }
 
+/// Aggregated status of all nested descendants owned beneath one subagent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DescendantRollup {
+    pub(crate) total: usize,
+    pub(crate) active: usize,
+    pub(crate) failed: usize,
+    pub(crate) blocked: usize,
+    pub(crate) quota_blocked: usize,
+}
+
+impl DescendantRollup {
+    pub(crate) fn badge_color(self) -> SemanticColor {
+        if self.failed > 0 {
+            SemanticColor::Error
+        } else if self.blocked > 0 {
+            SemanticColor::Warning
+        } else {
+            SemanticColor::Focus
+        }
+    }
+
+    pub(crate) fn badge_label(self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.active > 0 {
+            parts.push(format!("+{} active", self.active));
+        }
+        if self.quota_blocked > 0 {
+            if self.quota_blocked == 1 {
+                parts.push("! quota".to_owned());
+            } else {
+                parts.push(format!("! {} quota", self.quota_blocked));
+            }
+        }
+        let other_blocked = self.blocked.saturating_sub(self.quota_blocked);
+        if other_blocked > 0 {
+            parts.push(format!("! {other_blocked} blocked"));
+        }
+        if self.failed > 0 {
+            parts.push(format!("! {} failed", self.failed));
+        }
+        (!parts.is_empty()).then(|| format!("[{}]", parts.join(" · ")))
+    }
+}
+
 /// Projected UI state for one runtime-owned subagent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SubagentEntry {
@@ -153,6 +198,8 @@ pub(crate) struct SubagentEntry {
     pub(crate) changed_paths: Vec<String>,
     pub(crate) diagnostic: Option<String>,
     pub(crate) timeline_index: Option<usize>,
+    pub(crate) reported_active_children: usize,
+    pub(crate) descendants: DescendantRollup,
 }
 
 impl SubagentEntry {
@@ -184,9 +231,26 @@ impl SubagentEntry {
             changed_paths: Vec::new(),
             diagnostic: None,
             timeline_index: None,
+            reported_active_children: 0,
+            descendants: DescendantRollup::default(),
         };
         entry.record_log(phase, summary);
         entry
+    }
+
+    pub(crate) fn has_active_work(&self) -> bool {
+        self.phase.is_active() || self.descendants.active > 0
+    }
+
+    pub(crate) fn is_quota_blocked(&self) -> bool {
+        if self.phase != SubagentPhase::Blocked {
+            return false;
+        }
+        let contains_quota = |text: &str| {
+            let lower = text.to_ascii_lowercase();
+            lower.contains("model_quota_exceeded") || lower.contains("quota_exceeded")
+        };
+        self.diagnostic.as_deref().is_some_and(contains_quota) || contains_quota(&self.summary)
     }
 
     /// Returns the preferred human-facing label (`display_name` when present,
@@ -300,19 +364,29 @@ impl SubagentEntry {
             .diagnostics
             .as_ref()
             .map(|diag| format!("{}: {}", diag.code(), diag.message()));
+        self.reported_active_children = view.active_children;
     }
+}
+
+/// Result of pushing or popping on [`SubagentTakeoverOverlay`]'s `nav_stack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubagentNavOutcome {
+    Unchanged,
+    Navigated,
+    Closed,
 }
 
 /// Overlay state for the fullscreen interactive Subagent Takeover View.
 ///
-/// Holds a lazily-populated child [`TuiState`] + [`TuiProjector`] for the
+/// Holds a `nav_stack` of fractal drilldown targets (`agent-1` -> `agent-1.1`)
+/// plus a lazily-populated child [`TuiState`] + [`TuiProjector`] for the
 /// currently focused subagent so the user sees its full timeline (Thinking,
-/// collapsible tools, Markdown replies) and can send follow-up instructions
-/// directly via the embedded composer. Closing the overlay drops the child
-/// state immediately to keep parent memory bounded.
+/// collapsible tools, nested `SubagentCrew` cards, Markdown replies) and can
+/// steer or cancel at any depth. Closing the overlay drops the child state
+/// immediately to keep parent memory bounded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SubagentTakeoverOverlay {
-    selected_agent_id: String,
+    nav_stack: Vec<SubagentId>,
     child_state: Box<TuiState>,
     child_projector: TuiProjector,
     transcript_loaded: bool,
@@ -333,11 +407,14 @@ pub(crate) enum SubagentTakeoverAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SubagentTakeoverPointer {
     Back,
+    Close,
+    PopToDepth(usize),
     Previous,
     Next,
     Refresh,
     Stop,
     SelectAgent(String),
+    DrillIntoAgent(String),
     Composer,
     TimelineToggleCommand(usize),
     TimelineToggleThinking(usize),
@@ -348,12 +425,11 @@ pub(crate) enum SubagentTakeoverPointer {
 
 impl SubagentTakeoverOverlay {
     pub(crate) fn new(agent_id: String, parent: &TuiState) -> Self {
-        let mut child_state = fresh_child_state(parent);
-        if let Some(entry) = parent.subagent_by_id(&agent_id) {
-            seed_fallback_timeline(&mut child_state, entry);
-        }
+        let nav_stack = build_nav_stack(&agent_id);
+        let child_state =
+            build_child_state_for_target(parent, nav_stack.last().map(SubagentId::as_str));
         Self {
-            selected_agent_id: agent_id,
+            nav_stack,
             child_state: Box::new(child_state),
             child_projector: TuiProjector::default(),
             transcript_loaded: false,
@@ -361,7 +437,19 @@ impl SubagentTakeoverOverlay {
     }
 
     pub(crate) fn selected_agent_id(&self) -> &str {
-        &self.selected_agent_id
+        self.nav_stack.last().map_or("", SubagentId::as_str)
+    }
+
+    pub(crate) fn root_agent_id(&self) -> Option<&str> {
+        self.nav_stack.first().map(SubagentId::as_str)
+    }
+
+    pub(crate) fn nav_stack(&self) -> &[SubagentId] {
+        &self.nav_stack
+    }
+
+    pub(crate) fn is_drilled_in(&self) -> bool {
+        self.nav_stack.len() > 1
     }
 
     pub(crate) fn child_state(&self) -> &TuiState {
@@ -373,16 +461,57 @@ impl SubagentTakeoverOverlay {
     }
 
     pub(crate) fn select_agent(&mut self, agent_id: String, parent: &TuiState) {
-        if self.selected_agent_id != agent_id {
-            self.selected_agent_id = agent_id;
-            let mut fresh = fresh_child_state(parent);
-            if let Some(entry) = parent.subagent_by_id(&self.selected_agent_id) {
-                seed_fallback_timeline(&mut fresh, entry);
-            }
-            *self.child_state = fresh;
-            self.child_projector = TuiProjector::default();
-            self.transcript_loaded = false;
+        let next_stack = build_nav_stack(&agent_id);
+        if self.nav_stack != next_stack {
+            self.nav_stack = next_stack;
+            self.reset_child_view(parent);
         }
+    }
+
+    pub(crate) fn push_agent(
+        &mut self,
+        agent_id: SubagentId,
+        parent: &TuiState,
+    ) -> SubagentNavOutcome {
+        if self.nav_stack.last() == Some(&agent_id) {
+            return SubagentNavOutcome::Unchanged;
+        }
+        if let Some(pos) = self.nav_stack.iter().position(|id| id == &agent_id) {
+            self.nav_stack.truncate(pos + 1);
+        } else {
+            self.nav_stack.push(agent_id);
+        }
+        self.reset_child_view(parent);
+        SubagentNavOutcome::Navigated
+    }
+
+    pub(crate) fn pop_agent(&mut self, parent: &TuiState) -> SubagentNavOutcome {
+        self.nav_stack.pop();
+        if self.nav_stack.is_empty() {
+            return SubagentNavOutcome::Closed;
+        }
+        self.reset_child_view(parent);
+        SubagentNavOutcome::Navigated
+    }
+
+    pub(crate) fn pop_to_depth(&mut self, depth: usize, parent: &TuiState) -> SubagentNavOutcome {
+        if depth == 0 {
+            self.nav_stack.clear();
+            return SubagentNavOutcome::Closed;
+        }
+        if depth >= self.nav_stack.len() {
+            return SubagentNavOutcome::Unchanged;
+        }
+        self.nav_stack.truncate(depth);
+        self.reset_child_view(parent);
+        SubagentNavOutcome::Navigated
+    }
+
+    fn reset_child_view(&mut self, parent: &TuiState) {
+        *self.child_state =
+            build_child_state_for_target(parent, self.nav_stack.last().map(SubagentId::as_str));
+        self.child_projector = TuiProjector::default();
+        self.transcript_loaded = false;
     }
 
     /// Replays durable transcript items loaded lazily from `merry-runtime`
@@ -393,8 +522,9 @@ impl SubagentTakeoverOverlay {
         task: &str,
         transcript: &[SessionTranscriptItem],
         fallback_entry: Option<&SubagentEntry>,
+        descendants_under_owner: &[SubagentEntry],
     ) {
-        if self.selected_agent_id != agent_id {
+        if self.selected_agent_id() != agent_id {
             return;
         }
         let preserved_input = self
@@ -402,7 +532,7 @@ impl SubagentTakeoverOverlay {
             .plain_input_text()
             .unwrap_or_default()
             .to_owned();
-        let mut fresh = fresh_child_state(&self.child_state);
+        let mut fresh = fresh_child_state(&self.child_state, Some(agent_id));
         if !preserved_input.is_empty() {
             fresh.insert_input_paste(&preserved_input);
         }
@@ -421,6 +551,7 @@ impl SubagentTakeoverOverlay {
                 projector.apply_transcript_item(item.clone(), &mut fresh);
             }
         }
+        fresh.sync_scoped_descendants(descendants_under_owner, true);
         *self.child_state = fresh;
         self.child_projector = projector;
         self.transcript_loaded = true;
@@ -470,7 +601,7 @@ impl SubagentTakeoverOverlay {
                     self.child_state.clear_input();
                     SubagentTakeoverAction::Consumed
                 } else {
-                    SubagentTakeoverAction::Stop(self.selected_agent_id.clone())
+                    SubagentTakeoverAction::Stop(self.selected_agent_id().to_owned())
                 }
             }
             KeyCode::Char('x' | 'X') if (ctrl || super_key) && !alt => {
@@ -499,7 +630,7 @@ impl SubagentTakeoverOverlay {
                 self.child_state.push_local_user_echo(message.clone());
                 self.child_state.follow_latest();
                 SubagentTakeoverAction::SendMessage {
-                    agent_id: self.selected_agent_id.clone(),
+                    agent_id: self.selected_agent_id().to_owned(),
                     message,
                 }
             }
@@ -547,13 +678,52 @@ impl SubagentTakeoverOverlay {
     }
 }
 
-fn fresh_child_state(template: &TuiState) -> TuiState {
+fn build_nav_stack(agent_id: &str) -> Vec<SubagentId> {
+    let trimmed = agent_id.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(full) = SubagentId::new(trimmed) else {
+        return Vec::new();
+    };
+    let mut stack = Vec::new();
+    let mut prefix = String::new();
+    for part in full.as_str().split('.') {
+        if !prefix.is_empty() {
+            prefix.push('.');
+        }
+        prefix.push_str(part);
+        if let Ok(id) = SubagentId::new(&prefix) {
+            stack.push(id);
+        }
+    }
+    if stack.last() != Some(&full) {
+        stack.clear();
+        stack.push(full);
+    }
+    stack
+}
+
+fn build_child_state_for_target(parent: &TuiState, target_id: Option<&str>) -> TuiState {
+    let mut child_state = fresh_child_state(parent, target_id);
+    if let Some(agent_id) = target_id {
+        if let Some(entry) = parent.subagent_entry_any(agent_id) {
+            seed_fallback_timeline(&mut child_state, entry);
+        }
+        let descendants = parent.retained_descendants_under(agent_id);
+        child_state.sync_scoped_descendants(&descendants, true);
+    }
+    child_state
+}
+
+fn fresh_child_state(template: &TuiState, scope_owner: Option<&str>) -> TuiState {
     TuiState::new(
         template.workspace_root().to_path_buf(),
         template.model_display_label(),
         template.keymap().clone(),
         template.theme().clone(),
     )
+    .with_subagent_scope_owner(scope_owner.map(str::to_owned))
     .with_successful_command_output(template.show_successful_command_output())
     .with_copy_button_position(template.copy_button_position())
     .with_brand_mark(template.brand_mark())

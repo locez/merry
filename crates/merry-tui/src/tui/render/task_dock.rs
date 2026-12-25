@@ -60,7 +60,7 @@ pub(crate) fn should_show_task_dock(
             }
             crate::tui::state::TimelineItem::Subagent { agent_id, .. } => state
                 .subagent_by_id(agent_id)
-                .is_some_and(|e| e.phase.is_active()),
+                .is_some_and(crate::tui::subagent_view::SubagentEntry::has_active_work),
             _ => false,
         };
         if !active {
@@ -273,9 +273,16 @@ pub(super) fn task_entry_mouse_down(
             }
         }
         TaskDockEntry::Subagent {
-            agent_id, phase, ..
+            agent_id,
+            phase,
+            descendants,
+            ..
         } => {
-            if !phase.is_active() && width >= 24 && rel_x >= width.saturating_sub(7) {
+            if !phase.is_active()
+                && descendants.active == 0
+                && width >= 24
+                && rel_x >= width.saturating_sub(7)
+            {
                 Some(TaskDockPointer::CloseSubagent(agent_id.clone()))
             } else {
                 Some(TaskDockPointer::InspectSubagent(agent_id.clone()))
@@ -599,11 +606,13 @@ fn dock_entry_line(
             display_name,
             phase,
             summary,
+            descendants,
             ..
         } => {
             let glyph = phase.glyph(clock);
             let color = phase.color();
-            let can_close = !phase.is_active();
+            let active_work = phase.is_active() || descendants.active > 0;
+            let can_close = !active_work;
             let action_text = if can_close {
                 "[Inspect ▸] [Close]"
             } else {
@@ -634,6 +643,12 @@ fn dock_entry_line(
                     semantic_style(state, color),
                 ),
             ];
+            if let Some(badge) = descendants.badge_label() {
+                spans.push(Span::styled(
+                    format!("{badge} "),
+                    semantic_style(state, descendants.badge_color()).add_modifier(Modifier::BOLD),
+                ));
+            }
             let used: usize = spans.iter().map(Span::width).sum();
             let summary_budget = max_width.saturating_sub(used).saturating_sub(action_w + 3);
             if summary_budget >= 6 && !summary.trim().is_empty() {
@@ -642,7 +657,7 @@ fn dock_entry_line(
                     secondary,
                 ));
             }
-            if phase.is_active() {
+            if active_work {
                 spans = motion::flow_running_spans(
                     spans,
                     state.theme(),

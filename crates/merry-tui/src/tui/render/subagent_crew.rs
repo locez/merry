@@ -39,7 +39,7 @@ pub(super) fn subagent_crew_has_active(state: &TuiState, crew: &SubagentCrewView
     crew.agent_ids.iter().any(|id| {
         state
             .subagent_by_id(id)
-            .is_some_and(|e| e.phase.is_active())
+            .is_some_and(crate::tui::subagent_view::SubagentEntry::has_active_work)
     })
 }
 
@@ -131,12 +131,17 @@ fn crew_border_color(state: &TuiState, crew: &SubagentCrewView) -> SemanticColor
     }
     let mut color = SemanticColor::Border;
     for id in &crew.agent_ids {
-        match state.subagent_by_id(id).map(|e| e.phase) {
-            Some(SubagentPhase::Failed) => return SemanticColor::Error,
-            Some(SubagentPhase::Cancelled | SubagentPhase::Blocked) => {
+        if let Some(entry) = state.subagent_by_id(id) {
+            if entry.phase == SubagentPhase::Failed || entry.descendants.failed > 0 {
+                return SemanticColor::Error;
+            }
+            if matches!(
+                entry.phase,
+                SubagentPhase::Cancelled | SubagentPhase::Blocked
+            ) || entry.descendants.blocked > 0
+            {
                 color = SemanticColor::Warning;
             }
-            _ => {}
         }
     }
     color
@@ -282,6 +287,18 @@ fn crew_agent_row(
         used += tag.width();
         spans.push(styled(tag, SemanticColor::Muted));
     }
+    if let Some(entry) = entry
+        && let Some(badge) = entry.descendants.badge_label()
+        && left_budget > used + 4
+    {
+        let fitted = truncate_columns(&badge, left_budget.saturating_sub(used + 1));
+        used += 1 + fitted.width();
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            fitted,
+            semantic_style(state, entry.descendants.badge_color()).add_modifier(Modifier::BOLD),
+        ));
+    }
     if left_budget > used + 4 && !progress.is_empty() {
         let color = match phase {
             SubagentPhase::Failed => SemanticColor::Error,
@@ -292,7 +309,7 @@ fn crew_agent_row(
         used += 2 + fitted.width();
         spans.extend([Span::raw("  "), styled(fitted, color)]);
     }
-    if phase.is_active() {
+    if entry.is_some_and(crate::tui::subagent_view::SubagentEntry::has_active_work) {
         spans = motion::flow_running_spans(
             spans,
             state.theme(),

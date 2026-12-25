@@ -134,13 +134,64 @@ impl TuiState {
         self.overlays.stack.push(Overlay::SubagentInspect(view));
     }
 
+    pub(crate) fn drill_into_subagent_inspect(
+        &mut self,
+        agent_id: &str,
+    ) -> crate::tui::subagent_view::SubagentNavOutcome {
+        let Ok(id) = merry::events::SubagentId::new(agent_id) else {
+            return crate::tui::subagent_view::SubagentNavOutcome::Unchanged;
+        };
+        let Some(Overlay::SubagentInspect(mut view)) = self.overlays.stack.pop() else {
+            return crate::tui::subagent_view::SubagentNavOutcome::Unchanged;
+        };
+        let outcome = view.push_agent(id, self);
+        self.overlays.stack.push(Overlay::SubagentInspect(view));
+        outcome
+    }
+
+    pub(crate) fn pop_subagent_inspect(&mut self) -> crate::tui::subagent_view::SubagentNavOutcome {
+        let Some(Overlay::SubagentInspect(mut view)) = self.overlays.stack.pop() else {
+            return crate::tui::subagent_view::SubagentNavOutcome::Unchanged;
+        };
+        let outcome = view.pop_agent(self);
+        match outcome {
+            crate::tui::subagent_view::SubagentNavOutcome::Closed => {}
+            crate::tui::subagent_view::SubagentNavOutcome::Navigated
+            | crate::tui::subagent_view::SubagentNavOutcome::Unchanged => {
+                self.overlays.stack.push(Overlay::SubagentInspect(view));
+            }
+        }
+        outcome
+    }
+
+    pub(crate) fn pop_subagent_inspect_to_depth(
+        &mut self,
+        depth: usize,
+    ) -> crate::tui::subagent_view::SubagentNavOutcome {
+        let Some(Overlay::SubagentInspect(mut view)) = self.overlays.stack.pop() else {
+            return crate::tui::subagent_view::SubagentNavOutcome::Unchanged;
+        };
+        let outcome = view.pop_to_depth(depth, self);
+        match outcome {
+            crate::tui::subagent_view::SubagentNavOutcome::Closed => {}
+            crate::tui::subagent_view::SubagentNavOutcome::Navigated
+            | crate::tui::subagent_view::SubagentNavOutcome::Unchanged => {
+                self.overlays.stack.push(Overlay::SubagentInspect(view));
+            }
+        }
+        outcome
+    }
+
     pub(crate) fn step_subagent_inspect(&mut self, delta: isize) {
         let count = self.subagents().len();
         if count == 0 {
             return;
         }
         let current_id = match self.overlays.stack.last() {
-            Some(Overlay::SubagentInspect(view)) => view.selected_agent_id().to_owned(),
+            Some(Overlay::SubagentInspect(view)) => view
+                .root_agent_id()
+                .unwrap_or(view.selected_agent_id())
+                .to_owned(),
             _ => return,
         };
         let current = self
@@ -170,9 +221,10 @@ impl TuiState {
         task: &str,
         transcript: &[merry::events::SessionTranscriptItem],
     ) {
-        let fallback = self.subagent_by_id(agent_id).cloned();
+        let fallback = self.subagent_entry_any(agent_id).cloned();
+        let descendants = self.retained_descendants_under(agent_id);
         if let Some(Overlay::SubagentInspect(view)) = self.overlays.stack.last_mut() {
-            view.load_transcript(agent_id, task, transcript, fallback.as_ref());
+            view.load_transcript(agent_id, task, transcript, fallback.as_ref(), &descendants);
         }
     }
 
@@ -181,11 +233,7 @@ impl TuiState {
         agent_id: &str,
         event: merry::events::RuntimeEvent,
     ) {
-        if let Some(entry) = self
-            .subagents
-            .iter_mut()
-            .find(|entry| entry.agent_id == agent_id)
-        {
+        if let Some(entry) = self.subagent_entry_any_mut(agent_id) {
             entry.output_rate.observe(&event);
         }
         if let Some(Overlay::SubagentInspect(view)) = self.overlays.stack.last_mut()

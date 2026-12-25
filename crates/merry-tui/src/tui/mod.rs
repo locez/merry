@@ -780,7 +780,7 @@ async fn hydrate_tui_state(
         if let Ok(archived_segments) = session.handle().archived_segment_numbers().await {
             state.set_unloaded_archive_segments(archived_segments);
         }
-        if let Some(subagents) = session.handle().subagent_snapshot().await {
+        if let Some(subagents) = session.handle().subagent_tree_snapshot().await {
             state.apply_subagent_status_views(&subagents);
         }
         if let Some(usage) = session.handle().usage().await {

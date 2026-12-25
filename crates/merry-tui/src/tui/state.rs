@@ -16,6 +16,7 @@ use merry::events::{AgentRunState, SessionUsage};
 use overlays::OverlayState;
 pub(crate) use pending_queue::PendingEditCommit;
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -108,7 +109,9 @@ pub(crate) struct TuiState {
     brand_mark: crate::config::BrandMarkMode,
     header_items: Vec<crate::config::HeaderItemKind>,
     session_topic: Option<String>,
+    subagent_scope_owner: Option<String>,
     subagents: Vec<crate::tui::subagent_view::SubagentEntry>,
+    subagent_descendants: BTreeMap<String, crate::tui::subagent_view::SubagentEntry>,
     task_dock: crate::tui::task_dock::TaskDockState,
     todo_dock: TodoDockState,
     command_details_generation: u64,
@@ -225,7 +228,9 @@ impl TuiState {
             brand_mark: crate::config::BrandMarkMode::Emoji,
             header_items: crate::config::HeaderItemKind::DEFAULT_ITEMS.to_vec(),
             session_topic: None,
+            subagent_scope_owner: None,
             subagents: Vec::new(),
+            subagent_descendants: BTreeMap::new(),
             task_dock: crate::tui::task_dock::TaskDockState::default(),
             todo_dock: TodoDockState::default(),
             command_details_generation: 0,
@@ -268,6 +273,11 @@ impl TuiState {
             available_update: None,
             current_provider_is_managed_chatgpt: false,
         }
+    }
+
+    pub(crate) fn with_subagent_scope_owner(mut self, owner: Option<String>) -> Self {
+        self.subagent_scope_owner = owner;
+        self
     }
 
     pub(crate) fn available_update(&self) -> Option<&str> {

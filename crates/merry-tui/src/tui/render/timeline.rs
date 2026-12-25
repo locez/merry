@@ -873,8 +873,20 @@ pub(super) fn subagent_lines(
             label.to_owned(),
             semantic_style(state, SemanticColor::Heading).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" · ", semantic_style(state, SemanticColor::Muted)),
     ];
+    if let Some(entry) = entry
+        && let Some(badge) = entry.descendants.badge_label()
+    {
+        left_spans.push(Span::raw(" "));
+        left_spans.push(Span::styled(
+            badge,
+            semantic_style(state, entry.descendants.badge_color()).add_modifier(Modifier::BOLD),
+        ));
+    }
+    left_spans.push(Span::styled(
+        " · ",
+        semantic_style(state, SemanticColor::Muted),
+    ));
     let left_prefix_w: usize = left_spans.iter().map(Span::width).sum();
     let summary_budget = usize::from(region_width)
         .saturating_sub(left_prefix_w)
@@ -891,7 +903,7 @@ pub(super) fn subagent_lines(
         semantic_style(state, SemanticColor::TextSecondary),
     ));
 
-    if phase.is_active() {
+    if entry.is_some_and(crate::tui::subagent_view::SubagentEntry::has_active_work) {
         left_spans = motion::flow_running_spans(
             left_spans,
             state.theme(),
