@@ -5,14 +5,11 @@ use super::{
         ChildRunState, ManagedSubagent, SUBAGENT_EVENT_CHANNEL_CAPACITY, SubagentManagerState,
     },
     protocol::{SubagentStatusLabel, SubagentStatusView, WaitMode},
-    spec::{SubagentError, SubagentTaskSpec},
+    spec::SubagentTaskSpec,
 };
 use crate::TaskAnchor;
 use merry_core::{SubagentActivityPhase, SubagentId, SubagentTaskId};
-use std::{
-    collections::VecDeque,
-    path::{Path, PathBuf},
-};
+use std::collections::VecDeque;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -248,67 +245,6 @@ pub(super) fn default_wait_target_ids(state: &SubagentManagerState) -> Vec<Subag
         .filter(|agent| !agent.status.is_terminal() || !agent.completion_notification_acknowledged)
         .map(|agent| agent.agent_id.clone())
         .collect()
-}
-
-pub(super) fn paths_to_strings(paths: &[PathBuf]) -> Vec<String> {
-    paths
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect()
-}
-
-pub(super) fn ensure_scope_within_parent(
-    field: &'static str,
-    requested: &[PathBuf],
-    parent: &[PathBuf],
-) -> Result<(), SubagentError> {
-    for path in requested {
-        if !parent
-            .iter()
-            .any(|root| root == Path::new(".") || path == root || path.starts_with(root))
-        {
-            return Err(SubagentError::CapabilityExpansion {
-                field,
-                value: path.display().to_string(),
-            });
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn intersect_scope_paths(child: &[PathBuf], parent: &[PathBuf]) -> Vec<PathBuf> {
-    let mut result = std::collections::BTreeSet::new();
-    for c in child {
-        for p in parent {
-            if p == Path::new(".") {
-                result.insert(c.clone());
-            } else if c == Path::new(".") || p.starts_with(c) {
-                result.insert(p.clone());
-            } else if c == p || c.starts_with(p) {
-                result.insert(c.clone());
-            }
-        }
-    }
-    result.into_iter().collect()
-}
-
-pub(super) fn ensure_working_dir_not_forbidden(
-    working_dir: Option<&Path>,
-    forbidden_paths: &[PathBuf],
-) -> Result<(), SubagentError> {
-    let Some(working_dir) = working_dir else {
-        return Ok(());
-    };
-    if forbidden_paths
-        .iter()
-        .any(|path| path == Path::new(".") || working_dir == path || working_dir.starts_with(path))
-    {
-        return Err(SubagentError::CapabilityExpansion {
-            field: "working_dir",
-            value: working_dir.display().to_string(),
-        });
-    }
-    Ok(())
 }
 
 pub(super) fn initial_summary(status: SubagentStatusLabel) -> String {

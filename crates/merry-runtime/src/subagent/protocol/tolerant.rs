@@ -55,33 +55,6 @@ where
     }))
 }
 
-pub(super) fn deserialize_optional_paths_tolerant<'de, D>(
-    deserializer: D,
-) -> Result<Option<Vec<String>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum RawPaths {
-        List(Vec<String>),
-        Single(String),
-    }
-
-    let raw = Option::<RawPaths>::deserialize(deserializer)?;
-    match raw {
-        None => Ok(None),
-        Some(RawPaths::Single(value)) => {
-            if is_sentinel_str(&value) {
-                Ok(None)
-            } else {
-                Ok(Some(vec![clean_path_str(value)]))
-            }
-        }
-        Some(RawPaths::List(items)) => Ok(Some(items.into_iter().map(clean_path_str).collect())),
-    }
-}
-
 pub(super) fn deserialize_optional_agent_ids_field<'de, D>(
     deserializer: D,
 ) -> Result<Option<Vec<SubagentId>>, D::Error>

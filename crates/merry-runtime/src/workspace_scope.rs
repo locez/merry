@@ -37,25 +37,14 @@ pub(crate) fn is_valid_workspace_scope(path: &Path) -> bool {
         .all(|component| matches!(component, Component::Normal(_)))
 }
 
-pub(crate) fn workspace_scopes_overlap(left: &Path, right: &Path) -> bool {
-    left == Path::new(WORKSPACE_ROOT_SCOPE)
-        || right == Path::new(WORKSPACE_ROOT_SCOPE)
-        || left == right
-        || left.starts_with(right)
-        || right.starts_with(left)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn workspace_root_is_valid_and_overlaps_every_concrete_scope() {
-        let root = Path::new(".");
-        let crate_path = Path::new("crates/merry-runtime");
-
-        assert!(is_valid_workspace_scope(root));
-        assert!(workspace_scopes_overlap(root, crate_path));
+    fn workspace_root_and_relative_paths_are_valid_scopes() {
+        assert!(is_valid_workspace_scope(Path::new(".")));
+        assert!(is_valid_workspace_scope(Path::new("crates/merry-runtime")));
     }
 
     #[test]

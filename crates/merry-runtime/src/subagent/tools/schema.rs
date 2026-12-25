@@ -35,8 +35,7 @@ pub(super) fn subagent_tool_specs_with_roles(
          {roles_clause} \
          {CHILD_BLOCKED_RESUME_GUIDANCE} \
          Keep `tasks[].task` self-contained with the objective, key file paths/line numbers, ruled-out paths, and desired report format; use optional `name` for a short label and `reasoning_effort` to override reasoning effort. \
-         Set `tasks[].working_dir` to an existing workspace-relative subdirectory (for example a crate directory or `.merry/worktrees/<name>`) to anchor the child's default `cwd` and relative paths without narrowing the workspace sandbox root; for writable roles with omitted `write_scope`, `working_dir` becomes the default write scope, while read-only roles always keep an empty `write_scope`. \
-         Use `tasks[].write_scope` to bound writable workspace-relative paths (empty array makes the child read-only; parallel writable children must have disjoint write scopes)."
+         Set `tasks[].working_dir` to an existing workspace-relative subdirectory to anchor the child's default `cwd`, relative paths, and (for writable roles) patch edits without narrowing the workspace sandbox root; read-only roles remain read-only."
     );
 
     Ok([

@@ -291,8 +291,7 @@ async fn delegatable_tools_native_hooks_and_readonly_mcp_fail_closed() {
         root.subagent_manager().expect("mgr"),
         SubagentTaskSpec::new("Search MCP only.", Some(4))
             .expect("task")
-            .with_write_scope(Vec::<&str>::new())
-            .expect("ro write scope"),
+            .with_writable(false),
     )
     .await;
     assert_eq!(status.status, SubagentStatusLabel::Completed);

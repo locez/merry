@@ -452,13 +452,12 @@ pub fn resolve_subagent_runtime(
 
     let parent_env = input.parent_env;
     let depth = parent_env.depth.saturating_add(1);
-    let parent_workspace_writable = !parent_env.workspace_scope.write_scope().is_empty();
+    let parent_workspace_writable = parent_env.workspace_scope.writable();
 
     // 1. Workspace writability = strict capability intersection.
-    let task_forbids_writes = input.workspace_scope.write_scope().is_empty();
     let workspace_writable = parent_workspace_writable
         && role.workspace_access == SubagentWorkspaceAccess::ReadWriteWorkspace
-        && !task_forbids_writes;
+        && input.workspace_scope.writable();
 
     // 2. Allowed tools = capability intersection + orphaned tool pruning.
     let mut allowed_tools = if input.task.allowed_tools_are_explicit() {

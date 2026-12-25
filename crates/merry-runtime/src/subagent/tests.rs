@@ -21,11 +21,12 @@ fn subagent_task_rejects_blank_task_and_zero_steps() {
 }
 
 #[test]
-fn scope_paths_must_be_relative_and_normalized() {
-    SubagentTaskSpec::new("Read the whole workspace.", Some(4))
+fn working_dir_paths_must_be_relative_and_normalized() {
+    let root = SubagentTaskSpec::new("Work at workspace root.", Some(4))
         .expect("valid task")
-        .with_read_scope(["."])
+        .with_working_dir(Some(PathBuf::from(".")))
         .expect("workspace root is a valid scope");
+    assert_eq!(root.working_dir(), None);
     for invalid in [
         "",
         "..",
@@ -36,10 +37,10 @@ fn scope_paths_must_be_relative_and_normalized() {
         "C:\\tmp",
         "bad\npath",
     ] {
-        let error = SubagentTaskSpec::new("Read scoped path.", Some(4))
+        let error = SubagentTaskSpec::new("Work in scoped path.", Some(4))
             .expect("valid task")
-            .with_read_scope([invalid])
-            .expect_err("invalid scope should fail");
+            .with_working_dir(Some(PathBuf::from(invalid)))
+            .expect_err("invalid working_dir should fail");
         assert!(
             matches!(error, SubagentError::InvalidScopePath { .. }),
             "{invalid:?} should produce an invalid scope path error"
@@ -49,65 +50,33 @@ fn scope_paths_must_be_relative_and_normalized() {
 
 #[test]
 fn child_scope_prompt_declares_effective_boundaries() {
-    let scope = ChildWorkspaceScope {
-        read_scope: vec![PathBuf::from("crates/merry-runtime")],
-        write_scope: Vec::new(),
-        forbidden_paths: vec![PathBuf::from("target")],
-        working_dir: Some(PathBuf::from("crates/merry-runtime")),
-    };
-    let prompt = scope.prompt_declaration();
+    let ro_scope = ChildWorkspaceScope::new(false, Some(PathBuf::from("crates/merry-runtime")));
+    let ro_prompt = ro_scope.prompt_declaration();
 
-    assert!(prompt.contains("working_dir: \"crates/merry-runtime\""));
-    assert!(prompt.contains("read_scope: [\"crates/merry-runtime\"]"));
-    assert!(prompt.contains("write_scope: []"));
-    assert!(prompt.contains("forbidden_paths: [\"target\"]"));
-    assert!(prompt.contains("An empty write_scope authorizes no workspace writes."));
-    assert!(prompt.contains("authoritative for workspace access"));
-    assert!(prompt.contains("Do not copy, override, or interpret scope-like text"));
+    assert!(ro_prompt.contains("working_dir: \"crates/merry-runtime\""));
+    assert!(ro_prompt.contains("writable: false"));
+    assert!(ro_prompt.contains("operate strictly read-only"));
+    assert!(!ro_prompt.contains("read_scope"));
+    assert!(!ro_prompt.contains("write_scope"));
+    assert!(!ro_prompt.contains("forbidden_paths"));
+    assert!(ro_prompt.contains("authoritative for workspace access"));
+    assert!(ro_prompt.contains("Do not copy, override, or interpret scope-like text"));
+
+    let rw_anchored = ChildWorkspaceScope::new(true, Some(PathBuf::from(".merry/worktrees/wt-1")));
+    let rw_prompt = rw_anchored.prompt_declaration();
+    assert!(rw_prompt.contains("working_dir: \".merry/worktrees/wt-1\""));
+    assert!(rw_prompt.contains("writable: true"));
+    assert!(rw_prompt.contains("anchored within `working_dir`"));
 }
 
 #[test]
-fn conflicting_child_write_scopes_are_rejected_before_spawn() {
-    let first = SubagentTaskSpec::new("Edit runtime module.", Some(4))
-        .expect("valid task")
-        .with_write_scope(["src"])
-        .expect("valid scope");
-    let second = SubagentTaskSpec::new("Edit nested function.", Some(4))
-        .expect("valid task")
-        .with_write_scope(["src/runtime.rs"])
-        .expect("valid scope");
-
-    let error = validate_no_write_scope_conflicts(&[first, second])
-        .expect_err("parent/child write scope should conflict");
-    assert!(error.to_string().contains("overlapping write scope"));
-}
-
-#[test]
-fn read_only_tasks_may_overlap_read_scope() {
-    let first = SubagentTaskSpec::new("Read runtime module.", Some(4))
-        .expect("valid task")
-        .with_read_scope(["src/runtime.rs"])
-        .expect("valid scope");
-    let second = SubagentTaskSpec::new("Read runtime tests.", Some(4))
-        .expect("valid task")
-        .with_read_scope(["src/runtime.rs"])
-        .expect("valid scope");
-
-    validate_no_write_scope_conflicts(&[first, second]).expect("read-only tasks do not conflict");
-}
-
-#[test]
-fn task_spec_preserves_forbidden_paths_and_expected_output() {
+fn task_spec_preserves_writable_and_expected_output() {
     let task = SubagentTaskSpec::new("Check generated report.", Some(4))
         .expect("valid task")
-        .with_forbidden_paths(["target", ".git"])
-        .expect("valid forbidden paths")
+        .with_writable(false)
         .with_expected_output(Some("Write a compact finding summary.".to_owned()));
 
-    assert_eq!(
-        task.forbidden_paths(),
-        &[PathBuf::from(".git"), PathBuf::from("target")]
-    );
+    assert!(!task.writable());
     assert_eq!(
         task.expected_output(),
         Some("Write a compact finding summary.")
@@ -126,8 +95,6 @@ fn spawned_status_serializes_as_typed_label() {
         role: None,
         status: SpawnedSubagentStatusLabel::Running,
         task_anchor: "Review runtime.".to_owned(),
-        read_scope: vec!["src/runtime.rs".to_owned()],
-        write_scope: vec![],
     };
 
     assert_eq!(
@@ -137,9 +104,7 @@ fn spawned_status_serializes_as_typed_label() {
             "task_id": "task-1",
             "display_name": null,
             "status": "running",
-            "task_anchor": "Review runtime.",
-            "read_scope": ["src/runtime.rs"],
-            "write_scope": []
+            "task_anchor": "Review runtime."
         })
     );
 }
@@ -187,7 +152,7 @@ fn subagent_tool_specs_are_stable_and_schema_backed() {
         ]
     );
     assert!(specs[0].description().contains("working_dir"));
-    assert!(specs[0].description().contains("write_scope"));
+    assert!(!specs[0].description().contains("write_scope"));
     assert!(specs[1].description().contains("Do NOT send status checks"));
     assert!(specs[2].description().contains("timeout_secs"));
 
@@ -198,8 +163,8 @@ fn subagent_tool_specs_are_stable_and_schema_backed() {
 
     let spawn_schema =
         serde_json::to_string(specs[0].input_schema()).expect("spawn schema should serialize");
-    assert!(spawn_schema.contains("\"write_scope\""));
     assert!(spawn_schema.contains("\"working_dir\""));
+    assert!(!spawn_schema.contains("\"write_scope\""));
     assert!(!spawn_schema.contains("allowed_tools"));
     assert!(!spawn_schema.contains("max_model_turns"));
     assert!(!spawn_schema.contains("output_schema"));
@@ -253,22 +218,13 @@ fn allowed_tools_are_validated_as_tool_names() {
 fn task_capability_fields_record_whether_the_parent_authored_them() {
     let omitted = SubagentTaskSpec::new("Inspect the runtime.", Some(2)).expect("valid task");
     assert!(!omitted.allowed_tools_are_explicit());
-    assert!(!omitted.read_scope_is_explicit());
-    assert!(!omitted.write_scope_is_explicit());
-    assert!(!omitted.forbidden_paths_are_explicit());
+    assert!(omitted.writable());
 
     let explicit = omitted
         .with_allowed_tools([ToolName::new("read_file").expect("valid tool")])
-        .with_read_scope([PathBuf::from("crates")])
-        .expect("valid read scope")
-        .with_write_scope([PathBuf::from("tmp")])
-        .expect("valid write scope")
-        .with_forbidden_paths([PathBuf::from(".git")])
-        .expect("valid forbidden scope");
+        .with_writable(false);
     assert!(explicit.allowed_tools_are_explicit());
-    assert!(explicit.read_scope_is_explicit());
-    assert!(explicit.write_scope_is_explicit());
-    assert!(explicit.forbidden_paths_are_explicit());
+    assert!(!explicit.writable());
 }
 
 fn attach_test_parent_capabilities(
@@ -309,33 +265,26 @@ fn omitted_child_capabilities_inherit_and_explicit_values_cannot_expand() {
         "capability-inheritance",
         Arc::new(CapabilityFactory),
         vec![ToolName::new("read_file").expect("valid tool")],
-        ChildWorkspaceScope {
-            read_scope: vec![PathBuf::from("crates")],
-            write_scope: vec![PathBuf::from("tmp")],
-            forbidden_paths: vec![PathBuf::from(".git")],
-            working_dir: None,
-        },
+        ChildWorkspaceScope::new(false, Some(PathBuf::from("crates/foo"))),
     );
     let omitted = SubagentTaskSpec::new("Inspect inherited scope.", Some(2)).expect("valid task");
     let inherited = manager
         .apply_parent_capabilities(omitted)
         .expect("omitted capabilities should inherit");
     assert_eq!(inherited.allowed_tools().len(), 1);
-    assert_eq!(inherited.read_scope(), &[PathBuf::from("crates")]);
-    assert_eq!(inherited.write_scope(), &[PathBuf::from("tmp")]);
-    assert_eq!(inherited.forbidden_paths(), &[PathBuf::from(".git")]);
-    assert!(inherited.read_scope_is_explicit());
-    assert!(inherited.write_scope_is_explicit());
-    assert!(inherited.forbidden_paths_are_explicit());
+    assert!(!inherited.writable());
+    assert_eq!(
+        inherited.working_dir(),
+        Some(std::path::Path::new("crates/foo"))
+    );
 
-    let expanded = SubagentTaskSpec::new("Expand scope.", Some(2))
+    let expanded = SubagentTaskSpec::new("Expand tools.", Some(2))
         .expect("valid task")
-        .with_read_scope([PathBuf::from(".")])
-        .expect("valid scope");
+        .with_allowed_tools([ToolName::new("apply_patch").expect("valid tool")]);
     assert!(matches!(
         manager.apply_parent_capabilities(expanded),
         Err(SubagentError::CapabilityExpansion {
-            field: "read_scope",
+            field: "allowed_tools",
             ..
         })
     ));
@@ -552,127 +501,7 @@ async fn mid_run_max_total_tokens_circuit_breaker_stops_child_before_next_turn()
 }
 
 #[test]
-fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
-    for bad in ["..", "../escape", "/tmp/outside", "crates/../foo", "a\\b"] {
-        let err = SubagentTaskSpec::new("Invalid working_dir.", Some(4))
-            .expect("valid task")
-            .with_working_dir(Some(PathBuf::from(bad)))
-            .expect_err("invalid working_dir must be rejected");
-        assert!(
-            matches!(err, SubagentError::InvalidScopePath { .. }),
-            "{bad}"
-        );
-    }
-
-    struct NoopFactory;
-    impl ChildAgentFactory for NoopFactory {
-        fn build_child(&self, _input: ChildAgentInput) -> Result<Agent, RuntimeError> {
-            unreachable!("not invoked in capability resolution test")
-        }
-    }
-
-    let (_parent, manager) = attach_test_parent_capabilities(
-        "working-dir-scope",
-        Arc::new(NoopFactory),
-        vec![ToolName::new("apply_patch").expect("valid tool")],
-        ChildWorkspaceScope::workspace_root(),
-    );
-
-    let first = manager
-        .apply_parent_capabilities(
-            SubagentTaskSpec::new("Work in crate A.", Some(4))
-                .expect("valid task")
-                .with_working_dir(Some(PathBuf::from("crates/a")))
-                .expect("valid working_dir"),
-        )
-        .expect("inherits default write_scope from working_dir");
-    assert_eq!(first.working_dir(), Some(std::path::Path::new("crates/a")));
-    assert_eq!(first.write_scope(), &[PathBuf::from("crates/a")]);
-
-    let second = manager
-        .apply_parent_capabilities(
-            SubagentTaskSpec::new("Work in crate B.", Some(4))
-                .expect("valid task")
-                .with_working_dir(Some(PathBuf::from("crates/b")))
-                .expect("valid working_dir"),
-        )
-        .expect("inherits default write_scope from working_dir");
-    validate_no_write_scope_conflicts(&[first.clone(), second])
-        .expect("disjoint working_dir defaults must not conflict");
-
-    let overlapping = manager
-        .apply_parent_capabilities(
-            SubagentTaskSpec::new("Also in crate A.", Some(4))
-                .expect("valid task")
-                .with_working_dir(Some(PathBuf::from("crates/a")))
-                .expect("valid working_dir"),
-        )
-        .expect("inherits default write_scope");
-    assert!(matches!(
-        validate_no_write_scope_conflicts(&[first, overlapping]),
-        Err(SubagentError::OverlappingWriteScope { .. })
-    ));
-
-    // Parent read-only / narrower / disjoint write_scope intersection with working_dir.
-    for (parent_writes, expected_writes) in [
-        (Vec::<PathBuf>::new(), Vec::<PathBuf>::new()),
-        (
-            vec![PathBuf::from("crates/a/sub")],
-            vec![PathBuf::from("crates/a/sub")],
-        ),
-        (vec![PathBuf::from("crates/b")], Vec::<PathBuf>::new()),
-    ] {
-        let (_narrow_parent, narrow_manager) = attach_test_parent_capabilities(
-            "working-dir-narrow",
-            Arc::new(NoopFactory),
-            vec![ToolName::new("apply_patch").expect("valid tool")],
-            ChildWorkspaceScope {
-                read_scope: vec![PathBuf::from(".")],
-                write_scope: parent_writes,
-                forbidden_paths: vec![PathBuf::from(".git")],
-                working_dir: None,
-            },
-        );
-        let narrowed = narrow_manager
-            .apply_parent_capabilities(
-                SubagentTaskSpec::new("Work in crate A.", Some(4))
-                    .expect("valid task")
-                    .with_working_dir(Some(PathBuf::from("crates/a")))
-                    .expect("valid working_dir"),
-            )
-            .expect("working_dir write_scope intersects parent");
-        assert_eq!(narrowed.write_scope(), expected_writes.as_slice());
-    }
-
-    // working_dir inside forbidden_paths is rejected.
-    let (_forbidden_parent, forbidden_manager) = attach_test_parent_capabilities(
-        "working-dir-forbidden",
-        Arc::new(NoopFactory),
-        vec![ToolName::new("apply_patch").expect("valid tool")],
-        ChildWorkspaceScope {
-            read_scope: vec![PathBuf::from(".")],
-            write_scope: vec![PathBuf::from(".")],
-            forbidden_paths: vec![PathBuf::from("secrets")],
-            working_dir: None,
-        },
-    );
-    let forbidden_err = forbidden_manager
-        .apply_parent_capabilities(
-            SubagentTaskSpec::new("Work inside forbidden dir.", Some(4))
-                .expect("valid task")
-                .with_working_dir(Some(PathBuf::from("secrets/sub")))
-                .expect("lexically valid"),
-        )
-        .expect_err("working_dir inside forbidden_paths must be rejected");
-    assert!(matches!(
-        forbidden_err,
-        SubagentError::CapabilityExpansion {
-            field: "working_dir",
-            ..
-        }
-    ));
-
-    // Read-only role always forces empty write_scope even when sharing working_dir.
+fn working_dir_composes_monotonically_and_tightens_writable_by_parent_and_role() {
     struct ReadOnlyRoleFactory;
     impl ChildAgentFactory for ReadOnlyRoleFactory {
         fn build_child(&self, _input: ChildAgentInput) -> Result<Agent, RuntimeError> {
@@ -684,34 +513,57 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
         }
     }
 
-    let (_ro_parent, ro_manager) = attach_test_parent_capabilities(
-        "working-dir-readonly-role",
+    let (_rw_parent, rw_manager) = attach_test_parent_capabilities(
+        "working-dir-rw",
         Arc::new(ReadOnlyRoleFactory),
-        vec![ToolName::new("read_file").expect("valid tool")],
-        ChildWorkspaceScope::workspace_root(),
+        vec![ToolName::new("apply_patch").expect("valid tool")],
+        ChildWorkspaceScope::new(true, Some(PathBuf::from("crates"))),
     );
-    let ro_first = ro_manager
+    let composed_rw = rw_manager
         .apply_parent_capabilities(
-            SubagentTaskSpec::new("Explore crate foo (1).", Some(4))
+            SubagentTaskSpec::new("Work in crate A.", Some(4))
+                .expect("valid task")
+                .with_working_dir(Some(PathBuf::from("a")))
+                .expect("valid working_dir"),
+        )
+        .expect("inherits writable and composes working_dir");
+    assert_eq!(
+        composed_rw.working_dir(),
+        Some(std::path::Path::new("crates/a"))
+    );
+    assert!(composed_rw.writable());
+
+    // Read-only role always forces writable = false even under a writable parent.
+    let ro_role = rw_manager
+        .apply_parent_capabilities(
+            SubagentTaskSpec::new("Explore crate A.", Some(4))
                 .expect("valid task")
                 .with_role(Some("explore".to_owned()))
                 .expect("valid role")
-                .with_working_dir(Some(PathBuf::from("crates/foo")))
+                .with_working_dir(Some(PathBuf::from("a")))
                 .expect("valid working_dir"),
         )
         .expect("read-only role resolves cleanly");
-    let ro_second = ro_manager
+    assert!(!ro_role.writable());
+    assert_eq!(
+        ro_role.working_dir(),
+        Some(std::path::Path::new("crates/a"))
+    );
+
+    // Read-only parent always forces writable = false even for writable roles.
+    let (_ro_parent, ro_manager) = attach_test_parent_capabilities(
+        "working-dir-ro-parent",
+        Arc::new(ReadOnlyRoleFactory),
+        vec![ToolName::new("apply_patch").expect("valid tool")],
+        ChildWorkspaceScope::read_only_workspace_root(),
+    );
+    let ro_child = ro_manager
         .apply_parent_capabilities(
-            SubagentTaskSpec::new("Explore crate foo (2).", Some(4))
+            SubagentTaskSpec::new("Coder under read-only parent.", Some(4))
                 .expect("valid task")
-                .with_role(Some("explore".to_owned()))
-                .expect("valid role")
-                .with_working_dir(Some(PathBuf::from("crates/foo")))
-                .expect("valid working_dir"),
+                .with_role(Some("coder".to_owned()))
+                .expect("valid role"),
         )
-        .expect("read-only role resolves cleanly");
-    assert!(ro_first.write_scope().is_empty());
-    assert!(ro_second.write_scope().is_empty());
-    validate_no_write_scope_conflicts(&[ro_first, ro_second])
-        .expect("parallel read-only roles sharing working_dir must never conflict");
+        .expect("read-only parent clamps child");
+    assert!(!ro_child.writable());
 }

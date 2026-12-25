@@ -3,10 +3,7 @@ use super::protocol::SubagentPersistencePolicy;
 use crate::FinalOutputContract;
 use merry_core::ToolName;
 use merry_llm::ReasoningEffort;
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Default foreground wait budget in seconds before handing off to background.
@@ -49,16 +46,6 @@ pub enum SubagentError {
     #[error("scope path must be relative and normalized: {path}")]
     InvalidScopePath {
         /// Rejected path display string.
-        path: String,
-    },
-    /// Two child tasks may write the same path tree.
-    #[error("overlapping write scope between task {first_index} and task {second_index}: {path}")]
-    OverlappingWriteScope {
-        /// Index of the first conflicting task.
-        first_index: usize,
-        /// Index of the second conflicting task.
-        second_index: usize,
-        /// Conflicting write path from the first task.
         path: String,
     },
     /// A child task requested a capability outside the parent's effective envelope.
@@ -301,12 +288,7 @@ pub struct SubagentTaskSpec {
     max_total_tokens: Option<u64>,
     allowed_tools: Vec<ToolName>,
     allowed_tools_explicit: bool,
-    read_scope: Vec<PathBuf>,
-    read_scope_explicit: bool,
-    write_scope: Vec<PathBuf>,
-    write_scope_explicit: bool,
-    forbidden_paths: Vec<PathBuf>,
-    forbidden_paths_explicit: bool,
+    writable: bool,
     context_files: Vec<ContextFileRef>,
     expected_output: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
@@ -377,12 +359,7 @@ impl SubagentTaskSpec {
             max_total_tokens: None,
             allowed_tools: Vec::new(),
             allowed_tools_explicit: false,
-            read_scope: Vec::new(),
-            read_scope_explicit: false,
-            write_scope: Vec::new(),
-            write_scope_explicit: false,
-            forbidden_paths: Vec::new(),
-            forbidden_paths_explicit: false,
+            writable: true,
             context_files: Vec::new(),
             expected_output: None,
             reasoning_effort: None,
@@ -471,43 +448,16 @@ impl SubagentTaskSpec {
         self.allowed_tools_explicit
     }
 
-    pub(crate) fn read_scope_is_explicit(&self) -> bool {
-        self.read_scope_explicit
-    }
-
-    /// Returns whether the parent explicitly supplied the write scope,
-    /// including an explicit empty scope for a read-only child.
+    /// Returns whether workspace writes are permitted for this child task.
     #[must_use]
-    pub fn write_scope_is_explicit(&self) -> bool {
-        self.write_scope_explicit
-    }
-
-    pub(crate) fn forbidden_paths_are_explicit(&self) -> bool {
-        self.forbidden_paths_explicit
+    pub const fn writable(&self) -> bool {
+        self.writable
     }
 
     /// Returns the optional compact display name.
     #[must_use]
     pub fn display_name(&self) -> Option<&str> {
         self.display_name.as_deref()
-    }
-
-    /// Returns the workspace-relative read scope.
-    #[must_use]
-    pub fn read_scope(&self) -> &[PathBuf] {
-        &self.read_scope
-    }
-
-    /// Returns the workspace-relative write scope.
-    #[must_use]
-    pub fn write_scope(&self) -> &[PathBuf] {
-        &self.write_scope
-    }
-
-    /// Returns workspace-relative paths the child must not access.
-    #[must_use]
-    pub fn forbidden_paths(&self) -> &[PathBuf] {
-        &self.forbidden_paths
     }
 
     /// Returns the optional expected-output instruction.
@@ -618,37 +568,14 @@ impl SubagentTaskSpec {
         Ok(self)
     }
 
-    /// Replaces the read scope after validating each path.
-    pub fn with_read_scope<I, P>(mut self, paths: I) -> Result<Self, SubagentError>
-    where
-        I: IntoIterator<Item = P>,
-        P: Into<PathBuf>,
-    {
-        self.read_scope = validate_scope_paths(paths)?;
-        self.read_scope_explicit = true;
-        Ok(self)
-    }
-
-    /// Replaces the write scope after validating each path.
-    pub fn with_write_scope<I, P>(mut self, paths: I) -> Result<Self, SubagentError>
-    where
-        I: IntoIterator<Item = P>,
-        P: Into<PathBuf>,
-    {
-        self.write_scope = validate_scope_paths(paths)?;
-        self.write_scope_explicit = true;
-        Ok(self)
-    }
-
-    /// Replaces the forbidden path scope after validating each path.
-    pub fn with_forbidden_paths<I, P>(mut self, paths: I) -> Result<Self, SubagentError>
-    where
-        I: IntoIterator<Item = P>,
-        P: Into<PathBuf>,
-    {
-        self.forbidden_paths = validate_scope_paths(paths)?;
-        self.forbidden_paths_explicit = true;
-        Ok(self)
+    /// Sets whether workspace writes are permitted for this child task.
+    ///
+    /// Runtime capability narrowing may still tighten this to `false` for
+    /// read-only roles or a read-only parent workspace, and never widens it.
+    #[must_use]
+    pub const fn with_writable(mut self, writable: bool) -> Self {
+        self.writable = writable;
+        self
     }
 
     /// Replaces the optional expected-output instruction, treating blank text as absent.
@@ -710,18 +637,6 @@ fn validate_task_text(task: &str) -> Result<(), SubagentError> {
     Ok(())
 }
 
-fn validate_scope_paths<I, P>(paths: I) -> Result<Vec<PathBuf>, SubagentError>
-where
-    I: IntoIterator<Item = P>,
-    P: Into<PathBuf>,
-{
-    let paths = paths
-        .into_iter()
-        .map(|path| validate_scope_path(path.into()))
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    Ok(paths.into_iter().collect())
-}
-
 pub(super) fn validate_scope_path(path: PathBuf) -> Result<PathBuf, SubagentError> {
     let path_label = path.display().to_string();
     if !crate::workspace_scope::is_valid_workspace_scope(&path) {
@@ -729,31 +644,4 @@ pub(super) fn validate_scope_path(path: PathBuf) -> Result<PathBuf, SubagentErro
     }
 
     Ok(path)
-}
-
-/// Rejects child batches where two tasks have overlapping write scopes.
-pub fn validate_no_write_scope_conflicts(tasks: &[SubagentTaskSpec]) -> Result<(), SubagentError> {
-    for (first_index, first) in tasks.iter().enumerate() {
-        for (second_offset, second) in tasks[first_index + 1..].iter().enumerate() {
-            let second_index = first_index + 1 + second_offset;
-            for first_path in first.write_scope() {
-                for second_path in second.write_scope() {
-                    if paths_overlap(first_path, second_path) {
-                        return Err(SubagentError::OverlappingWriteScope {
-                            first_index,
-                            second_index,
-                            path: first_path.display().to_string(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Returns true when two relative paths name the same path or parent/child trees.
-#[must_use]
-fn paths_overlap(first: &Path, second: &Path) -> bool {
-    crate::workspace_scope::workspace_scopes_overlap(first, second)
 }

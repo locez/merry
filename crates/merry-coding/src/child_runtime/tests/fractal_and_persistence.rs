@@ -79,8 +79,6 @@ async fn fractal_depth_0_to_1_to_2_and_nested_persistence() {
         .expect("task")
         .with_working_dir(Some(PathBuf::from("crates/foo")))
         .expect("wd")
-        .with_write_scope(["crates/foo"])
-        .expect("ws")
         .with_persistence(SubagentPersistencePolicy::InheritParent);
     let d1_factory = CodingChildAgentFactory {
         host: host_for_test(&workspace, SubagentRoleCatalog::builtin(), 2),

@@ -152,7 +152,6 @@ async fn subagent_with_narrow_tools_keeps_stable_profile_and_runtime_admission()
                                 Value::String("Inspect the fixture.".to_owned()),
                             ),
                             ("role".to_owned(), Value::String("explore".to_owned())),
-                            ("write_scope".to_owned(), Value::Array(Vec::new())),
                         ]))]),
                     )])))
                     .expect("valid spawn args"),
@@ -227,9 +226,11 @@ async fn subagent_with_narrow_tools_keeps_stable_profile_and_runtime_admission()
         .collect::<Vec<_>>()
         .join("\n");
     assert!(parent_volatile_text.contains("<merry_compiled_context>"));
-    assert!(parent_volatile_text.contains("read_scope: [\".\"]"));
-    assert!(parent_volatile_text.contains("write_scope: [\".\"]"));
-    assert!(parent_volatile_text.contains("forbidden_paths: []"));
+    assert!(parent_volatile_text.contains("working_dir: \".\""));
+    assert!(parent_volatile_text.contains("writable: true"));
+    assert!(!parent_volatile_text.contains("read_scope"));
+    assert!(!parent_volatile_text.contains("write_scope"));
+    assert!(!parent_volatile_text.contains("forbidden_paths"));
     let child_request = requests
         .iter()
         .find(|request| {
@@ -248,12 +249,14 @@ async fn subagent_with_narrow_tools_keeps_stable_profile_and_runtime_admission()
         .collect();
     assert_eq!(child_user_messages.len(), 2);
     assert_eq!(child_user_messages[0], "Inspect the fixture.");
-    assert!(!child_user_messages[0].contains("read_scope"));
+    assert!(!child_user_messages[0].contains("writable:"));
     assert!(child_user_messages[1].contains("<merry_compiled_context>"));
     assert!(child_user_messages[1].contains("<merry_subagent_workspace_scope>"));
-    assert!(child_user_messages[1].contains("read_scope: [\".\"]"));
-    assert!(child_user_messages[1].contains("write_scope: []"));
-    assert!(child_user_messages[1].contains("forbidden_paths: []"));
+    assert!(child_user_messages[1].contains("working_dir: \".\""));
+    assert!(child_user_messages[1].contains("writable: false"));
+    assert!(!child_user_messages[1].contains("read_scope"));
+    assert!(!child_user_messages[1].contains("write_scope"));
+    assert!(!child_user_messages[1].contains("forbidden_paths"));
     let child_tool_names = child_request
         .tools()
         .iter()

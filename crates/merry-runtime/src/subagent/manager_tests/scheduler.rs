@@ -1,33 +1,6 @@
 use super::*;
 
 #[tokio::test(flavor = "current_thread")]
-async fn manager_rejects_overlapping_write_scopes_before_spawn() {
-    let factory = Arc::new(CountingChildFactory::new());
-    let manager = SubagentManager::new(
-        SessionId::new("parent").expect("valid id"),
-        SubagentConfig::default(),
-        factory.clone(),
-    );
-    let first = SubagentTaskSpec::new("Edit one.", Some(2))
-        .expect("valid")
-        .with_write_scope(["src/lib.rs"])
-        .expect("valid scope");
-    let second = SubagentTaskSpec::new("Edit two.", Some(2))
-        .expect("valid")
-        .with_write_scope(["src"])
-        .expect("valid scope");
-
-    let output = manager
-        .spawn(vec![first, second], Some(2), CancellationToken::new())
-        .await
-        .expect("spawn returns structured result");
-    assert!(output.spawned.is_empty());
-    assert_eq!(output.rejected.len(), 2);
-    assert_eq!(factory.started.load(Ordering::SeqCst), 0);
-    assert!(manager.snapshot().await.is_empty());
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn manager_starts_children_under_max_concurrency() {
     let factory = Arc::new(CountingChildFactory::new());
     let manager = SubagentManager::new(

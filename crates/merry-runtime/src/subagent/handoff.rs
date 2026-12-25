@@ -83,11 +83,11 @@ pub struct PreloadedContextFile {
     pub content: String,
 }
 
-/// Safely preloads `context_files` within the child's effective read boundary and byte cap.
+/// Safely preloads `context_files` confined to the workspace root and byte cap.
 #[must_use]
 pub fn preload_context_files(
     workspace_root: &Path,
-    scope: &ChildWorkspaceScope,
+    _scope: &ChildWorkspaceScope,
     refs: &[ContextFileRef],
 ) -> Vec<PreloadedContextFile> {
     if refs.is_empty() {
@@ -99,14 +99,6 @@ pub fn preload_context_files(
 
     for file_ref in refs {
         let label = file_ref.display_label();
-        if !path_allowed_by_scope(file_ref.path(), scope) {
-            loaded.push(PreloadedContextFile {
-                label,
-                content: "[skipped: path is outside read_scope or inside forbidden_paths]"
-                    .to_owned(),
-            });
-            continue;
-        }
         if remaining_bytes == 0 {
             loaded.push(PreloadedContextFile {
                 label,
@@ -191,21 +183,6 @@ pub fn render_subagent_handoff(
         "merry_subagent_handoff",
         &sections.join("\n\n"),
     ))
-}
-
-fn path_allowed_by_scope(path: &Path, scope: &ChildWorkspaceScope) -> bool {
-    let in_read_scope = scope
-        .read_scope()
-        .iter()
-        .any(|root| root == Path::new(".") || path == root || path.starts_with(root));
-    if !in_read_scope {
-        return false;
-    }
-    let in_forbidden = scope
-        .forbidden_paths()
-        .iter()
-        .any(|denied| denied == Path::new(".") || path == denied || path.starts_with(denied));
-    !in_forbidden
 }
 
 fn looks_like_line_range(part: &str) -> bool {
@@ -295,27 +272,27 @@ mod tests {
     }
 
     #[test]
-    fn preloads_line_ranges_enforces_scope_and_renders_handoff() {
+    fn preloads_line_ranges_enforces_workspace_containment_and_renders_handoff() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
         fs::create_dir_all(dir.path().join("src")).expect("src dir");
-        fs::create_dir_all(dir.path().join("secret")).expect("secret dir");
         fs::write(dir.path().join("src/a.rs"), "line1\nline2\nline3\nline4\n").expect("write a");
-        fs::write(dir.path().join("secret/key.txt"), "top-secret\n").expect("write secret");
+        fs::write(outside.path().join("secret.txt"), "top-secret\n").expect("write outside");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("escape.txt"),
+        )
+        .expect("create escaping symlink");
 
-        let scope = ChildWorkspaceScope {
-            read_scope: vec![PathBuf::from("src")],
-            write_scope: Vec::new(),
-            forbidden_paths: vec![PathBuf::from("secret")],
-            working_dir: None,
-        };
-        let refs = vec![
-            ContextFileRef::parse("src/a.rs:2-3").expect("valid"),
-            ContextFileRef::parse("secret/key.txt").expect("valid"),
-        ];
+        let scope = ChildWorkspaceScope::read_only_workspace_root();
+        let mut refs = vec![ContextFileRef::parse("src/a.rs:2-3").expect("valid")];
+        #[cfg(unix)]
+        refs.push(ContextFileRef::parse("escape.txt").expect("valid"));
         let files = preload_context_files(dir.path(), &scope, &refs);
-        assert_eq!(files.len(), 2);
         assert_eq!(files[0].content, "2: line2\n3: line3\n");
-        assert!(files[1].content.contains("skipped"));
+        #[cfg(unix)]
+        assert!(files[1].content.contains("symlink escapes workspace root"));
 
         let handoff = render_subagent_handoff(Some("Return JSON findings."), &files)
             .expect("handoff should render");

@@ -200,7 +200,6 @@ pub use subagent::{
     SubagentTaskSpec, SubagentToolStatusView, WaitMode, WaitSubagentsInput, WaitSubagentsOutput,
     WaitSubagentsToolOutput, child_agent_config, preload_context_files, render_subagent_handoff,
     subagent_registered_tools, subagent_registered_tools_with_roles, subagent_tool_specs,
-    validate_no_write_scope_conflicts,
 };
 pub use tool::{
     ActionExecutionEvidence, ActionProposal, ActionProposalError, ActionProposalEvidence,

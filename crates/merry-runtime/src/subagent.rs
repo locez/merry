@@ -37,7 +37,7 @@ pub use scope::{
 };
 pub use spec::{
     DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DEFAULT_MIN_MODEL_TURNS, SubagentConfig, SubagentError,
-    SubagentLimitBehavior, SubagentTaskSpec, validate_no_write_scope_conflicts,
+    SubagentLimitBehavior, SubagentTaskSpec,
 };
 pub use tools::{
     subagent_registered_tools, subagent_registered_tools_with_roles, subagent_tool_specs,

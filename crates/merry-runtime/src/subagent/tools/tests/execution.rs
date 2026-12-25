@@ -18,7 +18,7 @@ use crate::{
 };
 use merry_core::{ErrorInfo, SessionId, ToolCallResultStatus};
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -34,7 +34,6 @@ async fn spawn_tool_returns_slim_output_and_preserves_task_input() {
                 "name": "Runtime review",
                 "role": "coder",
                 "working_dir": "crates/merry-runtime",
-                "write_scope": ["tmp/subagent-output"],
                 "reasoning_effort": "low"
             }]
         }),
@@ -54,7 +53,6 @@ async fn spawn_tool_returns_slim_output_and_preserves_task_input() {
     assert!(output.rejected.is_empty());
     assert_eq!(output.spawned[0].name.as_deref(), Some("Runtime review"));
     assert_eq!(output.spawned[0].role.as_deref(), Some("coder"));
-    assert_eq!(output.spawned[0].write_scope, vec!["tmp/subagent-output"]);
     assert_eq!(captured.len(), 1);
     assert_eq!(captured[0].task.display_name(), Some("Runtime review"));
     assert_eq!(captured[0].task.max_model_turns(), None);
@@ -63,14 +61,8 @@ async fn spawn_tool_returns_slim_output_and_preserves_task_input() {
         captured[0].task.working_dir(),
         Some(std::path::Path::new("crates/merry-runtime"))
     );
-    assert_eq!(
-        captured[0].task.write_scope(),
-        &[PathBuf::from("tmp/subagent-output")]
-    );
-    assert_eq!(
-        captured[0].workspace_scope.write_scope(),
-        &[PathBuf::from("tmp/subagent-output")]
-    );
+    assert!(captured[0].task.writable());
+    assert!(captured[0].workspace_scope.writable());
     assert_eq!(
         captured[0].task.reasoning_effort().map(|e| e.as_str()),
         Some("low")
@@ -187,9 +179,10 @@ async fn spawn_tool_rejects_invalid_and_removed_arguments() {
     let executor = SpawnSubagentsExecutor::new(manager(Arc::new(CapturingChildFactory::default())));
     for arguments in [
         json!({ "tasks": [{ "task": " " }] }),
-        json!({ "tasks": [{ "task": "Bad path.", "write_scope": ["../secret"] }] }),
-        json!({ "tasks": [{ "task": "Bad control path.", "write_scope": ["bad\npath"] }] }),
+        json!({ "tasks": [{ "task": "Bad path.", "working_dir": "../secret" }] }),
+        json!({ "tasks": [{ "task": "Bad control path.", "working_dir": "bad\npath" }] }),
         json!({ "tasks": [{ "task": "Bad effort.", "reasoning_effort": "bad\neffort" }] }),
+        json!({ "tasks": [{ "task": "Legacy field.", "write_scope": ["src"] }] }),
         json!({ "tasks": [{ "task": "Legacy field.", "display_name": "old" }] }),
         json!({ "tasks": [{ "task": "Legacy field.", "allowed_tools": ["read_file"] }] }),
         json!({ "tasks": [{ "task": "Legacy field.", "context_files": ["src/lib.rs"] }] }),
@@ -226,8 +219,7 @@ async fn tolerant_deserialization_handles_sentinels_single_task_and_singular_age
                     "task": "Inspect single task shorthand.",
                     "name": "null",
                     "role": "explore",
-                    "working_dir": "\"crates/merry-runtime\"",
-                    "write_scope": "undefined"
+                    "working_dir": "\"crates/merry-runtime\""
                 }),
             ),
             ToolExecutionContext::default(),
@@ -272,7 +264,7 @@ async fn tolerant_deserialization_handles_sentinels_single_task_and_singular_age
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn plan_mode_blocks_non_read_only_roles_and_explicit_write_scope_via_factory_trait() {
+async fn plan_mode_blocks_non_read_only_roles_via_factory_trait() {
     let factory = Arc::new(CapturingChildFactory::with_read_only_roles(&["explore"]));
     let executor = SpawnSubagentsExecutor::new(manager(factory.clone()));
     let plan_ctx = ToolExecutionContext::default().with_plan_mode_read_only(true);
@@ -280,7 +272,6 @@ async fn plan_mode_blocks_non_read_only_roles_and_explicit_write_scope_via_facto
     for blocked_args in [
         json!({ "tasks": [{ "task": "Default role blocked in plan mode." }] }),
         json!({ "tasks": [{ "task": "Explicit coder blocked.", "role": "coder" }] }),
-        json!({ "tasks": [{ "task": "Explicit write scope blocked.", "role": "explore", "write_scope": ["src"] }] }),
     ] {
         let outcome = executor
             .execute(
@@ -298,7 +289,7 @@ async fn plan_mode_blocks_non_read_only_roles_and_explicit_write_scope_via_facto
             .as_str()
             .expect("msg")
             .to_owned();
-        assert!(message.contains("role") && message.contains("write_scope"));
+        assert!(message.contains("role") && !message.contains("write_scope"));
     }
 
     let allowed = executor
@@ -320,7 +311,8 @@ async fn plan_mode_blocks_non_read_only_roles_and_explicit_write_scope_via_facto
     assert_eq!(allowed.status(), ToolCallResultStatus::Succeeded);
     let captured = factory.inputs();
     assert_eq!(captured.len(), 1);
-    assert!(captured[0].task.write_scope().is_empty());
+    assert!(!captured[0].task.writable());
+    assert!(!captured[0].workspace_scope.writable());
 }
 
 #[tokio::test(flavor = "current_thread")]

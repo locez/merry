@@ -89,11 +89,7 @@ pub(crate) struct PersistedSubagentRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) allowed_tools: Option<Vec<ToolName>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) read_scope: Option<Vec<PathBuf>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) write_scope: Option<Vec<PathBuf>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) forbidden_paths: Option<Vec<PathBuf>>,
+    pub(crate) writable: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) working_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +102,30 @@ pub(crate) struct PersistedSubagentRecord {
     pub(crate) persistence: Option<SubagentPersistencePolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) final_output_contract: Option<PersistedFinalOutputContract>,
+    // TODO(0.3): drop after 0.2.x journal compatibility window
+    #[serde(
+        default,
+        rename = "read_scope",
+        skip_serializing,
+        deserialize_with = "deserialize_ignored_field"
+    )]
+    pub(crate) legacy_read_scope: (),
+    // TODO(0.3): drop after 0.2.x journal compatibility window
+    #[serde(
+        default,
+        rename = "write_scope",
+        skip_serializing,
+        deserialize_with = "deserialize_ignored_field"
+    )]
+    pub(crate) legacy_write_scope: (),
+    // TODO(0.3): drop after 0.2.x journal compatibility window
+    #[serde(
+        default,
+        rename = "forbidden_paths",
+        skip_serializing,
+        deserialize_with = "deserialize_ignored_field"
+    )]
+    pub(crate) legacy_forbidden_paths: (),
     // TODO(0.3): drop after 0.1.x journal compatibility window
     #[serde(
         default,
@@ -114,6 +134,14 @@ pub(crate) struct PersistedSubagentRecord {
         deserialize_with = "deserialize_legacy_worktree_present"
     )]
     pub(crate) legacy_worktree: bool,
+}
+
+fn deserialize_ignored_field<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = Option::<serde::de::IgnoredAny>::deserialize(deserializer)?;
+    Ok(())
 }
 
 fn deserialize_legacy_worktree_present<'de, D>(deserializer: D) -> Result<bool, D::Error>
@@ -165,13 +193,7 @@ impl PersistedSubagentRecord {
             allowed_tools: t
                 .allowed_tools_are_explicit()
                 .then(|| t.allowed_tools().to_vec()),
-            read_scope: t.read_scope_is_explicit().then(|| t.read_scope().to_vec()),
-            write_scope: t
-                .write_scope_is_explicit()
-                .then(|| t.write_scope().to_vec()),
-            forbidden_paths: t
-                .forbidden_paths_are_explicit()
-                .then(|| t.forbidden_paths().to_vec()),
+            writable: Some(t.writable()),
             working_dir: t.working_dir().map(Path::to_path_buf),
             timeout_secs: t.timeout_secs(),
             max_total_tokens: t.max_total_tokens(),
@@ -180,6 +202,9 @@ impl PersistedSubagentRecord {
             reasoning_effort: t.reasoning_effort().cloned(),
             persistence: Some(t.persistence()),
             final_output_contract,
+            legacy_read_scope: (),
+            legacy_write_scope: (),
+            legacy_forbidden_paths: (),
             legacy_worktree: false,
         }
     }
@@ -555,34 +580,10 @@ impl SubagentManager {
             } else if record.persistence.is_none() {
                 task_spec = task_spec.with_allowed_tools(Vec::new());
             }
-            task_spec = apply_scope_fail_closed(
-                task_spec,
-                record.read_scope,
-                SubagentTaskSpec::with_read_scope,
-            );
-            // Fail-closed: legacy 0.1.x records without `write_scope` (including
-            // legacy `worktree` records) hydrate with an explicit empty write scope
-            // so waking them can never widen write access on the main workspace.
-            task_spec = apply_scope_fail_closed(
-                task_spec,
-                record.write_scope,
-                SubagentTaskSpec::with_write_scope,
-            );
-            if let Some(forbidden_paths) = record.forbidden_paths {
-                match task_spec.clone().with_forbidden_paths(forbidden_paths) {
-                    Ok(updated) => task_spec = updated,
-                    Err(_) => {
-                        // Fail-closed: never silently drop invalid forbidden_paths.
-                        task_spec = task_spec
-                            .with_read_scope(Vec::<PathBuf>::new())
-                            .expect("empty read scope is always valid")
-                            .with_write_scope(Vec::<PathBuf>::new())
-                            .expect("empty write scope is always valid")
-                            .with_forbidden_paths([PathBuf::from(".")])
-                            .expect("root forbidden path is always valid");
-                    }
-                }
-            }
+            // Fail-closed: legacy 0.1.x / 0.2.0 records omitting `writable` (including
+            // legacy `worktree`, `read_scope`, `write_scope`, and `forbidden_paths`
+            // records) hydrate as read-only so waking them can never widen write access.
+            task_spec = task_spec.with_writable(record.writable.unwrap_or(false));
             if let Some(working_dir) = record.working_dir
                 && let Ok(updated) = task_spec.clone().with_working_dir(Some(working_dir))
             {
@@ -600,7 +601,12 @@ impl SubagentManager {
                 let contract = persisted_contract.into_contract(&record.agent_id)?;
                 task_spec = task_spec.with_final_output_contract(Some(contract));
             }
-            let _ = record.legacy_worktree;
+            let _ = (
+                record.legacy_read_scope,
+                record.legacy_write_scope,
+                record.legacy_forbidden_paths,
+                record.legacy_worktree,
+            );
             let task_anchor = TaskAnchor::new(&task_text)
                 .unwrap_or_else(|_| TaskAnchor::new("resumed subagent task").expect("valid"));
             let result = (status == SubagentStatusLabel::Completed)
@@ -691,13 +697,4 @@ impl SubagentManager {
             Err(_) => Vec::new(),
         }
     }
-}
-
-fn apply_scope_fail_closed(
-    task_spec: SubagentTaskSpec,
-    scope: Option<Vec<PathBuf>>,
-    setter: fn(SubagentTaskSpec, Vec<PathBuf>) -> Result<SubagentTaskSpec, super::SubagentError>,
-) -> SubagentTaskSpec {
-    setter(task_spec.clone(), scope.unwrap_or_default())
-        .unwrap_or_else(|_| setter(task_spec, Vec::new()).expect("empty scope is always valid"))
 }

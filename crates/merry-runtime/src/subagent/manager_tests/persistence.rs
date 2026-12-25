@@ -7,8 +7,8 @@ use merry_core::SubagentActivityPhase;
 use serde_json::json;
 
 #[tokio::test(flavor = "current_thread")]
-async fn legacy_0_1_x_journal_record_with_worktree_hydrates_fail_closed() {
-    let legacy_json = json!({
+async fn legacy_0_1_x_and_0_2_0_journal_records_ignore_scope_fields_and_hydrate_fail_closed() {
+    let legacy_0_1_json = json!({
         "agent_id": "agent-7",
         "task_id": "task-7",
         "task": "Legacy worktree task",
@@ -27,34 +27,99 @@ async fn legacy_0_1_x_journal_record_with_worktree_hydrates_fail_closed() {
             "retained": true
         }
     });
-    let record: PersistedSubagentRecord =
-        serde_json::from_value(legacy_json).expect("0.1.x record deserializes");
-    assert!(record.legacy_worktree);
-    assert!(
-        serde_json::to_value(&record)
-            .expect("ser")
-            .get("worktree")
-            .is_none()
-    );
+    let legacy_0_2_json = json!({
+        "agent_id": "agent-8",
+        "task_id": "task-8",
+        "task": "Legacy 0.2.0 scoped task",
+        "role": "coder",
+        "status": "completed",
+        "summary": "Finished 0.2.0 run",
+        "conclusion": "Done",
+        "read_scope": ["."],
+        "write_scope": ["crates/merry-runtime"],
+        "forbidden_paths": [".git", "../escape"],
+        "working_dir": "crates/merry-runtime",
+        "persistence": "inherit_parent"
+    });
+    let record_0_1: PersistedSubagentRecord =
+        serde_json::from_value(legacy_0_1_json).expect("0.1.x record deserializes");
+    let record_0_2: PersistedSubagentRecord =
+        serde_json::from_value(legacy_0_2_json).expect("0.2.0 record deserializes");
+    assert!(record_0_1.legacy_worktree);
+    assert_eq!(record_0_1.writable, None);
+    assert_eq!(record_0_2.writable, None);
 
+    for record in [&record_0_1, &record_0_2] {
+        let serialized = serde_json::to_value(record).expect("ser");
+        for dropped in ["worktree", "read_scope", "write_scope", "forbidden_paths"] {
+            assert!(
+                serialized.get(dropped).is_none(),
+                "re-serialized legacy record must omit {dropped}"
+            );
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = FileSessionStore::new(temp.path());
+    let captured = Arc::new(StdMutex::new(None));
+    let cap = Arc::clone(&captured);
+    let parent_id = SessionId::new("legacy-hydrate-parent").expect("valid session");
     let manager = SubagentManager::new(
-        SessionId::new("legacy-hydrate-parent").expect("valid session"),
+        parent_id.clone(),
         SubagentConfig::new(2, 1).expect("valid config"),
-        Arc::new(CountingChildFactory::new()),
+        child_factory(move |input| {
+            *cap.lock().expect("lock") = Some(input.clone());
+            let provider = Arc::new(FakeModelProvider::new(vec![Ok(text_event(
+                "Cold-woken legacy reply",
+            ))]));
+            Runtime::builder(input.session_id)
+                .model_provider(provider, ModelName::new("test-model").expect("model"))
+                .task_anchor(input.task_anchor)
+                .build()
+                .map(wrap_child_agent)
+        }),
     );
+    let _parent = Runtime::builder(parent_id)
+        .session_store(store)
+        .subagent_parent_scope(ChildWorkspaceScope::workspace_root())
+        .subagent_manager(manager.clone())
+        .build()
+        .expect("writable parent builds");
+
     manager
-        .hydrate_persisted(vec![record])
+        .hydrate_persisted(vec![record_0_1, record_0_2])
         .expect("hydrates cleanly");
 
-    let state = manager.inner.state.lock().await;
-    let agent = state
-        .agents
-        .get(&SubagentId::new("agent-7").expect("valid id"))
-        .expect("hydrated agent exists");
-    assert!(agent.task.allowed_tools_are_explicit() && agent.task.allowed_tools().is_empty());
-    assert!(agent.task.write_scope_is_explicit() && agent.task.write_scope().is_empty());
-    assert!(agent.task.read_scope_is_explicit() && agent.task.read_scope().is_empty());
-    assert_eq!(agent.task.working_dir(), None);
+    {
+        let state = manager.inner.state.lock().await;
+        let agent_0_1 = state
+            .agents
+            .get(&SubagentId::new("agent-7").expect("valid id"))
+            .expect("hydrated 0.1.x agent exists");
+        assert!(
+            agent_0_1.task.allowed_tools_are_explicit()
+                && agent_0_1.task.allowed_tools().is_empty()
+        );
+        assert!(!agent_0_1.task.writable());
+        assert_eq!(agent_0_1.task.working_dir(), None);
+
+        let agent_0_2 = state
+            .agents
+            .get(&SubagentId::new("agent-8").expect("valid id"))
+            .expect("hydrated 0.2.0 agent exists");
+        assert!(!agent_0_2.task.writable());
+        assert_eq!(
+            agent_0_2.task.working_dir(),
+            Some(std::path::Path::new("crates/merry-runtime"))
+        );
+    }
+
+    // Cold-waking a legacy 0.2.0 `coder` record under a writable parent MUST stay read-only.
+    let legacy_id = SubagentId::new("agent-8").expect("id");
+    let (wake_out, _) = wake_and_wait(&manager, &legacy_id, "Resume safely").await;
+    assert_eq!(wake_out.outcome, SendSubagentMessageOutcome::Woken);
+    let input = captured.lock().expect("lock").clone().expect("captured");
+    assert!(!input.workspace_scope.writable());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -68,12 +133,7 @@ async fn persisted_subagent_record_round_trips_all_contract_fields_and_reports_l
             ToolName::new("read_file").expect("tool"),
             ToolName::new("apply_patch").expect("tool"),
         ])
-        .with_read_scope([PathBuf::from("crates/merry-core")])
-        .expect("read scope")
-        .with_write_scope([PathBuf::from("crates/merry-core/src")])
-        .expect("write scope")
-        .with_forbidden_paths([PathBuf::from(".git")])
-        .expect("forbidden paths")
+        .with_writable(true)
         .with_working_dir(Some(PathBuf::from("crates/merry-core")))
         .expect("working_dir")
         .with_timeout_secs(Some(180))
@@ -98,24 +158,25 @@ async fn persisted_subagent_record_round_trips_all_contract_fields_and_reports_l
     managed.run_epoch = 2;
 
     let persisted = PersistedSubagentRecord::from_managed(&managed);
+    assert_eq!(persisted.writable, Some(true));
     let decoded: PersistedSubagentRecord =
         serde_json::from_str(&serde_json::to_string(&persisted).expect("ser")).expect("de");
     assert_eq!(decoded, persisted);
 
-    let implicit_task = SubagentTaskSpec::new("Implicit budget", Some(80))
+    let ro_task = SubagentTaskSpec::new("Implicit budget", Some(80))
         .expect("valid task")
-        .with_max_model_turns_explicit(false);
-    let implicit_managed = test_managed_subagent(
+        .with_max_model_turns_explicit(false)
+        .with_writable(false);
+    let ro_managed = test_managed_subagent(
         SubagentId::new("agent-13").expect("id"),
         SubagentTaskId::new("task-13").expect("task id"),
-        implicit_task,
+        ro_task,
         SubagentStatusLabel::Completed,
         "Done",
     );
-    assert_eq!(
-        PersistedSubagentRecord::from_managed(&implicit_managed).max_model_turns,
-        None
-    );
+    let ro_persisted = PersistedSubagentRecord::from_managed(&ro_managed);
+    assert_eq!(ro_persisted.max_model_turns, None);
+    assert_eq!(ro_persisted.writable, Some(false));
 
     let manager = SubagentManager::new(
         SessionId::new("full-roundtrip-parent").expect("valid session"),
@@ -135,22 +196,20 @@ async fn persisted_subagent_record_round_trips_all_contract_fields_and_reports_l
     ));
     drop(held_guard);
 
-    let mut bad_forbidden = decoded.clone();
-    bad_forbidden.agent_id = SubagentId::new("agent-14").expect("id");
-    bad_forbidden.forbidden_paths = Some(vec![PathBuf::from("../escape")]);
-    bad_forbidden.max_model_turns = Some(0);
+    let mut zero_turns_ro = decoded.clone();
+    zero_turns_ro.agent_id = SubagentId::new("agent-14").expect("id");
+    zero_turns_ro.writable = Some(false);
+    zero_turns_ro.max_model_turns = Some(0);
 
     manager
-        .hydrate_persisted(vec![decoded, bad_forbidden])
+        .hydrate_persisted(vec![decoded, zero_turns_ro])
         .expect("hydration succeeds when unlocked");
     let state = manager.inner.state.lock().await;
     let restored = state.agents.get(&agent_id).expect("restored agent exists");
     assert_eq!(restored.task.max_model_turns(), Some(24));
     assert!(restored.task.max_model_turns_is_explicit());
     assert_eq!(restored.task.allowed_tools(), task.allowed_tools());
-    assert_eq!(restored.task.read_scope(), task.read_scope());
-    assert_eq!(restored.task.write_scope(), task.write_scope());
-    assert_eq!(restored.task.forbidden_paths(), task.forbidden_paths());
+    assert!(restored.task.writable());
     assert_eq!(restored.task.working_dir(), task.working_dir());
     assert_eq!(restored.task.timeout_secs(), Some(180));
     assert_eq!(restored.task.max_total_tokens(), Some(32_000));
@@ -160,14 +219,12 @@ async fn persisted_subagent_record_round_trips_all_contract_fields_and_reports_l
         SubagentPersistencePolicy::Ephemeral
     );
 
-    let locked_down = state
+    let restored_ro = state
         .agents
         .get(&SubagentId::new("agent-14").expect("id"))
-        .expect("bad forbidden agent hydrated fail-closed");
-    assert!(locked_down.task.read_scope().is_empty());
-    assert!(locked_down.task.write_scope().is_empty());
-    assert_eq!(locked_down.task.forbidden_paths(), &[PathBuf::from(".")]);
-    assert!(!locked_down.task.max_model_turns_is_explicit());
+        .expect("read-only agent hydrated");
+    assert!(!restored_ro.task.writable());
+    assert!(!restored_ro.task.max_model_turns_is_explicit());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -197,12 +254,7 @@ async fn cold_wake_clamps_restored_task_to_tightened_parent_capabilities() {
         .register_tool(noop_read_only_tool(
             ToolName::new("read_file").expect("tool"),
         ))
-        .subagent_parent_scope(ChildWorkspaceScope {
-            read_scope: vec![PathBuf::from("crates/foo")],
-            write_scope: Vec::new(),
-            forbidden_paths: vec![PathBuf::from("crates/foo/secret")],
-            working_dir: None,
-        })
+        .subagent_parent_scope(ChildWorkspaceScope::read_only_workspace_root())
         .subagent_manager(manager.clone())
         .build()
         .expect("parent builds");
@@ -213,12 +265,7 @@ async fn cold_wake_clamps_restored_task_to_tightened_parent_capabilities() {
             ToolName::new("read_file").expect("tool"),
             ToolName::new("run_process").expect("tool"),
         ])
-        .with_read_scope([PathBuf::from(".")])
-        .expect("read scope")
-        .with_write_scope([PathBuf::from("crates")])
-        .expect("write scope")
-        .with_forbidden_paths([PathBuf::from(".git")])
-        .expect("forbidden");
+        .with_writable(true);
     let agent_id = SubagentId::new("agent-20").expect("id");
     let managed = test_managed_subagent(
         agent_id.clone(),
@@ -239,15 +286,7 @@ async fn cold_wake_clamps_restored_task_to_tightened_parent_capabilities() {
         input.allowed_tools,
         vec![ToolName::new("read_file").expect("tool")]
     );
-    assert_eq!(
-        input.workspace_scope.read_scope(),
-        &[PathBuf::from("crates/foo")]
-    );
-    assert!(input.workspace_scope.write_scope().is_empty());
-    assert_eq!(
-        input.workspace_scope.forbidden_paths(),
-        &[PathBuf::from(".git"), PathBuf::from("crates/foo/secret")]
-    );
+    assert!(!input.workspace_scope.writable());
 }
 
 #[tokio::test(flavor = "current_thread")]

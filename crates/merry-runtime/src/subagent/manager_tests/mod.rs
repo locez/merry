@@ -31,12 +31,10 @@ async fn spawn_reports_partial_rejections_alongside_spawned_tasks() {
 
     let valid = SubagentTaskSpec::new("Valid child task.", Some(4))
         .expect("valid task")
-        .with_write_scope(Vec::<&str>::new())
-        .expect("valid empty write scope");
+        .with_writable(false);
     let invalid_budget = SubagentTaskSpec::new("Out-of-bounds budget task.", Some(1))
         .expect("valid spec")
-        .with_write_scope(Vec::<&str>::new())
-        .expect("valid empty write scope");
+        .with_writable(false);
 
     let output = manager
         .spawn(vec![valid, invalid_budget], None, CancellationToken::new())
@@ -63,7 +61,7 @@ async fn spawn_tool_decouples_child_cancellation_from_tool_phase_token() {
         merry_core::ToolCallId::new("spawn-call-1").expect("valid call id"),
         ToolName::new("spawn_subagents").expect("valid tool name"),
         merry_core::ToolCallArguments::try_from(json!({
-            "tasks": [{ "task": "Wait on gate.", "write_scope": [] }]
+            "tasks": [{ "task": "Wait on gate." }]
         }))
         .expect("valid arguments"),
     );
@@ -104,8 +102,7 @@ async fn shutdown_cancels_active_children_and_reclaims_handles() {
     );
     let task = SubagentTaskSpec::new("Long running task.", Some(4))
         .expect("valid task")
-        .with_write_scope(Vec::<&str>::new())
-        .expect("valid scope");
+        .with_writable(false);
     let spawned = manager
         .spawn(vec![task], None, CancellationToken::new())
         .await

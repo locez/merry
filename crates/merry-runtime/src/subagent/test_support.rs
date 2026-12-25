@@ -8,10 +8,7 @@ pub(super) use super::{
         WaitMode, WaitSubagentsOutput,
     },
     scope::{ChildAgentFactory, ChildAgentInput, ChildWorkspaceScope, child_agent_config},
-    spec::{
-        MAX_TASK_BYTES, SubagentConfig, SubagentError, SubagentTaskSpec,
-        validate_no_write_scope_conflicts,
-    },
+    spec::{MAX_TASK_BYTES, SubagentConfig, SubagentError, SubagentTaskSpec},
 };
 pub(super) use crate::{
     Agent, AgentLoopBlockedReason, AgentLoopStatus, AgentTurnResult, RegisteredTool, Runtime,

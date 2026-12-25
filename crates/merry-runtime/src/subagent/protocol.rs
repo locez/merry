@@ -4,14 +4,12 @@ use merry_core::{ErrorInfo, ModelOutputRate, ModelUsage, SubagentId, SubagentTas
 use merry_llm::ReasoningEffort;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::json;
 
 use super::spec::MAX_TASK_BYTES;
 use std::path::PathBuf;
 use tolerant::{
     deserialize_optional_agent_ids_field, deserialize_optional_path_tolerant,
-    deserialize_optional_paths_tolerant, deserialize_optional_string_tolerant, merge_agent_ids,
-    merge_optional_agent_ids,
+    deserialize_optional_string_tolerant, merge_agent_ids, merge_optional_agent_ids,
 };
 
 /// Session persistence policy for a child subagent.
@@ -122,7 +120,7 @@ pub struct SpawnSubagentTaskInput {
     #[serde(default, deserialize_with = "deserialize_optional_string_tolerant")]
     pub role: Option<String>,
     #[schemars(
-        description = "Optional existing workspace-relative subdirectory used as the child's default working directory for `run_process` and relative file paths without narrowing the OS sandbox root. For writable roles with omitted `write_scope`, this subdirectory becomes the default write scope; read-only roles always keep an empty write scope."
+        description = "Optional existing workspace-relative subdirectory (for example `crates/merry-runtime`) used as the child's default working directory for `run_process` and relative file paths without narrowing the OS sandbox root. For writable roles, patch edits are anchored inside this subdirectory; read-only roles remain read-only."
     )]
     #[serde(
         default,
@@ -130,12 +128,6 @@ pub struct SpawnSubagentTaskInput {
         deserialize_with = "deserialize_optional_path_tolerant"
     )]
     pub working_dir: Option<PathBuf>,
-    #[schemars(
-        schema_with = "optional_scope_paths_schema",
-        description = "Optional normalized workspace-relative paths the child may write. Omit to inherit parent scope (or `working_dir` for writable roles). Empty array makes the child read-only. Parallel writable children must have disjoint write scopes."
-    )]
-    #[serde(default, deserialize_with = "deserialize_optional_paths_tolerant")]
-    pub write_scope: Option<Vec<String>>,
     #[schemars(
         description = "Optional child model reasoning-effort override supported by the configured provider."
     )]
@@ -214,10 +206,6 @@ pub struct SpawnedSubagentView {
     pub status: SpawnedSubagentStatusLabel,
     /// Compact task anchor assigned to the child runtime.
     pub task_anchor: String,
-    /// Workspace-relative paths the child may read.
-    pub read_scope: Vec<String>,
-    /// Workspace-relative paths the child may write.
-    pub write_scope: Vec<String>,
 }
 
 /// Slim provider-visible output serialized by the `spawn_subagents` tool.
@@ -265,9 +253,6 @@ pub struct SpawnedSubagentToolView {
     pub role: Option<String>,
     /// Compact status label.
     pub status: SpawnedSubagentStatusLabel,
-    /// Workspace-relative paths the child may write.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub write_scope: Vec<String>,
 }
 
 impl From<SpawnedSubagentView> for SpawnedSubagentToolView {
@@ -277,7 +262,6 @@ impl From<SpawnedSubagentView> for SpawnedSubagentToolView {
             name: view.display_name,
             role: view.role,
             status: view.status,
-            write_scope: view.write_scope,
         }
     }
 }
@@ -514,33 +498,6 @@ impl<'de> Deserialize<'de> for CancelSubagentsInput {
         let agent_ids = merge_agent_ids(wire.agent_ids, wire.agent_id)?;
         Ok(Self { agent_ids })
     }
-}
-
-fn optional_scope_paths_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::Schema::try_from(json!({
-        "description": "Optional normalized workspace-relative scope paths. Use `.` for the workspace root or a concrete relative path such as `crates/merry-runtime`.",
-        "anyOf": [
-            { "type": "null" },
-            {
-                "type": "array",
-                "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Normalized workspace-relative path. Do not use `..`, absolute paths, embedded `.` segments, empty segments, or backslashes.",
-                    "examples": [".", "crates/merry-runtime", "tmp/output"],
-                    "anyOf": [
-                        { "const": "." },
-                        { "allOf": [
-                            { "not": { "pattern": "(^|/)\\.\\.?(/|$)" } },
-                            { "not": { "pattern": "(^/|//|\\\\)" } },
-                            { "not": { "pattern": "[\\x00-\\x1F\\x7F]" } }
-                        ] }
-                    ]
-                }
-            }
-        ]
-    }))
-    .expect("static optional subagent scope schema is valid")
 }
 
 /// Slim provider-visible output serialized by `wait_subagents` and `cancel_subagents`.

@@ -8,7 +8,7 @@ use support::*;
 pub(crate) use support::{default_governance, live_env_for};
 
 #[test]
-fn explicit_empty_write_scope_requests_read_only_child_workspace() {
+fn child_workspace_scope_writable_flag_controls_resolved_writability() {
     let temp = tempfile::tempdir().expect("tempdir");
     let catalog = SubagentRoleCatalog::builtin();
     let env = live_env_for(
@@ -21,8 +21,7 @@ fn explicit_empty_write_scope_requests_read_only_child_workspace() {
 
     let ro_task = SubagentTaskSpec::new("Read assigned files.", Some(1))
         .expect("task")
-        .with_write_scope(Vec::<&str>::new())
-        .expect("ro");
+        .with_writable(false);
     let ro = resolve_subagent_runtime(
         &catalog,
         &SubagentResolutionInput {
@@ -38,8 +37,7 @@ fn explicit_empty_write_scope_requests_read_only_child_workspace() {
 
     let rw_task = SubagentTaskSpec::new("Edit assigned files.", Some(1))
         .expect("task")
-        .with_write_scope(["src"])
-        .expect("rw");
+        .with_writable(true);
     let rw = resolve_subagent_runtime(
         &catalog,
         &SubagentResolutionInput {
@@ -198,11 +196,7 @@ async fn writable_child_keeps_accepted_process_session_and_working_dir_anchoring
     let task = SubagentTaskSpec::new("Edit and verify crate foo.", Some(4))
         .expect("task")
         .with_working_dir(Some(PathBuf::from("crates/foo")))
-        .expect("wd")
-        .with_read_scope(["."])
-        .expect("read_scope")
-        .with_write_scope(["crates/foo"])
-        .expect("write_scope");
+        .expect("wd");
     let runtime = factory
         .build_child(child_input_with_env("child-wd", task, tools, env))
         .expect("child builds")
@@ -271,10 +265,7 @@ async fn child_uses_dedicated_subagent_prompt_handoff_and_shared_role_cache_key(
             .expect("task")
             .with_role(Some("explore".to_owned()))
             .expect("role")
-            .with_read_scope(["."])
-            .expect("rs")
-            .with_write_scope(Vec::<&str>::new())
-            .expect("ro")
+            .with_writable(false)
             .with_context_files(["src/lib.rs:2-3"])
             .expect("ctx")
             .with_expected_output(Some("Return path:line only.".to_owned()));
@@ -338,5 +329,177 @@ async fn child_uses_dedicated_subagent_prompt_handoff_and_shared_role_cache_key(
     assert_eq!(
         &requests[0].input()[..prefix_len],
         &requests[1].input()[..prefix_len]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn writable_child_working_dir_anchors_apply_patch_inside_worktree_and_root_protects_git() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let wt_dir = temp.path().join(".merry/worktrees/slice-a");
+    std::fs::create_dir_all(temp.path().join("src")).expect("main src");
+    std::fs::create_dir_all(temp.path().join(".git")).expect("git dir");
+    std::fs::create_dir_all(wt_dir.join("src")).expect("worktree src");
+    std::fs::write(temp.path().join("src/main.rs"), "fn main() { /* v1 */ }\n").expect("main.rs");
+    std::fs::write(temp.path().join(".git/config"), "[core]\n\tbare = false\n").expect("git cfg");
+    std::fs::write(wt_dir.join("src/lib.rs"), "pub fn wt() -> u32 { 1 }\n").expect("wt lib.rs");
+
+    let tools = vec![
+        ToolName::new("read_file").expect("tool"),
+        ToolName::new("apply_patch").expect("tool"),
+        ToolName::new("run_process").expect("tool"),
+    ];
+    let factory = CodingChildAgentFactory {
+        host: host_for_test(temp.path(), SubagentRoleCatalog::builtin(), 1),
+    };
+    let patch_arg = |file: &str, old: &str, new: &str| {
+        json!({
+            "patch": format!("*** Begin Patch\n*** Update File: {file}\n@@\n-{old}\n+{new}\n*** End Patch\n")
+        })
+    };
+    let run_child_calls = |session: &str,
+                           writable: bool,
+                           working_dir: Option<&str>,
+                           calls: Vec<(&str, &str, Value)>| {
+        let factory = factory.clone();
+        let tools = tools.clone();
+        let root = temp.path().to_path_buf();
+        let call_ids: Vec<String> = calls.iter().map(|(id, _, _)| (*id).to_owned()).collect();
+        let provider = Arc::new(FakeModelProvider::new(vec![Ok(tool_calls_turn(&calls))]));
+        let mut task = SubagentTaskSpec::new("Patch scope probe.", Some(4))
+            .expect("task")
+            .with_writable(writable);
+        if let Some(dir) = working_dir {
+            task = task
+                .with_working_dir(Some(PathBuf::from(dir)))
+                .expect("valid working_dir");
+        }
+        let session = session.to_owned();
+        async move {
+            let env = live_env_for(
+                &root,
+                provider,
+                "child-primary",
+                tools.clone(),
+                default_governance(),
+            );
+            let child = factory
+                .build_child(child_input_with_env(&session, task, tools, env))
+                .expect("child builds")
+                .runtime()
+                .clone();
+            run_text_step(&child, "Run calls.").await;
+            let mut outcomes = Vec::with_capacity(call_ids.len());
+            for id in call_ids {
+                let events = child
+                    .execute_tool_call(
+                        &ToolCallId::new(&id).expect("id"),
+                        ToolExecutionContext::default(),
+                    )
+                    .await
+                    .expect("tool executes");
+                outcomes.push(resolved_success(&events));
+            }
+            outcomes
+        }
+    };
+
+    // 1. writable=true + working_dir=".merry/worktrees/slice-a":
+    //    apply_patch succeeds inside worktree, rejects patching main repo, while read_file still reads root.
+    let wt_outcomes = run_child_calls(
+        "child-wt",
+        true,
+        Some(".merry/worktrees/slice-a"),
+        vec![
+            (
+                "wt-read-main",
+                "read_file",
+                json!({ "path": "../../../src/main.rs" }),
+            ),
+            (
+                "wt-patch-inside",
+                "apply_patch",
+                patch_arg(
+                    "src/lib.rs",
+                    "pub fn wt() -> u32 { 1 }",
+                    "pub fn wt() -> u32 { 2 }",
+                ),
+            ),
+            (
+                "wt-patch-escape",
+                "apply_patch",
+                patch_arg(
+                    "../../../src/main.rs",
+                    "fn main() { /* v1 */ }",
+                    "fn main() { /* escaped */ }",
+                ),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(wt_outcomes, vec![true, true, false]);
+    assert_eq!(
+        std::fs::read_to_string(wt_dir.join("src/lib.rs")).expect("wt lib"),
+        "pub fn wt() -> u32 { 2 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("src/main.rs")).expect("main intact"),
+        "fn main() { /* v1 */ }\n"
+    );
+
+    // 2. writable=true + working_dir=None:
+    //    patches workspace root normally while preserving `.git` write protection.
+    let root_outcomes = run_child_calls(
+        "child-root-rw",
+        true,
+        None,
+        vec![
+            (
+                "root-patch-main",
+                "apply_patch",
+                patch_arg(
+                    "src/main.rs",
+                    "fn main() { /* v1 */ }",
+                    "fn main() { /* v2 */ }",
+                ),
+            ),
+            (
+                "root-patch-git",
+                "apply_patch",
+                patch_arg(".git/config", "\tbare = false", "\tbare = true"),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(root_outcomes, vec![true, false]);
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("src/main.rs")).expect("main updated"),
+        "fn main() { /* v2 */ }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join(".git/config")).expect("git intact"),
+        "[core]\n\tbare = false\n"
+    );
+
+    // 3. writable=false + working_dir=".merry/worktrees/slice-a":
+    //    read-only patch scope rejects patching even inside working_dir.
+    let ro_outcomes = run_child_calls(
+        "child-wt-ro",
+        false,
+        Some(".merry/worktrees/slice-a"),
+        vec![(
+            "ro-patch-wt",
+            "apply_patch",
+            patch_arg(
+                "src/lib.rs",
+                "pub fn wt() -> u32 { 2 }",
+                "pub fn wt() -> u32 { 3 }",
+            ),
+        )],
+    )
+    .await;
+    assert_eq!(ro_outcomes, vec![false]);
+    assert_eq!(
+        std::fs::read_to_string(wt_dir.join("src/lib.rs")).expect("wt unchanged"),
+        "pub fn wt() -> u32 { 2 }\n"
     );
 }

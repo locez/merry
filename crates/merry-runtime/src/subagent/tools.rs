@@ -145,14 +145,11 @@ async fn execute_spawn(
         .collect::<Result<Vec<_>, _>>()?;
     if context.is_plan_mode_read_only() {
         for task in &mut tasks {
-            let requests_write_scope =
-                task.write_scope_is_explicit() && !task.write_scope().is_empty();
-            let requests_non_read_only_role = !manager.is_read_only_role(task.role());
-            if requests_write_scope || requests_non_read_only_role {
+            if !manager.is_read_only_role(task.role()) {
                 let content = serde_json::json!({
                     "error": "plan_mode_read_only",
                     "tool": call.name().as_str(),
-                    "message": "Plan Mode is active: write-capable subagents are blocked. Delegate only with a read-only `role` (for example `explore`) and without a non-empty `write_scope`, or exit Plan Mode first.",
+                    "message": "Plan Mode is active: write-capable subagents are blocked. Delegate only with a read-only `role` (for example `explore`), or exit Plan Mode first.",
                 })
                 .to_string();
                 return Ok(ToolExecutionOutcome::failed_json(
@@ -164,10 +161,7 @@ async fn execute_spawn(
                     .expect("static plan mode diagnostic code is valid"),
                 ));
             }
-            *task = task
-                .clone()
-                .with_write_scope(Vec::<std::path::PathBuf>::new())
-                .map_err(infrastructure_error)?;
+            *task = task.clone().with_writable(false);
         }
     }
     if context.cancellation_token().is_cancelled() {
@@ -431,7 +425,6 @@ fn task_spec_from_input(
         name,
         role,
         working_dir,
-        write_scope,
         reasoning_effort,
     } = input;
     let reasoning_effort = reasoning_effort
@@ -444,11 +437,6 @@ fn task_spec_from_input(
         .with_display_name(name)
         .with_role(role)
         .map_err(InvalidSubagentToolArguments::from)?;
-    if let Some(write_scope) = write_scope {
-        task = task
-            .with_write_scope(write_scope)
-            .map_err(InvalidSubagentToolArguments::from)?;
-    }
     if let Some(working_dir) = working_dir {
         task = task
             .with_working_dir(Some(working_dir))

@@ -141,9 +141,7 @@ impl ResolvedAgentSpec {
             input.task.working_dir(),
         )?;
         let workspace_scope = ChildWorkspaceScope::new(
-            input.workspace_scope.read_scope().to_vec(),
-            input.workspace_scope.write_scope().to_vec(),
-            input.workspace_scope.forbidden_paths().to_vec(),
+            input.workspace_scope.writable(),
             effective_working_dir.clone(),
         );
 
@@ -162,17 +160,8 @@ impl ResolvedAgentSpec {
         })?;
 
         let child_workspace_writable = resolved.workspace_writable;
-        let effective_write_scope = if child_workspace_writable {
-            workspace_scope.write_scope().to_vec()
-        } else {
-            Vec::new()
-        };
-        let effective_scope = ChildWorkspaceScope::new(
-            workspace_scope.read_scope().to_vec(),
-            effective_write_scope.clone(),
-            workspace_scope.forbidden_paths().to_vec(),
-            effective_working_dir.clone(),
-        );
+        let effective_scope =
+            ChildWorkspaceScope::new(child_workspace_writable, effective_working_dir.clone());
 
         // Inherit ContextCompaction and ApprovalReview live from parent; NEVER
         // inherit RuntimeModelRole::SummaryMemory (prevents session_topic burn).
@@ -280,7 +269,7 @@ impl ResolvedAgentSpec {
             full_coding: true,
             coordinator_plan_tools: false,
             session_handoff_supported: false,
-            deny_trusted_external: !child_workspace_writable || effective_write_scope.is_empty(),
+            deny_trusted_external: !child_workspace_writable,
             allowed_tools: Some(resolved.allowed_tools),
             prompt_profile_override: Some(prompt_profile),
             initial_context_summaries,
@@ -467,23 +456,10 @@ pub(crate) fn assemble_coding_runtime(
                 host_for_children = Arc::new(updated_host);
             }
         } else {
-            let scope = spec.workspace_scope.as_ref().ok_or_else(|| {
-                CodingRuntimeBuildError::RuntimeBuild {
-                    source: RuntimeError::ChildRuntimeBuild {
-                        message: "child spec must carry a workspace scope".to_owned(),
-                    },
-                }
-            })?;
-            let effective_write_scope = if spec.workspace_writable {
-                scope.write_scope().to_vec()
-            } else {
-                Vec::new()
-            };
-            profile_builder = profile_builder
-                .patch_write_scope(effective_write_scope)
-                .forbidden_paths(scope.forbidden_paths().to_vec());
-            if !scope.read_scope().iter().any(|path| path == Path::new(".")) {
-                profile_builder = profile_builder.read_scope(scope.read_scope().to_vec());
+            if !spec.workspace_writable {
+                profile_builder = profile_builder.read_only_patch_scope();
+            } else if let Some(dir) = spec.default_working_dir.as_ref() {
+                profile_builder = profile_builder.patch_write_scope(vec![dir.clone()]);
             }
 
             let mut session_request =

@@ -63,7 +63,6 @@ fn slim_subagent_schemas_expose_only_contract_fields_and_reject_removed_fields()
             "role".to_owned(),
             "task".to_owned(),
             "working_dir".to_owned(),
-            "write_scope".to_owned(),
         ])
     );
     assert_eq!(
@@ -95,6 +94,7 @@ fn slim_subagent_schemas_expose_only_contract_fields_and_reject_removed_fields()
         "context_files",
         "expected_output",
         "read_scope",
+        "write_scope",
         "forbidden_paths",
         "max_model_turns",
         "extra_model_turns",
@@ -128,6 +128,7 @@ fn slim_subagent_schemas_expose_only_contract_fields_and_reject_removed_fields()
         json!({ "tasks": [{ "task": "x", "context_files": ["src/lib.rs"] }] }),
         json!({ "tasks": [{ "task": "x", "expected_output": "json" }] }),
         json!({ "tasks": [{ "task": "x", "read_scope": ["."] }] }),
+        json!({ "tasks": [{ "task": "x", "write_scope": ["."] }] }),
         json!({ "tasks": [{ "task": "x", "forbidden_paths": [".git"] }] }),
         json!({ "tasks": [{ "task": "x", "max_model_turns": 5 }] }),
         json!({ "tasks": [{ "task": "x", "timeout_secs": 30 }] }),
@@ -135,6 +136,7 @@ fn slim_subagent_schemas_expose_only_contract_fields_and_reject_removed_fields()
         json!({ "tasks": [{ "task": "x" }], "max_concurrency": 1 }),
         json!({ "tasks": [{ "task": "x" }], "foreground_budget_secs": 10 }),
         json!({ "task": "x", "display_name": "a" }),
+        json!({ "task": "x", "write_scope": [] }),
         json!({ "task": "x", "max_concurrency": 1 }),
     ] {
         assert!(
@@ -190,7 +192,7 @@ fn wait_schema_accepts_omitted_agent_ids_and_zero_timeout_secs() {
 }
 
 #[test]
-fn spawn_schema_validates_task_length_and_write_scope_paths() {
+fn spawn_schema_validates_task_length() {
     let specs = subagent_tool_specs().expect("subagent tools build");
     let spawn_validator = jsonschema::validator_for(specs[0].input_schema().as_schema().as_value())
         .expect("spawn schema compiles");
@@ -201,7 +203,6 @@ fn spawn_schema_validates_task_length_and_write_scope_paths() {
             "name": "runtime-review",
             "role": "explore",
             "working_dir": "crates/merry-runtime",
-            "write_scope": ["tmp/output"],
             "reasoning_effort": "low"
         }],
         "wait": "all"
@@ -213,68 +214,6 @@ fn spawn_schema_validates_task_length_and_write_scope_paths() {
     let mut oversized_task = valid_task.clone();
     oversized_task["tasks"][0]["task"] = json!("x".repeat(16 * 1024 + 1));
     assert!(!spawn_validator.is_valid(&oversized_task));
-
-    let mut invalid_scope = valid_task.clone();
-    invalid_scope["tasks"][0]["write_scope"] = json!(["../outside"]);
-    assert!(!spawn_validator.is_valid(&invalid_scope));
-
-    for path in [".", "crates/merry-runtime", "tmp/output"] {
-        let mut valid_scope = valid_task.clone();
-        valid_scope["tasks"][0]["write_scope"] = json!([path]);
-        assert!(
-            spawn_validator.is_valid(&valid_scope),
-            "write_scope must accept normal relative path {path:?}"
-        );
-    }
-
-    for control in ["\u{0000}", "\n", "\u{001F}", "\u{007F}"] {
-        let mut invalid_scope = valid_task.clone();
-        invalid_scope["tasks"][0]["write_scope"] = json!([format!("tmp/bad{control}path")]);
-        assert!(
-            !spawn_validator.is_valid(&invalid_scope),
-            "write_scope must reject ASCII control character {control:?}"
-        );
-    }
-}
-
-fn collect_patterns<'a>(value: &'a Value, patterns: &mut Vec<&'a str>) {
-    match value {
-        Value::Object(map) => {
-            for (key, child) in map {
-                if key == "pattern"
-                    && let Some(pattern) = child.as_str()
-                {
-                    patterns.push(pattern);
-                }
-                collect_patterns(child, patterns);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_patterns(item, patterns);
-            }
-        }
-        _ => {}
-    }
-}
-
-#[test]
-fn subagent_schema_patterns_avoid_re2_incompatible_unicode_escapes() {
-    let specs = subagent_tool_specs().expect("subagent tools build");
-    let mut patterns = Vec::new();
-    for spec in &specs {
-        collect_patterns(spec.input_schema().as_schema().as_value(), &mut patterns);
-    }
-    assert!(
-        !patterns.is_empty(),
-        "subagent schemas should contain at least one pattern"
-    );
-    for pattern in patterns {
-        assert!(
-            !pattern.contains("\\u"),
-            "subagent pattern uses \\u escape incompatible with RE2/ECMA-262 portability: {pattern:?}"
-        );
-    }
 }
 
 #[test]
@@ -293,7 +232,7 @@ fn subagent_tool_descriptions_explain_slimmed_contract_and_anti_micromanagement(
             .contains("semantic or terminal checkpoints")
     );
     let schema = serde_json::to_string(specs[0].input_schema()).expect("schema serializes");
-    assert!(schema.contains("Empty array makes the child read-only"));
+    assert!(schema.contains("read-only roles remain read-only"));
 }
 
 #[test]

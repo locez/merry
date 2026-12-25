@@ -195,8 +195,8 @@ async fn concurrent_wait_subagents_all_yield_and_acknowledge_completed_children(
             "spawn_subagents",
             json!({
                 "tasks": [
-                    {"task": "fast child", "write_scope": []},
-                    {"task": "slow child", "write_scope": []}
+                    {"task": "fast child"},
+                    {"task": "slow child"}
                 ]
             }),
         )]))]),

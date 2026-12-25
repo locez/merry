@@ -278,7 +278,8 @@ async fn parallel_explore_children_sharing_working_dir_stay_read_only_without_co
             .map(|m| m.content().as_text())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("write_scope: []"));
+        assert!(text.contains("writable: false"));
+        assert!(!text.contains("write_scope"));
     }
     assert_eq!(
         std::fs::read_to_string(crate_dir.join("lib.rs")).expect("r"),

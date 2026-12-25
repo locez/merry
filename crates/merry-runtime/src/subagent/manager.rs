@@ -1,9 +1,7 @@
 use super::events::{PersistedSubagentRecord, SubagentEventSink, to_public_subagent_status};
 use super::manager_helpers::{
     ReservedChildStart, batch_running_child_count, default_wait_target_ids,
-    ensure_scope_within_parent, ensure_working_dir_not_forbidden, intersect_scope_paths,
-    paths_to_strings, reserve_queued_starts_locked, running_child_count, selected_statuses,
-    wait_mode_satisfied,
+    reserve_queued_starts_locked, running_child_count, selected_statuses, wait_mode_satisfied,
 };
 use super::protocol::{
     RejectedSubagentView, SpawnSubagentsOutput, SpawnedSubagentStatusLabel, SpawnedSubagentView,
@@ -336,15 +334,8 @@ impl SubagentManager {
     ) -> Result<SubagentTaskSpec, SubagentError> {
         let is_read_only_role = self.inner.factory.is_read_only_role(task.role());
         let Some(owner) = self.upgrade_owner() else {
-            if is_read_only_role {
-                task = task.with_write_scope(Vec::<PathBuf>::new())?;
-            } else if !task.write_scope_is_explicit()
-                && let Some(working_dir) = task.working_dir().map(Path::to_path_buf)
-            {
-                task = task.with_write_scope(vec![working_dir])?;
-            }
-            ensure_working_dir_not_forbidden(task.working_dir(), task.forbidden_paths())?;
-            return Ok(task);
+            let writable = task.writable() && !is_read_only_role;
+            return Ok(task.with_writable(writable));
         };
 
         let parent_tools = owner.delegatable_tool_names();
@@ -375,40 +366,8 @@ impl SubagentManager {
             task = task.with_inherited_allowed_tools(parent_tools);
         }
 
-        if task.read_scope_is_explicit() {
-            ensure_scope_within_parent("read_scope", task.read_scope(), parent_scope.read_scope())?;
-        } else {
-            task = task.with_read_scope(parent_scope.read_scope().to_vec())?;
-        }
-
-        if is_read_only_role {
-            task = task.with_write_scope(Vec::<PathBuf>::new())?;
-        } else if task.write_scope_is_explicit() {
-            ensure_scope_within_parent(
-                "write_scope",
-                task.write_scope(),
-                parent_scope.write_scope(),
-            )?;
-        } else if let Some(working_dir) = task.working_dir().map(Path::to_path_buf) {
-            let narrowed = intersect_scope_paths(
-                std::slice::from_ref(&working_dir),
-                parent_scope.write_scope(),
-            );
-            task = task.with_write_scope(narrowed)?;
-        } else {
-            task = task.with_write_scope(parent_scope.write_scope().to_vec())?;
-        }
-
-        let inherited_forbidden = parent_scope.forbidden_paths();
-        let forbidden = if task.forbidden_paths_are_explicit() {
-            merge_forbidden_paths(inherited_forbidden, task.forbidden_paths())
-        } else {
-            inherited_forbidden.to_vec()
-        };
-        task = task.with_forbidden_paths(forbidden)?;
-
-        ensure_working_dir_not_forbidden(task.working_dir(), task.forbidden_paths())?;
-        Ok(task)
+        let writable = task.writable() && parent_scope.writable() && !is_read_only_role;
+        Ok(task.with_writable(writable))
     }
 
     /// Clamps a restored child task against the current (possibly tightened)
@@ -417,9 +376,10 @@ impl SubagentManager {
         &self,
         mut task: SubagentTaskSpec,
     ) -> Result<SubagentTaskSpec, SubagentError> {
+        let is_read_only_role = self.inner.factory.is_read_only_role(task.role());
         let Some(owner) = self.upgrade_owner() else {
-            ensure_working_dir_not_forbidden(task.working_dir(), task.forbidden_paths())?;
-            return Ok(task);
+            let writable = task.writable() && !is_read_only_role;
+            return Ok(task.with_writable(writable));
         };
         let parent_tools = owner.delegatable_tool_names();
         let parent_scope = self.owner_workspace_scope();
@@ -436,18 +396,8 @@ impl SubagentManager {
             task = task.with_inherited_allowed_tools(parent_tools);
         }
 
-        let clamped_read = intersect_scope_paths(task.read_scope(), parent_scope.read_scope());
-        task = task.with_read_scope(clamped_read)?;
-
-        let clamped_write = intersect_scope_paths(task.write_scope(), parent_scope.write_scope());
-        task = task.with_write_scope(clamped_write)?;
-
-        let forbidden =
-            merge_forbidden_paths(parent_scope.forbidden_paths(), task.forbidden_paths());
-        task = task.with_forbidden_paths(forbidden)?;
-
-        ensure_working_dir_not_forbidden(task.working_dir(), task.forbidden_paths())?;
-        Ok(task)
+        let writable = task.writable() && parent_scope.writable() && !is_read_only_role;
+        Ok(task.with_writable(writable))
     }
 
     pub(crate) async fn update_policy(
@@ -575,23 +525,6 @@ impl SubagentManager {
                 }),
             }
         }
-        let conflict_tasks = inherited_tasks
-            .iter()
-            .map(|(_, task)| task.clone())
-            .collect::<Vec<_>>();
-        if let Err(error) = super::spec::validate_no_write_scope_conflicts(&conflict_tasks) {
-            let reason = error.to_string();
-            rejected.extend(
-                inherited_tasks
-                    .iter()
-                    .map(|(task_index, _)| RejectedSubagentView {
-                        task_index: *task_index,
-                        reason: reason.clone(),
-                    }),
-            );
-            return Ok(SpawnSubagentsOutput::immediate(Vec::new(), rejected));
-        }
-
         let task_inputs = inherited_tasks
             .into_iter()
             .map(|(task_index, task)| {
@@ -670,8 +603,6 @@ impl SubagentManager {
                     SpawnedSubagentStatusLabel::Queued
                 },
                 task_anchor: task.task().to_owned(),
-                read_scope: paths_to_strings(task.read_scope()),
-                write_scope: paths_to_strings(task.write_scope()),
             });
 
             if starts_now {
@@ -834,12 +765,4 @@ impl SubagentManager {
             .get(agent_id)
             .map(|agent| agent.cancellation_token.clone())
     }
-}
-
-fn merge_forbidden_paths(inherited: &[PathBuf], child: &[PathBuf]) -> Vec<PathBuf> {
-    let mut forbidden = inherited.to_vec();
-    forbidden.extend(child.iter().cloned());
-    forbidden.sort();
-    forbidden.dedup();
-    forbidden
 }

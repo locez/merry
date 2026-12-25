@@ -125,8 +125,7 @@ fn spawn_child_event() -> ModelEvent {
         ToolArguments::try_from(json!({
             "tasks": [{
                 "task": "Run the child permission task.",
-                "role": "review",
-                "write_scope": []
+                "role": "review"
             }]
         }))
         .expect("spawn arguments should be valid"),
