@@ -137,6 +137,9 @@ impl TuiState {
 
     pub(crate) fn toggle_comment_mode(&mut self) {
         self.comments.toggle();
+        if self.comments.is_active() {
+            self.shell_mode = false;
+        }
         self.pending_empty_input_quit = false;
     }
 
@@ -253,6 +256,9 @@ impl TuiState {
         }
         if let Some(title) = self.pending_edit_title() {
             return title;
+        }
+        if self.shell_mode {
+            return " Shell · Enter runs · Esc exits ".to_owned();
         }
         if !self.comments.is_active() {
             return self.primary_brand_badge().to_owned();
@@ -402,6 +408,7 @@ impl TuiState {
         }
         self.comments
             .set_pending(quote.to_owned(), item_index, occurrence);
+        self.shell_mode = false;
         self.pending_empty_input_quit = false;
     }
 

@@ -30,6 +30,8 @@ pub(crate) enum ControllerEffect {
         resume: Option<bool>,
     },
     FlushPendingInputs,
+    RunUserShell(String),
+    CancelUserShell,
     PasteImage,
     LoadCommandOutput(merry::events::ToolCallId),
     LoadArchiveSegment(u32),

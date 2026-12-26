@@ -7,12 +7,14 @@ use super::tool_editorial::{
     editorial_path_tool_line, editorial_tool_line, push_elapsed_meta_span, split_double_space_meta,
     tool_row, wrap_editorial_line,
 };
+use super::user_shell_rows::user_shell_command_lines;
 use crate::tui::{
     motion::{self, MotionClock},
     state::{CommandFailure, CommandView, TimelineItem, ToolOutputPreview, TuiState},
     text_wrap::{inline_code_spans, semantic_style, truncate_columns},
     theme::SemanticColor,
     transcript::TranscriptRow,
+    user_shell::CommandOutputSource,
 };
 use ratatui::{
     Frame,
@@ -101,12 +103,16 @@ pub(super) fn command_lines(
     view: &CommandView,
     region_width: u16,
 ) -> Vec<TranscriptRow> {
+    if view.is_user_shell() {
+        return user_shell_command_lines(state, view, region_width);
+    }
     match view {
         CommandView::Running {
             detail,
             started_at,
             live_preview,
             expanded,
+            ..
         } => {
             let title = running_command_title(state, detail, started_at.elapsed(), region_width);
             let mut rows = render_running_tool_lines(state, title, *expanded, region_width);
@@ -400,12 +406,22 @@ fn command_fold(state: &TuiState, view: &CommandView, region_width: u16) -> Opti
             started_at,
             live_preview,
             expanded,
+            user_shell,
         } => {
+            if let Some(live) = user_shell {
+                return live.has_output().then_some(*expanded);
+            }
             let wraps = running_command_title(state, detail, started_at.elapsed(), region_width)
                 .wraps_at(region_width);
             (live_preview.has_output() || wraps).then_some(*expanded)
         }
-        CommandView::Finished { expanded, .. } => {
+        CommandView::Finished {
+            expanded, source, ..
+        } => {
+            if let CommandOutputSource::LocalCaptured(capture) = source {
+                let has_body = !capture.stdout.is_empty() || !capture.stderr.is_empty();
+                return has_body.then_some(*expanded);
+            }
             finished_command_reveals_body(state, view, region_width).then_some(*expanded)
         }
     }
@@ -564,9 +580,12 @@ mod tests {
                 preview: ToolOutputPreview::new(["hello"].into_iter(), false),
                 command: "echo hello".to_owned(),
                 cwd: ".".to_owned(),
-                call_id: ToolCallId::new("call-fold-x0").unwrap(),
+                source: CommandOutputSource::RuntimeToolCall(
+                    ToolCallId::new("call-fold-x0").unwrap(),
+                ),
                 elapsed: None,
                 expanded: false,
+                user_shell_state: None,
             },
         });
         let content = Rect::new(0, 0, 30, 5);

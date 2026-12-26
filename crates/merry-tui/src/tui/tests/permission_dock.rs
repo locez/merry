@@ -234,9 +234,12 @@ fn minimized_peek_focus_allowlist_draft_isolation_and_osc7501_continuity() {
             preview: ToolOutputPreview::new(std::iter::empty(), false),
             command: "cargo check".to_owned(),
             cwd: ".".to_owned(),
-            call_id: merry::events::ToolCallId::new("cmd-1").expect("call id"),
+            source: crate::tui::user_shell::CommandOutputSource::RuntimeToolCall(
+                merry::events::ToolCallId::new("cmd-1").expect("call id"),
+            ),
             elapsed: None,
             expanded: false,
+            user_shell_state: None,
         },
     });
     state.push_timeline_item(TimelineItem::Assistant {
@@ -390,9 +393,12 @@ fn minimized_peek_focus_allowlist_draft_isolation_and_osc7501_continuity() {
             preview: ToolOutputPreview::new(std::iter::empty(), false),
             command: "cargo test".to_owned(),
             cwd: ".".to_owned(),
-            call_id: merry::events::ToolCallId::new("cmd-mac").expect("id"),
+            source: crate::tui::user_shell::CommandOutputSource::RuntimeToolCall(
+                merry::events::ToolCallId::new("cmd-mac").expect("id"),
+            ),
             elapsed: None,
             expanded: false,
+            user_shell_state: None,
         },
     });
     default_state.open_permission_review("req-mac".to_owned(), "details".to_owned());

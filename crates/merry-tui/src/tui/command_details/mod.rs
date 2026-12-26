@@ -1,7 +1,9 @@
 use crate::tui::{
     controller::ControllerEffect,
     overlay::{Overlay, OverlayKeyResult},
+    process_output::CapturedStream,
     state::{CommandView, TuiState},
+    user_shell::{CommandOutputSource, LocalShellCapture, UserShellContextState, UserShellId},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::events::ToolCallId;
@@ -10,7 +12,7 @@ pub(crate) use crate::tui::process_output::CapturedOutput;
 pub(crate) use layout::{details_pointer, handle_mouse_scroll, prepare_viewport};
 pub(crate) use render::render_details;
 
-mod ansi;
+pub(crate) mod ansi;
 mod highlight;
 mod layout;
 mod render;
@@ -136,8 +138,17 @@ impl CommandDetails {
 
     pub(crate) fn call_id(&self) -> Option<&ToolCallId> {
         match &self.view {
-            CommandView::Finished { call_id, .. } => Some(call_id),
-            CommandView::Running { .. } => None,
+            CommandView::Finished {
+                source: CommandOutputSource::RuntimeToolCall(call_id),
+                ..
+            } => Some(call_id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_user_shell_state(&mut self, next: UserShellContextState) {
+        if self.view.set_user_shell_state(next) {
+            self.layout = None;
         }
     }
 
@@ -239,6 +250,24 @@ impl CommandDetails {
                     OverlayKeyResult::Consumed
                 }
             },
+            KeyCode::Char('x' | 'X') => {
+                if self.view.user_shell_state() == Some(UserShellContextState::Staged)
+                    && let Some(id) = self.view.user_shell_id()
+                {
+                    OverlayKeyResult::UnstageUserShell(id)
+                } else {
+                    OverlayKeyResult::Consumed
+                }
+            }
+            KeyCode::Char('a' | 'A') => {
+                if self.view.user_shell_state() != Some(UserShellContextState::Staged)
+                    && let Some(id) = self.view.user_shell_id()
+                {
+                    OverlayKeyResult::QuoteUserShell(id)
+                } else {
+                    OverlayKeyResult::Consumed
+                }
+            }
             KeyCode::Up | KeyCode::Char('k' | 'K') => {
                 let scroll = self.active_scroll_mut();
                 *scroll = scroll.saturating_sub(1);
@@ -355,23 +384,85 @@ pub(crate) fn inspect_command(
         return ControllerEffect::None;
     }
     let location = indices[position];
-    let Some(view) = state.command_view_at(location) else {
+    open_command_at_location(state, location, indices.len(), preserve_compact_list)
+}
+
+/// Opens `CommandDetails` directly on a completed user `!` shell command by [`UserShellId`].
+pub(crate) fn inspect_user_shell(state: &mut TuiState, id: UserShellId) -> ControllerEffect {
+    let indices = finished_command_indices(state);
+    let Some(location) = indices.iter().copied().rfind(|&loc| {
+        state
+            .command_view_at(loc)
+            .and_then(CommandView::user_shell_id)
+            == Some(id)
+    }) else {
         return ControllerEffect::None;
     };
-    let mut details = CommandDetails::new(location, view.clone());
+    open_command_at_location(state, location, indices.len(), false)
+}
+
+fn open_command_at_location(
+    state: &mut TuiState,
+    location: CommandLocation,
+    total_commands: usize,
+    preserve_compact_list: bool,
+) -> ControllerEffect {
+    let Some(view) = state.command_view_at(location).cloned() else {
+        return ControllerEffect::None;
+    };
+    let source = match &view {
+        CommandView::Finished { source, .. } => source.clone(),
+        CommandView::Running { .. } => return ControllerEffect::None,
+    };
+    let mut details = CommandDetails::new(location, view);
     details.set_compact(
         matches!(
             state.viewport_profile().width,
             crate::tui::layout::WidthClass::Compact
         ),
-        indices.len() > 1,
+        total_commands > 1,
     );
     details.compact_list_open = preserve_compact_list;
-    let Some(call_id) = details.call_id().cloned() else {
-        return ControllerEffect::None;
-    };
-    state.open_command_details(details);
-    ControllerEffect::LoadCommandOutput(call_id)
+    match source {
+        CommandOutputSource::RuntimeToolCall(call_id) => {
+            state.open_command_details(details);
+            ControllerEffect::LoadCommandOutput(call_id)
+        }
+        CommandOutputSource::LocalCaptured(capture) => {
+            let output = captured_output_from_local_shell(&capture);
+            if let CapturedOutput::Process { stdout, stderr } = &output
+                && !stream_has_body(stdout)
+                && stream_has_body(stderr)
+            {
+                details.active_pane = StreamPane::Stderr;
+            }
+            details.output = DetailsOutput::Ready(output);
+            state.open_command_details(details);
+            ControllerEffect::None
+        }
+    }
+}
+
+fn captured_output_from_local_shell(capture: &LocalShellCapture) -> CapturedOutput {
+    let mut stdout_text = capture.stdout.clone();
+    if let Some(path) = &capture.log_path {
+        if !stdout_text.is_empty() && !stdout_text.ends_with('\n') {
+            stdout_text.push('\n');
+        }
+        stdout_text.push_str(&format!("[full log: {}]", path.display()));
+    }
+    CapturedOutput::Process {
+        stdout: CapturedStream {
+            text: stdout_text,
+            truncated: capture.stdout_truncated,
+            utf8: Some(true),
+        },
+        stderr: CapturedStream {
+            text: capture.stderr.clone(),
+            truncated: capture.stderr_truncated,
+            utf8: Some(true),
+        },
+    }
 }
 
 /// Ignores stale loads after closing the viewer or selecting a different command.

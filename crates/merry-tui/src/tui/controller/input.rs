@@ -11,7 +11,7 @@ use crate::tui::{
     overlay::Overlay,
     permission_dock::{PermissionDockKeyResult, PermissionDockMode},
     preferences::TuiPreferences,
-    state::{PendingEditCommit, TuiState},
+    state::{PendingDockItemId, PendingEditCommit, TuiState},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -20,6 +20,9 @@ pub(super) const TIMELINE_SCROLL_STEP: usize = 5;
 pub(crate) fn handle_key_action(action: KeyAction, state: &mut TuiState) -> ControllerEffect {
     if state.is_editing_pending() {
         match action {
+            KeyAction::CancelInputOrQuit if state.is_running_user_shell() => {
+                return ControllerEffect::CancelUserShell;
+            }
             KeyAction::Submit => return commit_pending_edit_effect(state),
             KeyAction::Interrupt | KeyAction::CancelInputOrQuit => {
                 return cancel_pending_edit_effect(state);
@@ -36,7 +39,9 @@ pub(crate) fn handle_key_action(action: KeyAction, state: &mut TuiState) -> Cont
     match action {
         KeyAction::Submit => dispatch_submit(state, ControllerEffect::Submit),
         KeyAction::CancelInputOrQuit => {
-            if state.discard_comment_draft() {
+            if state.is_running_user_shell() {
+                ControllerEffect::CancelUserShell
+            } else if state.discard_comment_draft() {
                 ControllerEffect::None
             } else if state.cancel_input_or_mark_quit() {
                 ControllerEffect::Quit
@@ -83,6 +88,10 @@ pub(crate) fn handle_key_action(action: KeyAction, state: &mut TuiState) -> Cont
             } else if state.is_interrupting() {
                 state.follow_latest();
                 state.repeat_stop_feedback();
+                ControllerEffect::None
+            } else if state.is_running_user_shell() {
+                ControllerEffect::CancelUserShell
+            } else if state.exit_shell_mode() {
                 ControllerEffect::None
             } else {
                 if !state.escape_comment_mode() {
@@ -177,6 +186,25 @@ pub(super) fn submit_input(
     state: &mut TuiState,
     submit: impl FnOnce(TuiSubmission) -> ControllerEffect,
 ) -> ControllerEffect {
+    if let Some(raw_cmd) = state.pending_user_shell_command() {
+        if state.is_running_user_shell() {
+            state.show_clipboard_feedback(
+                "Shell command already running — press Ctrl+C to stop".to_owned(),
+                true,
+            );
+            return ControllerEffect::None;
+        }
+        let trimmed = raw_cmd.trim();
+        if trimmed.is_empty() {
+            state.clear_input();
+            state.show_clipboard_feedback("Shell mode exited (empty command)".to_owned(), false);
+            return ControllerEffect::None;
+        }
+        let cmd = trimmed.to_owned();
+        state.clear_input();
+        state.follow_latest_if_detached();
+        return ControllerEffect::RunUserShell(cmd);
+    }
     if let Some(effect) = crate::tui::command_controller::slash_input_effect(state) {
         return effect;
     }
@@ -293,6 +321,11 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
     // Priority 2 (`Docked | FullScreen`) and Priority 3 (`MinimizedPeek`):
     // dedicated permission dock takes precedence over Composer, history search, and pending edits.
     if let Some(mode) = state.permission_dock().map(|dock| dock.mode()) {
+        if state.is_running_user_shell()
+            && resolve_command_action(state, key) == Some(KeyAction::CancelInputOrQuit)
+        {
+            return ControllerEffect::CancelUserShell;
+        }
         return match mode {
             PermissionDockMode::Docked | PermissionDockMode::FullScreen => {
                 handle_expanded_permission_key(key, state)
@@ -363,6 +396,16 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
     if !state.is_editing_pending()
         && key.code == KeyCode::Backspace
         && key.modifiers.is_empty()
+        && state.is_shell_mode()
+        && state.plain_input_text() == Some("")
+    {
+        state.exit_shell_mode();
+        return ControllerEffect::None;
+    }
+
+    if !state.is_editing_pending()
+        && key.code == KeyCode::Backspace
+        && key.modifiers.is_empty()
         && state.restore_last_comment()
     {
         return ControllerEffect::None;
@@ -374,6 +417,22 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+
+    if !state.is_editing_pending()
+        && !state.is_commenting()
+        && !state.is_shell_mode()
+        && state.plain_input_text() == Some("")
+        && key.code == KeyCode::Char('!')
+        && !ctrl
+        && !alt
+        && !super_key
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::HYPER | KeyModifiers::META)
+    {
+        state.enter_shell_mode();
+        return ControllerEffect::None;
+    }
 
     if key.code == KeyCode::Esc && key.modifiers.is_empty() && state.clear_input_selection() {
         return ControllerEffect::None;
@@ -605,8 +664,12 @@ fn pending_dock_key(key: KeyEvent, state: &mut TuiState) -> ControllerEffect {
             ControllerEffect::None
         }
         KeyCode::Char('c' | 'C') if ctrl_only => {
-            state.unfocus_pending_dock();
-            ControllerEffect::None
+            if state.is_running_user_shell() {
+                ControllerEffect::CancelUserShell
+            } else {
+                state.unfocus_pending_dock();
+                ControllerEffect::None
+            }
         }
         KeyCode::Up if plain => {
             state.move_pending_dock_selection(-1);
@@ -624,18 +687,40 @@ fn pending_dock_key(key: KeyEvent, state: &mut TuiState) -> ControllerEffect {
             state.move_pending_dock_selection(1);
             ControllerEffect::None
         }
-        KeyCode::Enter | KeyCode::Char('e' | 'E') if plain => state
-            .selected_pending_item_id()
-            .and_then(|id| state.begin_pending_edit(id))
-            .filter(|&needs_pause| needs_pause)
-            .map_or(ControllerEffect::None, |_| {
-                ControllerEffect::SetPendingPaused(true)
-            }),
-        KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('x' | 'X') if plain => state
-            .remove_selected_pending_item()
-            .map_or(ControllerEffect::None, |id| {
-                ControllerEffect::RemovePendingInput { id, resume: None }
-            }),
+        KeyCode::Enter | KeyCode::Char('e' | 'E' | 'v' | 'V') if plain => {
+            match (key.code, state.selected_pending_dock_item()) {
+                (
+                    KeyCode::Enter | KeyCode::Char('v' | 'V'),
+                    Some(PendingDockItemId::UserShell(id)),
+                ) => {
+                    state.unfocus_pending_dock();
+                    crate::tui::command_details::inspect_user_shell(state, id)
+                }
+                (
+                    KeyCode::Enter | KeyCode::Char('e' | 'E'),
+                    Some(PendingDockItemId::PendingMessage(id)),
+                ) => state
+                    .begin_pending_edit(id)
+                    .filter(|&needs_pause| needs_pause)
+                    .map_or(ControllerEffect::None, |_| {
+                        ControllerEffect::SetPendingPaused(true)
+                    }),
+                _ => ControllerEffect::None,
+            }
+        }
+        KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('x' | 'X') if plain => {
+            match state.selected_pending_dock_item() {
+                Some(PendingDockItemId::UserShell(id)) => {
+                    state.unstage_user_shell(id);
+                    ControllerEffect::None
+                }
+                Some(PendingDockItemId::PendingMessage(id)) => {
+                    state.remove_pending_item_preview(id);
+                    ControllerEffect::RemovePendingInput { id, resume: None }
+                }
+                None => ControllerEffect::None,
+            }
+        }
         KeyCode::Char('s' | 'S') if plain => {
             if state.queue_preview().paused
                 && state.has_queue_preview_items()

@@ -97,12 +97,15 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
     let surface_bg = state.theme().bg_color(SemanticColor::SurfaceSubtle);
     let surface_style = surface_bg.map_or_else(Style::default, |bg| Style::default().bg(bg));
     let border_style = semantic_style(state, SemanticColor::Border);
-    let prompt_color =
-        if state.is_commenting() || state.plan().is_plan_mode_on() || state.is_editing_pending() {
-            SemanticColor::Warning
-        } else {
-            SemanticColor::Focus
-        };
+    let prompt_color = if state.is_shell_mode()
+        || state.is_commenting()
+        || state.plan().is_plan_mode_on()
+        || state.is_editing_pending()
+    {
+        SemanticColor::Warning
+    } else {
+        SemanticColor::Focus
+    };
     let prompt_style = semantic_style(state, prompt_color)
         .add_modifier(Modifier::BOLD)
         .patch(surface_style);
@@ -129,11 +132,16 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
 
         if !text_rect.is_empty() {
             let max_input_rows = usize::from(text_rect.height).max(1);
-            // Render prompt glyph `❯` directly before the first editable text row.
+            // Render prompt glyph (`!` in shell mode, `❯` otherwise) before the first row.
             if prefix_width >= 2 && text_rect.x >= 2 {
                 let prompt_x = text_rect.x.saturating_sub(2);
                 let cell = &mut frame.buffer_mut()[(prompt_x, text_rect.y)];
-                cell.set_symbol("❯");
+                let glyph = if state.is_shell_mode() && state.history_search().is_none() {
+                    "!"
+                } else {
+                    "❯"
+                };
+                cell.set_symbol(glyph);
                 cell.set_style(prompt_style);
             }
 
@@ -153,7 +161,7 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
                     let query_lines = styled_input_lines(
                         state,
                         &query_viewport.text,
-                        &query_viewport.image_placeholders,
+                        &query_viewport.highlighted_placeholders,
                         &query_viewport.row_selections,
                         surface_style,
                     );
@@ -178,6 +186,8 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
             } else if state.plain_input_text() == Some("") {
                 let hint = if state.is_editing_pending() {
                     "Empty removes pending message · Enter confirms · Esc cancels"
+                } else if state.is_shell_mode() {
+                    "Run a shell command…"
                 } else if state.is_commenting() {
                     "Add comment…"
                 } else if state.plan().is_plan_mode_on() {
@@ -192,7 +202,7 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
                 let input_lines = styled_input_lines(
                     state,
                     &input_viewport.text,
-                    &input_viewport.image_placeholders,
+                    &input_viewport.highlighted_placeholders,
                     &input_viewport.row_selections,
                     surface_style,
                 );
@@ -356,7 +366,7 @@ fn render_top_hairline(frame: &mut Frame<'_>, state: &TuiState, area: Rect, bord
 pub(crate) fn styled_input_lines(
     state: &TuiState,
     text: &str,
-    image_placeholders: &[String],
+    highlighted_placeholders: &[String],
     row_selections: &[Option<std::ops::Range<usize>>],
     surface_style: Style,
 ) -> Vec<Line<'static>> {
@@ -364,7 +374,13 @@ pub(crate) fn styled_input_lines(
         .enumerate()
         .map(|(index, line)| {
             let selection = row_selections.get(index).and_then(|sel| sel.as_ref());
-            styled_input_line(state, line, image_placeholders, selection, surface_style)
+            styled_input_line(
+                state,
+                line,
+                highlighted_placeholders,
+                selection,
+                surface_style,
+            )
         })
         .collect()
 }
@@ -372,12 +388,12 @@ pub(crate) fn styled_input_lines(
 fn styled_input_line(
     state: &TuiState,
     line: &str,
-    image_placeholders: &[String],
+    highlighted_placeholders: &[String],
     selection: Option<&std::ops::Range<usize>>,
     surface_style: Style,
 ) -> Line<'static> {
     let normal = semantic_style(state, SemanticColor::Assistant).patch(surface_style);
-    let image = semantic_style(state, SemanticColor::Status)
+    let chip = semantic_style(state, SemanticColor::Status)
         .add_modifier(Modifier::BOLD)
         .patch(surface_style);
     let selected_patch = match state.theme().bg_color(SemanticColor::SelectionBackground) {
@@ -388,7 +404,7 @@ fn styled_input_line(
     let mut cursor = 0;
 
     while cursor < line.len() {
-        let Some((start, placeholder)) = image_placeholders
+        let Some((start, placeholder)) = highlighted_placeholders
             .iter()
             .filter_map(|placeholder| {
                 line[cursor..]
@@ -422,7 +438,7 @@ fn styled_input_line(
             &mut spans,
             line,
             start..start + placeholder.len(),
-            image,
+            chip,
             selected_patch,
             selection,
         );

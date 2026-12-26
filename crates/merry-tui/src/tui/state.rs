@@ -9,13 +9,15 @@ use crate::tui::{
     text_interaction::TextSelection,
     theme::TuiTheme,
     todo_dock::TodoDockState,
+    user_shell::UserShellId,
 };
 use clipboard::ClipboardFeedback;
 use lifecycle::StopFeedbackState;
 use merry::events::{AgentRunState, SessionUsage};
 use overlays::OverlayState;
 pub(crate) use pending_queue::{
-    MAX_PENDING_VISIBLE_ITEMS, PendingDockFocus, PendingEditCommit, PendingEditSession,
+    MAX_PENDING_VISIBLE_ITEMS, PendingDockFocus, PendingDockItemId, PendingEditCommit,
+    PendingEditSession, StagedUserShell,
 };
 use std::{
     collections::BTreeMap,
@@ -29,7 +31,7 @@ pub(crate) use views::{
     CommandFailure, CommandView, LiveCommandOutput, MAX_EXPANDED_PATCH_LINES, PatchChangeView,
     PatchLineKind, PatchLineView, PatchOperationView, QueuePreviewState, SubagentCrewNotice,
     SubagentCrewNoticeKind, SubagentCrewView, TimelineItem, ToolBatchChild, ToolBatchChildKind,
-    ToolBatchChildStatus, ToolBatchView, ToolOutputPreview,
+    ToolBatchChildStatus, ToolBatchView, ToolOutputPreview, UserShellRunning,
 };
 
 mod archive_paging;
@@ -88,6 +90,9 @@ pub(crate) struct TuiState {
     configured_theme: TuiTheme,
     theme: TuiTheme,
     input: TextInput,
+    shell_mode: bool,
+    running_user_shell: Option<UserShellId>,
+    staged_user_shells: Vec<StagedUserShell>,
     viewport_size: ratatui::layout::Size,
     /// Inner composer width from the last layout. Zero means keys use logical lines.
     composer_columns: usize,
@@ -211,6 +216,9 @@ impl TuiState {
             configured_theme: theme.clone(),
             theme,
             input: TextInput::default(),
+            shell_mode: false,
+            running_user_shell: None,
+            staged_user_shells: Vec::new(),
             viewport_size: ratatui::layout::Size::new(100, 30),
             composer_columns: 0,
             composer_mouse_selecting: false,

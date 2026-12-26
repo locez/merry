@@ -24,7 +24,7 @@ const MAX_UNDO_HISTORY: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TextInputViewport {
     pub(crate) text: String,
-    pub(crate) image_placeholders: Vec<String>,
+    pub(crate) highlighted_placeholders: Vec<String>,
     /// Optional byte range inside each visible row that is currently selected.
     pub(crate) row_selections: Vec<Option<Range<usize>>>,
     pub(crate) cursor_column: usize,
@@ -36,7 +36,7 @@ impl TextInputViewport {
     fn empty() -> Self {
         Self {
             text: String::new(),
-            image_placeholders: Vec::new(),
+            highlighted_placeholders: Vec::new(),
             row_selections: vec![None],
             cursor_column: 0,
             cursor_row: 0,
@@ -179,7 +179,7 @@ impl TextInput {
             (s < e).then_some((s - start_byte)..(e - start_byte))
         });
         TextInputViewport {
-            image_placeholders: self.image_placeholders_in(&visible),
+            highlighted_placeholders: self.highlighted_placeholders_in(&visible),
             row_selections: vec![row_sel],
             text: visible,
             cursor_column,
@@ -214,7 +214,7 @@ impl TextInput {
         }
         let text = lines.join("\n");
         TextInputViewport {
-            image_placeholders: self.image_placeholders_in(&text),
+            highlighted_placeholders: self.highlighted_placeholders_in(&text),
             row_selections,
             text,
             cursor_column: column,
@@ -621,8 +621,32 @@ impl TextInput {
             .map(|value| value.text)
     }
 
+    #[cfg(test)]
     pub(crate) fn take_submission(&mut self) -> Result<Option<TuiSubmission>, RuntimeError> {
-        let text = self.rendered_text(true);
+        self.take_submission_with_prefix(&[])
+    }
+
+    pub(crate) fn take_submission_with_prefix(
+        &mut self,
+        prefix_blocks: &[&str],
+    ) -> Result<Option<TuiSubmission>, RuntimeError> {
+        let body = self.rendered_text(true);
+        let mut text = String::new();
+        for block in prefix_blocks {
+            if block.trim().is_empty() {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(block);
+        }
+        if !body.trim().is_empty() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&body);
+        }
         if text.trim().is_empty() {
             return Ok(None);
         }
@@ -706,7 +730,7 @@ impl TextInput {
         input_elements::expanded_edit_range(&self.elements, range)
     }
 
-    fn image_placeholders_in(&self, visible_text: &str) -> Vec<String> {
+    fn highlighted_placeholders_in(&self, visible_text: &str) -> Vec<String> {
         input_elements::highlighted_placeholders_in(&self.elements, visible_text)
     }
 

@@ -135,6 +135,8 @@ pub(crate) enum OverlayKeyResult {
     Consumed,
     PreviousCommand,
     NextCommand,
+    UnstageUserShell(super::user_shell::UserShellId),
+    QuoteUserShell(super::user_shell::UserShellId),
     CopyText(String),
     Close,
     Back,

@@ -1,10 +1,14 @@
-use merry::events::{QueuedInputsView, ToolCallId};
-use std::time::Duration;
+use crate::tui::user_shell::{
+    CommandOutputSource, LocalShellCapture, UserShellContextState, UserShellId,
+};
+use merry::events::{QueuedInputsView, ToolOutputStream};
+use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 const TOOL_PREVIEW_MAX_LINES: usize = 5;
 const LIVE_OUTPUT_MAX_LINES: usize = 8;
 const TOOL_PREVIEW_MAX_LINE_CHARS: usize = 180;
+const USER_SHELL_LIVE_BUFFER_BYTES: usize = 64 * 1024;
 /// Maximum diff lines stored and rendered per file in a timeline patch preview.
 pub(crate) const MAX_EXPANDED_PATCH_LINES: usize = 60;
 
@@ -99,6 +103,63 @@ impl LiveCommandOutput {
     }
 }
 
+/// Live streaming buffer for a running user `!` shell command (64 KiB cap per stream).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UserShellRunning {
+    pub(crate) id: UserShellId,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr_truncated: bool,
+}
+
+impl UserShellRunning {
+    pub(crate) fn new(id: UserShellId) -> Self {
+        Self {
+            id,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    pub(crate) fn append(&mut self, stream: ToolOutputStream, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let (buf, truncated) = match stream {
+            ToolOutputStream::Stdout => (&mut self.stdout, &mut self.stdout_truncated),
+            ToolOutputStream::Stderr => (&mut self.stderr, &mut self.stderr_truncated),
+        };
+        buf.push_str(delta);
+        if buf.len() > USER_SHELL_LIVE_BUFFER_BYTES {
+            let drop_to = buf.ceil_char_boundary(buf.len() - USER_SHELL_LIVE_BUFFER_BYTES);
+            buf.drain(..drop_to);
+            *truncated = true;
+        }
+    }
+
+    pub(crate) fn has_output(&self) -> bool {
+        !self.stdout.is_empty() || !self.stderr.is_empty()
+    }
+
+    /// Populates empty streams of a cancelled capture from already-streamed partial output.
+    pub(crate) fn apply_to_cancelled(&self, capture: &mut LocalShellCapture) {
+        if !capture.cancelled {
+            return;
+        }
+        if capture.stdout.is_empty() && !self.stdout.is_empty() {
+            capture.stdout = self.stdout.clone();
+            capture.stdout_truncated |= self.stdout_truncated;
+        }
+        if capture.stderr.is_empty() && !self.stderr.is_empty() {
+            capture.stderr = self.stderr.clone();
+            capture.stderr_truncated |= self.stderr_truncated;
+        }
+    }
+}
+
 /// Projects command lifecycle events without owning process execution or runtime state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CommandView {
@@ -106,8 +167,9 @@ pub(crate) enum CommandView {
         detail: String,
         started_at: Instant,
         live_preview: LiveCommandOutput,
-        /// Presentation fold. Starts collapsed and opens on click when live output exists.
+        /// Presentation fold. AI commands start collapsed; user `!` commands start expanded.
         expanded: bool,
+        user_shell: Option<UserShellRunning>,
     },
     Finished {
         detail: String,
@@ -116,11 +178,64 @@ pub(crate) enum CommandView {
         preview: ToolOutputPreview,
         command: String,
         cwd: String,
-        call_id: ToolCallId,
+        source: CommandOutputSource,
         elapsed: Option<Duration>,
-        /// Presentation fold. Finished commands start closed and open on click.
+        /// Presentation fold. AI commands start closed; user `!` commands start expanded.
         expanded: bool,
+        user_shell_state: Option<UserShellContextState>,
     },
+}
+
+impl CommandView {
+    pub(crate) fn is_user_shell(&self) -> bool {
+        self.user_shell_id().is_some()
+    }
+
+    pub(crate) fn user_shell_id(&self) -> Option<UserShellId> {
+        match self {
+            Self::Running {
+                user_shell: Some(live),
+                ..
+            } => Some(live.id),
+            Self::Finished {
+                source: CommandOutputSource::LocalCaptured(c),
+                ..
+            } => Some(c.id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn local_capture(&self) -> Option<&Arc<LocalShellCapture>> {
+        match self {
+            Self::Finished {
+                source: CommandOutputSource::LocalCaptured(c),
+                ..
+            } => Some(c),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn user_shell_state(&self) -> Option<UserShellContextState> {
+        match self {
+            Self::Finished {
+                user_shell_state, ..
+            } => *user_shell_state,
+            Self::Running { .. } => None,
+        }
+    }
+
+    pub(crate) fn set_user_shell_state(&mut self, next: UserShellContextState) -> bool {
+        if let Self::Finished {
+            user_shell_state: Some(cur),
+            ..
+        } = self
+            && *cur != next
+        {
+            *cur = next;
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +408,19 @@ pub(crate) enum TimelineItem {
     ToolBatch(ToolBatchView),
     /// Cohesive Main Crew Card absorbing `spawn_subagents` and spawned children.
     SubagentCrew(SubagentCrewView),
+}
+
+impl TimelineItem {
+    pub(crate) fn is_user_shell(&self) -> bool {
+        matches!(self, Self::Command { view } if view.is_user_shell())
+    }
+
+    pub(crate) fn user_shell_id(&self) -> Option<UserShellId> {
+        match self {
+            Self::Command { view } => view.user_shell_id(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

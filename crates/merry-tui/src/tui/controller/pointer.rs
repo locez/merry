@@ -129,6 +129,18 @@ fn apply_pending_queue_pointer(
             state.follow_latest_if_detached();
             ControllerEffect::FlushPendingInputs
         }
+        PendingQueuePointer::InspectShell(id) => {
+            state.unfocus_pending_dock();
+            crate::tui::command_details::inspect_user_shell(state, id)
+        }
+        PendingQueuePointer::UnstageShell(id) => {
+            state.unstage_user_shell(id);
+            ControllerEffect::None
+        }
+        PendingQueuePointer::ClearShells => {
+            state.clear_staged_user_shells();
+            ControllerEffect::None
+        }
     }
 }
 
@@ -477,6 +489,22 @@ fn handle_mouse_input_inner(
                         }
                     }
                     return ControllerEffect::None;
+                }
+                crate::tui::render::TimelineMouseDown::UserShellAction(action) => {
+                    use crate::tui::render::UserShellCardAction;
+                    return match action {
+                        UserShellCardAction::Unstage(id) => {
+                            state.unstage_user_shell(id);
+                            ControllerEffect::None
+                        }
+                        UserShellCardAction::Quote(id) => {
+                            state.insert_shell_quote(id);
+                            ControllerEffect::None
+                        }
+                        UserShellCardAction::Inspect(id) => {
+                            crate::tui::command_details::inspect_user_shell(state, id)
+                        }
+                    };
                 }
                 crate::tui::render::TimelineMouseDown::Select(selection) => {
                     state.begin_text_selection(selection);

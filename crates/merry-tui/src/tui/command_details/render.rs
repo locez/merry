@@ -15,6 +15,7 @@ use crate::tui::{
     state::{CommandFailure, CommandView, TuiState},
     text_wrap::semantic_style,
     theme::SemanticColor,
+    user_shell::UserShellContextState,
 };
 use ratatui::{
     Frame,
@@ -256,7 +257,8 @@ fn border_color_for_view(view: &CommandView) -> SemanticColor {
 }
 
 fn details_modal_title(view: &CommandView, place: HistoryPlace) -> String {
-    let base = format!("Command {}", place.label());
+    let prefix = if view.is_user_shell() { "! " } else { "" };
+    let base = format!("{prefix}Command {}", place.label());
     let CommandView::Finished {
         exit_code,
         failure,
@@ -364,8 +366,10 @@ fn history_row_line(
     } else {
         SELECTION_INACTIVE
     };
+    let is_shell = view.is_user_shell();
     let num = format!("{ordinal} ");
-    let prefix_width = 2 + num.len() + 2;
+    let shell_prefix_w = if is_shell { 2 } else { 0 };
+    let prefix_width = 2 + num.len() + 2 + shell_prefix_w;
     let cmd_max = row_width.saturating_sub(prefix_width);
     let mut truncated = truncate_columns(&label, cmd_max);
     if selected {
@@ -386,17 +390,28 @@ fn history_row_line(
     };
     let mut num_s = semantic_style(state, SemanticColor::Muted);
     let mut icon_s = semantic_style(state, icon_color).add_modifier(Modifier::BOLD);
+    let mut shell_s = semantic_style(state, SemanticColor::Warning).add_modifier(Modifier::BOLD);
     if selected && let Some(bg) = state.theme().bg_color(SemanticColor::SelectionBackground) {
-        for style in [&mut marker_s, &mut num_s, &mut icon_s, &mut text_s] {
+        for style in [
+            &mut marker_s,
+            &mut num_s,
+            &mut icon_s,
+            &mut shell_s,
+            &mut text_s,
+        ] {
             *style = style.bg(bg);
         }
     }
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(marker, marker_s),
         Span::styled(num, num_s),
         Span::styled(format!("{icon} "), icon_s),
-        Span::styled(truncated, text_s),
-    ])
+    ];
+    if is_shell {
+        spans.push(Span::styled("! ", shell_s));
+    }
+    spans.push(Span::styled(truncated, text_s));
+    Line::from(spans)
 }
 
 fn render_footer_chips(
@@ -406,7 +421,7 @@ fn render_footer_chips(
     place: HistoryPlace,
     chips_rect: Rect,
 ) {
-    let actions = footer_actions(place);
+    let actions = footer_actions(place, &details.view);
     let mut spans = Vec::new();
     for (index, action) in actions.into_iter().enumerate() {
         if index > 0 {
@@ -419,6 +434,8 @@ fn render_footer_chips(
             FooterChipAction::CopyOutput if matches!(details.output, DetailsOutput::Ready(_)) => {
                 (SemanticColor::ToolKeyword, false)
             }
+            FooterChipAction::UnstageShell => (SemanticColor::Warning, false),
+            FooterChipAction::QuoteShell => (SemanticColor::Focus, false),
             FooterChipAction::Close => (SemanticColor::Muted, false),
             _ => (SemanticColor::Muted, true),
         };
@@ -444,23 +461,31 @@ pub(super) fn footer_hints(
             |key| format!("{key} / Esc close"),
         );
 
+    let shell_hint = match details.view.user_shell_state() {
+        Some(UserShellContextState::Staged) => " · x unstage",
+        Some(UserShellContextState::Local | UserShellContextState::Sent) => " · a quote",
+        None => "",
+    };
     let muted = semantic_style(state, SemanticColor::Muted);
     let mut hints = if details.is_compact_list_open() {
         vec![Line::styled("↑/↓ select · Enter open · Esc close", muted)]
     } else if width < 48 {
         vec![
             Line::styled("←/→ cmd · Tab pane · ↑/↓ scroll", muted),
-            Line::styled(format!("{close} · C/Y copy"), muted),
+            Line::styled(format!("{close} · C/Y copy{shell_hint}"), muted),
         ]
     } else if width < 82 {
         vec![
-            Line::styled("←/→ switch · Tab pane · ↑/↓/wheel · C/Y copy", muted),
+            Line::styled(
+                format!("←/→ switch · Tab pane · ↑/↓/wheel · C/Y copy{shell_hint}"),
+                muted,
+            ),
             Line::styled(close, muted),
         ]
     } else {
         vec![Line::styled(
             format!(
-                "←/→ switch · Tab pane · ↑/↓ or wheel scroll · C copy command · Y copy output · {close}"
+                "←/→ switch · Tab pane · ↑/↓ or wheel scroll · C copy command · Y copy output{shell_hint} · {close}"
             ),
             muted,
         )]

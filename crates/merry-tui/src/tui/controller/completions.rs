@@ -6,8 +6,10 @@ use crate::tui::{
     input::DraftImage,
     projector::TuiProjector,
     state::{TimelineItem, TuiState},
+    user_shell::{LocalShellCapture, UserShellId},
 };
 use merry::coding::RuntimeAgentError;
+use merry::events::ToolOutputStream;
 
 /// Unified one-shot background completion delivered back to the controller loop.
 pub(in crate::tui) enum ControllerCompletion {
@@ -39,6 +41,15 @@ pub(in crate::tui) enum ControllerCompletion {
         result: Result<(), String>,
     },
     ModelCardsRefresh(Result<merry_app::model_cards::ModelCardsRefreshOutcome, String>),
+    UserShellOutput {
+        id: UserShellId,
+        stream: ToolOutputStream,
+        delta: String,
+    },
+    UserShellFinished {
+        id: UserShellId,
+        result: Result<LocalShellCapture, String>,
+    },
 }
 
 impl ControllerCompletion {
@@ -138,6 +149,13 @@ impl ControllerCompletion {
             }
             Self::ModelCardsRefresh(result) => {
                 model_cards::apply_model_cards_refresh_outcome(result, state);
+                true
+            }
+            Self::UserShellOutput { id, stream, delta } => {
+                state.append_user_shell_output(id, stream, &delta)
+            }
+            Self::UserShellFinished { id, result } => {
+                state.finish_user_shell(id, result);
                 true
             }
         }

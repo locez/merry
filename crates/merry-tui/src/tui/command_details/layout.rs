@@ -23,6 +23,7 @@ use crate::tui::{
     state::{CommandFailure, CommandView, TuiState},
     text_wrap::{StyledTextPart, semantic_style, wrap_styled_parts_preserving_leading_whitespace},
     theme::SemanticColor,
+    user_shell::UserShellContextState,
 };
 use ratatui::{
     layout::{Position, Rect},
@@ -52,6 +53,8 @@ pub(super) enum FooterChipAction {
     Next,
     CopyCommand,
     CopyOutput,
+    UnstageShell,
+    QuoteShell,
     Close,
 }
 
@@ -62,6 +65,8 @@ impl FooterChipAction {
             Self::Next => "Next ▶",
             Self::CopyCommand => "Copy cmd",
             Self::CopyOutput => "Copy out",
+            Self::UnstageShell => "× 移出待发",
+            Self::QuoteShell => "+ 引用",
             Self::Close => "Close",
         }
     }
@@ -72,6 +77,8 @@ impl FooterChipAction {
             Self::Next => OverlayPointer::CommandNext,
             Self::CopyCommand => OverlayPointer::CommandCopyCommand,
             Self::CopyOutput => OverlayPointer::CommandCopyOutput,
+            Self::UnstageShell => OverlayPointer::CommandUnstageShell,
+            Self::QuoteShell => OverlayPointer::CommandQuoteShell,
             Self::Close => OverlayPointer::CommandClose,
         }
     }
@@ -117,22 +124,23 @@ pub(super) struct DetailSplit {
     pub(super) output: OutputPanes,
 }
 
-pub(super) fn footer_actions(place: HistoryPlace) -> Vec<FooterChipAction> {
+pub(super) fn footer_actions(place: HistoryPlace, view: &CommandView) -> Vec<FooterChipAction> {
+    let mut actions = Vec::with_capacity(6);
     if place.show_navigation() {
-        vec![
-            FooterChipAction::Previous,
-            FooterChipAction::Next,
-            FooterChipAction::CopyCommand,
-            FooterChipAction::CopyOutput,
-            FooterChipAction::Close,
-        ]
-    } else {
-        vec![
-            FooterChipAction::CopyCommand,
-            FooterChipAction::CopyOutput,
-            FooterChipAction::Close,
-        ]
+        actions.push(FooterChipAction::Previous);
+        actions.push(FooterChipAction::Next);
     }
+    actions.push(FooterChipAction::CopyCommand);
+    actions.push(FooterChipAction::CopyOutput);
+    match view.user_shell_state() {
+        Some(UserShellContextState::Staged) => actions.push(FooterChipAction::UnstageShell),
+        Some(UserShellContextState::Local | UserShellContextState::Sent) => {
+            actions.push(FooterChipAction::QuoteShell);
+        }
+        None => {}
+    }
+    actions.push(FooterChipAction::Close);
+    actions
 }
 
 pub(super) fn history_scroll_offset(current: usize, total: usize, visible: usize) -> usize {
@@ -606,7 +614,10 @@ pub(crate) fn details_pointer(
     if let Some(chips_rect) = layout_regions.chips_row
         && chips_rect.contains(position)
     {
-        let actions = footer_actions(HistoryPlace::resolve(state, details.timeline_index));
+        let actions = footer_actions(
+            HistoryPlace::resolve(state, details.timeline_index),
+            &details.view,
+        );
         let labels = actions
             .iter()
             .map(|action| action.label())

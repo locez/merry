@@ -54,6 +54,8 @@ pub(crate) enum OverlayPointer {
     CommandNext,
     CommandCopyCommand,
     CommandCopyOutput,
+    CommandUnstageShell,
+    CommandQuoteShell,
     CommandClose,
     CommandBackToList,
     CommandSelect(usize),

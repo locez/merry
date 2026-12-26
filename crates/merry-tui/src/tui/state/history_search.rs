@@ -52,10 +52,13 @@ impl TuiState {
         if let Some(search) = self.history_search.as_mut() {
             search.older();
         } else {
-            let search = crate::tui::input::HistorySearch::start(
-                self.input_history.entries(),
-                self.input.history_text(),
-            );
+            let draft = if self.shell_mode {
+                format!("!{}", self.input.history_text())
+            } else {
+                self.input.history_text()
+            };
+            let search =
+                crate::tui::input::HistorySearch::start(self.input_history.entries(), draft);
             self.history_search = Some(search);
         }
     }
@@ -117,6 +120,7 @@ impl TuiState {
         {
             self.input_history.adopt_match(index, search.into_draft());
             self.input.replace_text(matched_text);
+            self.sync_shell_mode_from_recalled_input();
         }
         self.refresh_completion_menu();
     }

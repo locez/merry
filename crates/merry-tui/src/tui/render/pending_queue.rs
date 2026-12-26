@@ -8,9 +8,10 @@
 use crate::tui::{
     keymap::KeyAction,
     render::composer::{composer_side_pad_str, composer_side_padding},
-    state::{MAX_PENDING_VISIBLE_ITEMS, TuiState},
+    state::{MAX_PENDING_VISIBLE_ITEMS, StagedUserShell, TuiState},
     text_wrap::{semantic_style, truncate_columns},
     theme::SemanticColor,
+    user_shell::UserShellId,
 };
 use ratatui::{
     Frame,
@@ -23,7 +24,9 @@ use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 
 const SEND_CHIP_TEXT: &str = "[Send]";
+const CLEAR_SHELL_CHIP_TEXT: &str = "[Clear shell]";
 const EDIT_CHIP_TEXT: &str = "[edit]";
+const VIEW_CHIP_TEXT: &str = "[view]";
 const SAVE_CHIP_TEXT: &str = "[Save]";
 const REMOVE_CHIP_TEXT: &str = "[×]";
 const DOCK_SELECTED_MARKER: &str = "▸ ";
@@ -35,31 +38,50 @@ pub(crate) enum PendingQueuePointer {
     Remove(u64),
     SaveEdit,
     SendAll,
+    InspectShell(UserShellId),
+    UnstageShell(UserShellId),
+    ClearShells,
 }
 
 /// Unified row model for the pending-send dock, keeping layout, scrolling, and
 /// pointer hit-testing independent of specific item kinds.
-struct PendingDockRow<'a> {
-    id: u64,
-    ordinal: usize,
-    text: &'a str,
-    is_editing: bool,
+enum PendingDockRow<'a> {
+    Shell(&'a StagedUserShell),
+    Message {
+        id: u64,
+        ordinal: usize,
+        text: &'a str,
+        is_editing: bool,
+    },
+}
+
+impl PendingDockRow<'_> {
+    fn is_editing(&self) -> bool {
+        matches!(
+            self,
+            Self::Message {
+                is_editing: true,
+                ..
+            }
+        )
+    }
 }
 
 fn collect_dock_rows(state: &TuiState) -> Vec<PendingDockRow<'_>> {
     let editing_id = state.editing_pending_id();
-    state
-        .queue_preview()
-        .items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| PendingDockRow {
+    let mut rows = Vec::with_capacity(state.pending_dock_len());
+    for shell in state.staged_user_shells() {
+        rows.push(PendingDockRow::Shell(shell));
+    }
+    for (index, item) in state.queue_preview().items.iter().enumerate() {
+        rows.push(PendingDockRow::Message {
             id: item.id,
             ordinal: index + 1,
             text: item.text.as_str(),
             is_editing: editing_id == Some(item.id),
-        })
-        .collect()
+        });
+    }
+    rows
 }
 
 /// Desired row height for the pending-send dock (`0` when empty).
@@ -152,10 +174,16 @@ pub(crate) fn pending_queue_pointer_at(
     }
 
     if position.y == region.y {
-        if let Some(send_rect) = send_chip_rect(state, region)
-            && send_rect.contains(position)
+        let (clear_shell_rect, send_rect) = header_chip_rects(state, region);
+        if let Some(rect) = send_rect
+            && rect.contains(position)
         {
             return Some(PendingQueuePointer::SendAll);
+        }
+        if let Some(rect) = clear_shell_rect
+            && rect.contains(position)
+        {
+            return Some(PendingQueuePointer::ClearShells);
         }
         return None;
     }
@@ -170,22 +198,32 @@ pub(crate) fn pending_queue_pointer_at(
     let row_rect = Rect::new(region.x, position.y, region.width, 1);
     let (primary_chip, remove_chip) = row_action_rects(row_rect);
 
-    if let Some(remove) = remove_chip
-        && remove.contains(position)
-    {
-        return Some(PendingQueuePointer::Remove(item.id));
-    }
-
-    if item.is_editing {
-        if let Some(save) = primary_chip
-            && save.contains(position)
-        {
-            return Some(PendingQueuePointer::SaveEdit);
+    match item {
+        PendingDockRow::Shell(shell) => {
+            if let Some(remove) = remove_chip
+                && remove.contains(position)
+            {
+                return Some(PendingQueuePointer::UnstageShell(shell.id));
+            }
+            Some(PendingQueuePointer::InspectShell(shell.id))
         }
-        return None;
+        PendingDockRow::Message { id, is_editing, .. } => {
+            if let Some(remove) = remove_chip
+                && remove.contains(position)
+            {
+                return Some(PendingQueuePointer::Remove(*id));
+            }
+            if *is_editing {
+                if let Some(save) = primary_chip
+                    && save.contains(position)
+                {
+                    return Some(PendingQueuePointer::SaveEdit);
+                }
+                return None;
+            }
+            Some(PendingQueuePointer::Edit(*id))
+        }
     }
-
-    Some(PendingQueuePointer::Edit(item.id))
 }
 
 fn render_header_row(
@@ -196,11 +234,38 @@ fn render_header_row(
     surface_style: Style,
 ) {
     let queue = state.queue_preview();
-    let count = rows.len();
+    let msg_count = queue.items.len();
+    let shell_count = state.staged_user_shells().len();
     let pad = composer_side_pad_str(row.width);
-    let editing_position = rows.iter().find(|item| item.is_editing).map(|i| i.ordinal);
+    let editing_position = rows.iter().find_map(|item| match item {
+        PendingDockRow::Message {
+            ordinal,
+            is_editing: true,
+            ..
+        } => Some(*ordinal),
+        _ => None,
+    });
 
-    let title = format!("{pad}Pending ({count})");
+    let title = match (msg_count, shell_count) {
+        (m, 0) => format!("{pad}Pending ({m})"),
+        (0, s) => {
+            let noun = if s == 1 {
+                "shell output"
+            } else {
+                "shell outputs"
+            };
+            format!("{pad}Pending · {s} {noun}")
+        }
+        (m, s) => {
+            let msg_noun = if m == 1 { "message" } else { "messages" };
+            let shell_noun = if s == 1 {
+                "shell output"
+            } else {
+                "shell outputs"
+            };
+            format!("{pad}Pending · {m} {msg_noun} · {s} {shell_noun}")
+        }
+    };
     let title_style = semantic_style(state, SemanticColor::Focus)
         .add_modifier(Modifier::BOLD)
         .patch(surface_style);
@@ -212,19 +277,24 @@ fn render_header_row(
                 SemanticColor::Warning,
             )
         } else if state.is_pending_dock_focused() {
-            if queue.paused {
+            if queue.paused && msg_count > 0 {
                 (
-                    Cow::Borrowed(" · paused · ↑↓ nav · Enter edit · x del · s send · Esc"),
+                    Cow::Borrowed(" · paused · ↑↓ nav · Enter open/edit · x del · s send · Esc"),
                     SemanticColor::Warning,
                 )
             } else {
                 (
-                    Cow::Borrowed(" · ↑↓ nav · Enter edit · x del · Esc"),
+                    Cow::Borrowed(" · ↑↓ nav · Enter open/edit · x del · Esc"),
                     SemanticColor::Focus,
                 )
             }
-        } else if queue.paused {
+        } else if queue.paused && msg_count > 0 {
             (Cow::Borrowed(" · paused"), SemanticColor::Warning)
+        } else if msg_count == 0 {
+            (
+                Cow::Borrowed(" · sent with next message"),
+                SemanticColor::Muted,
+            )
         } else {
             (
                 Cow::Borrowed(" · sends together when ready"),
@@ -234,9 +304,10 @@ fn render_header_row(
     let status_style = semantic_style(state, status_color).patch(surface_style);
 
     let right_pad = usize::from(composer_side_padding(row.width));
-    let send_rect = send_chip_rect(state, row);
+    let (clear_shell_rect, send_rect) = header_chip_rects(state, row);
+    let has_chips = clear_shell_rect.is_some() || send_rect.is_some();
 
-    let right_hint: Option<Cow<'static, str>> = if send_rect.is_some() {
+    let right_hint: Option<Cow<'static, str>> = if has_chips {
         None
     } else if editing_position.is_some() {
         Some(Cow::Borrowed("Enter save · Esc cancel"))
@@ -253,9 +324,15 @@ fn render_header_row(
         )
     };
 
-    let right_reserved = if let Some(rect) = send_rect {
-        usize::from(rect.width)
-            .saturating_add(right_pad)
+    let leftmost_chip_x = clear_shell_rect
+        .map(|r| r.x)
+        .into_iter()
+        .chain(send_rect.map(|r| r.x))
+        .min();
+    let total_width = usize::from(row.width);
+    let right_reserved = if let Some(chip_x) = leftmost_chip_x {
+        total_width
+            .saturating_sub(usize::from(chip_x.saturating_sub(row.x)))
             .saturating_add(1)
     } else if let Some(hint) = right_hint.as_deref() {
         UnicodeWidthStr::width(hint)
@@ -265,7 +342,6 @@ fn render_header_row(
         right_pad
     };
 
-    let total_width = usize::from(row.width);
     let left_limit = total_width.saturating_sub(right_reserved);
     let title_w = UnicodeWidthStr::width(title.as_str());
     let mut spans = Vec::new();
@@ -281,18 +357,28 @@ fn render_header_row(
         spans.push(Span::styled(shown_status, status_style));
     }
 
-    if let Some(rect) = send_rect {
-        let chip_offset = usize::from(rect.x.saturating_sub(row.x));
-        if chip_offset > used {
-            spans.push(Span::styled(" ".repeat(chip_offset - used), surface_style));
+    if has_chips {
+        let mut paint_chip = |rect: Rect, text: &'static str, color: SemanticColor| {
+            let offset = usize::from(rect.x.saturating_sub(row.x));
+            if offset > used {
+                spans.push(Span::styled(" ".repeat(offset - used), surface_style));
+                used = offset;
+            }
+            let mut chip_style = semantic_style(state, color)
+                .add_modifier(Modifier::BOLD)
+                .patch(surface_style);
+            if let Some(bg) = state.theme().bg_color(SemanticColor::ChipBackground) {
+                chip_style = chip_style.bg(bg);
+            }
+            spans.push(Span::styled(text, chip_style));
+            used = used.saturating_add(UnicodeWidthStr::width(text));
+        };
+        if let Some(rect) = clear_shell_rect {
+            paint_chip(rect, CLEAR_SHELL_CHIP_TEXT, SemanticColor::Warning);
         }
-        let mut chip_style = semantic_style(state, SemanticColor::Focus)
-            .add_modifier(Modifier::BOLD)
-            .patch(surface_style);
-        if let Some(bg) = state.theme().bg_color(SemanticColor::ChipBackground) {
-            chip_style = chip_style.bg(bg);
+        if let Some(rect) = send_rect {
+            paint_chip(rect, SEND_CHIP_TEXT, SemanticColor::Focus);
         }
-        spans.push(Span::styled(SEND_CHIP_TEXT, chip_style));
     } else if let Some(hint) = right_hint.as_deref() {
         let hint_w = UnicodeWidthStr::width(hint);
         if total_width >= used + 1 + hint_w + right_pad {
@@ -319,7 +405,7 @@ fn render_item_row(
     show_marker_column: bool,
     surface_style: Style,
 ) {
-    let highlighted = item.is_editing || is_selected;
+    let highlighted = item.is_editing() || is_selected;
     let pad = composer_side_pad_str(row.width);
     let (primary_chip, remove_chip) = row_action_rects(row);
     let right_edge = primary_chip
@@ -343,30 +429,70 @@ fn render_item_row(
     } else {
         ""
     };
-    let prefix = format!("{pad}{marker}{}. ", item.ordinal);
+
+    let (prefix, prefix_color, body, primary_label, primary_color, primary_bold) = match item {
+        PendingDockRow::Shell(shell) => {
+            let cmd = shell.command.replace('\n', " ↵ ");
+            let line_noun = if shell.line_count == 1 {
+                "line"
+            } else {
+                "lines"
+            };
+            (
+                format!("{pad}{marker}! "),
+                SemanticColor::Warning,
+                format!(
+                    "{cmd} ({} · {} {line_noun})",
+                    shell.status_label, shell.line_count
+                ),
+                VIEW_CHIP_TEXT,
+                SemanticColor::Focus,
+                false,
+            )
+        }
+        PendingDockRow::Message {
+            ordinal,
+            text,
+            is_editing,
+            ..
+        } => {
+            let collapsed = text.replace('\n', " ↵ ");
+            let body = if *is_editing {
+                format!("{collapsed} (editing)")
+            } else {
+                collapsed
+            };
+            (
+                format!("{pad}{marker}{ordinal}. "),
+                if highlighted {
+                    SemanticColor::Focus
+                } else {
+                    SemanticColor::Muted
+                },
+                body,
+                if *is_editing {
+                    SAVE_CHIP_TEXT
+                } else {
+                    EDIT_CHIP_TEXT
+                },
+                if *is_editing {
+                    SemanticColor::Focus
+                } else {
+                    SemanticColor::Muted
+                },
+                *is_editing,
+            )
+        }
+    };
     let prefix_w = UnicodeWidthStr::width(prefix.as_str());
     let content_x = row
         .x
         .saturating_add(u16::try_from(prefix_w).unwrap_or(row.width));
     let content_width = usize::from(right_edge.saturating_sub(content_x));
 
-    let prefix_style = semantic_style(
-        state,
-        if highlighted {
-            SemanticColor::Focus
-        } else {
-            SemanticColor::Muted
-        },
-    )
-    .add_modifier(Modifier::BOLD)
-    .patch(row_style);
-
-    let collapsed = item.text.replace('\n', " ↵ ");
-    let body = if item.is_editing {
-        format!("{collapsed} (editing)")
-    } else {
-        collapsed
-    };
+    let prefix_style = semantic_style(state, prefix_color)
+        .add_modifier(Modifier::BOLD)
+        .patch(row_style);
     let shown_text = truncate_columns(&body, content_width);
     let mut text_style = semantic_style(
         state,
@@ -386,35 +512,12 @@ fn render_item_row(
         Span::styled(shown_text, text_style),
     ]);
     frame.render_widget(Paragraph::new(line).style(row_style), row);
-    render_row_chips(
-        frame,
-        state,
-        primary_chip,
-        remove_chip,
-        item.is_editing,
-        row_style,
-    );
-}
-
-fn render_row_chips(
-    frame: &mut Frame<'_>,
-    state: &TuiState,
-    primary_chip: Option<Rect>,
-    remove_chip: Option<Rect>,
-    is_editing: bool,
-    row_style: Style,
-) {
     if let Some(rect) = primary_chip {
-        let (label, color) = if is_editing {
-            (SAVE_CHIP_TEXT, SemanticColor::Focus)
-        } else {
-            (EDIT_CHIP_TEXT, SemanticColor::Muted)
-        };
-        let mut style = semantic_style(state, color).patch(row_style);
-        if is_editing {
+        let mut style = semantic_style(state, primary_color).patch(row_style);
+        if primary_bold {
             style = style.add_modifier(Modifier::BOLD);
         }
-        frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
+        frame.render_widget(Paragraph::new(Span::styled(primary_label, style)), rect);
     }
     if let Some(rect) = remove_chip {
         let style = semantic_style(state, SemanticColor::Muted).patch(row_style);
@@ -422,20 +525,40 @@ fn render_row_chips(
     }
 }
 
-fn send_chip_rect(state: &TuiState, region: Rect) -> Option<Rect> {
-    if state.is_editing_pending() || !state.queue_preview().paused {
-        return None;
+fn header_chip_rects(state: &TuiState, region: Rect) -> (Option<Rect>, Option<Rect>) {
+    if state.is_editing_pending() {
+        return (None, None);
     }
-    let chip_w = u16::try_from(UnicodeWidthStr::width(SEND_CHIP_TEXT)).ok()?;
     let right_pad = composer_side_padding(region.width);
-    if region.width < chip_w.saturating_add(right_pad).saturating_add(14) {
-        return None;
-    }
-    let x = region
-        .right()
-        .saturating_sub(right_pad)
-        .saturating_sub(chip_w);
-    Some(Rect::new(x, region.y, chip_w, 1))
+    let mut cursor_right = region.right().saturating_sub(right_pad);
+    let min_left_title = region.x.saturating_add(14);
+
+    let send_rect = if state.queue_preview().paused && state.has_queue_preview_items() {
+        let chip_w = u16::try_from(UnicodeWidthStr::width(SEND_CHIP_TEXT)).unwrap_or(6);
+        if cursor_right >= min_left_title.saturating_add(chip_w) {
+            let x = cursor_right.saturating_sub(chip_w);
+            cursor_right = x.saturating_sub(2);
+            Some(Rect::new(x, region.y, chip_w, 1))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let clear_shell_rect = if state.has_staged_user_shells() {
+        let chip_w = u16::try_from(UnicodeWidthStr::width(CLEAR_SHELL_CHIP_TEXT)).unwrap_or(13);
+        if cursor_right >= min_left_title.saturating_add(chip_w) {
+            let x = cursor_right.saturating_sub(chip_w);
+            Some(Rect::new(x, region.y, chip_w, 1))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    (clear_shell_rect, send_rect)
 }
 
 fn row_action_rects(row: Rect) -> (Option<Rect>, Option<Rect>) {
@@ -480,7 +603,7 @@ fn visible_dock_slice(
         return (0, 0);
     }
     let focus = state.pending_dock_focus();
-    let editing_index = rows.iter().position(|row| row.is_editing);
+    let editing_index = rows.iter().position(PendingDockRow::is_editing);
     let mut start = focus.scroll_offset.min(total.saturating_sub(shown));
     let anchor = editing_index.or_else(|| focus.focused.then_some(focus.selected));
     if let Some(anchor) = anchor.map(|index| index.min(total - 1)) {

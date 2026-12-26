@@ -200,6 +200,7 @@ pub(crate) async fn start_tui_runtime_session_with_config(
             mcp_tools,
             process_backend,
             local_process,
+            user_shell_process_config: config.process().clone(),
             workspace_permissions_store,
             workspace_permissions,
             flag_overrides: TuiFlagOverrides::default(),

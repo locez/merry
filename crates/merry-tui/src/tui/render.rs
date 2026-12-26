@@ -35,6 +35,7 @@ pub(crate) use timeline_pointer::{
     TimelineMouseDown, timeline_expanded_command_header_at, timeline_link_at, timeline_mouse_down,
     timeline_task_dock_rect, timeline_text_area, timeline_todo_dock_rect,
 };
+pub(crate) use user_shell_rows::UserShellCardAction;
 
 mod activity;
 pub(crate) mod activity_strip;
@@ -50,6 +51,7 @@ pub(crate) use subagent_crew::format_subagent_activity_summary;
 pub(crate) mod task_dock;
 mod tool_batch;
 mod tool_editorial;
+mod user_shell_rows;
 
 pub(crate) mod background_task_modal;
 mod composer;
@@ -329,6 +331,14 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
                 clock,
                 state.animations_enabled(),
             ));
+            if state.is_running_user_shell() {
+                spans.push(Span::styled(
+                    " · ! running (Ctrl+C stop shell · Esc stop agent)",
+                    semantic_style(state, SemanticColor::Warning)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(bg_style),
+                ));
+            }
             if let Some(elapsed) = state.active_run_elapsed_label(now) {
                 spans.push(Span::styled(
                     format!(" · {elapsed}"),
@@ -337,7 +347,7 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
             }
         } else {
             spans.extend(motion::brand_idle_spans(state.theme()));
-            let text_style = if state.is_commenting() {
+            let text_style = if state.is_commenting() || state.is_running_user_shell() {
                 semantic_style(state, SemanticColor::Warning)
                     .add_modifier(Modifier::BOLD)
                     .patch(bg_style)
@@ -402,7 +412,7 @@ fn permission_status_line(
     } else {
         "Waiting".to_owned()
     };
-    let text = match dock.mode() {
+    let mut text = match dock.mode() {
         PermissionDockMode::MinimizedPeek => format!("{waiting} · Click or Enter to review"),
         PermissionDockMode::Docked | PermissionDockMode::FullScreen => {
             if dock.is_note_focused() {
@@ -415,5 +425,8 @@ fn permission_status_line(
             }
         }
     };
+    if state.is_running_user_shell() {
+        text.push_str(" · ! running (Ctrl+C stop shell)");
+    }
     (text, SemanticColor::TextSecondary)
 }

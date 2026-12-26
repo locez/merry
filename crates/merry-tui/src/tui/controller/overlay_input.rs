@@ -81,6 +81,19 @@ pub(super) fn overlay_key_effect(
         OverlayKeyResult::NextCommand => {
             crate::tui::command_details::inspect_command(state, CommandNavigation::Next)
         }
+        OverlayKeyResult::UnstageUserShell(id) => {
+            state.unstage_user_shell(id);
+            if let Some(Overlay::CommandDetails(details)) = state.overlay_mut() {
+                details.set_user_shell_state(crate::tui::user_shell::UserShellContextState::Local);
+                details.set_feedback("Removed from pending send".to_owned());
+            }
+            ControllerEffect::None
+        }
+        OverlayKeyResult::QuoteUserShell(id) => {
+            state.close_overlay();
+            state.insert_shell_quote(id);
+            ControllerEffect::None
+        }
         OverlayKeyResult::CopyText(text) => ControllerEffect::CopyText(text),
         OverlayKeyResult::Close => {
             state.close_overlay();

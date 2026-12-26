@@ -14,7 +14,7 @@ use crate::{
     program_status::{ProgramStatusKind, ProgramStatusReport, format_permission_blocked_message},
     provider_management::ProviderManagementService,
     tui::{
-        controller::effects::{ControllerServices, InputHistoryController, dispatch_effect},
+        controller::effects::{ControllerServices, dispatch_effect},
         input_history_store::InputHistoryStore,
         preferences::TuiPreferencesStore,
         projector::TuiProjector,
@@ -58,6 +58,8 @@ mod pointer_overlay;
 mod scroll;
 mod session_picker;
 pub(in crate::tui) mod subagent_effects;
+pub(in crate::tui) use effects::InputHistoryController;
+pub(in crate::tui) mod user_shell;
 
 use crate::tui::session_picker::{SessionPickerAsyncEvent, spawn_preview_load};
 use coalesce::{CoalescedTerminalEvent, coalesce_terminal_events};
@@ -73,6 +75,8 @@ fn needs_pre_dispatch_render(effect: &ControllerEffect) -> bool {
         effect,
         ControllerEffect::Submit(_)
             | ControllerEffect::Interrupt
+            | ControllerEffect::RunUserShell(_)
+            | ControllerEffect::CancelUserShell
             | ControllerEffect::LoadCommandOutput(_)
             | ControllerEffect::PasteImage
             | ControllerEffect::Provider(
@@ -184,6 +188,7 @@ pub(crate) async fn run_controller(
     let mut bg_poll_ticks: u8 = 0;
     let mut stream_dirty = false;
     let mut handoff_cancel: Option<tokio_util::sync::CancellationToken> = None;
+    let mut active_user_shell: Option<user_shell::ActiveUserShell> = None;
     let mut subagent_live_stream: Option<(
         String,
         tokio::sync::broadcast::Receiver<merry::events::RuntimeEvent>,
@@ -402,6 +407,7 @@ pub(crate) async fn run_controller(
                                 web_service: &mut web_service,
                                 background_tasks: &mut background_tasks,
                                 handoff_cancel: &mut handoff_cancel,
+                                active_user_shell: &mut active_user_shell,
                                 subagent_live_stream: &mut subagent_live_stream,
                             };
                             let resolves_permission =
@@ -549,14 +555,26 @@ pub(crate) async fn run_controller(
                     }
                 }
                 Some(completion) = completion_rx.recv() => {
+                    let is_shell_stream =
+                        matches!(completion, ControllerCompletion::UserShellOutput { .. });
+                    if let ControllerCompletion::UserShellFinished { id, .. } = &completion {
+                        user_shell::ActiveUserShell::join_if_matching(&mut active_user_shell, *id)
+                            .await;
+                    }
                     if apply_controller_completion(
                         completion,
                         &mut state,
                         &mut projector,
                         &mut handoff_cancel,
                     ) {
-                        sync_tui_status(terminal, &session, &state);
-                        render_once(terminal, &mut state)?;
+                        if is_shell_stream {
+                            if settle_stream_event(&mut stream_dirty, true, needs_refresh(&state)) {
+                                render_once(terminal, &mut state)?;
+                            }
+                        } else {
+                            sync_tui_status(terminal, &session, &state);
+                            render_once(terminal, &mut state)?;
+                        }
                     }
                 }
                 Some(completion) = session_picker_rx.recv() => {
@@ -594,6 +612,9 @@ pub(crate) async fn run_controller(
     session.stream.request_cancel();
     if let Some(cancel) = handoff_cancel.take() {
         cancel.cancel();
+    }
+    if let Some(shell) = active_user_shell.take() {
+        shell.shutdown().await;
     }
     model_discovery.cancel();
     siwc_flow.shutdown().await;
@@ -746,7 +767,10 @@ fn is_opaque_static_fullscreen_modal(state: &TuiState) -> bool {
 fn needs_high_fps_refresh(state: &TuiState) -> bool {
     let animated_work = state.animations_enabled()
         && !is_opaque_static_fullscreen_modal(state)
-        && (state.is_active_run() || state.is_distilling_handoff() || state.has_active_subagents());
+        && (state.is_active_run()
+            || state.is_distilling_handoff()
+            || state.has_active_subagents()
+            || state.is_running_user_shell());
     animated_work
         || state.has_active_timeline_scroll_animation()
         || state.text_selection_is_autoscrolling()
@@ -756,6 +780,7 @@ fn needs_refresh(state: &TuiState) -> bool {
     state.is_active_run()
         || state.is_distilling_handoff()
         || state.has_active_subagents()
+        || state.is_running_user_shell()
         || state.permission_dock().is_some()
         || state.has_running_background_processes()
         || state.inspected_background_process_id().is_some()

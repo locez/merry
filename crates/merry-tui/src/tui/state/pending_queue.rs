@@ -1,10 +1,42 @@
 //! Pending-send dock focus, scrolling, and main-composer edit session helpers for [`TuiState`].
 
 use super::{QueuePreviewState, TuiState};
-use crate::tui::input::TextInput;
+use crate::tui::{
+    input::TextInput,
+    user_shell::{LocalShellCapture, UserShellContextState, UserShellId},
+};
 use merry::events::QueuedInputsView;
 
 pub(crate) const MAX_PENDING_VISIBLE_ITEMS: usize = 4;
+
+/// Completed user `!` shell output staged in the unified pending-send dock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StagedUserShell {
+    pub(crate) id: UserShellId,
+    pub(crate) command: String,
+    pub(crate) status_label: String,
+    pub(crate) line_count: usize,
+    pub(crate) rendered_context: String,
+}
+
+impl StagedUserShell {
+    pub(crate) fn from_capture(capture: &LocalShellCapture) -> Self {
+        Self {
+            id: capture.id,
+            command: capture.command.clone(),
+            status_label: capture.status_label(),
+            line_count: capture.line_count(),
+            rendered_context: capture.render_model_context(),
+        }
+    }
+}
+
+/// Identifies the currently focused row in the unified pending-send dock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingDockItemId {
+    UserShell(UserShellId),
+    PendingMessage(u64),
+}
 
 /// Active main-composer edit session for a queued pending message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,6 +44,7 @@ pub(crate) struct PendingEditSession {
     pub(crate) id: u64,
     pub(crate) ordinal: usize,
     pub(crate) paused_before_edit: bool,
+    pub(crate) shell_mode_before_edit: bool,
     /// Main composer draft stashed before loading the pending message.
     pub(crate) stashed_draft: TextInput,
 }
@@ -40,8 +73,61 @@ impl TuiState {
         !self.queue_preview.is_empty()
     }
 
+    pub(crate) fn staged_user_shells(&self) -> &[StagedUserShell] {
+        &self.staged_user_shells
+    }
+
+    pub(crate) fn has_staged_user_shells(&self) -> bool {
+        !self.staged_user_shells.is_empty()
+    }
+
+    pub(crate) fn stage_user_shell(&mut self, shell: StagedUserShell) {
+        if let Some(existing) = self
+            .staged_user_shells
+            .iter_mut()
+            .find(|item| item.id == shell.id)
+        {
+            *existing = shell;
+        } else {
+            self.staged_user_shells.push(shell);
+        }
+        self.clamp_pending_dock_focus();
+    }
+
+    /// Removes a staged `!` output from the dock and flips its timeline card back to `Local`.
+    pub(crate) fn unstage_user_shell(&mut self, id: UserShellId) -> bool {
+        let before = self.staged_user_shells.len();
+        self.staged_user_shells.retain(|shell| shell.id != id);
+        let removed = self.staged_user_shells.len() != before;
+        let _ = self.set_user_shell_card_state(id, UserShellContextState::Local);
+        self.clamp_pending_dock_focus();
+        removed
+    }
+
+    /// Clears every staged `!` output from the dock and flips their timeline cards to `Local`.
+    pub(crate) fn clear_staged_user_shells(&mut self) -> usize {
+        let ids: Vec<UserShellId> = self
+            .staged_user_shells
+            .drain(..)
+            .map(|shell| shell.id)
+            .collect();
+        let count = ids.len();
+        for id in ids {
+            let _ = self.set_user_shell_card_state(id, UserShellContextState::Local);
+        }
+        self.clamp_pending_dock_focus();
+        count
+    }
+
+    pub(super) fn mark_user_shells_sent(&mut self, ids: &[UserShellId]) {
+        for &id in ids {
+            let _ = self.set_user_shell_card_state(id, UserShellContextState::Sent);
+        }
+        self.clamp_pending_dock_focus();
+    }
+
     pub(crate) fn pending_dock_len(&self) -> usize {
-        self.queue_preview.items.len()
+        self.staged_user_shells.len() + self.queue_preview.items.len()
     }
 
     pub(crate) fn pending_dock_focus(&self) -> PendingDockFocus {
@@ -91,19 +177,16 @@ impl TuiState {
         self.clamp_pending_dock_focus();
     }
 
-    pub(crate) fn selected_pending_item_id(&self) -> Option<u64> {
+    pub(crate) fn selected_pending_dock_item(&self) -> Option<PendingDockItemId> {
+        let selected = self.pending_dock_focus.selected;
+        if let Some(shell) = self.staged_user_shells.get(selected) {
+            return Some(PendingDockItemId::UserShell(shell.id));
+        }
+        let msg_index = selected.checked_sub(self.staged_user_shells.len())?;
         self.queue_preview
             .items
-            .get(self.pending_dock_focus.selected)
-            .map(|item| item.id)
-    }
-
-    /// Optimistically removes the focused pending item, clamping selection and
-    /// exiting dock focus if the dock becomes empty.
-    pub(crate) fn remove_selected_pending_item(&mut self) -> Option<u64> {
-        let id = self.selected_pending_item_id()?;
-        self.remove_pending_item_preview(id);
-        Some(id)
+            .get(msg_index)
+            .map(|item| PendingDockItemId::PendingMessage(item.id))
     }
 
     /// Optimistically removes a pending item by id and clamps dock focus.
@@ -171,11 +254,27 @@ impl TuiState {
         }
         let (index, text) = self.find_pending_item(id)?;
         let already_paused = self.pending_edit.is_some() || self.queue_preview.paused;
-        let (paused_before_edit, stashed_draft) = match self.pending_edit.take() {
-            Some(existing) => (existing.paused_before_edit, existing.stashed_draft),
-            None => (self.queue_preview.paused, std::mem::take(&mut self.input)),
-        };
-        self.load_pending_edit_item(id, index, text, paused_before_edit, stashed_draft);
+        let (paused_before_edit, shell_mode_before_edit, stashed_draft) =
+            match self.pending_edit.take() {
+                Some(existing) => (
+                    existing.paused_before_edit,
+                    existing.shell_mode_before_edit,
+                    existing.stashed_draft,
+                ),
+                None => (
+                    self.queue_preview.paused,
+                    self.shell_mode,
+                    std::mem::take(&mut self.input),
+                ),
+            };
+        self.load_pending_edit_item(
+            id,
+            index,
+            text,
+            paused_before_edit,
+            shell_mode_before_edit,
+            stashed_draft,
+        );
         Some(!already_paused)
     }
 
@@ -183,7 +282,11 @@ impl TuiState {
     /// and returns the `paused_before_edit` state to restore.
     pub(crate) fn cancel_pending_edit(&mut self) -> Option<bool> {
         let edit = self.pending_edit.take()?;
-        self.restore_after_pending_edit(edit.stashed_draft, edit.paused_before_edit);
+        self.restore_after_pending_edit(
+            edit.stashed_draft,
+            edit.paused_before_edit,
+            edit.shell_mode_before_edit,
+        );
         Some(edit.paused_before_edit)
     }
 
@@ -199,11 +302,16 @@ impl TuiState {
                 next_index,
                 next_text,
                 edit.paused_before_edit,
+                edit.shell_mode_before_edit,
                 edit.stashed_draft,
             );
             return Some(pending_commit(edit.id, text, removed, false));
         }
-        self.restore_after_pending_edit(edit.stashed_draft, edit.paused_before_edit);
+        self.restore_after_pending_edit(
+            edit.stashed_draft,
+            edit.paused_before_edit,
+            edit.shell_mode_before_edit,
+        );
         Some(pending_commit(
             edit.id,
             text,
@@ -218,7 +326,11 @@ impl TuiState {
         let edit = self.pending_edit.take()?;
         let text = self.input.note_text();
         let removed = self.apply_pending_edit_preview(edit.id, &text);
-        self.restore_after_pending_edit(edit.stashed_draft, edit.paused_before_edit);
+        self.restore_after_pending_edit(
+            edit.stashed_draft,
+            edit.paused_before_edit,
+            edit.shell_mode_before_edit,
+        );
         Some(pending_commit(
             edit.id,
             text,
@@ -242,10 +354,12 @@ impl TuiState {
         index: usize,
         text: String,
         paused_before_edit: bool,
+        shell_mode_before_edit: bool,
         stashed_draft: TextInput,
     ) {
         self.history_search = None;
         self.completion_menu = None;
+        self.shell_mode = false;
         self.pending_empty_input_quit = false;
         self.input = TextInput::default();
         self.input.replace_text(text);
@@ -253,16 +367,23 @@ impl TuiState {
             id,
             ordinal: index + 1,
             paused_before_edit,
+            shell_mode_before_edit,
             stashed_draft,
         });
         self.queue_preview.paused = true;
         self.pending_dock_focus.focused = false;
-        self.pending_dock_focus.selected = index;
+        self.pending_dock_focus.selected = self.staged_user_shells.len() + index;
         self.clamp_pending_dock_focus();
     }
 
-    fn restore_after_pending_edit(&mut self, stashed_draft: TextInput, paused_before_edit: bool) {
+    fn restore_after_pending_edit(
+        &mut self,
+        stashed_draft: TextInput,
+        paused_before_edit: bool,
+        shell_mode_before_edit: bool,
+    ) {
         self.input = stashed_draft;
+        self.shell_mode = shell_mode_before_edit;
         self.pending_empty_input_quit = false;
         self.refresh_completion_menu();
         self.queue_preview.paused = !self.queue_preview.items.is_empty() && paused_before_edit;

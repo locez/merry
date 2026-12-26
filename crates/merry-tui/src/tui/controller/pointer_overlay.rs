@@ -212,6 +212,8 @@ pub(super) fn overlay_pointer_effect(
         }
         OverlayPointer::CommandCopyCommand => press_overlay(state, KeyCode::Char('c')),
         OverlayPointer::CommandCopyOutput => press_overlay(state, KeyCode::Char('y')),
+        OverlayPointer::CommandUnstageShell => press_overlay(state, KeyCode::Char('x')),
+        OverlayPointer::CommandQuoteShell => press_overlay(state, KeyCode::Char('a')),
         OverlayPointer::CommandClose => {
             state.close_overlay();
             ControllerEffect::None

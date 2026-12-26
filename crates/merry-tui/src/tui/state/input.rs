@@ -6,6 +6,7 @@ use crate::tui::input::TextInput;
 use crate::tui::{
     completion::{CompletionMenu, CompletionSources},
     input::{DraftImage, TuiSubmission},
+    user_shell::UserShellId,
 };
 use merry::events::SkillMetadata;
 
@@ -39,8 +40,97 @@ impl TuiState {
 
     pub(crate) fn clear_input(&mut self) {
         self.input.clear();
+        self.shell_mode = false;
         self.completion_menu = None;
         self.pending_empty_input_quit = false;
+    }
+
+    pub(crate) const fn is_shell_mode(&self) -> bool {
+        self.shell_mode
+    }
+
+    pub(crate) fn enter_shell_mode(&mut self) {
+        self.shell_mode = true;
+        self.completion_menu = None;
+        self.pending_empty_input_quit = false;
+    }
+
+    pub(crate) fn exit_shell_mode(&mut self) -> bool {
+        if !self.shell_mode {
+            return false;
+        }
+        self.shell_mode = false;
+        self.pending_empty_input_quit = false;
+        self.refresh_completion_menu();
+        true
+    }
+
+    pub(crate) fn restore_shell_draft(&mut self, command: String) {
+        if self.input.text().is_empty() {
+            self.input.replace_text(command);
+        }
+        self.shell_mode = true;
+        self.completion_menu = None;
+        self.pending_empty_input_quit = false;
+    }
+
+    /// Extracts a user `!` command from the composer (handling shell mode and
+    /// pasted/typed `!<cmd>`, including `LargePaste >= 256` chars) without clearing it.
+    pub(crate) fn pending_user_shell_command(&self) -> Option<String> {
+        if self.is_editing_pending() || self.is_commenting() {
+            return None;
+        }
+        if self.input.contains_image() || self.input.contains_shell_output() {
+            return None;
+        }
+        if self.shell_mode {
+            return Some(self.input.history_text());
+        }
+        self.input
+            .history_text()
+            .strip_prefix('!')
+            .map(str::to_owned)
+    }
+
+    /// Inserts an atomic `[! cmd]` shell output chip at the composer cursor.
+    pub(crate) fn insert_shell_quote(&mut self, id: UserShellId) -> bool {
+        let Some(capture) = self.find_user_shell_capture(id) else {
+            return false;
+        };
+        self.shell_mode = false;
+        self.unfocus_pending_dock();
+        self.pending_empty_input_quit = false;
+        let cursor = self.input.cursor_byte_index();
+        let needs_leading_space = self.input.text()[..cursor]
+            .chars()
+            .last()
+            .is_some_and(|ch| !ch.is_whitespace());
+        if needs_leading_space {
+            self.input.insert_char(' ');
+        }
+        self.input
+            .insert_shell_output(id, capture.short_label(), capture.render_model_context());
+        self.input.insert_char(' ');
+        self.refresh_completion_menu();
+        true
+    }
+
+    pub(super) fn sync_shell_mode_from_recalled_input(&mut self) {
+        if self.is_editing_pending() || self.is_commenting() {
+            self.shell_mode = false;
+            return;
+        }
+        if let Some(rest) = self
+            .input
+            .plain_text()
+            .and_then(|text| text.strip_prefix('!'))
+            .map(str::to_owned)
+        {
+            self.input.replace_text(rest);
+            self.shell_mode = true;
+        } else {
+            self.shell_mode = false;
+        }
     }
 
     /// Inserts `$<skill-name> ` at the cursor without expanding `SKILL.md`,
@@ -129,8 +219,26 @@ impl TuiState {
     pub(crate) fn take_input_for_submit(&mut self) -> Option<TuiSubmission> {
         self.completion_menu = None;
         self.pending_empty_input_quit = false;
-        match self.input.take_submission() {
-            Ok(submission) => submission,
+        let quoted_ids = self.input.shell_output_ids();
+        let prefix_refs: Vec<&str> = self
+            .staged_user_shells
+            .iter()
+            .filter(|shell| !quoted_ids.contains(&shell.id))
+            .map(|shell| shell.rendered_context.as_str())
+            .collect();
+        match self.input.take_submission_with_prefix(&prefix_refs) {
+            Ok(Some(submission)) => {
+                let mut sent_ids: Vec<UserShellId> = self
+                    .staged_user_shells
+                    .drain(..)
+                    .map(|shell| shell.id)
+                    .collect();
+                sent_ids.extend(quoted_ids);
+                self.shell_mode = false;
+                self.mark_user_shells_sent(&sent_ids);
+                Some(submission)
+            }
+            Ok(None) => None,
             Err(error) => {
                 self.push_timeline_item(TimelineItem::Diagnostic {
                     title: "user_input".to_owned(),
@@ -143,13 +251,18 @@ impl TuiState {
 
     pub(crate) fn previous_input_history(&mut self) {
         self.pending_empty_input_quit = false;
-        self.input_history.previous(&mut self.input);
+        let prefix = if self.shell_mode { "!" } else { "" };
+        if self.input_history.previous(&mut self.input, prefix) {
+            self.sync_shell_mode_from_recalled_input();
+        }
         self.refresh_completion_menu();
     }
 
     pub(crate) fn next_input_history(&mut self) {
         self.pending_empty_input_quit = false;
-        self.input_history.next(&mut self.input);
+        if self.input_history.next(&mut self.input) {
+            self.sync_shell_mode_from_recalled_input();
+        }
         self.refresh_completion_menu();
     }
 
@@ -216,6 +329,17 @@ impl TuiState {
 
     pub(crate) fn insert_input_paste(&mut self, text: &str) {
         self.pending_empty_input_quit = false;
+        let replaces_all = self.input.text().is_empty()
+            || self.input.selection_range() == Some(0..self.input.text().len());
+        if !self.shell_mode && !self.is_editing_pending() && !self.is_commenting() && replaces_all {
+            let normalized = crate::text::normalize_line_endings(text);
+            if let Some(rest) = normalized.strip_prefix('!') {
+                self.shell_mode = true;
+                self.input.insert_paste(rest);
+                self.refresh_completion_menu();
+                return;
+            }
+        }
         self.input.insert_paste(text);
         self.refresh_completion_menu();
     }
@@ -283,6 +407,10 @@ impl TuiState {
     }
 
     pub(super) fn refresh_completion_menu(&mut self) {
+        if self.shell_mode {
+            self.completion_menu = None;
+            return;
+        }
         let menu = self.completion_sources.menu_for_input(
             self.input.text(),
             self.input.cursor_byte_index(),

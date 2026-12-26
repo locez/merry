@@ -282,6 +282,7 @@ pub(super) fn build_started_tool(
                 started_at,
                 live_preview: crate::tui::state::LiveCommandOutput::default(),
                 expanded: false,
+                user_shell: None,
             },
         }
     } else {

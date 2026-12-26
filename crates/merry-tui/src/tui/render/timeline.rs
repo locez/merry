@@ -15,6 +15,7 @@ use super::tool_editorial::{
     EditorialLine, command_title_line, editorial_path_tool_line, editorial_tool_line,
     push_meta_sep, split_double_space_meta,
 };
+pub(super) use super::user_shell_rows::{UserShellCardAction, user_shell_card_hit};
 use crate::tui::{
     copy_controls::{
         ChromeCopyEdge, CopyContent, CopyTarget, reply_chrome, reply_chrome_bar_count,

@@ -105,17 +105,31 @@ fn build_item_width_profile(state: &TuiState, index: usize) -> WidthProfile {
         }
         TimelineItem::Muted { .. } | TimelineItem::Subagent { .. } => WidthProfile::fixed(1),
         TimelineItem::Command { view } => match view {
+            CommandView::Running {
+                expanded: true,
+                user_shell: Some(live),
+                ..
+            } => WidthProfile::fixed(
+                (1 + live.stdout.lines().count() + live.stderr.lines().count()).clamp(2, 16),
+            ),
             CommandView::Running { expanded: true, .. } => WidthProfile::fixed(5),
             CommandView::Running {
                 expanded: false, ..
             } => WidthProfile::fixed(1),
             CommandView::Finished {
-                preview, expanded, ..
+                preview,
+                expanded,
+                source,
+                ..
             } => {
-                if *expanded {
-                    WidthProfile::fixed(1 + preview.lines.len() + usize::from(preview.truncated))
-                } else {
+                if !*expanded {
                     WidthProfile::fixed(1)
+                } else if let crate::tui::user_shell::CommandOutputSource::LocalCaptured(capture) =
+                    source
+                {
+                    WidthProfile::fixed(1 + capture.line_count().min(23))
+                } else {
+                    WidthProfile::fixed(1 + preview.lines.len() + usize::from(preview.truncated))
                 }
             }
         },

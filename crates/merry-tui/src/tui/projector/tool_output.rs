@@ -599,9 +599,12 @@ pub(super) fn completed_process_view(
             preview,
             command: tool.command.clone(),
             cwd: tool.cwd.clone(),
-            call_id: result.call_id().clone(),
+            source: crate::tui::user_shell::CommandOutputSource::RuntimeToolCall(
+                result.call_id().clone(),
+            ),
             elapsed: tool.started_at.map(|started_at| started_at.elapsed()),
             expanded: false,
+            user_shell_state: None,
         },
     }
 }

@@ -763,9 +763,12 @@ fn narrow_collapsed_tool_rows_preserve_status_metadata_and_ellipsis() {
             preview: ToolOutputPreview::new(["failed"].into_iter(), false),
             command: "cargo test --workspace --all-targets --locked".to_owned(),
             cwd: "src".to_owned(),
-            call_id: ToolCallId::new("narrow-fail").unwrap(),
+            source: crate::tui::user_shell::CommandOutputSource::RuntimeToolCall(
+                ToolCallId::new("narrow-fail").unwrap(),
+            ),
             elapsed: Some(Duration::from_secs(15)),
             expanded: false,
+            user_shell_state: None,
         },
     });
     // 2. Successful command with non-default cwd only (`in subdir`).
@@ -777,9 +780,12 @@ fn narrow_collapsed_tool_rows_preserve_status_metadata_and_ellipsis() {
             preview: ToolOutputPreview::new(["ok"].into_iter(), false),
             command: "cargo check --locked --all-targets".to_owned(),
             cwd: "subdir".to_owned(),
-            call_id: ToolCallId::new("narrow-cwd").unwrap(),
+            source: crate::tui::user_shell::CommandOutputSource::RuntimeToolCall(
+                ToolCallId::new("narrow-cwd").unwrap(),
+            ),
             elapsed: None,
             expanded: false,
+            user_shell_state: None,
         },
     });
     // 3. MCP row with summary count and elapsed (`(1 tool, 1 offline)  1.2s`).

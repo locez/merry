@@ -399,6 +399,7 @@ mod tests {
                     started_at: Instant::now(),
                     live_preview: crate::tui::state::LiveCommandOutput::default(),
                     expanded: false,
+                    user_shell: None,
                 },
             }),
             None

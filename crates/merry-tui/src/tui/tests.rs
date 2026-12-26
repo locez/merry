@@ -244,5 +244,6 @@ mod timeline_navigation;
 
 mod tool_batch;
 mod tool_projection;
+mod user_shell_ui;
 mod visual_polish;
 mod welcome_banner;

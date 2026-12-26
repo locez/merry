@@ -55,9 +55,9 @@ pub(in crate::tui) async fn apply_resolve_permission_effect(
     Ok(())
 }
 
-pub(super) struct InputHistoryController<'a> {
-    pub(super) store: &'a InputHistoryStore,
-    pub(super) warning_shown: &'a mut bool,
+pub(in crate::tui) struct InputHistoryController<'a> {
+    pub(in crate::tui) store: &'a InputHistoryStore,
+    pub(in crate::tui) warning_shown: &'a mut bool,
 }
 
 pub(super) struct ControllerServices<'a> {
@@ -74,6 +74,7 @@ pub(super) struct ControllerServices<'a> {
     pub(super) web_service: &'a mut RuntimeWebService,
     pub(super) background_tasks: &'a mut JoinSet<()>,
     pub(super) handoff_cancel: &'a mut Option<tokio_util::sync::CancellationToken>,
+    pub(super) active_user_shell: &'a mut Option<super::user_shell::ActiveUserShell>,
     pub(super) subagent_live_stream: &'a mut Option<(
         String,
         tokio::sync::broadcast::Receiver<merry::events::RuntimeEvent>,
@@ -100,6 +101,7 @@ pub(super) async fn dispatch_effect(
         web_service,
         background_tasks,
         handoff_cancel,
+        active_user_shell,
         subagent_live_stream,
     } = services;
     match effect {
@@ -277,6 +279,22 @@ pub(super) async fn dispatch_effect(
         }
         ControllerEffect::FlushPendingInputs => {
             session.input.flush().await.map_err(unexpected)?;
+            Ok(None)
+        }
+        ControllerEffect::RunUserShell(command) => {
+            super::user_shell::dispatch_run_user_shell(
+                command,
+                session,
+                state,
+                input_history,
+                completion_tx,
+                active_user_shell,
+            )
+            .await;
+            Ok(None)
+        }
+        ControllerEffect::CancelUserShell => {
+            super::user_shell::dispatch_cancel_user_shell(active_user_shell, state);
             Ok(None)
         }
         ControllerEffect::PasteImage => {

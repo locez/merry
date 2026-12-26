@@ -80,6 +80,8 @@ impl TuiState {
                 if self.is_distilling_handoff() {
                     let label = self.active_phase_status_label_at(now);
                     self.active_status_text(&label, now)
+                } else if self.is_running_user_shell() {
+                    "! running (Ctrl+C or Esc to stop)".to_owned()
                 } else {
                     self.comment_status_text()
                         .unwrap_or_else(|| self.ready_status_text())
@@ -89,7 +91,11 @@ impl TuiState {
             | AgentRunState::RunningTool
             | AgentRunState::Interrupting => {
                 let label = self.active_phase_status_label_at(now);
-                self.active_status_text(&label, now)
+                if self.is_running_user_shell() {
+                    format!("{label} · ! running (Ctrl+C stop shell · Esc stop agent)")
+                } else {
+                    self.active_status_text(&label, now)
+                }
             }
             AgentRunState::Closed => "Closed".to_owned(),
         }
@@ -181,7 +187,12 @@ impl TuiState {
             return "Distilling handoff…";
         }
         match self.run_state {
-            AgentRunState::RunningModel => match self.timeline.last() {
+            AgentRunState::RunningModel => match self
+                .timeline
+                .iter()
+                .rev()
+                .find(|item| !item.is_user_shell())
+            {
                 Some(TimelineItem::Thinking { elapsed: None, .. }) => "Thinking…",
                 Some(TimelineItem::Assistant { .. }) => "Responding…",
                 _ => "Working…",

@@ -26,36 +26,39 @@ impl InputHistory {
         &self.entries
     }
 
-    pub(crate) fn previous(&mut self, input: &mut TextInput) {
+    pub(crate) fn previous(&mut self, input: &mut TextInput, draft_prefix: &str) -> bool {
         if self.entries.is_empty() {
-            return;
+            return false;
         }
 
         let index = match self.navigation {
             Some(index) => index.saturating_sub(1),
             None => {
-                self.draft.replace_text(input.history_text());
+                let draft = format!("{draft_prefix}{}", input.history_text());
+                self.draft.replace_text(draft);
                 self.entries.len() - 1
             }
         };
         self.navigation = Some(index);
         input.replace_text(self.entries[index].clone());
+        true
     }
 
-    pub(crate) fn next(&mut self, input: &mut TextInput) {
+    pub(crate) fn next(&mut self, input: &mut TextInput) -> bool {
         let Some(index) = self.navigation else {
-            return;
+            return false;
         };
 
         if index + 1 < self.entries.len() {
             let index = index + 1;
             self.navigation = Some(index);
             input.replace_text(self.entries[index].clone());
-            return;
+            return true;
         }
 
         self.navigation = None;
         *input = std::mem::take(&mut self.draft);
+        true
     }
 
     /// Remembers where a history search landed so Down can restore the draft.

@@ -1,5 +1,15 @@
-use super::{CommandView, TimelineItem, TuiState};
-use std::time::{Duration, Instant};
+use super::{
+    CommandFailure, CommandView, LiveCommandOutput, StagedUserShell, TimelineItem,
+    ToolOutputPreview, TuiState, UserShellRunning,
+};
+use crate::tui::user_shell::{
+    CommandOutputSource, LocalShellCapture, UserShellContextState, UserShellId,
+};
+use merry::events::ToolOutputStream;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const TURN_SCROLL_ANIMATION_DURATION: Duration = Duration::from_millis(220);
 /// Idle duration while a run is active before detached timeline review
@@ -292,6 +302,8 @@ impl TuiState {
                 }
             }
         }
+        self.stop_feedback.adjust_after_remove(index);
+        self.handoff_distill.adjust_after_remove(index);
         if !self.is_timeline_detached() {
             self.timeline_review_last_activity = None;
         }
@@ -314,15 +326,14 @@ impl TuiState {
             return;
         }
         self.note_timeline_update();
-        if let Some(TimelineItem::Thinking {
-            text,
-            elapsed: None,
-            ..
-        }) = self.timeline.last_mut()
+        if let Some(index) = self
+            .timeline
+            .iter()
+            .rposition(|item| matches!(item, TimelineItem::Thinking { elapsed: None, .. }))
+            && let Some(TimelineItem::Thinking { text, .. }) = self.timeline.get_mut(index)
         {
             text.push_str(delta);
-            let last_index = self.timeline.len().saturating_sub(1);
-            self.bump_timeline_version(last_index);
+            self.bump_timeline_version(index);
             return;
         }
         let version = self.alloc_timeline_version();
@@ -462,6 +473,157 @@ impl TuiState {
             Some(TimelineItem::Command { view }) => Some(view),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_running_user_shell(&self) -> bool {
+        self.running_user_shell.is_some()
+    }
+
+    fn user_shell_timeline_index(&self, id: UserShellId) -> Option<usize> {
+        self.timeline
+            .iter()
+            .rposition(|item| item.user_shell_id() == Some(id))
+    }
+
+    /// Starts tracking a foreground user `!` shell command on the timeline (expanded by default).
+    pub(crate) fn start_user_shell(&mut self, id: UserShellId, command: &str) {
+        self.running_user_shell = Some(id);
+        self.push_timeline_item(TimelineItem::Command {
+            view: CommandView::Running {
+                detail: command.to_owned(),
+                started_at: tokio::time::Instant::now(),
+                live_preview: LiveCommandOutput::default(),
+                expanded: true,
+                user_shell: Some(UserShellRunning::new(id)),
+            },
+        });
+    }
+
+    /// Appends live output to the running `!` card located by opaque [`UserShellId`].
+    pub(crate) fn append_user_shell_output(
+        &mut self,
+        id: UserShellId,
+        stream: ToolOutputStream,
+        delta: &str,
+    ) -> bool {
+        let Some(index) = (!delta.is_empty())
+            .then(|| self.user_shell_timeline_index(id))
+            .flatten()
+        else {
+            return false;
+        };
+        if let Some(TimelineItem::Command {
+            view:
+                CommandView::Running {
+                    live_preview,
+                    user_shell: Some(live),
+                    ..
+                },
+        }) = self.timeline.get_mut(index)
+        {
+            live.append(stream, delta);
+            live_preview.append(delta);
+            self.note_timeline_update();
+            self.bump_timeline_version(index);
+            return true;
+        }
+        false
+    }
+
+    /// Finalizes a running `!` command, preserving partial live output on cancel and staging in Dock.
+    pub(crate) fn finish_user_shell(
+        &mut self,
+        id: UserShellId,
+        result: Result<LocalShellCapture, String>,
+    ) {
+        if self.running_user_shell == Some(id) {
+            self.running_user_shell = None;
+        }
+        let running_index = self.user_shell_timeline_index(id);
+        let Ok(mut capture) = result else {
+            if let Some(index) = running_index {
+                let _ = self.remove_timeline_item(index);
+            }
+            self.push_timeline_item(TimelineItem::Diagnostic {
+                title: "Shell".to_owned(),
+                body: result.unwrap_err(),
+            });
+            return;
+        };
+        let mut was_expanded = true;
+        if let Some(index) = running_index
+            && let Some(TimelineItem::Command {
+                view:
+                    CommandView::Running {
+                        expanded,
+                        user_shell: Some(live),
+                        ..
+                    },
+            }) = self.timeline.get(index)
+        {
+            was_expanded = *expanded;
+            live.apply_to_cancelled(&mut capture);
+        }
+        let should_stage =
+            !capture.cancelled || !capture.stdout.is_empty() || !capture.stderr.is_empty();
+        let context_state = if should_stage {
+            UserShellContextState::Staged
+        } else {
+            UserShellContextState::Local
+        };
+        let capture = Arc::new(capture);
+        if should_stage {
+            self.stage_user_shell(StagedUserShell::from_capture(&capture));
+        }
+        let finished = TimelineItem::Command {
+            view: CommandView::Finished {
+                detail: capture.command.clone(),
+                exit_code: capture.exit_code.map(i64::from),
+                failure: capture.cancelled.then_some(CommandFailure::Cancelled),
+                preview: ToolOutputPreview::new(
+                    capture.stdout.lines().chain(capture.stderr.lines()),
+                    capture.stdout_truncated || capture.stderr_truncated,
+                ),
+                command: capture.command.clone(),
+                cwd: capture.cwd.clone(),
+                source: CommandOutputSource::LocalCaptured(Arc::clone(&capture)),
+                elapsed: Some(Duration::from_millis(capture.elapsed_ms)),
+                expanded: was_expanded,
+                user_shell_state: Some(context_state),
+            },
+        };
+        match running_index {
+            Some(index) => self.replace_timeline_item(index, finished),
+            None => self.push_timeline_item(finished),
+        }
+    }
+
+    pub(crate) fn find_user_shell_capture(
+        &self,
+        id: UserShellId,
+    ) -> Option<Arc<LocalShellCapture>> {
+        let index = self.user_shell_timeline_index(id)?;
+        match self.timeline.get(index) {
+            Some(TimelineItem::Command { view }) => view.local_capture().cloned(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_user_shell_card_state(
+        &mut self,
+        id: UserShellId,
+        next: UserShellContextState,
+    ) -> bool {
+        let Some(index) = self.user_shell_timeline_index(id) else {
+            return false;
+        };
+        if let Some(TimelineItem::Command { view }) = self.timeline.get_mut(index)
+            && view.set_user_shell_state(next)
+        {
+            self.bump_timeline_version(index);
+            return true;
+        }
+        false
     }
 }
 

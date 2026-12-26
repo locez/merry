@@ -687,7 +687,7 @@ pub(crate) fn render_embedded_composer(
         let input_lines = crate::tui::render::styled_input_lines(
             parent,
             &vp.text,
-            &vp.image_placeholders,
+            &vp.highlighted_placeholders,
             &vp.row_selections,
             band_style,
         );

@@ -17,7 +17,7 @@ use crate::runtime_selection::{
     max_parallel_tool_calls_with_preferences, resolve_config_provider_selection_async,
     subagents_with_preferences,
 };
-use crate::tui::config::{TuiFlagOverrides, TuiProviderConfig};
+use crate::tui::config::{TuiFlagOverrides, TuiProcessConfig, TuiProviderConfig};
 use crate::tui::preferences::{TuiPermissionPreferences, TuiPreferences};
 use crate::tui::session_list::{TuiSessionMetadata, TuiSessionStore, now_unix_ms};
 use crate::tui::session_picker::SessionPickerSelection;
@@ -116,6 +116,7 @@ pub(crate) struct TuiRuntimeSession {
     configured_auto_fallback: AutoFallback,
     provider_source: TuiProviderSource,
     local_process: Option<LocalProcessController>,
+    user_shell_process_config: TuiProcessConfig,
     host_path_policy: merry::paths::HostPathPolicy,
     workspace_permissions_store: WorkspacePermissionsStore,
     workspace_permissions: WorkspacePermissions,
@@ -269,6 +270,8 @@ pub(crate) async fn start_tui_runtime_session(
         usage_error,
     )
     .await?;
+    let user_shell_process_config =
+        TuiProcessConfig::local_with_options(sandbox_mode, backend_options.clone());
     let live_process_backend = Arc::new(
         LiveProcessBackend::new(
             &workspace_root,
@@ -322,6 +325,7 @@ pub(crate) async fn start_tui_runtime_session(
                 sandbox_config_dirty: false,
                 skill_sandbox_rules,
             }),
+            user_shell_process_config,
             workspace_permissions_store,
             workspace_permissions,
             flag_overrides,
@@ -483,6 +487,10 @@ impl TuiRuntimeSession {
 
     pub(crate) fn workspace_root(&self) -> &std::path::Path {
         &self.workspace_root
+    }
+
+    pub(crate) fn user_shell_process_config(&self) -> &TuiProcessConfig {
+        &self.user_shell_process_config
     }
 
     /// Renames the active session's topic, marking it custom so background

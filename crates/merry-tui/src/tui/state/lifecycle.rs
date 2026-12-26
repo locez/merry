@@ -14,6 +14,18 @@ pub(super) enum StopFeedbackState {
     Completed,
 }
 
+impl StopFeedbackState {
+    pub(super) fn adjust_after_remove(&mut self, removed: usize) {
+        if let Self::Pending(index) = self {
+            if *index == removed {
+                *self = Self::Idle;
+            } else if *index > removed {
+                *index -= 1;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct HandoffDistillProgress {
     active: bool,
@@ -26,6 +38,16 @@ impl HandoffDistillProgress {
     pub(super) fn shift_timeline_index(&mut self, shift: usize) {
         if let Some(index) = &mut self.timeline_index {
             *index = index.saturating_add(shift);
+        }
+    }
+
+    pub(super) fn adjust_after_remove(&mut self, removed: usize) {
+        if let Some(index) = self.timeline_index {
+            if index == removed {
+                self.timeline_index = None;
+            } else if index > removed {
+                self.timeline_index = Some(index - 1);
+            }
         }
     }
 }
@@ -305,8 +327,14 @@ impl TuiState {
     pub(crate) fn cancel_input_or_mark_quit(&mut self) -> bool {
         if !self.input.text().is_empty() {
             self.input.replace_text(String::new());
+            self.shell_mode = false;
             self.completion_menu = None;
             self.pending_empty_input_quit = true;
+            return false;
+        }
+        if self.shell_mode {
+            self.shell_mode = false;
+            self.completion_menu = None;
             return false;
         }
 

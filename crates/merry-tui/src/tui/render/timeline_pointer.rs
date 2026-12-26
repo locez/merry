@@ -8,7 +8,9 @@ use super::task_dock::{
     ActivityDockTab, TaskDockPointer, adjust_body_scroll, dock_mouse_down, merged_active_tab,
     merged_dock_mouse_down, should_show_task_dock, split_activity_docks,
 };
-use super::timeline::{command_fold_hit, expanded_command_header_at};
+use super::timeline::{
+    UserShellCardAction, command_fold_hit, expanded_command_header_at, user_shell_card_hit,
+};
 use super::timeline_cache::TimelineLayoutSnapshot;
 use super::timeline_layout::{timeline_content_region, timeline_layout, timeline_scroll_start};
 use crate::tui::{
@@ -35,6 +37,8 @@ pub(crate) enum TimelineMouseDown {
     TaskDock(TaskDockPointer),
     /// Handles a click inside the inline Todo checklist dock.
     TodoDock(crate::tui::todo_dock::TodoDockPointer),
+    /// Handles a clickable chip (`[×]`, `[+ 引用]`, `[Alt+T 查看全文]`) on a user `!` card.
+    UserShellAction(UserShellCardAction),
     Select(TextSelection),
 }
 
@@ -84,6 +88,9 @@ pub(crate) fn timeline_mouse_down(
     let body = docks.body;
     if timeline.total_rows() == 0 {
         return TimelineMouseDown::None;
+    }
+    if let Some(action) = user_shell_card_hit(state, body, &timeline, body_scroll, position) {
+        return TimelineMouseDown::UserShellAction(action);
     }
     if let Some(index) = thinking_fold_hit(state, body, &timeline, body_scroll, position) {
         return TimelineMouseDown::ToggleThinking(index);

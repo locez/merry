@@ -213,6 +213,7 @@ async fn test_tui_runtime_session(
             sandbox_config_dirty: false,
             skill_sandbox_rules: Vec::new(),
         }),
+        user_shell_process_config: TuiProcessConfig::local(sandbox_mode),
         host_path_policy: merry::paths::HostPathPolicy::new(),
         workspace_permissions_store:
             crate::workspace_permissions::WorkspacePermissionsStore::in_state_dir(sessions_dir),

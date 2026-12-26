@@ -105,7 +105,7 @@ fn submission_expands_large_paste_keeps_images_and_builds_text_only_history() {
     let mut history = InputHistory::default();
     history.record(&submission.history_text);
     let mut restored = TextInput::default();
-    history.previous(&mut restored);
+    history.previous(&mut restored, "");
     assert_eq!(restored.text(), format!("start {pasted}  end"));
     assert!(restored.image_elements().is_empty());
 }
@@ -119,7 +119,7 @@ fn viewport_marks_image_placeholders_and_clear_releases_payloads() {
     assert_eq!(Arc::strong_count(&bytes), 2);
 
     let viewport = input.viewport(80);
-    assert_eq!(viewport.image_placeholders, ["[Image #1]"]);
+    assert_eq!(viewport.highlighted_placeholders, ["[Image #1]"]);
 
     input.clear();
     assert_eq!(Arc::strong_count(&bytes), 1);
@@ -310,12 +310,12 @@ fn shell_output_is_atomic_for_navigation_backspace_undo_redo_and_highlights() {
     // Both Image and ShellOutput placeholders are exposed for chip highlighting.
     let single_vp = input.viewport(120);
     assert_eq!(
-        single_vp.image_placeholders,
+        single_vp.highlighted_placeholders,
         vec!["[! git status]", "[Image #1]", "[! cargo check]"]
     );
     let rows_vp = input.viewport_rows(120, 4);
     assert_eq!(
-        rows_vp.image_placeholders,
+        rows_vp.highlighted_placeholders,
         vec!["[! git status]", "[Image #1]", "[! cargo check]"]
     );
     assert_eq!(input.shell_output_ids(), vec![first, second]);
