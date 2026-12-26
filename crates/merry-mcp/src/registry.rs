@@ -332,7 +332,11 @@ fn invalid_arguments_outcome(
         ),
     )
     .map_err(|_| ToolExecutionError::infrastructure("invalid MCP diagnostic"))?;
-    Ok(ToolExecutionOutcome::failed_text(payload, diagnostic))
+    let source = format!("mcp_call:{server_id}/{}", tool.name);
+    Ok(
+        ToolExecutionOutcome::failed_text(payload.clone(), diagnostic)
+            .with_untrusted_model_text(&source, &payload),
+    )
 }
 
 struct ParsedQuery {

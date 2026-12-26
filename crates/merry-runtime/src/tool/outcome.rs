@@ -136,6 +136,16 @@ impl ToolExecutionOutcome {
         self
     }
 
+    /// Supplies untrusted external model-facing text wrapped in a fresh
+    /// [`crate::UntrustedFence`] without changing the full result output.
+    ///
+    /// Unicode bidirectional override and isolate control characters are
+    /// stripped from the model-facing body while [`Self::content`] stays raw.
+    #[must_use]
+    pub fn with_untrusted_model_text(self, source: &str, content: &str) -> Self {
+        self.with_model_text(crate::tool::fence_untrusted_text(source, content))
+    }
+
     /// Supplies model-facing JSON without changing the full result output.
     ///
     /// The caller owns the JSON schema and must preserve actionable results.

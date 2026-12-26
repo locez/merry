@@ -322,18 +322,28 @@ pub(crate) fn simple_tool_failed(
     url: Option<&str>,
 ) -> ToolExecutionOutcome {
     let message = message.into();
+    simple_tool_failed_with_diagnostic(tool, code, &message, &message, url)
+}
+
+/// Like [`simple_tool_failed`], but records a separate body-free `diagnostic_message`
+/// in [`ErrorInfo`] so untrusted external details in the raw JSON envelope never leak
+/// outside fenced `model_content`.
+pub(crate) fn simple_tool_failed_with_diagnostic(
+    tool: &'static str,
+    code: &'static str,
+    message: &str,
+    diagnostic_message: &str,
+    url: Option<&str>,
+) -> ToolExecutionOutcome {
     let envelope = SimpleFailureEnvelope {
         ok: false,
         tool,
         url,
-        error: FailureError {
-            code,
-            message: &message,
-        },
+        error: FailureError { code, message },
     };
     ToolExecutionOutcome::failed_json(
         serde_json::to_string(&envelope).expect("tool failure envelope serializes"),
-        failure_diagnostic(code, &message),
+        failure_diagnostic(code, diagnostic_message),
     )
 }
 

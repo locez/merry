@@ -7,13 +7,16 @@ use super::{
     cdp::{BlockedNavigation, BlockedNavigationReason, CdpSession},
     session::BrowserSessionManager,
 };
-use crate::errors::{network_domain_permission_required, simple_tool_failed};
+use crate::errors::{
+    network_domain_permission_required, simple_tool_failed, simple_tool_failed_with_diagnostic,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use merry_core::PendingToolCall;
 use merry_runtime::{
     MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PNG_BYTES, RegisteredTool, ToolActionKind,
     ToolBuildError, ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
-    ToolExecutorFuture, UserImageInput, normalize_network_domain,
+    ToolExecutorFuture, UntrustedFence, UserImageInput, fence_untrusted_text,
+    normalize_network_domain,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -304,11 +307,19 @@ async fn execute_tab_action(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            let model_text = if title_now.is_empty() {
+                format!("Navigated to {url_now}")
+            } else {
+                format!(
+                    "Navigated to {url_now}\nTitle:\n{}",
+                    fence_untrusted_text("browser_tab:title", &title_now)
+                )
+            };
             Ok(ToolExecutionOutcome::succeeded_json(
                 json!({ "ok": true, "action": "navigate", "url": url_now, "title": title_now })
                     .to_string(),
             )
-            .with_model_text(format!("Navigated to {url_now} (title: {title_now:?})")))
+            .with_model_text(model_text))
         }
         BrowserTabAction::Click => {
             let Some(selector) = input.selector.as_deref().filter(|s| !s.trim().is_empty()) else {
@@ -460,11 +471,16 @@ async fn execute_tab_action(
                         ToolExecutionOutcome::succeeded_json(
                             json!({ "ok": true, "action": "evaluate", "value": value }).to_string(),
                         )
-                        .with_model_text(pretty)
+                        .with_untrusted_model_text("browser_tab:evaluate", &pretty)
                     }
-                    Err(e) => {
-                        simple_tool_failed(BROWSER_TAB_TOOL, "browser_tab_eval_failed", e, None)
-                    }
+                    Err(e) => simple_tool_failed_with_diagnostic(
+                        BROWSER_TAB_TOOL,
+                        "browser_tab_eval_failed",
+                        &e,
+                        "JavaScript evaluation failed",
+                        None,
+                    )
+                    .with_untrusted_model_text("browser_tab:evaluate_error", &e),
                 }
             })
             .await
@@ -557,8 +573,16 @@ async fn execute_tab_action(
                 .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
                 .unwrap_or_default();
 
+            let fence = UntrustedFence::new();
+            let title_section = if title.is_empty() {
+                "Title:".to_owned()
+            } else {
+                format!("Title:\n{}", fence.wrap("browser_tab:title", title))
+            };
+            let fenced_elements = fence.wrap("browser_tab:interactive_elements", &elements_json);
+            let fenced_text = fence.wrap("browser_tab:visible_text", text_preview);
             let model_text = format!(
-                "URL: {url}\nTitle: {title}\n{screenshot_note}\nConsole errors/exceptions: {error_count} (total console: {})\nFailed HTTP/network requests: {failed_requests} (total captured: {})\nInteractive elements ({interactive}):\n{elements_json}\n\nVisible text:\n{text_preview}",
+                "URL: {url}\n{title_section}\n{screenshot_note}\nConsole errors/exceptions: {error_count} (total console: {})\nFailed HTTP/network requests: {failed_requests} (total captured: {})\nInteractive elements ({interactive}):\n{fenced_elements}\n\nVisible text:\n{fenced_text}",
                 console.len(),
                 network.len(),
             );
@@ -607,7 +631,8 @@ async fn execute_tab_action(
                 "entries": entries,
             });
             let pretty = serde_json::to_string_pretty(&payload).expect("console json serializes");
-            Ok(ToolExecutionOutcome::succeeded_json(payload.to_string()).with_model_text(pretty))
+            Ok(ToolExecutionOutcome::succeeded_json(payload.to_string())
+                .with_untrusted_model_text("browser_tab:console", &pretty))
         }
         BrowserTabAction::Resize => {
             let (Some(width), Some(height)) = (input.width, input.height) else {

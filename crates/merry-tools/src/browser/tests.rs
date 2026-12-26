@@ -14,7 +14,7 @@ use std::{io::Cursor, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-fn call(tool: &str, args: Value) -> PendingToolCall {
+pub(super) fn call(tool: &str, args: Value) -> PendingToolCall {
     PendingToolCall::new(
         ToolCallId::new("call-browser").expect("valid id"),
         ToolName::new(tool).expect("valid tool"),
@@ -82,7 +82,7 @@ async fn read_masked_client_text<R: AsyncReadExt + Unpin>(reader: &mut R) -> Opt
     String::from_utf8(payload).ok()
 }
 
-async fn spawn_mock_cdp_session<F>(
+pub(super) async fn spawn_mock_cdp_session<F>(
     policy: Option<LivePolicyHandle>,
     initial_events: Vec<Value>,
     mut on_rpc: F,

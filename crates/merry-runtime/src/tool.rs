@@ -29,12 +29,16 @@ pub(crate) use registry::{
     ToolRegistryError,
 };
 pub use registry::{RegisteredTool, ToolConcurrency, ToolRunner};
+pub use untrusted_fence::{
+    UNTRUSTED_DATA_CLOSE_PREFIX, UNTRUSTED_DATA_OPEN_PREFIX, UntrustedFence, fence_untrusted_text,
+};
 
 mod executor;
 mod outcome;
 mod patch_evidence;
 mod proposal;
 mod registry;
+mod untrusted_fence;
 
 #[cfg(test)]
 mod tests;

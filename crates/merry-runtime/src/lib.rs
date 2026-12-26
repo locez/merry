@@ -209,8 +209,9 @@ pub use tool::{
     RegisteredTool, ToolActionKind, ToolActionPreflight, ToolActionProposalFuture,
     ToolActionProposalResult, ToolConcurrency, ToolExecutionContext, ToolExecutionError,
     ToolExecutionOutcome, ToolExecutionResult, ToolExecutor, ToolExecutorFuture,
-    ToolPermissionRequirement, ToolRunner, WorkspacePatchChangeEvidence,
-    WorkspacePatchExecutionEvidence, WorkspacePatchProposal,
+    ToolPermissionRequirement, ToolRunner, UNTRUSTED_DATA_CLOSE_PREFIX, UNTRUSTED_DATA_OPEN_PREFIX,
+    UntrustedFence, WorkspacePatchChangeEvidence, WorkspacePatchExecutionEvidence,
+    WorkspacePatchProposal, fence_untrusted_text,
 };
 pub use tool_admission::ToolAdmission;
 pub use tool_api::{Tool, ToolBuildError};

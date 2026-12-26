@@ -146,7 +146,8 @@ async fn execute_network_action(
                 "requests": entries,
             });
             let pretty = serde_json::to_string_pretty(&payload).expect("network json serializes");
-            ToolExecutionOutcome::succeeded_json(payload.to_string()).with_model_text(pretty)
+            ToolExecutionOutcome::succeeded_json(payload.to_string())
+                .with_untrusted_model_text("browser_network:list", &pretty)
         }
         BrowserNetworkAction::Details => {
             let Some(request_id) = input
@@ -213,7 +214,8 @@ async fn execute_network_action(
                 "body_error": body_error,
             });
             let pretty = serde_json::to_string_pretty(&payload).expect("network details serialize");
-            ToolExecutionOutcome::succeeded_json(payload.to_string()).with_model_text(pretty)
+            ToolExecutionOutcome::succeeded_json(payload.to_string())
+                .with_untrusted_model_text("browser_network:details", &pretty)
         }
     }
 }

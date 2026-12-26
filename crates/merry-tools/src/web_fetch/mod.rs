@@ -1,7 +1,9 @@
 //! Lightweight HTTP fetcher with dual-gate SSRF protection and HTML-to-Markdown conversion.
 
 use crate::{
-    errors::{network_domain_permission_required, simple_tool_failed},
+    errors::{
+        network_domain_permission_required, simple_tool_failed, simple_tool_failed_with_diagnostic,
+    },
     ssrf::{
         SsrfPolicy, check_ssrf_url, check_ssrf_url_static, effective_allow_local,
         is_explicit_local_host, strip_brackets,
@@ -11,13 +13,15 @@ use merry_core::PendingToolCall;
 use merry_runtime::{
     LivePolicyHandle, NetworkAccessDecision, RegisteredTool, ToolActionKind, ToolBuildError,
     ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
-    ToolExecutorFuture, normalize_network_domain,
+    ToolExecutorFuture, UntrustedFence, normalize_network_domain,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use url::Url;
 
+#[cfg(test)]
+mod fence_tests;
 mod html;
 
 /// Registered tool name for lightweight HTTP/HTML fetching.
@@ -301,26 +305,63 @@ async fn execute_fetch(
     let truncated = body_truncated || text_truncated;
 
     if status_code >= 400 {
-        let detail = format!("HTTP {status_code} fetching {current_url}\n\n{model_body}");
-        return Ok(simple_tool_failed(
+        let summary = format!("HTTP {status_code} fetching {current_url}");
+        let detail = format!("{summary}\n\n{model_body}");
+        let model_error = format_fenced_web_fetch_model_text(
+            &format!("{summary}\n"),
+            title.as_deref(),
+            &model_body,
+            truncated,
+        );
+        return Ok(simple_tool_failed_with_diagnostic(
             WEB_FETCH_TOOL,
             "web_fetch_http_error",
-            detail,
+            &detail,
+            &summary,
             Some(current_url.as_str()),
-        ));
+        )
+        .with_model_text(model_error));
     }
 
-    let mut model_summary = format!("URL: {current_url}\nStatus: {status_code}\n");
+    let mut raw_summary = format!("URL: {current_url}\nStatus: {status_code}\n");
     if let Some(title_text) = title.as_deref() {
-        model_summary.push_str(&format!("Title: {title_text}\n"));
+        raw_summary.push_str(&format!("Title: {title_text}\n"));
     }
-    model_summary.push('\n');
-    model_summary.push_str(&model_body);
+    raw_summary.push('\n');
+    raw_summary.push_str(&model_body);
     if truncated {
-        model_summary.push_str("\n\n[truncated]");
+        raw_summary.push_str("\n\n[truncated]");
     }
 
-    Ok(ToolExecutionOutcome::succeeded_text(model_summary))
+    let model_summary = format_fenced_web_fetch_model_text(
+        &format!("URL: {current_url}\nStatus: {status_code}\n"),
+        title.as_deref(),
+        &model_body,
+        truncated,
+    );
+
+    Ok(ToolExecutionOutcome::succeeded_text(raw_summary).with_model_text(model_summary))
+}
+
+fn format_fenced_web_fetch_model_text(
+    header: &str,
+    title: Option<&str>,
+    body: &str,
+    truncated: bool,
+) -> String {
+    let fence = UntrustedFence::new();
+    let mut out = String::from(header);
+    if let Some(title_text) = title {
+        out.push_str("Title:\n");
+        out.push_str(&fence.wrap("web_fetch:title", title_text));
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(&fence.wrap("web_fetch:body", body));
+    if truncated {
+        out.push_str("\n\n[truncated]");
+    }
+    out
 }
 
 enum RedirectStep {
@@ -525,7 +566,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
 
-    fn test_call(args: serde_json::Value) -> PendingToolCall {
+    pub(super) fn test_call(args: serde_json::Value) -> PendingToolCall {
         PendingToolCall::new(
             ToolCallId::new("call-web-fetch").expect("valid id"),
             ToolName::new(WEB_FETCH_TOOL).expect("valid name"),
@@ -583,11 +624,19 @@ mod tests {
             .await
             .expect("fetch succeeds");
         assert_eq!(ok.status(), ToolCallResultStatus::Succeeded);
-        assert!(ok.model_content().is_none());
         let text = ok.content().as_str();
         assert!(text.contains("Title: Test Page"));
         assert!(text.contains("# Hello"));
         assert!(!text.contains("bad()"));
+        assert!(!text.contains(merry_runtime::UNTRUSTED_DATA_OPEN_PREFIX));
+        let model_text = ok
+            .model_content()
+            .expect("web_fetch attaches fenced model body")
+            .as_str();
+        assert!(model_text.contains(merry_runtime::UNTRUSTED_DATA_OPEN_PREFIX));
+        assert!(model_text.contains(merry_runtime::UNTRUSTED_DATA_CLOSE_PREFIX));
+        assert!(model_text.contains("Test Page"));
+        assert!(model_text.contains("# Hello"));
 
         let cross_host = local_tool
             .execute(

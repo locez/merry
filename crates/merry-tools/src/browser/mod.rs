@@ -17,6 +17,8 @@ pub use session::{BrowserConfig, BrowserSessionManager};
 pub use tab_tool::{BROWSER_TAB_TOOL, BrowserTabTool};
 
 #[cfg(test)]
+mod fence_tests;
+#[cfg(test)]
 mod private_network_tests;
 #[cfg(test)]
 mod tests;
