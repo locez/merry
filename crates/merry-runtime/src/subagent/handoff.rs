@@ -286,9 +286,11 @@ mod tests {
         .expect("create escaping symlink");
 
         let scope = ChildWorkspaceScope::read_only_workspace_root();
-        let mut refs = vec![ContextFileRef::parse("src/a.rs:2-3").expect("valid")];
-        #[cfg(unix)]
-        refs.push(ContextFileRef::parse("escape.txt").expect("valid"));
+        let refs = vec![
+            ContextFileRef::parse("src/a.rs:2-3").expect("valid"),
+            #[cfg(unix)]
+            ContextFileRef::parse("escape.txt").expect("valid"),
+        ];
         let files = preload_context_files(dir.path(), &scope, &refs);
         assert_eq!(files[0].content, "2: line2\n3: line3\n");
         #[cfg(unix)]

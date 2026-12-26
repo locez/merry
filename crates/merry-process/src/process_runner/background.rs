@@ -5,7 +5,7 @@
 //! and each long-lived runner therefore share this supervisor and drop it
 //! with the session.
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use super::capture::CaptureConfig;
 use super::capture::{
     AbortOnDropHandle, SessionLogDir, StreamCapture, drain_capture, execute_read_window,
@@ -158,7 +158,7 @@ impl BackgroundSupervisor {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_config(config: CaptureConfig) -> Self {
         Self::with_log_dir(Arc::new(SessionLogDir::with_config(config)))
     }

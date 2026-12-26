@@ -423,7 +423,10 @@ mod tests {
     use super::*;
     use crate::coding::SandboxMode;
     use merry::process::{CapturedProcessStream, ProcessRunner, ProcessRunnerFuture};
-    use std::{sync::Mutex, time::Duration};
+    use std::sync::Mutex;
+    #[cfg(not(windows))]
+    use std::time::Duration;
+    #[cfg(not(windows))]
     use tokio::sync::mpsc;
 
     struct RecRunner(Mutex<Vec<Vec<String>>>, String, i32);

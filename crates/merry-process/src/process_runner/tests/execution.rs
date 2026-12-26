@@ -1,11 +1,15 @@
 use crate::process_runner::TokioProcessRunner;
+#[cfg(unix)]
+use merry_runtime::{BackgroundReadQuery, BackgroundReadRange, BackgroundReadStream};
 use merry_runtime::{
-    BackgroundReadQuery, BackgroundReadRange, BackgroundReadStream, ProcessActionIntent,
-    ProcessEnvPolicy, ProcessExitStatus, ProcessRunner, ProcessRunnerContext,
+    ProcessActionIntent, ProcessEnvPolicy, ProcessExitStatus, ProcessRunner, ProcessRunnerContext,
 };
-use std::{ffi::OsString, time::Duration};
+use std::ffi::OsString;
+#[cfg(unix)]
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
 pub(crate) fn immediate_tail_query(max_bytes: usize) -> BackgroundReadQuery {
     BackgroundReadQuery {
         stream: BackgroundReadStream::Both,

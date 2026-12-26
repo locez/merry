@@ -1,5 +1,6 @@
+#[cfg(unix)]
+use crate::process_runner::{BackgroundSupervisor, TokioProcessRunner};
 use crate::process_runner::{
-    BackgroundSupervisor, TokioProcessRunner,
     capture::{
         CaptureConfig, SessionLogDir, StreamCapture, drain_capture, execute_read_window,
         incomplete_utf8_suffix_len, prev_log_path,
@@ -8,8 +9,11 @@ use crate::process_runner::{
 };
 use merry_runtime::{
     BackgroundProcessId, BackgroundProcessState, BackgroundProcessSummary, BackgroundReadQuery,
-    BackgroundReadRange, BackgroundReadResult, BackgroundReadStream, ProcessActionIntent,
-    ProcessEnvPolicy, ProcessRunner, ProcessRunnerContext, ProcessRunnerError, ToolOutputStream,
+    BackgroundReadRange, BackgroundReadResult, BackgroundReadStream, ToolOutputStream,
+};
+#[cfg(unix)]
+use merry_runtime::{
+    ProcessActionIntent, ProcessEnvPolicy, ProcessRunner, ProcessRunnerContext, ProcessRunnerError,
 };
 use std::{
     path::PathBuf,
