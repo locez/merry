@@ -574,7 +574,9 @@ pub(super) fn pane_heights(
         .saturating_add(MIN_TIMELINE_HEIGHT);
     let remaining = total_height.saturating_sub(reserved);
     let min_input = MIN_INPUT_HEIGHT.min(remaining);
-    let min_queue = if state.is_pending_dock_protected() && desired_queue > 0 {
+    let dock_protected = state.pending_dock_len() > 0
+        && (state.is_pending_dock_focused() || state.is_editing_pending());
+    let min_queue = if dock_protected && desired_queue > 0 {
         desired_queue
             .min(2)
             .min(remaining.saturating_sub(min_input))

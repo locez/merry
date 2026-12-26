@@ -9,7 +9,7 @@ use crate::tui::{
     text_interaction::TextSelection,
     theme::TuiTheme,
     todo_dock::TodoDockState,
-    user_shell::UserShellId,
+    user_shell::{LocalShellCapture, UserShellId},
 };
 use clipboard::ClipboardFeedback;
 use lifecycle::StopFeedbackState;
@@ -17,11 +17,12 @@ use merry::events::{AgentRunState, SessionUsage};
 use overlays::OverlayState;
 pub(crate) use pending_queue::{
     MAX_PENDING_VISIBLE_ITEMS, PendingDockFocus, PendingDockItemId, PendingEditCommit,
-    PendingEditSession, StagedUserShell,
+    PendingEditSession,
 };
 use std::{
     collections::BTreeMap,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 #[cfg(test)]
@@ -92,7 +93,7 @@ pub(crate) struct TuiState {
     input: TextInput,
     shell_mode: bool,
     running_user_shell: Option<UserShellId>,
-    staged_user_shells: Vec<StagedUserShell>,
+    staged_user_shells: Vec<Arc<LocalShellCapture>>,
     viewport_size: ratatui::layout::Size,
     /// Inner composer width from the last layout. Zero means keys use logical lines.
     composer_columns: usize,

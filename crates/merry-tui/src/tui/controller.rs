@@ -613,14 +613,15 @@ pub(crate) async fn run_controller(
     if let Some(cancel) = handoff_cancel.take() {
         cancel.cancel();
     }
-    if let Some(shell) = active_user_shell.take() {
-        shell.shutdown().await;
-    }
     model_discovery.cancel();
     siwc_flow.shutdown().await;
     model_discovery_rx.close();
     completion_rx.close();
+    drop(completion_rx);
     session_picker_rx.close();
+    if let Some(shell) = active_user_shell.take() {
+        shell.shutdown().await;
+    }
     let session_result = session.stream.wait_until_closed().await.map_err(unexpected);
     session.discard_if_empty().await;
     let tasks_result = effects::drain_background_tasks(&mut background_tasks).await;

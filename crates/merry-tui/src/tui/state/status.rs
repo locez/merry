@@ -191,7 +191,7 @@ impl TuiState {
                 .timeline
                 .iter()
                 .rev()
-                .find(|item| !item.is_user_shell())
+                .find(|item| item.user_shell_id().is_none())
             {
                 Some(TimelineItem::Thinking { elapsed: None, .. }) => "Thinking…",
                 Some(TimelineItem::Assistant { .. }) => "Responding…",

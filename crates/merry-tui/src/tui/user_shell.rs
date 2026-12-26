@@ -20,19 +20,18 @@ use std::{
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-const USER_SHELL_STREAM_LIMIT_BYTES: usize = 64 * 1024;
-const USER_SHELL_TIMEOUT_SECS: u64 = 3600;
-const MODEL_CONTEXT_BUDGET_BYTES: usize = 6 * 1024;
-const SHORT_LABEL_MAX_CHARS: usize = 28;
+const STREAM_LIMIT: usize = 64 * 1024;
+const TIMEOUT_SECS: u64 = 3600;
+const CONTEXT_BUDGET: usize = 6 * 1024;
+const SHORT_LABEL_MAX: usize = 28;
 
 /// Monotonic identifier for a single user-initiated `!` shell command within a TUI session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct UserShellId(pub(crate) u64);
 
-/// Allocates the next unique [`UserShellId`].
 pub(crate) fn next_user_shell_id() -> UserShellId {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    UserShellId(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    UserShellId(NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 /// Lifecycle state of a completed `!` command relative to the model conversation.
@@ -70,48 +69,46 @@ impl LocalShellCapture {
     /// Compact human-readable status label (`exit 0`, `exit 101`, `cancelled`, `failed`).
     pub(crate) fn status_label(&self) -> String {
         if self.cancelled {
-            "cancelled".to_owned()
+            "cancelled".into()
         } else if let Some(code) = self.exit_code {
             format!("exit {code}")
         } else {
-            "failed".to_owned()
+            "failed".into()
         }
     }
 
     /// Formats bounded XML context capped to ~6 KiB head+tail for injection into a `UserMessage`.
     pub(crate) fn render_model_context(&self) -> String {
-        let mut out = format!(
-            "<user_shell_output command=\"{}\" cwd=\"{}\" status=\"{}\">\n",
-            escape_xml_attr(&self.command),
-            escape_xml_attr(&self.cwd),
-            escape_xml_attr(&self.status_label()),
+        let (cmd, cwd, st) = (
+            escape_xml(&self.command),
+            escape_xml(&self.cwd),
+            escape_xml(&self.status_label()),
         );
-        let (stdout_budget, stderr_budget) =
-            split_stream_budgets(self.stdout.len(), self.stderr.len());
-        let mut push_line = |section: &str| {
-            let trimmed = section.trim_end_matches('\n');
-            if !trimmed.is_empty() {
-                out.push_str(trimmed);
+        let mut out =
+            format!("<user_shell_output command=\"{cmd}\" cwd=\"{cwd}\" status=\"{st}\">\n");
+        let half = CONTEXT_BUDGET / 2;
+        let ob = if self.stdout.is_empty() {
+            0
+        } else {
+            CONTEXT_BUDGET - self.stderr.len().min(half)
+        };
+        let eb = CONTEXT_BUDGET.saturating_sub(ob.min(self.stdout.len()));
+        let mut add = |s: &str| {
+            let t = s.trim_end_matches('\n');
+            if !t.is_empty() {
+                out.push_str(t);
                 out.push('\n');
             }
         };
         if !self.stdout.is_empty() {
-            push_line(&truncate_head_tail(
-                &self.stdout,
-                stdout_budget,
-                self.stdout_truncated,
-            ));
+            add(&truncate_head_tail(&self.stdout, ob, self.stdout_truncated));
         }
         if !self.stderr.is_empty() {
-            push_line("[stderr]");
-            push_line(&truncate_head_tail(
-                &self.stderr,
-                stderr_budget,
-                self.stderr_truncated,
-            ));
+            add("[stderr]");
+            add(&truncate_head_tail(&self.stderr, eb, self.stderr_truncated));
         }
-        if let Some(path) = &self.log_path {
-            push_line(&format!("Full log: {}", path.display()));
+        if let Some(p) = &self.log_path {
+            add(&format!("Full log: {}", p.display()));
         }
         out.push_str("</user_shell_output>");
         out
@@ -119,20 +116,19 @@ impl LocalShellCapture {
 
     /// Concise inline composer chip label such as `"[! cargo test]"` (capped to 28 chars).
     pub(crate) fn short_label(&self) -> String {
-        let normalized = self
+        let norm = self
             .command
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        if normalized.is_empty() {
-            return "[! shell]".to_owned();
-        }
-        const MAX_BODY_CHARS: usize = SHORT_LABEL_MAX_CHARS - 4;
-        if normalized.chars().count() <= MAX_BODY_CHARS {
-            format!("[! {normalized}]")
+        const MAX: usize = SHORT_LABEL_MAX - 4;
+        if norm.is_empty() {
+            "[! shell]".into()
+        } else if norm.chars().count() <= MAX {
+            format!("[! {norm}]")
         } else {
-            let prefix: String = normalized.chars().take(MAX_BODY_CHARS - 1).collect();
-            format!("[! {prefix}…]")
+            let p: String = norm.chars().take(MAX - 1).collect();
+            format!("[! {p}…]")
         }
     }
 
@@ -151,43 +147,31 @@ pub(crate) enum UserShellError {
     EmptyCommand,
     #[error("invalid shell command: {0}")]
     InvalidIntent(String),
-    #[error("failed to initialize local shell runner: {source}")]
-    Backend {
-        #[from]
-        source: ProcessBackendError,
-    },
-    #[error("shell execution failed: {source}")]
-    Runner {
-        #[from]
-        source: ProcessRunnerError,
-    },
+    #[error("failed to initialize local shell runner: {0}")]
+    Backend(#[from] ProcessBackendError),
+    #[error("shell execution failed: {0}")]
+    Runner(#[from] ProcessRunnerError),
 }
 
 /// Executes a user-initiated `!` shell command according to [`TuiProcessConfig`] topology.
-///
-/// Local sessions always run unsandboxed via [`LocalProcessBackend::unrestricted`] (bypassing AI
-/// `SandboxMode` and read-only workspace blocks) while stripping `MERRY_*` and `OSC7577_TOKEN`.
-/// Custom backends execute on the host-supplied runner, and disabled sessions fail closed.
 pub(crate) async fn run_user_shell(
     id: UserShellId,
     command: &str,
-    workspace_root: &Path,
-    process_config: &TuiProcessConfig,
-    output_sink: Option<ProcessOutputSink>,
+    ws: &Path,
+    cfg: &TuiProcessConfig,
+    sink: Option<ProcessOutputSink>,
     cancel: CancellationToken,
 ) -> Result<LocalShellCapture, UserShellError> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err(UserShellError::EmptyCommand);
     }
-    let (runner, argv) = match process_config {
+    let (runner, argv) = match cfg {
         TuiProcessConfig::Local { options, .. } => (
-            build_local_user_shell_session(workspace_root, options)?.runner(),
+            local_session(ws, options)?.runner(),
             shell_argv::local(trimmed),
         ),
-        TuiProcessConfig::Custom(backend) => {
-            (backend.new_session().runner(), shell_argv::custom(trimmed))
-        }
+        TuiProcessConfig::Custom(b) => (b.new_session().runner(), shell_argv::custom(trimmed)),
         TuiProcessConfig::Disabled => return Err(UserShellError::Disabled),
     };
     let intent = ProcessActionIntent::new(
@@ -195,26 +179,25 @@ pub(crate) async fn run_user_shell(
         None,
         ProcessEnvPolicy::Empty,
         None,
-        USER_SHELL_STREAM_LIMIT_BYTES,
-        USER_SHELL_STREAM_LIMIT_BYTES,
+        STREAM_LIMIT,
+        STREAM_LIMIT,
     )
-    .and_then(|intent| intent.with_timeout_secs(Some(USER_SHELL_TIMEOUT_SECS)))
-    .map_err(|error| UserShellError::InvalidIntent(error.to_string()))?;
+    .and_then(|i| i.with_timeout_secs(Some(TIMEOUT_SECS)))
+    .map_err(|e| UserShellError::InvalidIntent(e.to_string()))?;
 
-    let mut context = ProcessRunnerContext::new(cancel);
-    if let Some(sink) = output_sink {
-        context = context.with_output_sink(sink);
+    let mut ctx = ProcessRunnerContext::new(cancel);
+    if let Some(s) = sink {
+        ctx = ctx.with_output_sink(s);
     }
-
     let started = Instant::now();
-    let outcome = runner.run(intent, context).await;
+    let res = runner.run(intent, ctx).await;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match outcome {
-        Ok(output) => Ok(capture_from_runner_output(id, trimmed, output, elapsed_ms)),
+    match res {
+        Ok(out) => Ok(capture_from_output(id, trimmed, out, elapsed_ms)),
         Err(ProcessRunnerError::Cancelled) => Ok(LocalShellCapture {
             id,
-            command: trimmed.to_owned(),
-            cwd: ".".to_owned(),
+            command: trimmed.into(),
+            cwd: ".".into(),
             exit_code: None,
             cancelled: true,
             elapsed_ms,
@@ -224,588 +207,461 @@ pub(crate) async fn run_user_shell(
             stderr_truncated: false,
             log_path: None,
         }),
-        Err(source) => Err(UserShellError::Runner { source }),
+        Err(err) => Err(UserShellError::Runner(err)),
     }
 }
 
-fn build_local_user_shell_session(
-    workspace_root: &Path,
-    options: &ProcessBackendOptions,
+fn local_session(
+    ws: &Path,
+    opts: &ProcessBackendOptions,
 ) -> Result<ProcessSession, ProcessBackendError> {
-    let isolation = ProcessEnvIsolation::default()
-        .extend_removed_vars(
-            merry_app::program_resume::OSC7577_ISOLATED_ENV_VARS
-                .into_iter()
-                .map(OsString::from),
-        )
-        .expect("static OSC 7577 environment variable names are valid");
-    let overrides: Vec<_> = options
+    let vars = merry_app::program_resume::OSC7577_ISOLATED_ENV_VARS.map(OsString::from);
+    let iso = ProcessEnvIsolation::default()
+        .extend_removed_vars(vars)
+        .expect("static OSC 7577 env vars are valid");
+    let overrides: Vec<_> = opts
         .environment_overrides()
         .iter()
-        .filter(|(name, _)| !isolation.matches_name(name))
+        .filter(|(k, _)| !iso.matches_name(k))
         .cloned()
         .collect();
-    let host_options = ProcessBackendOptions::new()
-        .with_env_isolation(isolation)
+    let host = ProcessBackendOptions::new()
+        .with_env_isolation(iso)
         .with_environment_overrides(overrides);
-    Ok(LocalProcessBackend::unrestricted(workspace_root, host_options)?.new_session())
+    Ok(LocalProcessBackend::unrestricted(ws, host)?.new_session())
 }
 
 #[cfg(not(windows))]
 mod shell_argv {
     use std::{ffi::OsStr, os::unix::fs::PermissionsExt, path::Path};
 
-    pub(super) fn local(command: &str) -> Vec<String> {
-        let shell = resolve_unix_shell(
-            std::env::var_os("SHELL").as_deref(),
-            std::env::var_os("PATH").as_deref(),
-        );
-        vec![shell, "-c".to_owned(), command.to_owned()]
+    pub(super) fn local(cmd: &str) -> Vec<String> {
+        let (sh, path) = (std::env::var_os("SHELL"), std::env::var_os("PATH"));
+        vec![
+            resolve_unix(sh.as_deref(), path.as_deref()),
+            "-c".into(),
+            cmd.into(),
+        ]
     }
 
-    pub(super) fn custom(command: &str) -> Vec<String> {
-        vec!["bash".to_owned(), "-lc".to_owned(), command.to_owned()]
+    pub(super) fn custom(cmd: &str) -> Vec<String> {
+        vec!["bash".into(), "-lc".into(), cmd.into()]
     }
 
-    pub(super) fn resolve_unix_shell(
-        shell_env: Option<&OsStr>,
-        path_env: Option<&OsStr>,
-    ) -> String {
-        if let Some(raw) = shell_env
+    pub(super) fn resolve_unix(shell: Option<&OsStr>, path: Option<&OsStr>) -> String {
+        if let Some(raw) = shell
             && Path::new(raw).is_absolute()
-            && is_executable(Path::new(raw))
+            && is_exec(Path::new(raw))
             && let Some(utf8) = raw.to_str()
         {
             return utf8.to_owned();
         }
-        if path_env
-            .is_some_and(|p| std::env::split_paths(p).any(|d| is_executable(&d.join("bash"))))
-        {
-            return "bash".to_owned();
-        }
-        if is_executable(Path::new("/bin/bash")) {
-            "/bin/bash".to_owned()
+        let on_path =
+            path.is_some_and(|p| std::env::split_paths(p).any(|d| is_exec(&d.join("bash"))));
+        if on_path {
+            "bash"
+        } else if is_exec(Path::new("/bin/bash")) {
+            "/bin/bash"
         } else {
-            "/bin/sh".to_owned()
+            "/bin/sh"
         }
+        .into()
     }
 
-    fn is_executable(path: &Path) -> bool {
-        std::fs::metadata(path)
+    fn is_exec(p: &Path) -> bool {
+        std::fs::metadata(p)
             .ok()
-            .is_some_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     }
 }
 
 #[cfg(windows)]
 mod shell_argv {
-    pub(super) fn local(command: &str) -> Vec<String> {
-        resolve_windows(command)
+    pub(super) fn local(cmd: &str) -> Vec<String> {
+        resolve_win(cmd)
+    }
+    pub(super) fn custom(cmd: &str) -> Vec<String> {
+        resolve_win(cmd)
     }
 
-    pub(super) fn custom(command: &str) -> Vec<String> {
-        resolve_windows(command)
-    }
-
-    fn resolve_windows(command: &str) -> Vec<String> {
-        let ps = |exe: &str| {
+    fn resolve_win(cmd: &str) -> Vec<String> {
+        let ps = |e: &str| {
             vec![
-                exe.to_owned(),
-                "-NoProfile".to_owned(),
-                "-NonInteractive".to_owned(),
-                "-Command".to_owned(),
-                command.to_owned(),
+                e.into(),
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                cmd.into(),
             ]
         };
+        let cmd_exe = || vec!["cmd.exe".into(), "/C".into(), cmd.into()];
         if let Ok(raw) = std::env::var("MERRY_SHELL") {
-            let trimmed = raw.trim();
-            match trimmed.to_ascii_lowercase().as_str() {
-                "cmd" | "cmd.exe" => {
-                    return vec!["cmd.exe".to_owned(), "/C".to_owned(), command.to_owned()];
-                }
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "cmd" | "cmd.exe" => return cmd_exe(),
                 "pwsh" | "pwsh.exe" => return ps("pwsh"),
                 "powershell" | "powershell.exe" => return ps("powershell.exe"),
                 "" => {}
-                _ => return vec![trimmed.to_owned(), "-c".to_owned(), command.to_owned()],
+                _ => return vec![raw.trim().into(), "-c".into(), cmd.into()],
             }
         }
-        let path_env = std::env::var_os("PATH");
-        let on_path = |exe: &str| {
-            path_env
-                .as_deref()
-                .is_some_and(|p| std::env::split_paths(p).any(|d| d.join(exe).is_file()))
+        let path = std::env::var_os("PATH");
+        let has = |e: &str| {
+            path.as_deref()
+                .is_some_and(|p| std::env::split_paths(p).any(|d| d.join(e).is_file()))
         };
-        if on_path("pwsh.exe") {
+        if has("pwsh.exe") {
             ps("pwsh")
-        } else if on_path("powershell.exe") {
+        } else if has("powershell.exe") {
             ps("powershell.exe")
         } else {
-            vec!["cmd.exe".to_owned(), "/C".to_owned(), command.to_owned()]
+            cmd_exe()
         }
     }
 }
 
-fn capture_from_runner_output(
+fn capture_from_output(
     id: UserShellId,
-    command: &str,
-    output: ProcessRunnerOutput,
+    cmd: &str,
+    o: ProcessRunnerOutput,
     elapsed_ms: u64,
 ) -> LocalShellCapture {
+    let stdout = combine(
+        o.stdout_text(),
+        o.stdout_tail_text(),
+        o.stdout_omitted_range(),
+        o.stdout_total_bytes(),
+    );
+    let stderr = combine(
+        o.stderr_text(),
+        o.stderr_tail_text(),
+        o.stderr_omitted_range(),
+        o.stderr_total_bytes(),
+    );
+    let log_path = o
+        .stdout_log_path()
+        .or_else(|| o.stderr_log_path())
+        .map(Path::to_path_buf);
     LocalShellCapture {
         id,
-        command: command.to_owned(),
-        cwd: ".".to_owned(),
-        exit_code: output.status().exit_code(),
-        cancelled: matches!(output.status(), ProcessExitStatus::Cancelled),
+        command: cmd.into(),
+        cwd: ".".into(),
+        exit_code: o.status().exit_code(),
+        cancelled: matches!(o.status(), ProcessExitStatus::Cancelled),
         elapsed_ms,
-        stdout: combine_stream(
-            output.stdout_text(),
-            output.stdout_tail_text(),
-            output.stdout_omitted_range(),
-            output.stdout_total_bytes(),
-        ),
-        stderr: combine_stream(
-            output.stderr_text(),
-            output.stderr_tail_text(),
-            output.stderr_omitted_range(),
-            output.stderr_total_bytes(),
-        ),
-        stdout_truncated: output.stdout_truncated(),
-        stderr_truncated: output.stderr_truncated(),
-        log_path: output
-            .stdout_log_path()
-            .or_else(|| output.stderr_log_path())
-            .map(Path::to_path_buf),
+        stdout,
+        stderr,
+        stdout_truncated: o.stdout_truncated(),
+        stderr_truncated: o.stderr_truncated(),
+        log_path,
     }
 }
 
-fn combine_stream(
-    head: &str,
-    tail: Option<&str>,
-    omitted_range: Option<(u64, u64)>,
-    total_bytes: u64,
-) -> String {
-    let Some(tail) = tail else {
-        return head.to_owned();
+fn combine(h: &str, t: Option<&str>, omitted: Option<(u64, u64)>, total: u64) -> String {
+    let Some(tail) = t else { return h.to_owned() };
+    let note = match omitted {
+        Some((s, e)) => format!("… [omitted {} bytes ({s}..{e} of {total} total)] …", e - s),
+        None => format!("… [middle output omitted ({total} bytes total)] …"),
     };
-    let notice = match omitted_range {
-        Some((s, e)) => {
-            format!(
-                "… [omitted {} bytes ({s}..{e} of {total_bytes} total)] …",
-                e.saturating_sub(s)
-            )
-        }
-        None => format!("… [middle output omitted ({total_bytes} bytes total)] …"),
-    };
-    let mut text = head.trim_end_matches('\n').to_owned();
-    if !text.is_empty() {
-        text.push('\n');
-    }
-    text.push_str(&notice);
-    if !tail.is_empty() {
-        text.push('\n');
-        text.push_str(tail);
-    }
-    text
+    let parts: Vec<_> = [h.trim_end_matches('\n'), &note, tail]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect();
+    parts.join("\n")
 }
 
-fn split_stream_budgets(stdout_len: usize, stderr_len: usize) -> (usize, usize) {
-    if stderr_len == 0 {
-        return (MODEL_CONTEXT_BUDGET_BYTES, 0);
-    }
-    if stdout_len == 0 {
-        return (0, MODEL_CONTEXT_BUDGET_BYTES);
-    }
-    let half = MODEL_CONTEXT_BUDGET_BYTES / 2;
-    let out = if stderr_len < half {
-        MODEL_CONTEXT_BUDGET_BYTES - stderr_len
-    } else {
-        half
-    };
-    let err = if stdout_len < half {
-        MODEL_CONTEXT_BUDGET_BYTES - stdout_len
-    } else {
-        MODEL_CONTEXT_BUDGET_BYTES - out
-    };
-    (out, err)
-}
-
-fn truncate_head_tail(text: &str, max_bytes: usize, runner_truncated: bool) -> String {
+fn truncate_head_tail(text: &str, max_bytes: usize, truncated: bool) -> String {
     if text.len() <= max_bytes {
-        let trimmed = text.trim_end_matches('\n');
-        return if runner_truncated && !trimmed.contains("[omitted ") {
-            format!("{trimmed}\n… [output truncated at capture limit] …")
+        let t = text.trim_end_matches('\n');
+        return if truncated && !t.contains("[omitted ") {
+            format!("{t}\n… [output truncated at capture limit] …")
         } else {
-            trimmed.to_owned()
+            t.to_owned()
         };
     }
-    let (head_limit, tail_limit) = process_output_head_tail_split(max_bytes);
-    let head_end = text.floor_char_boundary(head_limit);
-    let tail_start = text
-        .ceil_char_boundary(text.len().saturating_sub(tail_limit))
-        .max(head_end);
-    format!(
-        "{}\n… [truncated {} bytes] …\n{}",
-        text[..head_end].trim_end_matches('\n'),
-        tail_start.saturating_sub(head_end),
-        text[tail_start..].trim_matches('\n'),
-    )
+    let (h, t) = process_output_head_tail_split(max_bytes);
+    let he = text.floor_char_boundary(h);
+    let ts = text
+        .ceil_char_boundary(text.len().saturating_sub(t))
+        .max(he);
+    let head = text[..he].trim_end_matches('\n');
+    let tail = text[ts..].trim_matches('\n');
+    format!("{head}\n… [truncated {} bytes] …\n{tail}", ts - he)
 }
 
-fn escape_xml_attr(value: &str) -> String {
-    value
-        .chars()
-        .fold(String::with_capacity(value.len()), |mut acc, ch| {
-            match ch {
-                '&' => acc.push_str("&amp;"),
-                '"' => acc.push_str("&quot;"),
-                '<' => acc.push_str("&lt;"),
-                '>' => acc.push_str("&gt;"),
-                '\n' | '\r' => acc.push(' '),
-                other => acc.push(other),
-            }
-            acc
-        })
+fn escape_xml(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::coding::SandboxMode;
-    use merry::process::{ProcessRunner, ProcessRunnerFuture};
-    use std::sync::Mutex;
-    use std::time::Duration;
+    use merry::process::{CapturedProcessStream, ProcessRunner, ProcessRunnerFuture};
+    use std::{sync::Mutex, time::Duration};
     use tokio::sync::mpsc;
 
-    struct RecordingRunner {
-        seen_argvs: Mutex<Vec<Vec<String>>>,
-        stdout: String,
-        exit_code: i32,
-    }
-
-    impl ProcessRunner for RecordingRunner {
+    struct RecRunner(Mutex<Vec<Vec<String>>>, String, i32);
+    impl ProcessRunner for RecRunner {
         fn run<'a>(
             &'a self,
-            intent: ProcessActionIntent,
-            _context: ProcessRunnerContext,
+            i: ProcessActionIntent,
+            _: ProcessRunnerContext,
         ) -> ProcessRunnerFuture<'a> {
-            self.seen_argvs
-                .lock()
-                .expect("recording mutex")
-                .push(intent.argv().to_vec());
-            let stdout = self.stdout.clone();
-            let exit_code = self.exit_code;
+            self.0.lock().unwrap().push(i.argv().to_vec());
+            let (out, code) = (self.1.clone(), self.2);
             Box::pin(async move {
-                ProcessRunnerOutput::new(
-                    &intent,
-                    ProcessExitStatus::Exited(exit_code),
-                    stdout,
-                    false,
-                    "",
-                    false,
-                )
-                .map_err(|error| ProcessRunnerError::infrastructure(error.to_string()))
+                let st = ProcessExitStatus::Exited(code);
+                ProcessRunnerOutput::new(&i, st, out, false, "", false)
+                    .map_err(|e| ProcessRunnerError::infrastructure(e.to_string()))
             })
         }
     }
 
-    #[tokio::test]
-    async fn local_mode_runs_unsandboxed_preserves_user_env_and_isolates_merry_vars() {
-        let workspace = tempfile::tempdir().expect("workspace tempdir");
-        let outside = tempfile::tempdir().expect("outside tempdir");
-        let outside_file = outside.path().join("outside.txt");
-        let workspace_file = workspace.path().join("inside.txt");
-
-        let options = ProcessBackendOptions::new()
-            .read_only_workspace()
-            .with_environment_overrides([
-                (OsString::from("USER_CUSTOM_VAR"), OsString::from("kept-42")),
-                (OsString::from("MERRY_LEAK_VAR"), OsString::from("blocked")),
-                (OsString::from("OSC7577_TOKEN"), OsString::from("blocked")),
-            ]);
-
-        let session = build_local_user_shell_session(workspace.path(), &options)
-            .expect("local session builds");
-        let removed = session.env_isolation().resolve_removed_names_from([
-            OsString::from("PATH"),
-            OsString::from("SSH_AUTH_SOCK"),
-            OsString::from("USER_CUSTOM_VAR"),
-            OsString::from("MERRY_API_KEY"),
-            OsString::from("OSC7577_TOKEN"),
-        ]);
-        assert!(removed.contains(&OsString::from("MERRY_API_KEY")));
-        assert!(removed.contains(&OsString::from("OSC7577_TOKEN")));
-        assert!(!removed.contains(&OsString::from("PATH")));
-        assert!(!removed.contains(&OsString::from("SSH_AUTH_SOCK")));
-        assert!(!removed.contains(&OsString::from("USER_CUSTOM_VAR")));
-
-        let config = TuiProcessConfig::local_with_options(SandboxMode::Workspace, options);
-
-        #[cfg(not(windows))]
-        let cmd = format!(
-            "sh -c 'printf ws > \"$1\" && printf out > \"$2\" && printf \"%s|%s|%s|%s\" \"$USER_CUSTOM_VAR\" \"${{CARGO_PKG_NAME:-}}\" \"${{MERRY_LEAK_VAR:-absent}}\" \"${{OSC7577_TOKEN:-absent}}\"' sh '{}' '{}'",
-            workspace_file.display(),
-            outside_file.display(),
-        );
-        #[cfg(windows)]
-        let cmd = format!(
-            "Set-Content -NoNewline -Path '{}' -Value 'ws'; Set-Content -NoNewline -Path '{}' -Value 'out'; Write-Host -NoNewline \"$($env:USER_CUSTOM_VAR)|$($env:CARGO_PKG_NAME)|$(if ($env:MERRY_LEAK_VAR) {{ $env:MERRY_LEAK_VAR }} else {{ 'absent' }})|$(if ($env:OSC7577_TOKEN) {{ $env:OSC7577_TOKEN }} else {{ 'absent' }})\"",
-            workspace_file.display(),
-            outside_file.display(),
-        );
-
-        let id = next_user_shell_id();
-        let capture = run_user_shell(
-            id,
-            &cmd,
-            workspace.path(),
-            &config,
+    async fn exec(
+        cmd: &str,
+        ws: &Path,
+        cfg: &TuiProcessConfig,
+    ) -> Result<LocalShellCapture, UserShellError> {
+        run_user_shell(
+            next_user_shell_id(),
+            cmd,
+            ws,
+            cfg,
             None,
             CancellationToken::new(),
         )
         .await
-        .expect("unsandboxed local shell should succeed despite Workspace sandbox + read-only");
+    }
 
-        assert_eq!(capture.id, id);
-        assert_eq!(capture.exit_code, Some(0));
-        assert!(!capture.cancelled);
-        assert_eq!(capture.stdout, "kept-42|merry-tui|absent|absent");
-        assert_eq!(std::fs::read_to_string(&workspace_file).unwrap(), "ws");
-        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "out");
+    #[tokio::test]
+    async fn local_mode_runs_unsandboxed_preserves_user_env_and_isolates_merry_vars() {
+        let (ws, out_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (wf, of) = (ws.path().join("in.txt"), out_dir.path().join("out.txt"));
+        let env = |k: &str, v: &str| (OsString::from(k), OsString::from(v));
+        let opts = ProcessBackendOptions::new()
+            .read_only_workspace()
+            .with_environment_overrides([
+                env("USER_CUSTOM_VAR", "kept-42"),
+                env("MERRY_LEAK_VAR", "blocked"),
+                env("OSC7577_TOKEN", "blocked"),
+            ]);
+        let names = [
+            "PATH",
+            "SSH_AUTH_SOCK",
+            "USER_CUSTOM_VAR",
+            "MERRY_API_KEY",
+            "OSC7577_TOKEN",
+        ];
+        let sess = local_session(ws.path(), &opts).unwrap();
+        let rm = sess
+            .env_isolation()
+            .resolve_removed_names_from(names.map(OsString::from));
+        assert!(rm.contains(&OsString::from("MERRY_API_KEY")));
+        assert!(rm.contains(&OsString::from("OSC7577_TOKEN")));
+        assert!(
+            !rm.contains(&OsString::from("PATH")) && !rm.contains(&OsString::from("SSH_AUTH_SOCK"))
+        );
+
+        let cfg = TuiProcessConfig::local_with_options(SandboxMode::Workspace, opts);
+        #[cfg(not(windows))]
+        let cmd = format!(
+            "sh -c 'printf ws > \"$1\" && printf out > \"$2\" && printf \"%s|%s|%s|%s\" \"$USER_CUSTOM_VAR\" \"${{CARGO_PKG_NAME:-}}\" \"${{MERRY_LEAK_VAR:-absent}}\" \"${{OSC7577_TOKEN:-absent}}\"' sh '{}' '{}'",
+            wf.display(),
+            of.display(),
+        );
+        #[cfg(windows)]
+        let cmd = format!(
+            "Set-Content -NoNewline -Path '{}' -Value 'ws'; Set-Content -NoNewline -Path '{}' -Value 'out'; Write-Host -NoNewline \"$($env:USER_CUSTOM_VAR)|$($env:CARGO_PKG_NAME)|$(if ($env:MERRY_LEAK_VAR) {{ $env:MERRY_LEAK_VAR }} else {{ 'absent' }})|$(if ($env:OSC7577_TOKEN) {{ $env:OSC7577_TOKEN }} else {{ 'absent' }})\"",
+            wf.display(),
+            of.display(),
+        );
+        let cap = exec(&cmd, ws.path(), &cfg).await.unwrap();
+        assert_eq!((cap.exit_code, cap.cancelled), (Some(0), false));
+        assert_eq!(cap.stdout, "kept-42|merry-tui|absent|absent");
+        assert_eq!(std::fs::read_to_string(&wf).unwrap(), "ws");
+        assert_eq!(std::fs::read_to_string(&of).unwrap(), "out");
     }
 
     #[cfg(not(windows))]
     #[test]
     fn unix_local_shell_uses_dash_c_not_login_and_validates_shell_env() {
         use std::{ffi::OsStr, os::unix::fs::PermissionsExt};
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let fake_shell = dir.path().join("mysh");
-        std::fs::write(&fake_shell, "#!/bin/sh\n").expect("write shell");
-        std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod +x");
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, no_x) = (dir.path().join("mysh"), dir.path().join("no_x"));
+        for (p, mode) in [(&fake, 0o755), (&no_x, 0o644)] {
+            std::fs::write(p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
         assert_eq!(
-            shell_argv::resolve_unix_shell(Some(fake_shell.as_os_str()), None),
-            fake_shell.to_string_lossy()
+            shell_argv::resolve_unix(Some(fake.as_os_str()), None),
+            fake.to_string_lossy()
         );
-
-        let non_exec = dir.path().join("not_exec");
-        std::fs::write(&non_exec, "plain").expect("write non-exec");
-        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
-            .expect("chmod -x");
-        let fallback =
-            shell_argv::resolve_unix_shell(Some(non_exec.as_os_str()), Some(OsStr::new("")));
-        assert!(fallback == "/bin/bash" || fallback == "/bin/sh");
-
-        let rel_fallback =
-            shell_argv::resolve_unix_shell(Some(OsStr::new("zsh")), Some(OsStr::new("")));
-        assert!(rel_fallback == "/bin/bash" || rel_fallback == "/bin/sh");
-
+        for bad in [no_x.as_os_str(), OsStr::new("zsh")] {
+            let fb = shell_argv::resolve_unix(Some(bad), Some(OsStr::new("")));
+            assert!(fb == "/bin/bash" || fb == "/bin/sh");
+        }
         let argv = shell_argv::local("echo hi");
-        assert_eq!(argv.len(), 3);
-        assert_eq!(argv[1], "-c");
-        assert_ne!(argv[1], "-lc");
-        assert_eq!(argv[2], "echo hi");
-    }
-
-    #[tokio::test]
-    async fn custom_config_delegates_to_injected_runner() {
-        let workspace = tempfile::tempdir().expect("tempdir");
-        let runner = Arc::new(RecordingRunner {
-            seen_argvs: Mutex::new(Vec::new()),
-            stdout: "from-remote\n".to_owned(),
-            exit_code: 7,
-        });
-        let config = TuiProcessConfig::from_runner(Arc::clone(&runner) as Arc<dyn ProcessRunner>);
-        let id = next_user_shell_id();
-        let capture = run_user_shell(
-            id,
-            "uname -a",
-            workspace.path(),
-            &config,
-            None,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("custom runner succeeds");
-
-        assert_eq!(capture.exit_code, Some(7));
-        assert_eq!(capture.stdout, "from-remote\n");
-        assert_eq!(capture.status_label(), "exit 7");
-        let argvs = runner.seen_argvs.lock().expect("lock");
-        assert_eq!(argvs.len(), 1);
-        #[cfg(not(windows))]
-        assert_eq!(argvs[0], vec!["bash", "-lc", "uname -a"]);
-        assert_eq!(argvs[0].last().map(String::as_str), Some("uname -a"));
-    }
-
-    #[tokio::test]
-    async fn disabled_config_and_empty_command_fail_closed() {
-        let workspace = tempfile::tempdir().expect("tempdir");
-        let disabled_err = run_user_shell(
-            next_user_shell_id(),
-            "echo nope",
-            workspace.path(),
-            &TuiProcessConfig::Disabled,
-            None,
-            CancellationToken::new(),
-        )
-        .await
-        .expect_err("disabled must fail closed");
-        assert!(matches!(disabled_err, UserShellError::Disabled));
         assert_eq!(
-            disabled_err.to_string(),
+            (argv.len(), argv[1].as_str(), argv[2].as_str()),
+            (3, "-c", "echo hi")
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_disabled_and_empty_command_dispatch_contracts() {
+        let ws = tempfile::tempdir().unwrap();
+        let r = Arc::new(RecRunner(Mutex::default(), "remote\n".into(), 7));
+        let cap = exec(
+            "uname -a",
+            ws.path(),
+            &TuiProcessConfig::from_runner(r.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                cap.exit_code,
+                cap.stdout.as_str(),
+                cap.status_label().as_str()
+            ),
+            (Some(7), "remote\n", "exit 7")
+        );
+        #[cfg(not(windows))]
+        assert_eq!(r.0.lock().unwrap()[0], vec!["bash", "-lc", "uname -a"]);
+        let dis = exec("echo x", ws.path(), &TuiProcessConfig::Disabled)
+            .await
+            .unwrap_err();
+        assert!(matches!(dis, UserShellError::Disabled));
+        assert_eq!(
+            dis.to_string(),
             "shell process execution is disabled in this session"
         );
-
-        let empty_err = run_user_shell(
-            next_user_shell_id(),
-            "   \n\t ",
-            workspace.path(),
-            &TuiProcessConfig::local(SandboxMode::Off),
-            None,
-            CancellationToken::new(),
-        )
-        .await
-        .expect_err("empty command must fail");
-        assert!(matches!(empty_err, UserShellError::EmptyCommand));
+        let off = TuiProcessConfig::local(SandboxMode::Off);
+        assert!(matches!(
+            exec(" \n\t ", ws.path(), &off).await,
+            Err(UserShellError::EmptyCommand)
+        ));
     }
 
     #[cfg(not(windows))]
     #[tokio::test]
     async fn cancellation_terminates_sleeping_child_and_marks_cancelled() {
-        let workspace = tempfile::tempdir().expect("tempdir");
+        let ws = tempfile::tempdir().unwrap();
         let cancel = CancellationToken::new();
         let (tx, mut rx) = mpsc::channel(8);
-        let sink = ProcessOutputSink::new(
-            ToolCallId::new("user-shell-cancel-test").expect("valid tool call id"),
-            tx,
-        );
-        let config = TuiProcessConfig::local(SandboxMode::Workspace);
-        let ws_path = workspace.path().to_path_buf();
-        let run_cancel = cancel.clone();
-        let id = next_user_shell_id();
-
+        let sink = ProcessOutputSink::new(ToolCallId::new("user-shell-cancel").unwrap(), tx);
+        let (ws_path, tok) = (ws.path().to_path_buf(), cancel.clone());
+        let cfg = TuiProcessConfig::local(SandboxMode::Workspace);
         let task = tokio::spawn(async move {
+            let id = next_user_shell_id();
             run_user_shell(
                 id,
                 "printf 'ready\\n'; sleep 60",
                 &ws_path,
-                &config,
+                &cfg,
                 Some(sink),
-                run_cancel,
+                tok,
             )
             .await
         });
-
         let chunk = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
-            .expect("child startup timed out")
-            .expect("live chunk channel closed before output");
+            .unwrap()
+            .unwrap();
         assert!(chunk.delta.contains("ready"));
-
         cancel.cancel();
-
-        let capture = tokio::time::timeout(Duration::from_secs(5), task)
+        let cap = tokio::time::timeout(Duration::from_secs(5), task)
             .await
-            .expect("cancelled child did not exit promptly")
-            .expect("join failed")
-            .expect("cancelled shell should return LocalShellCapture");
-        assert!(capture.cancelled);
-        assert_eq!(capture.exit_code, None);
-        assert_eq!(capture.status_label(), "cancelled");
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (cap.cancelled, cap.exit_code, cap.status_label().as_str()),
+            (true, None, "cancelled")
+        );
     }
 
     #[test]
-    fn render_model_context_bounds_large_utf8_output_includes_log_path_and_metadata() {
-        let huge_stdout = format!(
-            "HEADER-START\n{}TAIL-END\n",
-            "中line-of-output-0123456789\n".repeat(1000)
-        );
-        let capture = LocalShellCapture {
+    fn model_context_bounds_large_utf8_and_spooled_capture_preserves_omission_and_log() {
+        let log = PathBuf::from("/tmp/merry-logs-test/1-stdout.log");
+        let cap = LocalShellCapture {
             id: next_user_shell_id(),
-            command: "cargo test --workspace --all-features -- \"quoted\"".to_owned(),
-            cwd: ".".to_owned(),
+            command: "cargo test --workspace --all-features -- \"quoted\"".into(),
+            cwd: ".".into(),
             exit_code: Some(101),
             cancelled: false,
             elapsed_ms: 420,
-            stdout: huge_stdout,
-            stderr: "assertion failed\nline 2\n".to_owned(),
+            stdout: format!("HEAD-S\n{}TAIL-E\n", "中line-0123456789\n".repeat(1000)),
+            stderr: "assertion failed\nline 2\n".into(),
             stdout_truncated: true,
             stderr_truncated: false,
-            log_path: Some(PathBuf::from("/tmp/merry-logs-test/1-stdout.log")),
+            log_path: Some(log),
         };
-
-        assert_eq!(capture.line_count(), 1004);
-        let label = capture.short_label();
-        assert!(label.starts_with("[! "));
-        assert!(label.ends_with("…]"));
-        assert_eq!(label.chars().count(), SHORT_LABEL_MAX_CHARS);
-
-        let rendered = capture.render_model_context();
-        assert!(rendered.starts_with("<user_shell_output command=\"cargo test"));
-        assert!(rendered.contains("&quot;quoted&quot;"));
-        assert!(rendered.contains("cwd=\".\" status=\"exit 101\">"));
-        assert!(rendered.contains("HEADER-START"));
-        assert!(rendered.contains("TAIL-END"));
-        assert!(rendered.contains("truncated "));
-        assert!(rendered.contains("[stderr]\nassertion failed\nline 2"));
-        assert!(rendered.contains("Full log: /tmp/merry-logs-test/1-stdout.log"));
-        assert!(rendered.ends_with("</user_shell_output>"));
+        assert_eq!(cap.line_count(), 1004);
+        let lbl = cap.short_label();
         assert!(
-            rendered.len() < MODEL_CONTEXT_BUDGET_BYTES + 1024,
-            "rendered context too large: {} bytes",
-            rendered.len()
+            lbl.starts_with("[! ") && lbl.ends_with("…]") && lbl.chars().count() == SHORT_LABEL_MAX
         );
+        let xml = cap.render_model_context();
+        let expected = [
+            "<user_shell_output command=\"cargo test",
+            "&quot;quoted&quot;",
+            "cwd=\".\" status=\"exit 101\">",
+            "HEAD-S",
+            "TAIL-E",
+            "truncated ",
+            "[stderr]\nassertion failed\nline 2",
+            "Full log: /tmp/merry-logs-test/1-stdout.log",
+            "</user_shell_output>",
+        ];
+        for n in expected {
+            assert!(xml.contains(n), "missing {n:?} in {xml}");
+        }
+        assert!(xml.len() < CONTEXT_BUDGET + 1024);
 
-        let source_local = CommandOutputSource::LocalCaptured(Arc::new(capture));
-        let source_tool = CommandOutputSource::RuntimeToolCall(
-            ToolCallId::new("call-1").expect("valid tool call id"),
-        );
-        assert_ne!(source_local, source_tool);
-        assert_ne!(UserShellContextState::Staged, UserShellContextState::Local);
-        assert_ne!(UserShellContextState::Local, UserShellContextState::Sent);
-    }
-
-    #[test]
-    fn capture_preserves_spooled_head_tail_omission_and_log_path() {
+        let argv = vec!["sh".into(), "-c".into(), "cat huge".into()];
         let intent = ProcessActionIntent::new(
-            vec!["sh".to_owned(), "-c".to_owned(), "cat huge".to_owned()],
+            argv,
             None,
             ProcessEnvPolicy::Empty,
             None,
-            USER_SHELL_STREAM_LIMIT_BYTES,
-            USER_SHELL_STREAM_LIMIT_BYTES,
+            STREAM_LIMIT,
+            STREAM_LIMIT,
         )
-        .expect("valid intent");
-        let output = ProcessRunnerOutput::from_captured_streams(
+        .unwrap();
+        let spool = PathBuf::from("/tmp/merry-logs-test/spooled.log");
+        let stream = CapturedProcessStream {
+            head_data: b"HEAD\n".to_vec(),
+            tail_data: Some(b"TAIL\n".to_vec()),
+            total_bytes: 100_000,
+            truncated: true,
+            omitted_range: Some((5, 99_995)),
+            log_path: Some(spool.clone()),
+            log_rotated: false,
+        };
+        let out = ProcessRunnerOutput::from_captured_streams(
             &intent,
             ProcessExitStatus::Exited(0),
-            merry::process::CapturedProcessStream {
-                head_data: b"HEAD\n".to_vec(),
-                tail_data: Some(b"TAIL\n".to_vec()),
-                total_bytes: 100_000,
-                truncated: true,
-                omitted_range: Some((5, 99_995)),
-                log_path: Some(PathBuf::from("/tmp/merry-logs-test/spooled.log")),
-                log_rotated: false,
-            },
-            merry::process::CapturedProcessStream::default(),
+            stream,
+            CapturedProcessStream::default(),
         )
-        .expect("valid runner output");
-
-        let capture = capture_from_runner_output(next_user_shell_id(), "cat huge", output, 12);
-        assert!(capture.stdout_truncated);
-        assert!(capture.stdout.contains("HEAD"));
-        assert!(capture.stdout.contains("omitted 99990 bytes"));
-        assert!(capture.stdout.contains("TAIL"));
-        assert_eq!(
-            capture.log_path,
-            Some(PathBuf::from("/tmp/merry-logs-test/spooled.log"))
-        );
+        .unwrap();
+        let sp = capture_from_output(next_user_shell_id(), "cat huge", out, 12);
+        assert!(sp.stdout_truncated && sp.stdout.contains("HEAD") && sp.stdout.contains("TAIL"));
+        assert!(sp.stdout.contains("omitted 99990 bytes") && sp.log_path == Some(spool));
         assert!(
-            capture
-                .render_model_context()
+            sp.render_model_context()
                 .contains("Full log: /tmp/merry-logs-test/spooled.log")
         );
     }

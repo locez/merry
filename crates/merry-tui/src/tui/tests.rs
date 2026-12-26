@@ -1,14 +1,16 @@
 use crate::tui::{
-    controller::{ControllerEffect, handle_mouse_input},
+    controller::{ControllerEffect, handle_key_event, handle_mouse_input},
     input::{DraftImage, TuiSubmission},
     projector::TuiProjector,
     render::{prepare_viewport, render_to_buffer},
     state::TuiState,
     text_interaction::MouseInput,
 };
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::events::{
-    PendingToolCall, PendingToolCallBatch, RuntimeEvent, RuntimeEventSource, SessionId,
-    ToolCallArguments, ToolCallBatchId, ToolCallId, ToolCallResult, ToolName, ToolOutput,
+    PendingToolCall, PendingToolCallBatch, QueuedInputView, QueuedInputsView, RuntimeEvent,
+    RuntimeEventSource, SessionId, ToolCallArguments, ToolCallBatchId, ToolCallId, ToolCallResult,
+    ToolName, ToolOutput,
 };
 use ratatui::{
     buffer::Buffer,
@@ -22,6 +24,39 @@ fn text_submission(text: &str) -> TuiSubmission {
         text: text.to_owned(),
         history_text: text.to_owned(),
         images: Vec::new(),
+    }
+}
+
+fn press(state: &mut TuiState, code: KeyCode) -> ControllerEffect {
+    handle_key_event(KeyEvent::new(code, KeyModifiers::NONE), state)
+}
+
+fn press_mod(state: &mut TuiState, code: KeyCode, modifiers: KeyModifiers) -> ControllerEffect {
+    handle_key_event(KeyEvent::new(code, modifiers), state)
+}
+
+fn queued_inputs(texts: &[&str], paused: bool) -> QueuedInputsView {
+    QueuedInputsView {
+        items: texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| QueuedInputView {
+                id: (i + 1) as u64,
+                text: (*text).to_owned(),
+                position: i,
+            })
+            .collect(),
+        paused,
+    }
+}
+
+fn focus_dock_at(state: &mut TuiState, index: usize) {
+    assert_eq!(
+        press_mod(state, KeyCode::Up, KeyModifiers::ALT),
+        ControllerEffect::None
+    );
+    for _ in 0..index {
+        assert_eq!(press(state, KeyCode::Down), ControllerEffect::None);
     }
 }
 

@@ -3,13 +3,13 @@
 use super::effects::{InputHistoryController, persist_submitted_input_history};
 use crate::tui::{
     config::TuiProcessConfig,
-    controller::ControllerCompletion,
+    controller::ControllerCompletion as CC,
     runtime::TuiRuntimeSession,
-    state::{TimelineItem, TuiState, UserShellRunning},
+    state::{TimelineItem, TuiState},
     user_shell::{UserShellError, UserShellId, next_user_shell_id, run_user_shell},
 };
 use merry::events::ToolCallId;
-use merry::process::{ProcessOutputChunk, ProcessOutputSink};
+use merry::process::ProcessOutputSink;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 pub(in crate::tui) struct ActiveUserShell {
     id: UserShellId,
     cancel: CancellationToken,
+    discard_output: CancellationToken,
     handle: JoinHandle<()>,
 }
 
@@ -26,18 +27,19 @@ impl ActiveUserShell {
     }
 
     pub(super) async fn join_if_matching(slot: &mut Option<Self>, id: UserShellId) {
-        if slot.as_ref().is_some_and(|active| active.id == id)
+        if slot.as_ref().is_some_and(|a| a.id == id)
             && let Some(active) = slot.take()
-            && let Err(error) = active.handle.await
+            && let Err(e) = active.handle.await
         {
-            tracing::warn!(error = ?error, "user shell task panicked");
+            tracing::warn!(error = ?e, "user shell task panicked");
         }
     }
 
-    pub(super) async fn shutdown(self) {
+    pub(in crate::tui) async fn shutdown(self) {
         self.cancel.cancel();
-        if let Err(error) = self.handle.await {
-            tracing::warn!(error = ?error, "user shell shutdown join failed");
+        self.discard_output.cancel();
+        if let Err(e) = self.handle.await {
+            tracing::warn!(error = ?e, "user shell shutdown join failed");
         }
     }
 }
@@ -46,101 +48,75 @@ pub(in crate::tui) async fn dispatch_run_user_shell(
     command: String,
     session: &TuiRuntimeSession,
     state: &mut TuiState,
-    input_history: InputHistoryController<'_>,
-    completion_tx: &mpsc::Sender<ControllerCompletion>,
+    hist: InputHistoryController<'_>,
+    completion_tx: &mpsc::Sender<CC>,
     active: &mut Option<ActiveUserShell>,
 ) {
     if active.is_some() || state.is_running_user_shell() {
         state.restore_shell_draft(command);
-        state.show_clipboard_feedback(
-            "Shell command already running — press Ctrl+C to stop".to_owned(),
-            true,
-        );
+        let msg = "Shell command already running — press Ctrl+C to stop".into();
+        state.show_clipboard_feedback(msg, true);
         return;
     }
-    let process_config = session.user_shell_process_config().clone();
-    if matches!(process_config, TuiProcessConfig::Disabled) {
+    let cfg = session.user_shell_process_config().clone();
+    if matches!(cfg, TuiProcessConfig::Disabled) {
         state.restore_shell_draft(command);
+        let body = UserShellError::Disabled.to_string();
         state.push_timeline_item(TimelineItem::Diagnostic {
-            title: "Shell".to_owned(),
-            body: UserShellError::Disabled.to_string(),
+            title: "Shell".into(),
+            body,
         });
         return;
     }
 
-    let history_entry = format!("!{command}");
-    persist_submitted_input_history(
-        input_history.store,
-        state,
-        &history_entry,
-        input_history.warning_shown,
-    )
-    .await;
+    let entry = format!("!{command}");
+    persist_submitted_input_history(hist.store, state, &entry, hist.warning_shown).await;
 
     let id = next_user_shell_id();
     state.start_user_shell(id, &command);
 
-    let workspace_root = session.workspace_root().to_path_buf();
-    let cancel = CancellationToken::new();
-    let run_cancel = cancel.clone();
-    let sender = completion_tx.clone();
+    let ws = session.workspace_root().to_path_buf();
+    let (cancel, discard_output) = (CancellationToken::new(), CancellationToken::new());
+    let (run_cancel, discard, tx) = (
+        cancel.clone(),
+        discard_output.clone(),
+        completion_tx.clone(),
+    );
     let handle = tokio::spawn(async move {
-        let (chunk_tx, mut chunk_rx) = mpsc::channel(32);
-        let call_id_str = format!("user-shell-{}", id.0);
-        let call_id = ToolCallId::new(&call_id_str).expect("numeric user shell id is valid");
-        let sink = ProcessOutputSink::new(call_id, chunk_tx);
-        let mut partial = UserShellRunning::new(id);
-        let mut rx_open = true;
-
-        let run_fut = run_user_shell(
-            id,
-            &command,
-            &workspace_root,
-            &process_config,
-            Some(sink),
-            run_cancel,
-        );
-        tokio::pin!(run_fut);
-
-        let result = loop {
-            tokio::select! {
-                res = &mut run_fut => break res,
-                chunk = chunk_rx.recv(), if rx_open => match chunk {
-                    Some(chunk) => forward_chunk(id, chunk, &mut partial, &sender).await,
-                    None => rx_open = false,
-                }
+        let send = |msg| {
+            let (tx, discard) = (tx.clone(), discard.clone());
+            async move {
+                tokio::select! { biased; () = discard.cancelled() => {}, _ = tx.send(msg) => {} }
             }
         };
-        while let Ok(chunk) = chunk_rx.try_recv() {
-            forward_chunk(id, chunk, &mut partial, &sender).await;
+        let (chunk_tx, mut chunk_rx) = mpsc::channel(32);
+        let cid = ToolCallId::new(&format!("user-shell-{}", id.0)).expect("valid shell id");
+        let sink = Some(ProcessOutputSink::new(cid, chunk_tx));
+        let fut = run_user_shell(id, &command, &ws, &cfg, sink, run_cancel);
+        tokio::pin!(fut);
+        let mut open = true;
+        loop {
+            tokio::select! {
+                res = &mut fut => {
+                    while let Ok(c) = chunk_rx.try_recv() {
+                        send(CC::UserShellOutput { id, stream: c.stream, delta: c.delta }).await;
+                    }
+                    send(CC::UserShellFinished { id, result: res.map_err(|e| e.to_string()) }).await;
+                    break;
+                }
+                chunk = chunk_rx.recv(), if open => match chunk {
+                    Some(c) => send(CC::UserShellOutput { id, stream: c.stream, delta: c.delta }).await,
+                    None => open = false,
+                }
+            }
         }
-
-        let mapped = result.map_err(|e| e.to_string()).map(|mut capture| {
-            partial.apply_to_cancelled(&mut capture);
-            capture
-        });
-        let _ = sender
-            .send(ControllerCompletion::UserShellFinished { id, result: mapped })
-            .await;
     });
-
-    *active = Some(ActiveUserShell { id, cancel, handle });
-}
-
-async fn forward_chunk(
-    id: UserShellId,
-    chunk: ProcessOutputChunk,
-    partial: &mut UserShellRunning,
-    sender: &mpsc::Sender<ControllerCompletion>,
-) {
-    partial.append(chunk.stream, &chunk.delta);
-    let _ = sender
-        .send(ControllerCompletion::UserShellOutput {
-            id,
-            stream: chunk.stream,
-            delta: chunk.delta,
-        })
-        .await;
+    *active = Some(ActiveUserShell {
+        id,
+        cancel,
+        discard_output,
+        handle,
+    });
 }
 
 pub(super) fn dispatch_cancel_user_shell(
@@ -150,6 +126,6 @@ pub(super) fn dispatch_cancel_user_shell(
     if let Some(shell) = active.as_ref() {
         shell.cancel();
     } else if state.is_running_user_shell() {
-        state.show_clipboard_feedback("Stopping shell command…".to_owned(), false);
+        state.show_clipboard_feedback("Stopping shell command…".into(), false);
     }
 }

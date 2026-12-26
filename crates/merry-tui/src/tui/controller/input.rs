@@ -189,19 +189,17 @@ pub(super) fn submit_input(
     if let Some(raw_cmd) = state.pending_user_shell_command() {
         if state.is_running_user_shell() {
             state.show_clipboard_feedback(
-                "Shell command already running — press Ctrl+C to stop".to_owned(),
+                "Shell command already running — press Ctrl+C to stop".into(),
                 true,
             );
             return ControllerEffect::None;
         }
-        let trimmed = raw_cmd.trim();
-        if trimmed.is_empty() {
-            state.clear_input();
-            state.show_clipboard_feedback("Shell mode exited (empty command)".to_owned(), false);
+        let cmd = raw_cmd.trim().to_owned();
+        state.clear_input();
+        if cmd.is_empty() {
+            state.show_clipboard_feedback("Shell mode exited (empty command)".into(), false);
             return ControllerEffect::None;
         }
-        let cmd = trimmed.to_owned();
-        state.clear_input();
         state.follow_latest_if_detached();
         return ControllerEffect::RunUserShell(cmd);
     }
@@ -220,7 +218,7 @@ pub(super) fn submit_input(
     if let Some(submission) = state.take_input_for_submit() {
         return submit(submission);
     }
-    if !state.is_active_run() && state.queue_preview().paused && state.has_queue_preview_items() {
+    if !state.is_active_run() && state.queue_preview().paused && !state.queue_preview().is_empty() {
         return ControllerEffect::FlushPendingInputs;
     }
     ControllerEffect::None
@@ -639,7 +637,7 @@ pub(super) fn pending_edit_commit_to_effect(commit: PendingEditCommit) -> Contro
 
 pub(super) fn commit_pending_edit_effect(state: &mut TuiState) -> ControllerEffect {
     state
-        .commit_pending_edit()
+        .finish_pending_edit(None)
         .map_or(ControllerEffect::None, pending_edit_commit_to_effect)
 }
 
@@ -651,44 +649,32 @@ fn cancel_pending_edit_effect(state: &mut TuiState) -> ControllerEffect {
 }
 
 fn pending_dock_key(key: KeyEvent, state: &mut TuiState) -> ControllerEffect {
-    let ctrl_only = key.modifiers == KeyModifiers::CONTROL;
-    let plain = key.modifiers.is_empty();
-
     if resolve_command_action(state, key) == Some(KeyAction::FocusPendingDock) {
         state.unfocus_pending_dock();
         return ControllerEffect::None;
     }
-    match key.code {
-        KeyCode::Esc if plain => {
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, KeyModifiers::NONE) => {
             state.unfocus_pending_dock();
             ControllerEffect::None
         }
-        KeyCode::Char('c' | 'C') if ctrl_only => {
-            if state.is_running_user_shell() {
-                ControllerEffect::CancelUserShell
-            } else {
-                state.unfocus_pending_dock();
-                ControllerEffect::None
-            }
+        (KeyCode::Char('c' | 'C'), KeyModifiers::CONTROL) if state.is_running_user_shell() => {
+            ControllerEffect::CancelUserShell
         }
-        KeyCode::Up if plain => {
+        (KeyCode::Char('c' | 'C'), KeyModifiers::CONTROL) => {
+            state.unfocus_pending_dock();
+            ControllerEffect::None
+        }
+        (KeyCode::Up, KeyModifiers::NONE) | (KeyCode::Char('p' | 'P'), KeyModifiers::CONTROL) => {
             state.move_pending_dock_selection(-1);
             ControllerEffect::None
         }
-        KeyCode::Down if plain => {
+        (KeyCode::Down, KeyModifiers::NONE) | (KeyCode::Char('n' | 'N'), KeyModifiers::CONTROL) => {
             state.move_pending_dock_selection(1);
             ControllerEffect::None
         }
-        KeyCode::Char('p' | 'P') if ctrl_only => {
-            state.move_pending_dock_selection(-1);
-            ControllerEffect::None
-        }
-        KeyCode::Char('n' | 'N') if ctrl_only => {
-            state.move_pending_dock_selection(1);
-            ControllerEffect::None
-        }
-        KeyCode::Enter | KeyCode::Char('e' | 'E' | 'v' | 'V') if plain => {
-            match (key.code, state.selected_pending_dock_item()) {
+        (code @ (KeyCode::Enter | KeyCode::Char('e' | 'E' | 'v' | 'V')), KeyModifiers::NONE) => {
+            match (code, state.selected_pending_dock_item()) {
                 (
                     KeyCode::Enter | KeyCode::Char('v' | 'V'),
                     Some(PendingDockItemId::UserShell(id)),
@@ -699,16 +685,17 @@ fn pending_dock_key(key: KeyEvent, state: &mut TuiState) -> ControllerEffect {
                 (
                     KeyCode::Enter | KeyCode::Char('e' | 'E'),
                     Some(PendingDockItemId::PendingMessage(id)),
-                ) => state
-                    .begin_pending_edit(id)
-                    .filter(|&needs_pause| needs_pause)
-                    .map_or(ControllerEffect::None, |_| {
+                ) => {
+                    if state.begin_pending_edit(id) == Some(true) {
                         ControllerEffect::SetPendingPaused(true)
-                    }),
+                    } else {
+                        ControllerEffect::None
+                    }
+                }
                 _ => ControllerEffect::None,
             }
         }
-        KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('x' | 'X') if plain => {
+        (KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('x' | 'X'), KeyModifiers::NONE) => {
             match state.selected_pending_dock_item() {
                 Some(PendingDockItemId::UserShell(id)) => {
                     state.unstage_user_shell(id);
@@ -721,17 +708,14 @@ fn pending_dock_key(key: KeyEvent, state: &mut TuiState) -> ControllerEffect {
                 None => ControllerEffect::None,
             }
         }
-        KeyCode::Char('s' | 'S') if plain => {
+        (KeyCode::Char('s' | 'S'), KeyModifiers::NONE)
             if state.queue_preview().paused
-                && state.has_queue_preview_items()
-                && !state.is_distilling_handoff()
-            {
-                state.unfocus_pending_dock();
-                state.follow_latest_if_detached();
-                ControllerEffect::FlushPendingInputs
-            } else {
-                ControllerEffect::None
-            }
+                && !state.queue_preview().is_empty()
+                && !state.is_distilling_handoff() =>
+        {
+            state.unfocus_pending_dock();
+            state.follow_latest_if_detached();
+            ControllerEffect::FlushPendingInputs
         }
         _ => match resolve_command_action(state, key) {
             Some(

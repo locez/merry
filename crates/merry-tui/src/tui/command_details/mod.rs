@@ -250,23 +250,20 @@ impl CommandDetails {
                     OverlayKeyResult::Consumed
                 }
             },
-            KeyCode::Char('x' | 'X') => {
-                if self.view.user_shell_state() == Some(UserShellContextState::Staged)
-                    && let Some(id) = self.view.user_shell_id()
-                {
-                    OverlayKeyResult::UnstageUserShell(id)
-                } else {
-                    OverlayKeyResult::Consumed
-                }
+            KeyCode::Char('x' | 'X')
+                if self.view.user_shell_state() == Some(UserShellContextState::Staged) =>
+            {
+                self.view.user_shell_id().map_or(
+                    OverlayKeyResult::Consumed,
+                    OverlayKeyResult::UnstageUserShell,
+                )
             }
-            KeyCode::Char('a' | 'A') => {
-                if self.view.user_shell_state() != Some(UserShellContextState::Staged)
-                    && let Some(id) = self.view.user_shell_id()
-                {
-                    OverlayKeyResult::QuoteUserShell(id)
-                } else {
-                    OverlayKeyResult::Consumed
-                }
+            KeyCode::Char('a' | 'A')
+                if self.view.user_shell_state() != Some(UserShellContextState::Staged) =>
+            {
+                self.view
+                    .user_shell_id()
+                    .map_or(OverlayKeyResult::Consumed, OverlayKeyResult::QuoteUserShell)
             }
             KeyCode::Up | KeyCode::Char('k' | 'K') => {
                 let scroll = self.active_scroll_mut();
@@ -407,14 +404,11 @@ fn open_command_at_location(
     total_commands: usize,
     preserve_compact_list: bool,
 ) -> ControllerEffect {
-    let Some(view) = state.command_view_at(location).cloned() else {
+    let Some(view @ CommandView::Finished { source, .. }) = state.command_view_at(location) else {
         return ControllerEffect::None;
     };
-    let source = match &view {
-        CommandView::Finished { source, .. } => source.clone(),
-        CommandView::Running { .. } => return ControllerEffect::None,
-    };
-    let mut details = CommandDetails::new(location, view);
+    let source = source.clone();
+    let mut details = CommandDetails::new(location, view.clone());
     details.set_compact(
         matches!(
             state.viewport_profile().width,
@@ -430,12 +424,7 @@ fn open_command_at_location(
         }
         CommandOutputSource::LocalCaptured(capture) => {
             let output = captured_output_from_local_shell(&capture);
-            if let CapturedOutput::Process { stdout, stderr } = &output
-                && !stream_has_body(stdout)
-                && stream_has_body(stderr)
-            {
-                details.active_pane = StreamPane::Stderr;
-            }
+            details.active_pane = default_pane_for_output(&output);
             details.output = DetailsOutput::Ready(output);
             state.open_command_details(details);
             ControllerEffect::None
@@ -443,17 +432,28 @@ fn open_command_at_location(
     }
 }
 
-fn captured_output_from_local_shell(capture: &LocalShellCapture) -> CapturedOutput {
-    let mut stdout_text = capture.stdout.clone();
-    if let Some(path) = &capture.log_path {
-        if !stdout_text.is_empty() && !stdout_text.ends_with('\n') {
-            stdout_text.push('\n');
+fn default_pane_for_output(output: &CapturedOutput) -> StreamPane {
+    match output {
+        CapturedOutput::Process { stdout, stderr }
+            if !stream_has_body(stdout) && stream_has_body(stderr) =>
+        {
+            StreamPane::Stderr
         }
-        stdout_text.push_str(&format!("[full log: {}]", path.display()));
+        _ => StreamPane::Stdout,
+    }
+}
+
+fn captured_output_from_local_shell(capture: &LocalShellCapture) -> CapturedOutput {
+    let mut stdout = capture.stdout.clone();
+    if let Some(path) = &capture.log_path {
+        if !stdout.is_empty() && !stdout.ends_with('\n') {
+            stdout.push('\n');
+        }
+        stdout.push_str(&format!("[full log: {}]", path.display()));
     }
     CapturedOutput::Process {
         stdout: CapturedStream {
-            text: stdout_text,
+            text: stdout,
             truncated: capture.stdout_truncated,
             utf8: Some(true),
         },
@@ -478,14 +478,9 @@ pub(crate) fn apply_output(
         details.feedback = None;
         details.stdout_scroll = 0;
         details.stderr_scroll = 0;
-        details.active_pane = match &result {
-            Ok(CapturedOutput::Process { stdout, stderr })
-                if !stream_has_body(stdout) && stream_has_body(stderr) =>
-            {
-                StreamPane::Stderr
-            }
-            _ => StreamPane::Stdout,
-        };
+        details.active_pane = result
+            .as_ref()
+            .map_or(StreamPane::Stdout, default_pane_for_output);
         details.output = match result {
             Ok(output) => DetailsOutput::Ready(output),
             Err(error) => DetailsOutput::Failed(error),

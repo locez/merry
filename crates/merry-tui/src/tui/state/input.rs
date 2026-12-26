@@ -56,10 +56,9 @@ impl TuiState {
     }
 
     pub(crate) fn exit_shell_mode(&mut self) -> bool {
-        if !self.shell_mode {
+        if !std::mem::replace(&mut self.shell_mode, false) {
             return false;
         }
-        self.shell_mode = false;
         self.pending_empty_input_quit = false;
         self.refresh_completion_menu();
         true
@@ -69,27 +68,23 @@ impl TuiState {
         if self.input.text().is_empty() {
             self.input.replace_text(command);
         }
-        self.shell_mode = true;
-        self.completion_menu = None;
-        self.pending_empty_input_quit = false;
+        self.enter_shell_mode();
     }
 
-    /// Extracts a user `!` command from the composer (handling shell mode and
-    /// pasted/typed `!<cmd>`, including `LargePaste >= 256` chars) without clearing it.
     pub(crate) fn pending_user_shell_command(&self) -> Option<String> {
-        if self.is_editing_pending() || self.is_commenting() {
+        if self.is_editing_pending()
+            || self.is_commenting()
+            || self.input.contains_image()
+            || self.input.contains_shell_output()
+        {
             return None;
         }
-        if self.input.contains_image() || self.input.contains_shell_output() {
-            return None;
-        }
+        let history = self.input.history_text();
         if self.shell_mode {
-            return Some(self.input.history_text());
+            Some(history)
+        } else {
+            history.strip_prefix('!').map(str::to_owned)
         }
-        self.input
-            .history_text()
-            .strip_prefix('!')
-            .map(str::to_owned)
     }
 
     /// Inserts an atomic `[! cmd]` shell output chip at the composer cursor.
@@ -100,12 +95,11 @@ impl TuiState {
         self.shell_mode = false;
         self.unfocus_pending_dock();
         self.pending_empty_input_quit = false;
-        let cursor = self.input.cursor_byte_index();
-        let needs_leading_space = self.input.text()[..cursor]
+        if self.input.text()[..self.input.cursor_byte_index()]
             .chars()
-            .last()
-            .is_some_and(|ch| !ch.is_whitespace());
-        if needs_leading_space {
+            .next_back()
+            .is_some_and(|ch| !ch.is_whitespace())
+        {
             self.input.insert_char(' ');
         }
         self.input
@@ -116,15 +110,13 @@ impl TuiState {
     }
 
     pub(super) fn sync_shell_mode_from_recalled_input(&mut self) {
-        if self.is_editing_pending() || self.is_commenting() {
-            self.shell_mode = false;
-            return;
-        }
-        if let Some(rest) = self
-            .input
-            .plain_text()
-            .and_then(|text| text.strip_prefix('!'))
-            .map(str::to_owned)
+        if !self.is_editing_pending()
+            && !self.is_commenting()
+            && let Some(rest) = self
+                .input
+                .plain_text()
+                .and_then(|t| t.strip_prefix('!'))
+                .map(str::to_owned)
         {
             self.input.replace_text(rest);
             self.shell_mode = true;
@@ -220,19 +212,17 @@ impl TuiState {
         self.completion_menu = None;
         self.pending_empty_input_quit = false;
         let quoted_ids = self.input.shell_output_ids();
-        let prefix_refs: Vec<&str> = self
+        let prefix_blocks: Vec<String> = self
             .staged_user_shells
             .iter()
-            .filter(|shell| !quoted_ids.contains(&shell.id))
-            .map(|shell| shell.rendered_context.as_str())
+            .filter(|c| !quoted_ids.contains(&c.id))
+            .map(|c| c.render_model_context())
             .collect();
-        match self.input.take_submission_with_prefix(&prefix_refs) {
+        let prefix_refs: Vec<&str> = prefix_blocks.iter().map(String::as_str).collect();
+        match self.input.take_submission(&prefix_refs) {
             Ok(Some(submission)) => {
-                let mut sent_ids: Vec<UserShellId> = self
-                    .staged_user_shells
-                    .drain(..)
-                    .map(|shell| shell.id)
-                    .collect();
+                let mut sent_ids: Vec<_> =
+                    self.staged_user_shells.drain(..).map(|c| c.id).collect();
                 sent_ids.extend(quoted_ids);
                 self.shell_mode = false;
                 self.mark_user_shells_sent(&sent_ids);
@@ -349,6 +339,7 @@ impl TuiState {
         image: DraftImage,
     ) -> Result<(), merry::coding::RuntimeError> {
         self.pending_empty_input_quit = false;
+        self.shell_mode = false;
         self.input.insert_image(image)?;
         self.refresh_completion_menu();
         Ok(())

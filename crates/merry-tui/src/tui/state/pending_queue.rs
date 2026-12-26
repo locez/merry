@@ -1,4 +1,4 @@
-//! Pending-send dock focus, scrolling, and main-composer edit session helpers for [`TuiState`].
+//! Pending-send dock focus, scrolling, staged `!` outputs, and main-composer edit helpers.
 
 use super::{QueuePreviewState, TuiState};
 use crate::tui::{
@@ -6,30 +6,9 @@ use crate::tui::{
     user_shell::{LocalShellCapture, UserShellContextState, UserShellId},
 };
 use merry::events::QueuedInputsView;
+use std::sync::Arc;
 
 pub(crate) const MAX_PENDING_VISIBLE_ITEMS: usize = 4;
-
-/// Completed user `!` shell output staged in the unified pending-send dock.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StagedUserShell {
-    pub(crate) id: UserShellId,
-    pub(crate) command: String,
-    pub(crate) status_label: String,
-    pub(crate) line_count: usize,
-    pub(crate) rendered_context: String,
-}
-
-impl StagedUserShell {
-    pub(crate) fn from_capture(capture: &LocalShellCapture) -> Self {
-        Self {
-            id: capture.id,
-            command: capture.command.clone(),
-            status_label: capture.status_label(),
-            line_count: capture.line_count(),
-            rendered_context: capture.render_model_context(),
-        }
-    }
-}
 
 /// Identifies the currently focused row in the unified pending-send dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +24,6 @@ pub(crate) struct PendingEditSession {
     pub(crate) ordinal: usize,
     pub(crate) paused_before_edit: bool,
     pub(crate) shell_mode_before_edit: bool,
-    /// Main composer draft stashed before loading the pending message.
     pub(crate) stashed_draft: TextInput,
 }
 
@@ -69,27 +47,19 @@ impl TuiState {
         &self.queue_preview
     }
 
-    pub(crate) fn has_queue_preview_items(&self) -> bool {
-        !self.queue_preview.is_empty()
-    }
-
-    pub(crate) fn staged_user_shells(&self) -> &[StagedUserShell] {
+    pub(crate) fn staged_user_shells(&self) -> &[Arc<LocalShellCapture>] {
         &self.staged_user_shells
     }
 
-    pub(crate) fn has_staged_user_shells(&self) -> bool {
-        !self.staged_user_shells.is_empty()
-    }
-
-    pub(crate) fn stage_user_shell(&mut self, shell: StagedUserShell) {
-        if let Some(existing) = self
+    pub(crate) fn stage_user_shell(&mut self, capture: Arc<LocalShellCapture>) {
+        if let Some(slot) = self
             .staged_user_shells
             .iter_mut()
-            .find(|item| item.id == shell.id)
+            .find(|c| c.id == capture.id)
         {
-            *existing = shell;
+            *slot = capture;
         } else {
-            self.staged_user_shells.push(shell);
+            self.staged_user_shells.push(capture);
         }
         self.clamp_pending_dock_focus();
     }
@@ -97,26 +67,18 @@ impl TuiState {
     /// Removes a staged `!` output from the dock and flips its timeline card back to `Local`.
     pub(crate) fn unstage_user_shell(&mut self, id: UserShellId) -> bool {
         let before = self.staged_user_shells.len();
-        self.staged_user_shells.retain(|shell| shell.id != id);
-        let removed = self.staged_user_shells.len() != before;
+        self.staged_user_shells.retain(|c| c.id != id);
         let _ = self.set_user_shell_card_state(id, UserShellContextState::Local);
         self.clamp_pending_dock_focus();
-        removed
+        self.staged_user_shells.len() != before
     }
 
     /// Clears every staged `!` output from the dock and flips their timeline cards to `Local`.
-    pub(crate) fn clear_staged_user_shells(&mut self) -> usize {
-        let ids: Vec<UserShellId> = self
-            .staged_user_shells
-            .drain(..)
-            .map(|shell| shell.id)
-            .collect();
-        let count = ids.len();
-        for id in ids {
-            let _ = self.set_user_shell_card_state(id, UserShellContextState::Local);
+    pub(crate) fn clear_staged_user_shells(&mut self) {
+        for capture in std::mem::take(&mut self.staged_user_shells) {
+            let _ = self.set_user_shell_card_state(capture.id, UserShellContextState::Local);
         }
         self.clamp_pending_dock_focus();
-        count
     }
 
     pub(super) fn mark_user_shells_sent(&mut self, ids: &[UserShellId]) {
@@ -138,23 +100,15 @@ impl TuiState {
         self.pending_dock_focus.focused && self.pending_dock_len() > 0
     }
 
-    /// Whether the pending dock must keep at least 2 rows even in cramped viewports.
-    pub(crate) fn is_pending_dock_protected(&self) -> bool {
-        self.pending_dock_len() > 0 && (self.is_pending_dock_focused() || self.is_editing_pending())
-    }
-
     pub(crate) fn toggle_pending_dock_focus(&mut self) {
         if self.is_pending_dock_focused() {
             self.unfocus_pending_dock();
-            return;
+        } else if self.pending_dock_len() > 0 && !self.is_editing_pending() {
+            self.completion_menu = None;
+            self.pending_empty_input_quit = false;
+            self.pending_dock_focus.focused = true;
+            self.clamp_pending_dock_focus();
         }
-        if self.pending_dock_len() == 0 || self.is_editing_pending() {
-            return;
-        }
-        self.completion_menu = None;
-        self.pending_empty_input_quit = false;
-        self.pending_dock_focus.focused = true;
-        self.clamp_pending_dock_focus();
     }
 
     pub(crate) fn unfocus_pending_dock(&mut self) {
@@ -178,14 +132,13 @@ impl TuiState {
     }
 
     pub(crate) fn selected_pending_dock_item(&self) -> Option<PendingDockItemId> {
-        let selected = self.pending_dock_focus.selected;
-        if let Some(shell) = self.staged_user_shells.get(selected) {
+        let idx = self.pending_dock_focus.selected;
+        if let Some(shell) = self.staged_user_shells.get(idx) {
             return Some(PendingDockItemId::UserShell(shell.id));
         }
-        let msg_index = selected.checked_sub(self.staged_user_shells.len())?;
         self.queue_preview
             .items
-            .get(msg_index)
+            .get(idx.checked_sub(self.staged_user_shells.len())?)
             .map(|item| PendingDockItemId::PendingMessage(item.id))
     }
 
@@ -205,17 +158,13 @@ impl TuiState {
                 .queue_preview
                 .items
                 .iter()
-                .position(|item| item.id == edit.id)
+                .position(|i| i.id == edit.id)
             {
                 edit.ordinal = index + 1;
-                // Keep optimistic pause active until the edit finishes so an
-                // in-flight `paused: false` snapshot cannot clobber it.
                 self.queue_preview.paused = true;
             } else {
                 let ordinal = edit.ordinal;
                 self.pending_edit = None;
-                // Leave the edited text in the main composer rather than discarding it
-                // when the runtime accepted the item before pause landed.
                 self.show_clipboard_feedback(
                     format!(
                         "Pending #{ordinal} was already sent; your edits remain in the input box."
@@ -232,131 +181,93 @@ impl TuiState {
     }
 
     pub(crate) fn editing_pending_id(&self) -> Option<u64> {
-        self.pending_edit.as_ref().map(|edit| edit.id)
+        self.pending_edit.as_ref().map(|e| e.id)
     }
 
     pub(crate) fn pending_edit_title(&self) -> Option<String> {
-        let edit = self.pending_edit.as_ref()?;
-        Some(format!(
-            " Edit pending #{} · Enter saves · Esc cancels ",
-            edit.ordinal
-        ))
+        self.pending_edit
+            .as_ref()
+            .map(|e| format!(" Edit pending #{} · Enter saves · Esc cancels ", e.ordinal))
     }
 
     /// Loads pending item `id` into the main composer while stashing the current draft.
-    ///
-    /// Returns `Some(true)` if the runtime queue was not yet paused and should be
-    /// paused immediately, `Some(false)` if already paused, or `None` if `id` is
-    /// missing or already being edited.
+    /// Returns `Some(true)` if the runtime queue was not yet paused and should be paused.
     pub(crate) fn begin_pending_edit(&mut self, id: u64) -> Option<bool> {
-        if self.editing_pending_id() == Some(id) {
+        if self.pending_edit.is_some() {
             return None;
         }
-        let (index, text) = self.find_pending_item(id)?;
-        let already_paused = self.pending_edit.is_some() || self.queue_preview.paused;
-        let (paused_before_edit, shell_mode_before_edit, stashed_draft) =
-            match self.pending_edit.take() {
-                Some(existing) => (
-                    existing.paused_before_edit,
-                    existing.shell_mode_before_edit,
-                    existing.stashed_draft,
-                ),
-                None => (
-                    self.queue_preview.paused,
-                    self.shell_mode,
-                    std::mem::take(&mut self.input),
-                ),
-            };
-        self.load_pending_edit_item(
-            id,
-            index,
-            text,
-            paused_before_edit,
-            shell_mode_before_edit,
-            stashed_draft,
-        );
-        Some(!already_paused)
+        let idx = self.queue_preview.items.iter().position(|i| i.id == id)?;
+        let paused_before = self.queue_preview.paused;
+        let stashed = std::mem::take(&mut self.input);
+        self.load_pending_edit_item(id, idx, paused_before, self.shell_mode, stashed);
+        Some(!paused_before)
     }
 
-    /// Cancels the active pending-queue edit, restores the stashed main draft,
-    /// and returns the `paused_before_edit` state to restore.
+    /// Cancels the active pending-queue edit, restoring the stashed draft and returning `paused_before_edit`.
     pub(crate) fn cancel_pending_edit(&mut self) -> Option<bool> {
         let edit = self.pending_edit.take()?;
-        self.restore_after_pending_edit(
-            edit.stashed_draft,
-            edit.paused_before_edit,
-            edit.shell_mode_before_edit,
-        );
-        Some(edit.paused_before_edit)
+        let paused = edit.paused_before_edit;
+        self.restore_after_pending_edit(edit);
+        Some(paused)
     }
 
-    /// Commits the current pending edit and immediately switches main-composer
-    /// editing to `next_id`, preserving `stashed_draft` and `paused_before_edit`.
-    pub(crate) fn switch_pending_edit(&mut self, next_id: u64) -> Option<PendingEditCommit> {
+    /// Commits the active pending edit and optionally switches editing to `switch_to`.
+    pub(crate) fn finish_pending_edit(
+        &mut self,
+        switch_to: Option<u64>,
+    ) -> Option<PendingEditCommit> {
         let edit = self.pending_edit.take()?;
         let text = self.input.note_text();
-        let removed = self.apply_pending_edit_preview(edit.id, &text);
-        if let Some((next_index, next_text)) = self.find_pending_item(next_id) {
+        let removed = if text.is_empty() {
+            self.queue_preview.items.retain(|i| i.id != edit.id);
+            true
+        } else {
+            if let Some(item) = self
+                .queue_preview
+                .items
+                .iter_mut()
+                .find(|i| i.id == edit.id)
+            {
+                item.text = text.clone();
+            }
+            false
+        };
+        let (id, resume) = if let Some(next_id) = switch_to
+            && let Some(next_idx) = self
+                .queue_preview
+                .items
+                .iter()
+                .position(|i| i.id == next_id)
+        {
             self.load_pending_edit_item(
                 next_id,
-                next_index,
-                next_text,
+                next_idx,
                 edit.paused_before_edit,
                 edit.shell_mode_before_edit,
                 edit.stashed_draft,
             );
-            return Some(pending_commit(edit.id, text, removed, false));
-        }
-        self.restore_after_pending_edit(
-            edit.stashed_draft,
-            edit.paused_before_edit,
-            edit.shell_mode_before_edit,
-        );
-        Some(pending_commit(
-            edit.id,
-            text,
-            removed,
-            !edit.paused_before_edit,
-        ))
-    }
-
-    /// Commits the active pending-queue edit, restores the stashed main draft,
-    /// and returns the runtime update/remove action with `resume = !paused_before_edit`.
-    pub(crate) fn commit_pending_edit(&mut self) -> Option<PendingEditCommit> {
-        let edit = self.pending_edit.take()?;
-        let text = self.input.note_text();
-        let removed = self.apply_pending_edit_preview(edit.id, &text);
-        self.restore_after_pending_edit(
-            edit.stashed_draft,
-            edit.paused_before_edit,
-            edit.shell_mode_before_edit,
-        );
-        Some(pending_commit(
-            edit.id,
-            text,
-            removed,
-            !edit.paused_before_edit,
-        ))
-    }
-
-    fn find_pending_item(&self, id: u64) -> Option<(usize, String)> {
-        self.queue_preview
-            .items
-            .iter()
-            .enumerate()
-            .find(|(_, item)| item.id == id)
-            .map(|(index, item)| (index, item.text.clone()))
+            (edit.id, false)
+        } else {
+            let (id, resume) = (edit.id, !edit.paused_before_edit);
+            self.restore_after_pending_edit(edit);
+            (id, resume)
+        };
+        Some(if removed {
+            PendingEditCommit::Remove { id, resume }
+        } else {
+            PendingEditCommit::Update { id, text, resume }
+        })
     }
 
     fn load_pending_edit_item(
         &mut self,
         id: u64,
         index: usize,
-        text: String,
         paused_before_edit: bool,
         shell_mode_before_edit: bool,
         stashed_draft: TextInput,
     ) {
+        let text = self.queue_preview.items[index].text.clone();
         self.history_search = None;
         self.completion_menu = None;
         self.shell_mode = false;
@@ -376,35 +287,13 @@ impl TuiState {
         self.clamp_pending_dock_focus();
     }
 
-    fn restore_after_pending_edit(
-        &mut self,
-        stashed_draft: TextInput,
-        paused_before_edit: bool,
-        shell_mode_before_edit: bool,
-    ) {
-        self.input = stashed_draft;
-        self.shell_mode = shell_mode_before_edit;
+    fn restore_after_pending_edit(&mut self, edit: PendingEditSession) {
+        self.input = edit.stashed_draft;
+        self.shell_mode = edit.shell_mode_before_edit;
         self.pending_empty_input_quit = false;
         self.refresh_completion_menu();
-        self.queue_preview.paused = !self.queue_preview.items.is_empty() && paused_before_edit;
+        self.queue_preview.paused = !self.queue_preview.items.is_empty() && edit.paused_before_edit;
         self.pending_dock_focus = PendingDockFocus::default();
-    }
-
-    fn apply_pending_edit_preview(&mut self, id: u64, text: &str) -> bool {
-        if text.is_empty() {
-            self.queue_preview.items.retain(|item| item.id != id);
-            true
-        } else {
-            if let Some(item) = self
-                .queue_preview
-                .items
-                .iter_mut()
-                .find(|item| item.id == id)
-            {
-                item.text = text.to_owned();
-            }
-            false
-        }
     }
 
     fn clamp_pending_dock_focus(&mut self) {
@@ -413,25 +302,15 @@ impl TuiState {
             self.pending_dock_focus = PendingDockFocus::default();
             return;
         }
-        self.pending_dock_focus.selected = self.pending_dock_focus.selected.min(total - 1);
-        let max_start = total.saturating_sub(MAX_PENDING_VISIBLE_ITEMS);
-        self.pending_dock_focus.scroll_offset =
-            self.pending_dock_focus.scroll_offset.min(max_start);
-        if self.pending_dock_focus.selected < self.pending_dock_focus.scroll_offset {
-            self.pending_dock_focus.scroll_offset = self.pending_dock_focus.selected;
-        } else if self.pending_dock_focus.selected
-            >= self.pending_dock_focus.scroll_offset + MAX_PENDING_VISIBLE_ITEMS
-        {
-            self.pending_dock_focus.scroll_offset =
-                self.pending_dock_focus.selected + 1 - MAX_PENDING_VISIBLE_ITEMS;
+        let f = &mut self.pending_dock_focus;
+        f.selected = f.selected.min(total - 1);
+        f.scroll_offset = f
+            .scroll_offset
+            .min(total.saturating_sub(MAX_PENDING_VISIBLE_ITEMS));
+        if f.selected < f.scroll_offset {
+            f.scroll_offset = f.selected;
+        } else if f.selected >= f.scroll_offset + MAX_PENDING_VISIBLE_ITEMS {
+            f.scroll_offset = f.selected + 1 - MAX_PENDING_VISIBLE_ITEMS;
         }
-    }
-}
-
-fn pending_commit(id: u64, text: String, removed: bool, resume: bool) -> PendingEditCommit {
-    if removed {
-        PendingEditCommit::Remove { id, resume }
-    } else {
-        PendingEditCommit::Update { id, text, resume }
     }
 }

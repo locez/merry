@@ -101,7 +101,7 @@ fn apply_pending_queue_pointer(
             }
             if state.is_editing_pending() {
                 return state
-                    .switch_pending_edit(id)
+                    .finish_pending_edit(Some(id))
                     .map_or(ControllerEffect::None, pending_edit_commit_to_effect);
             }
             match state.begin_pending_edit(id) {

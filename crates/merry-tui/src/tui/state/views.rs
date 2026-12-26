@@ -149,13 +149,24 @@ impl UserShellRunning {
         if !capture.cancelled {
             return;
         }
-        if capture.stdout.is_empty() && !self.stdout.is_empty() {
-            capture.stdout = self.stdout.clone();
-            capture.stdout_truncated |= self.stdout_truncated;
-        }
-        if capture.stderr.is_empty() && !self.stderr.is_empty() {
-            capture.stderr = self.stderr.clone();
-            capture.stderr_truncated |= self.stderr_truncated;
+        for (src, src_trunc, dst, dst_trunc) in [
+            (
+                &self.stdout,
+                self.stdout_truncated,
+                &mut capture.stdout,
+                &mut capture.stdout_truncated,
+            ),
+            (
+                &self.stderr,
+                self.stderr_truncated,
+                &mut capture.stderr,
+                &mut capture.stderr_truncated,
+            ),
+        ] {
+            if dst.is_empty() && !src.is_empty() {
+                *dst = src.clone();
+                *dst_trunc |= src_trunc;
+            }
         }
     }
 }
@@ -411,10 +422,6 @@ pub(crate) enum TimelineItem {
 }
 
 impl TimelineItem {
-    pub(crate) fn is_user_shell(&self) -> bool {
-        matches!(self, Self::Command { view } if view.is_user_shell())
-    }
-
     pub(crate) fn user_shell_id(&self) -> Option<UserShellId> {
         match self {
             Self::Command { view } => view.user_shell_id(),

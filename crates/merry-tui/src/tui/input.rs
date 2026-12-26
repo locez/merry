@@ -3,16 +3,18 @@ use merry::coding::RuntimeError;
 use merry::events::{MAX_USER_IMAGES, UserMessageInput, user_image_label};
 use std::ops::Range;
 
+#[path = "input_elements.rs"]
+mod elements;
 #[path = "input_history.rs"]
 mod history;
 #[path = "input_types.rs"]
 mod types;
 
-use crate::tui::input_elements::{self, InputElement, InputElementPayload};
 use crate::tui::input_layout::{
     next_char_boundary, next_word_boundary, previous_char_boundary, previous_word_boundary,
 };
 use crate::tui::user_shell::UserShellId;
+use elements::{InputElement, InputElementPayload};
 pub(crate) use history::{
     HistorySearch, InputHistory, normalize_input_history, push_input_history_entry,
 };
@@ -81,18 +83,6 @@ impl TextInput {
 
     pub(crate) fn plain_text(&self) -> Option<&str> {
         self.elements.is_empty().then_some(&self.text)
-    }
-
-    pub(crate) fn contains_image(&self) -> bool {
-        input_elements::contains_image(&self.elements)
-    }
-
-    pub(crate) fn contains_shell_output(&self) -> bool {
-        input_elements::contains_shell_output(&self.elements)
-    }
-
-    pub(crate) fn shell_output_ids(&self) -> Vec<UserShellId> {
-        input_elements::shell_output_ids(&self.elements)
     }
 
     /// Composer text for a comment, with large pastes expanded and images omitted.
@@ -301,7 +291,7 @@ impl TextInput {
     }
 
     pub(crate) fn insert_image(&mut self, image: DraftImage) -> Result<(), RuntimeError> {
-        let image_count = input_elements::image_count(&self.elements);
+        let image_count = self.image_count();
         if image_count >= MAX_USER_IMAGES {
             return Err(RuntimeError::InvalidUserImageInput {
                 reason: "one user message may contain at most 20 images".to_owned(),
@@ -615,43 +605,29 @@ impl TextInput {
 
     #[cfg(test)]
     pub(crate) fn take_trimmed(&mut self) -> Option<String> {
-        self.take_submission()
+        self.take_submission(&[])
             .ok()
             .flatten()
             .map(|value| value.text)
     }
 
-    #[cfg(test)]
-    pub(crate) fn take_submission(&mut self) -> Result<Option<TuiSubmission>, RuntimeError> {
-        self.take_submission_with_prefix(&[])
-    }
-
-    pub(crate) fn take_submission_with_prefix(
+    pub(crate) fn take_submission(
         &mut self,
         prefix_blocks: &[&str],
     ) -> Result<Option<TuiSubmission>, RuntimeError> {
         let body = self.rendered_text(true);
-        let mut text = String::new();
-        for block in prefix_blocks {
-            if block.trim().is_empty() {
-                continue;
-            }
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(block);
-        }
-        if !body.trim().is_empty() {
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(&body);
-        }
+        let text = prefix_blocks
+            .iter()
+            .copied()
+            .chain(std::iter::once(body.as_str()))
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         if text.trim().is_empty() {
             return Ok(None);
         }
         let history_text = self.rendered_text(false);
-        let images = input_elements::collect_submission_images(&self.elements)?;
+        let images = self.collect_submission_images()?;
         let submission = TuiSubmission {
             text,
             history_text,
@@ -701,37 +677,6 @@ impl TextInput {
 
     fn rendered_text(&self, expand_inline: bool) -> String {
         self.rendered_slice(0..self.text.len(), expand_inline)
-    }
-
-    fn rendered_slice(&self, range: Range<usize>, expand_inline: bool) -> String {
-        input_elements::rendered_slice(&self.text, &self.elements, range, expand_inline)
-    }
-
-    fn atomic_range_for_left(&self) -> Option<Range<usize>> {
-        input_elements::atomic_range_for_left(&self.elements, self.cursor)
-    }
-
-    fn atomic_range_for_right(&self) -> Option<Range<usize>> {
-        input_elements::atomic_range_for_right(&self.elements, self.cursor)
-    }
-
-    fn replace_range_atomic(&mut self, range: Range<usize>, value: &str) {
-        self.preferred_column = None;
-        input_elements::replace_range_atomic(
-            &mut self.text,
-            &mut self.cursor,
-            &mut self.elements,
-            range,
-            value,
-        );
-    }
-
-    fn expanded_edit_range(&self, range: Range<usize>) -> Range<usize> {
-        input_elements::expanded_edit_range(&self.elements, range)
-    }
-
-    fn highlighted_placeholders_in(&self, visible_text: &str) -> Vec<String> {
-        input_elements::highlighted_placeholders_in(&self.elements, visible_text)
     }
 
     #[cfg(test)]
@@ -836,10 +781,6 @@ impl TextInput {
             .find('\n')
             .map(|offset| self.cursor + offset)
             .unwrap_or(self.text.len())
-    }
-
-    fn atom_ranges(&self) -> Vec<Range<usize>> {
-        input_elements::atom_ranges(&self.elements)
     }
 }
 

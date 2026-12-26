@@ -1,6 +1,6 @@
 use super::{
-    CommandFailure, CommandView, LiveCommandOutput, StagedUserShell, TimelineItem,
-    ToolOutputPreview, TuiState, UserShellRunning,
+    CommandFailure, CommandView, LiveCommandOutput, TimelineItem, ToolOutputPreview, TuiState,
+    UserShellRunning,
 };
 use crate::tui::user_shell::{
     CommandOutputSource, LocalShellCapture, UserShellContextState, UserShellId,
@@ -506,28 +506,26 @@ impl TuiState {
         stream: ToolOutputStream,
         delta: &str,
     ) -> bool {
-        let Some(index) = (!delta.is_empty())
+        let Some(idx) = (!delta.is_empty())
             .then(|| self.user_shell_timeline_index(id))
             .flatten()
         else {
             return false;
         };
-        if let Some(TimelineItem::Command {
+        let Some(TimelineItem::Command {
             view:
                 CommandView::Running {
-                    live_preview,
                     user_shell: Some(live),
                     ..
                 },
-        }) = self.timeline.get_mut(index)
-        {
-            live.append(stream, delta);
-            live_preview.append(delta);
-            self.note_timeline_update();
-            self.bump_timeline_version(index);
-            return true;
-        }
-        false
+        }) = self.timeline.get_mut(idx)
+        else {
+            return false;
+        };
+        live.append(stream, delta);
+        self.note_timeline_update();
+        self.bump_timeline_version(idx);
+        true
     }
 
     /// Finalizes a running `!` command, preserving partial live output on cancel and staging in Dock.
@@ -539,61 +537,61 @@ impl TuiState {
         if self.running_user_shell == Some(id) {
             self.running_user_shell = None;
         }
-        let running_index = self.user_shell_timeline_index(id);
-        let Ok(mut capture) = result else {
-            if let Some(index) = running_index {
-                let _ = self.remove_timeline_item(index);
+        let running_idx = self.user_shell_timeline_index(id);
+        let mut capture = match result {
+            Ok(c) => c,
+            Err(body) => {
+                if let Some(idx) = running_idx {
+                    let _ = self.remove_timeline_item(idx);
+                }
+                self.push_timeline_item(TimelineItem::Diagnostic {
+                    title: "Shell".into(),
+                    body,
+                });
+                return;
             }
-            self.push_timeline_item(TimelineItem::Diagnostic {
-                title: "Shell".to_owned(),
-                body: result.unwrap_err(),
-            });
-            return;
         };
-        let mut was_expanded = true;
-        if let Some(index) = running_index
-            && let Some(TimelineItem::Command {
-                view:
-                    CommandView::Running {
-                        expanded,
-                        user_shell: Some(live),
-                        ..
-                    },
-            }) = self.timeline.get(index)
+        let mut expanded = true;
+        if let Some(TimelineItem::Command {
+            view:
+                CommandView::Running {
+                    expanded: open,
+                    user_shell: Some(live),
+                    ..
+                },
+        }) = running_idx.and_then(|i| self.timeline.get(i))
         {
-            was_expanded = *expanded;
+            expanded = *open;
             live.apply_to_cancelled(&mut capture);
         }
-        let should_stage =
-            !capture.cancelled || !capture.stdout.is_empty() || !capture.stderr.is_empty();
-        let context_state = if should_stage {
-            UserShellContextState::Staged
-        } else {
-            UserShellContextState::Local
-        };
+        let stage = !capture.cancelled || !capture.stdout.is_empty() || !capture.stderr.is_empty();
         let capture = Arc::new(capture);
-        if should_stage {
-            self.stage_user_shell(StagedUserShell::from_capture(&capture));
+        if stage {
+            self.stage_user_shell(Arc::clone(&capture));
         }
         let finished = TimelineItem::Command {
             view: CommandView::Finished {
                 detail: capture.command.clone(),
                 exit_code: capture.exit_code.map(i64::from),
                 failure: capture.cancelled.then_some(CommandFailure::Cancelled),
-                preview: ToolOutputPreview::new(
-                    capture.stdout.lines().chain(capture.stderr.lines()),
-                    capture.stdout_truncated || capture.stderr_truncated,
-                ),
+                preview: ToolOutputPreview {
+                    lines: Vec::new(),
+                    truncated: false,
+                },
                 command: capture.command.clone(),
                 cwd: capture.cwd.clone(),
                 source: CommandOutputSource::LocalCaptured(Arc::clone(&capture)),
                 elapsed: Some(Duration::from_millis(capture.elapsed_ms)),
-                expanded: was_expanded,
-                user_shell_state: Some(context_state),
+                expanded,
+                user_shell_state: Some(if stage {
+                    UserShellContextState::Staged
+                } else {
+                    UserShellContextState::Local
+                }),
             },
         };
-        match running_index {
-            Some(index) => self.replace_timeline_item(index, finished),
+        match running_idx {
+            Some(idx) => self.replace_timeline_item(idx, finished),
             None => self.push_timeline_item(finished),
         }
     }
@@ -602,8 +600,7 @@ impl TuiState {
         &self,
         id: UserShellId,
     ) -> Option<Arc<LocalShellCapture>> {
-        let index = self.user_shell_timeline_index(id)?;
-        match self.timeline.get(index) {
+        match self.timeline.get(self.user_shell_timeline_index(id)?) {
             Some(TimelineItem::Command { view }) => view.local_capture().cloned(),
             _ => None,
         }
@@ -614,13 +611,13 @@ impl TuiState {
         id: UserShellId,
         next: UserShellContextState,
     ) -> bool {
-        let Some(index) = self.user_shell_timeline_index(id) else {
+        let Some(idx) = self.user_shell_timeline_index(id) else {
             return false;
         };
-        if let Some(TimelineItem::Command { view }) = self.timeline.get_mut(index)
+        if let Some(TimelineItem::Command { view }) = self.timeline.get_mut(idx)
             && view.set_user_shell_state(next)
         {
-            self.bump_timeline_version(index);
+            self.bump_timeline_version(idx);
             return true;
         }
         false
