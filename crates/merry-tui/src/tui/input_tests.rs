@@ -256,3 +256,91 @@ fn viewport_exposes_row_selections_and_maps_clicks() {
     input.move_to_viewport_position(16, 4, 1, 3, true);
     assert_eq!(input.selected_text().as_deref(), Some("cdef\nghi"));
 }
+
+#[test]
+fn shell_output_expands_on_submit_omits_in_history_and_disables_plain_text() {
+    let mut input = TextInput::default();
+    let shell_id = UserShellId(42);
+    let expanded = "<user_shell_output command=\"cargo test\" cwd=\".\" status=\"exit 101\">\nfailed\n</user_shell_output>";
+
+    input.insert_str("check ");
+    input.insert_shell_output(shell_id, "[! cargo test]".to_owned(), expanded.to_owned());
+    input.insert_str(" please");
+
+    assert_eq!(input.text(), "check [! cargo test] please");
+    assert_eq!(input.plain_text(), None);
+    assert!(input.contains_shell_output());
+    assert!(!input.contains_image());
+    assert_eq!(input.shell_output_ids(), vec![shell_id]);
+    assert_eq!(
+        input.rendered_text(true),
+        format!("check {expanded} please")
+    );
+    assert_eq!(input.rendered_text(false), "check  please");
+    assert_eq!(input.history_text(), "check  please");
+    assert_eq!(input.note_text(), "check  please");
+
+    let submission = input
+        .take_submission()
+        .expect("submission should succeed")
+        .expect("submission should be non-empty");
+    assert_eq!(submission.text, format!("check {expanded} please"));
+    assert_eq!(submission.history_text, "check  please");
+    assert!(submission.images.is_empty());
+    assert!(!input.contains_shell_output());
+    assert!(input.shell_output_ids().is_empty());
+}
+
+#[test]
+fn shell_output_is_atomic_for_navigation_backspace_undo_redo_and_highlights() {
+    let mut input = TextInput::default();
+    let first = UserShellId(1);
+    let second = UserShellId(2);
+    input.insert_str("see ");
+    let chip_start = input.cursor_byte_index();
+    input.insert_shell_output(first, "[! git status]".to_owned(), "<out1/>".to_owned());
+    let chip_end = input.cursor_byte_index();
+    input.insert_str(" and ");
+    input
+        .insert_image(draft_image(4))
+        .expect("image should insert");
+    input.insert_str(" ");
+    input.insert_shell_output(second, "[! cargo check]".to_owned(), "<out2/>".to_owned());
+
+    // Both Image and ShellOutput placeholders are exposed for chip highlighting.
+    let single_vp = input.viewport(120);
+    assert_eq!(
+        single_vp.image_placeholders,
+        vec!["[! git status]", "[Image #1]", "[! cargo check]"]
+    );
+    let rows_vp = input.viewport_rows(120, 4);
+    assert_eq!(
+        rows_vp.image_placeholders,
+        vec!["[! git status]", "[Image #1]", "[! cargo check]"]
+    );
+    assert_eq!(input.shell_output_ids(), vec![first, second]);
+
+    // Atomic Left / Right stepping across the shell chip.
+    input.cursor = chip_end;
+    input.move_left_with_selection(false);
+    assert_eq!(input.cursor_byte_index(), chip_start);
+    input.move_right_with_selection(false);
+    assert_eq!(input.cursor_byte_index(), chip_end);
+
+    // Single Backspace deletes the entire shell chip cleanly.
+    input.backspace();
+    assert_eq!(input.text(), "see  and [Image #1] [! cargo check]");
+    assert_eq!(input.shell_output_ids(), vec![second]);
+
+    // Undo restores the deleted shell chip; Redo removes it again.
+    assert!(input.undo());
+    assert_eq!(
+        input.text(),
+        "see [! git status] and [Image #1] [! cargo check]"
+    );
+    assert_eq!(input.shell_output_ids(), vec![first, second]);
+
+    assert!(input.redo());
+    assert_eq!(input.text(), "see  and [Image #1] [! cargo check]");
+    assert_eq!(input.shell_output_ids(), vec![second]);
+}

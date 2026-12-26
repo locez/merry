@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::coding::RuntimeError;
-use merry::events::{MAX_USER_IMAGES, UserImageInput, UserMessageInput, user_image_label};
+use merry::events::{MAX_USER_IMAGES, UserMessageInput, user_image_label};
 use std::ops::Range;
 
 #[path = "input_history.rs"]
@@ -8,9 +8,11 @@ mod history;
 #[path = "input_types.rs"]
 mod types;
 
+use crate::tui::input_elements::{self, InputElement, InputElementPayload};
 use crate::tui::input_layout::{
     next_char_boundary, next_word_boundary, previous_char_boundary, previous_word_boundary,
 };
+use crate::tui::user_shell::UserShellId;
 pub(crate) use history::{
     HistorySearch, InputHistory, normalize_input_history, push_input_history_entry,
 };
@@ -72,19 +74,6 @@ pub(crate) struct TextInput {
     last_edit_kind: Option<EditKind>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct InputElement {
-    range: Range<usize>,
-    placeholder: String,
-    payload: InputElementPayload,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum InputElementPayload {
-    LargePaste { content: String },
-    Image { image: DraftImage },
-}
-
 impl TextInput {
     pub(crate) fn text(&self) -> &str {
         &self.text
@@ -95,9 +84,15 @@ impl TextInput {
     }
 
     pub(crate) fn contains_image(&self) -> bool {
-        self.elements
-            .iter()
-            .any(|element| matches!(element.payload, InputElementPayload::Image { .. }))
+        input_elements::contains_image(&self.elements)
+    }
+
+    pub(crate) fn contains_shell_output(&self) -> bool {
+        input_elements::contains_shell_output(&self.elements)
+    }
+
+    pub(crate) fn shell_output_ids(&self) -> Vec<UserShellId> {
+        input_elements::shell_output_ids(&self.elements)
     }
 
     /// Composer text for a comment, with large pastes expanded and images omitted.
@@ -297,45 +292,49 @@ impl TextInput {
             self.insert_str(value);
             return;
         }
-
-        let target = self.selection_range().unwrap_or(self.cursor..self.cursor);
-        self.record_undo_checkpoint(EditKind::Other);
-        self.selection_anchor = None;
-        let placeholder = format!("[pasted {char_count} chars]");
-        self.replace_range_atomic(target, &placeholder);
-        let end = self.cursor;
-        self.elements.push(InputElement {
-            range: end - placeholder.len()..end,
-            placeholder,
-            payload: InputElementPayload::LargePaste {
+        self.insert_element(
+            format!("[pasted {char_count} chars]"),
+            InputElementPayload::LargePaste {
                 content: normalized.into_owned(),
             },
-        });
+        );
     }
 
     pub(crate) fn insert_image(&mut self, image: DraftImage) -> Result<(), RuntimeError> {
-        let image_count = self
-            .elements
-            .iter()
-            .filter(|element| matches!(&element.payload, InputElementPayload::Image { .. }))
-            .count();
+        let image_count = input_elements::image_count(&self.elements);
         if image_count >= MAX_USER_IMAGES {
             return Err(RuntimeError::InvalidUserImageInput {
                 reason: "one user message may contain at most 20 images".to_owned(),
             });
         }
+        let placeholder = user_image_label(image_count + 1)?;
+        self.insert_element(placeholder, InputElementPayload::Image { image });
+        Ok(())
+    }
+
+    pub(crate) fn insert_shell_output(&mut self, id: UserShellId, label: String, content: String) {
+        let placeholder = if label.is_empty() {
+            "[! shell]".to_owned()
+        } else {
+            label
+        };
+        self.insert_element(
+            placeholder,
+            InputElementPayload::ShellOutput { id, content },
+        );
+    }
+
+    fn insert_element(&mut self, placeholder: String, payload: InputElementPayload) {
         let target = self.selection_range().unwrap_or(self.cursor..self.cursor);
         self.record_undo_checkpoint(EditKind::Other);
         self.selection_anchor = None;
-        let placeholder = user_image_label(image_count + 1)?;
         self.replace_range_atomic(target, &placeholder);
         let end = self.cursor;
         self.elements.push(InputElement {
             range: end - placeholder.len()..end,
             placeholder,
-            payload: InputElementPayload::Image { image },
+            payload,
         });
-        Ok(())
     }
 
     pub(crate) fn insert_newline(&mut self) {
@@ -628,23 +627,7 @@ impl TextInput {
             return Ok(None);
         }
         let history_text = self.rendered_text(false);
-        let images = self
-            .elements
-            .iter()
-            .filter_map(|element| match &element.payload {
-                InputElementPayload::Image { image } => Some(image),
-                InputElementPayload::LargePaste { .. } => None,
-            })
-            .enumerate()
-            .map(|(offset, image)| {
-                UserImageInput::png(
-                    &user_image_label(offset + 1)?,
-                    image.shared_png_bytes(),
-                    image.width(),
-                    image.height(),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let images = input_elements::collect_submission_images(&self.elements)?;
         let submission = TuiSubmission {
             text,
             history_text,
@@ -692,143 +675,39 @@ impl TextInput {
         self.last_edit_kind = Some(kind);
     }
 
-    fn rendered_text(&self, include_images: bool) -> String {
-        self.rendered_slice(0..self.text.len(), include_images)
+    fn rendered_text(&self, expand_inline: bool) -> String {
+        self.rendered_slice(0..self.text.len(), expand_inline)
     }
 
-    fn rendered_slice(&self, range: Range<usize>, include_images: bool) -> String {
-        if self.elements.is_empty() {
-            return self.text[range].to_owned();
-        }
-
-        let mut elements = self
-            .elements
-            .iter()
-            .filter(|element| ranges_overlap(&range, &element.range))
-            .collect::<Vec<_>>();
-        elements.sort_by_key(|element| element.range.start);
-        let mut rendered = String::with_capacity(range.len());
-        let mut cursor = range.start;
-        for element in elements {
-            let elem_start = element.range.start.max(range.start);
-            let elem_end = element.range.end.min(range.end);
-            if elem_start > cursor {
-                rendered.push_str(&self.text[cursor..elem_start]);
-            }
-            match &element.payload {
-                InputElementPayload::LargePaste { content } => rendered.push_str(content),
-                InputElementPayload::Image { .. } if include_images => {
-                    rendered.push_str(&element.placeholder);
-                }
-                InputElementPayload::Image { .. } => {}
-            }
-            cursor = elem_end;
-        }
-        if cursor < range.end {
-            rendered.push_str(&self.text[cursor..range.end]);
-        }
-        rendered
+    fn rendered_slice(&self, range: Range<usize>, expand_inline: bool) -> String {
+        input_elements::rendered_slice(&self.text, &self.elements, range, expand_inline)
     }
 
     fn atomic_range_for_left(&self) -> Option<Range<usize>> {
-        self.elements
-            .iter()
-            .find(|element| self.cursor > element.range.start && self.cursor <= element.range.end)
-            .map(|element| element.range.clone())
+        input_elements::atomic_range_for_left(&self.elements, self.cursor)
     }
 
     fn atomic_range_for_right(&self) -> Option<Range<usize>> {
-        self.elements
-            .iter()
-            .find(|element| self.cursor >= element.range.start && self.cursor < element.range.end)
-            .map(|element| element.range.clone())
+        input_elements::atomic_range_for_right(&self.elements, self.cursor)
     }
 
     fn replace_range_atomic(&mut self, range: Range<usize>, value: &str) {
         self.preferred_column = None;
-        let range = self.expanded_edit_range(range);
-        let old_end = range.end;
-        let old_len = range.end - range.start;
-        let removed_image = self.elements.iter().any(|element| {
-            ranges_overlap(&range, &element.range)
-                && matches!(&element.payload, InputElementPayload::Image { .. })
-        });
-
-        self.text.replace_range(range.clone(), value);
-        self.cursor = range.start + value.len();
-
-        let mut retained = Vec::with_capacity(self.elements.len());
-        for mut element in self.elements.drain(..) {
-            if ranges_overlap(&range, &element.range) {
-                continue;
-            }
-            if element.range.start >= old_end {
-                element.range.start = shifted_index(element.range.start, old_len, value.len());
-                element.range.end = shifted_index(element.range.end, old_len, value.len());
-            }
-            retained.push(element);
-        }
-        self.elements = retained;
-
-        if removed_image {
-            self.renumber_images();
-        }
+        input_elements::replace_range_atomic(
+            &mut self.text,
+            &mut self.cursor,
+            &mut self.elements,
+            range,
+            value,
+        );
     }
 
-    fn expanded_edit_range(&self, mut range: Range<usize>) -> Range<usize> {
-        loop {
-            let previous = range.clone();
-            for element in &self.elements {
-                if edit_touches_element(&range, &element.range) {
-                    range.start = range.start.min(element.range.start);
-                    range.end = range.end.max(element.range.end);
-                }
-            }
-            if range == previous {
-                return range;
-            }
-        }
-    }
-
-    fn renumber_images(&mut self) {
-        let image_indices = self
-            .elements
-            .iter()
-            .enumerate()
-            .filter_map(|(index, element)| {
-                matches!(&element.payload, InputElementPayload::Image { .. }).then_some(index)
-            })
-            .collect::<Vec<_>>();
-
-        for (offset, index) in image_indices.into_iter().enumerate() {
-            let desired = user_image_label(offset + 1).expect("positive image label index");
-            if self.elements[index].placeholder == desired {
-                continue;
-            }
-            let old_range = self.elements[index].range.clone();
-            let old_len = old_range.end - old_range.start;
-            self.text.replace_range(old_range.clone(), &desired);
-            for (other_index, element) in self.elements.iter_mut().enumerate() {
-                if other_index != index && element.range.start >= old_range.end {
-                    element.range.start =
-                        shifted_index(element.range.start, old_len, desired.len());
-                    element.range.end = shifted_index(element.range.end, old_len, desired.len());
-                }
-            }
-            self.elements[index].range = old_range.start..old_range.start + desired.len();
-            self.elements[index].placeholder = desired;
-        }
+    fn expanded_edit_range(&self, range: Range<usize>) -> Range<usize> {
+        input_elements::expanded_edit_range(&self.elements, range)
     }
 
     fn image_placeholders_in(&self, visible_text: &str) -> Vec<String> {
-        self.elements
-            .iter()
-            .filter(|element| {
-                matches!(&element.payload, InputElementPayload::Image { .. })
-                    && visible_text.contains(&element.placeholder)
-            })
-            .map(|element| element.placeholder.clone())
-            .collect()
+        input_elements::highlighted_placeholders_in(&self.elements, visible_text)
     }
 
     #[cfg(test)]
@@ -936,10 +815,7 @@ impl TextInput {
     }
 
     fn atom_ranges(&self) -> Vec<Range<usize>> {
-        self.elements
-            .iter()
-            .map(|element| element.range.clone())
-            .collect()
+        input_elements::atom_ranges(&self.elements)
     }
 }
 
@@ -948,25 +824,6 @@ fn push_bounded<T>(stack: &mut Vec<T>, item: T, limit: usize) {
         stack.remove(0);
     }
     stack.push(item);
-}
-
-fn edit_touches_element(edit: &Range<usize>, element: &Range<usize>) -> bool {
-    if edit.is_empty() {
-        return edit.start > element.start && edit.start < element.end;
-    }
-    ranges_overlap(edit, element)
-}
-
-fn ranges_overlap(left: &Range<usize>, right: &Range<usize>) -> bool {
-    left.start < right.end && right.start < left.end
-}
-
-fn shifted_index(index: usize, old_len: usize, new_len: usize) -> usize {
-    if new_len >= old_len {
-        index + (new_len - old_len)
-    } else {
-        index - (old_len - new_len)
-    }
 }
 
 #[cfg(test)]

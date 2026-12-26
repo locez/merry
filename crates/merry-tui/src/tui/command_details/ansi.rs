@@ -16,7 +16,7 @@ enum EscapeState {
 }
 
 /// Appends ANSI-colored text as wrapped ratatui lines while stripping non-SGR CSI/OSC sequences.
-pub(super) fn append_ansi_output(
+pub(crate) fn append_ansi_output(
     lines: &mut Vec<Line<'static>>,
     text: &str,
     base_style: Style,

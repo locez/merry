@@ -41,6 +41,7 @@ mod highlight;
 #[cfg(feature = "syntax-highlight")]
 mod highlight_syntect;
 mod input;
+mod input_elements;
 mod input_history_store;
 mod input_layout;
 pub mod keymap;
@@ -84,6 +85,7 @@ mod todo_dock;
 mod tool_error;
 mod transcript;
 pub mod trust_dialog;
+mod user_shell;
 pub mod virtual_terminal;
 mod vt_input;
 
