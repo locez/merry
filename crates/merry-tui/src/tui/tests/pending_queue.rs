@@ -10,6 +10,7 @@ use crate::tui::{
     },
     state::TuiState,
     text_interaction::MouseInput,
+    user_shell::{LocalShellCapture, next_user_shell_id},
 };
 use crossterm::event::{KeyCode as K, KeyModifiers as M};
 use merry::events::{AgentRunState, QueuedInputView, QueuedInputsView};
@@ -340,4 +341,61 @@ fn cramped_viewport_protects_focused_and_editing_dock_height() {
     let (_, cur) = render_to_buffer_and_cursor(&s, cramped.width, cramped.height);
     let tr = composer_text_rect(cockpit_rects(Size::new(cramped.width, cramped.height), &s).input);
     assert_eq!(cur.y, tr.y);
+}
+
+fn stage_shell(s: &mut TuiState, cmd: &str) {
+    let id = next_user_shell_id();
+    s.start_user_shell(id, cmd);
+    s.finish_user_shell(
+        id,
+        Ok(LocalShellCapture {
+            id,
+            command: cmd.into(),
+            cwd: ".".into(),
+            exit_code: Some(0),
+            cancelled: false,
+            elapsed_ms: 10,
+            stdout: "ok\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            log_path: None,
+        }),
+    );
+}
+
+#[test]
+fn narrow_header_truncates_title_so_clear_shell_and_send_chips_align_with_hits() {
+    let mut s = state_with_pending(&["first", "second"], true);
+    for cmd in ["echo 1", "echo 2", "echo 3"] {
+        stage_shell(&mut s, cmd);
+    }
+    let sz = Size::new(50, 24);
+    let buf = render_to_buffer(&s, sz.width, sz.height);
+    let (cx, cy) = find_text_position(&buf, "[Clear shell]").expect("Clear shell renders cleanly");
+    let (sx, sy) = find_text_position(&buf, "[Send]").expect("Send renders cleanly");
+    assert_eq!(cy, sy);
+    assert_eq!(click(&mut s, sz, sx, sy), E::FlushPendingInputs);
+    assert_eq!(click(&mut s, sz, cx, cy), E::None);
+    assert!(s.staged_user_shells().is_empty());
+}
+
+#[test]
+fn focused_dock_shell_selected_shows_view_hint_with_optional_send() {
+    let mut s = test_state();
+    stage_shell(&mut s, "git status");
+    focus_dock_at(&mut s, 0);
+    let unpaused = render_to_text(&s, 100, 24);
+    assert!(
+        unpaused.contains("↑/↓ select · Enter view · x drop · Esc back")
+            && !unpaused.contains("s send"),
+        "{unpaused}"
+    );
+
+    s.update_queue_preview(queued_inputs(&["queued msg"], true));
+    let paused = render_to_text(&s, 130, 24);
+    assert!(
+        paused.contains("paused · ↑/↓ select · Enter view · x drop · s send · Esc back"),
+        "{paused}"
+    );
 }

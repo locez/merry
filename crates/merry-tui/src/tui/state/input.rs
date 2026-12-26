@@ -18,7 +18,7 @@ impl TuiState {
 
     pub(crate) fn set_completion_skills(&mut self, skills: Vec<SkillMetadata>) {
         self.completion_sources = CompletionSources::new(self.workspace_root.clone(), skills);
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(false);
     }
 
     pub(crate) fn warm_completion_paths_in_background(&self, tasks: &mut tokio::task::JoinSet<()>) {
@@ -60,7 +60,7 @@ impl TuiState {
             return false;
         }
         self.pending_empty_input_quit = false;
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(false);
         true
     }
 
@@ -105,7 +105,7 @@ impl TuiState {
         self.input
             .insert_shell_output(id, capture.short_label(), capture.render_model_context());
         self.input.insert_char(' ');
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(false);
         true
     }
 
@@ -159,7 +159,7 @@ impl TuiState {
     pub(crate) fn cut_input_selection(&mut self) -> Option<String> {
         let cut = self.input.cut_selection()?;
         self.pending_empty_input_quit = false;
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(true);
         Some(cut)
     }
 
@@ -197,7 +197,7 @@ impl TuiState {
             visual_column,
             extend_selection,
         );
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(true);
     }
 
     pub(crate) fn input_viewport_rows(
@@ -245,7 +245,7 @@ impl TuiState {
         if self.input_history.previous(&mut self.input, prefix) {
             self.sync_shell_mode_from_recalled_input();
         }
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(false);
     }
 
     pub(crate) fn next_input_history(&mut self) {
@@ -253,7 +253,7 @@ impl TuiState {
         if self.input_history.next(&mut self.input) {
             self.sync_shell_mode_from_recalled_input();
         }
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(false);
     }
 
     pub(crate) fn set_input_history(&mut self, entries: Vec<String>) {
@@ -272,7 +272,7 @@ impl TuiState {
     pub(crate) fn handle_input_key(&mut self, key: crossterm::event::KeyEvent) {
         self.pending_empty_input_quit = false;
         self.input.handle_key(key);
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(true);
     }
 
     pub(crate) fn set_composer_columns(&mut self, columns: usize) {
@@ -291,7 +291,7 @@ impl TuiState {
             .move_vertical(if forward { 1 } else { -1 }, width);
         if moved {
             self.pending_empty_input_quit = false;
-            self.refresh_completion_menu();
+            self.refresh_completion_menu(true);
         }
         moved
     }
@@ -307,14 +307,14 @@ impl TuiState {
             .input
             .move_vertical_with_selection(if forward { 1 } else { -1 }, width, true);
         self.pending_empty_input_quit = false;
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(true);
     }
 
     #[cfg(test)]
     pub(crate) fn insert_input_str(&mut self, text: &str) {
         self.pending_empty_input_quit = false;
         self.input.insert_str(text);
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(true);
     }
 
     pub(crate) fn insert_input_paste(&mut self, text: &str) {
@@ -326,12 +326,12 @@ impl TuiState {
             if let Some(rest) = normalized.strip_prefix('!') {
                 self.shell_mode = true;
                 self.input.insert_paste(rest);
-                self.refresh_completion_menu();
+                self.refresh_completion_menu(false);
                 return;
             }
         }
         self.input.insert_paste(text);
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(false);
     }
 
     pub(crate) fn insert_input_image(
@@ -341,7 +341,7 @@ impl TuiState {
         self.pending_empty_input_quit = false;
         self.shell_mode = false;
         self.input.insert_image(image)?;
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(false);
         Ok(())
     }
 
@@ -391,8 +391,19 @@ impl TuiState {
         self.pending_empty_input_quit = false;
         self.input
             .replace_range(menu.replacement_range(), &replacement);
-        if !menu.is_slash() {
-            self.refresh_completion_menu();
+        if menu.is_shell_path() {
+            if replacement.ends_with('/') {
+                let atoms = self.input.atom_ranges();
+                self.completion_menu = self.completion_sources.menu_for_shell_input(
+                    self.input.text(),
+                    self.input.cursor_byte_index(),
+                    &atoms,
+                    None,
+                    true,
+                );
+            }
+        } else if !menu.is_slash() {
+            self.refresh_completion_menu(false);
         }
         true
     }
@@ -401,9 +412,11 @@ impl TuiState {
         if !self.shell_mode {
             return false;
         }
+        let atoms = self.input.atom_ranges();
         let Some(menu) = self.completion_sources.menu_for_shell_input(
             self.input.text(),
             self.input.cursor_byte_index(),
+            &atoms,
             self.completion_menu.as_ref(),
             true,
         ) else {
@@ -417,11 +430,17 @@ impl TuiState {
         true
     }
 
-    pub(super) fn refresh_completion_menu(&mut self) {
+    pub(super) fn refresh_completion_menu(&mut self, allow_shell_popup: bool) {
         if self.shell_mode {
+            if !allow_shell_popup {
+                self.completion_menu = None;
+                return;
+            }
+            let atoms = self.input.atom_ranges();
             self.completion_menu = self.completion_sources.menu_for_shell_input(
                 self.input.text(),
                 self.input.cursor_byte_index(),
+                &atoms,
                 self.completion_menu.as_ref(),
                 false,
             );

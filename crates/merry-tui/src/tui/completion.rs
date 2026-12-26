@@ -110,14 +110,23 @@ impl CompletionItem {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompletionTrigger {
+    At,
+    Dollar,
+    Slash,
+    ShellPath,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompletionMenu {
-    trigger: char,
+    trigger: CompletionTrigger,
     token_start: usize,
     token_end: usize,
     query: String,
     items: Vec<CompletionItem>,
     selected: usize,
+    accept_on_enter: bool,
 }
 
 impl CompletionMenu {
@@ -149,6 +158,7 @@ impl CompletionMenu {
     pub(crate) fn select_next(&mut self) {
         if !self.items.is_empty() {
             self.selected = (self.selected + 1) % self.items.len();
+            self.accept_on_enter = true;
         }
     }
 
@@ -158,6 +168,7 @@ impl CompletionMenu {
                 .selected
                 .checked_sub(1)
                 .unwrap_or_else(|| self.items.len().saturating_sub(1));
+            self.accept_on_enter = true;
         }
     }
 
@@ -166,7 +177,12 @@ impl CompletionMenu {
             return false;
         }
         self.selected = index;
+        self.accept_on_enter = true;
         true
+    }
+
+    pub(crate) fn accepts_on_enter(&self) -> bool {
+        self.accept_on_enter
     }
 
     pub(crate) fn replacement_range(&self) -> std::ops::Range<usize> {
@@ -177,7 +193,11 @@ impl CompletionMenu {
         let item = self.selected_item()?;
         Some(match item.kind() {
             CompletionKind::Path => {
-                let prefix = if self.trigger == '@' { "@" } else { "" };
+                let prefix = if self.trigger == CompletionTrigger::At {
+                    "@"
+                } else {
+                    ""
+                };
                 let suffix = if item.append_space { " " } else { "" };
                 format!("{prefix}{}{suffix}", escape_path_spaces(item.value()))
             }
@@ -188,7 +208,11 @@ impl CompletionMenu {
     }
 
     pub(crate) fn is_slash(&self) -> bool {
-        self.trigger == '/'
+        self.trigger == CompletionTrigger::Slash
+    }
+
+    pub(crate) fn is_shell_path(&self) -> bool {
+        self.trigger == CompletionTrigger::ShellPath
     }
 
     fn matches(&self, token_start: usize, token_end: usize, query: &str) -> bool {
@@ -300,16 +324,16 @@ impl CompletionSources {
         }
 
         let items = match token.trigger {
-            '@' => self.path_items(token.query),
-            '$' => self.skill_items(token.query),
-            '/' => self.slash_items(token.query),
-            _ => Vec::new(),
+            CompletionTrigger::At => self.path_items(token.query),
+            CompletionTrigger::Dollar => self.skill_items(token.query),
+            CompletionTrigger::Slash => self.slash_items(token.query),
+            CompletionTrigger::ShellPath => Vec::new(),
         };
         if items.is_empty() {
             return None;
         }
 
-        let selected = if token.trigger == '/' {
+        let selected = if token.trigger == CompletionTrigger::Slash {
             let full_token = &text[token.start..token.end];
             let canonical_exact = full_token
                 .strip_prefix('/')
@@ -329,6 +353,7 @@ impl CompletionSources {
             query: token.query.to_owned(),
             items,
             selected,
+            accept_on_enter: true,
         })
     }
 
@@ -336,10 +361,11 @@ impl CompletionSources {
         &self,
         text: &str,
         cursor: usize,
+        atom_ranges: &[std::ops::Range<usize>],
         previous: Option<&CompletionMenu>,
         explicit_tab: bool,
     ) -> Option<CompletionMenu> {
-        let (start, end) = token_bounds(text, cursor)?;
+        let (start, end) = shell_token_bounds(text, cursor, atom_ranges)?;
         let before_cursor = &text[start..cursor];
         let path_start = before_cursor
             .find('=')
@@ -347,56 +373,70 @@ impl CompletionSources {
             .map_or(start, |eq| start + eq + 1);
         let query = &text[path_start..cursor];
 
-        let line_before = text[..start].rsplit(['\n', '\r']).next().unwrap_or("");
+        let line_before = text[..start]
+            .rsplit(['\n', '\r', '|', '&', ';', '('])
+            .next()
+            .unwrap_or("");
         let has_prior_word = !line_before.trim().is_empty();
         let is_path = looks_like_shell_path(query);
+
+        let same_shell_token = previous.is_some_and(|prev| {
+            prev.trigger == CompletionTrigger::ShellPath && prev.token_start == path_start
+        });
+        let continuing_tab = same_shell_token
+            && previous.is_some_and(|prev| !looks_like_shell_path(&prev.query))
+            && !query.is_empty();
 
         if explicit_tab {
             if !has_prior_word && path_start == start && !is_path {
                 return None;
             }
-        } else {
-            let continuing_tab = previous.is_some_and(|prev| {
-                prev.trigger == '\0'
-                    && prev.token_start == path_start
-                    && !looks_like_shell_path(&prev.query)
-                    && !query.is_empty()
-            });
-            if !is_path && !continuing_tab {
-                return None;
-            }
+        } else if !is_path && !continuing_tab {
+            return None;
         }
 
+        let accept_on_enter = explicit_tab
+            || continuing_tab
+            || (same_shell_token
+                && previous
+                    .is_some_and(|prev| prev.accept_on_enter && query.len() >= prev.query.len()));
+
         if let Some(previous) = previous
-            && previous.trigger == '\0'
+            && previous.trigger == CompletionTrigger::ShellPath
             && previous.matches(path_start, end, query)
         {
-            return Some(previous.clone());
+            let mut reused = previous.clone();
+            if accept_on_enter {
+                reused.accept_on_enter = true;
+            }
+            return Some(reused);
         }
 
         let unescaped = unescape_path_spaces(query);
+        let normalized = unescaped.replace('\\', "/");
         let mut items = self.path_items(query);
-        if unescaped.ends_with('/') {
-            items.retain(|item| item.value() != unescaped);
+        if normalized.ends_with('/') {
+            items.retain(|item| item.value() != normalized);
         }
         if items.is_empty() {
             return None;
         }
         if !explicit_tab
-            && items.len() == 1
-            && items[0].append_space
-            && items[0].value() == unescaped
+            && items
+                .iter()
+                .any(|item| item.append_space && item.value() == normalized)
         {
             return None;
         }
 
         Some(CompletionMenu {
-            trigger: '\0',
+            trigger: CompletionTrigger::ShellPath,
             token_start: path_start,
             token_end: end,
             query: query.to_owned(),
             items,
             selected: 0,
+            accept_on_enter,
         })
     }
 
@@ -585,7 +625,7 @@ impl CompletionSources {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CompletionToken<'a> {
-    trigger: char,
+    trigger: CompletionTrigger,
     start: usize,
     end: usize,
     query: &'a str,
@@ -605,13 +645,17 @@ fn unescape_path_spaces(query: &str) -> String {
     query.replace("\\ ", " ")
 }
 
-fn is_escaped_space(text: &str, space_byte_index: usize) -> bool {
-    let backslash_count = text[..space_byte_index]
+fn is_escaped_at(text: &str, min_index: usize, byte_index: usize) -> bool {
+    let backslash_count = text[min_index..byte_index]
         .bytes()
         .rev()
         .take_while(|&byte| byte == b'\\')
         .count();
     backslash_count % 2 == 1
+}
+
+fn is_shell_separator(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '|' | '&' | ';' | '<' | '>' | '(' | ')')
 }
 
 fn looks_like_shell_path(query: &str) -> bool {
@@ -631,7 +675,7 @@ fn token_bounds(text: &str, cursor: usize) -> Option<(usize, usize)> {
 
     let mut start = cursor;
     for (index, value) in text[..cursor].char_indices().rev() {
-        if value.is_whitespace() && !(value == ' ' && is_escaped_space(text, index)) {
+        if value.is_whitespace() && !(value == ' ' && is_escaped_at(text, 0, index)) {
             break;
         }
         start = index;
@@ -640,7 +684,64 @@ fn token_bounds(text: &str, cursor: usize) -> Option<(usize, usize)> {
     let mut end = text.len();
     for (offset, value) in text[cursor..].char_indices() {
         let abs_index = cursor + offset;
-        if value.is_whitespace() && !(value == ' ' && is_escaped_space(text, abs_index)) {
+        if value.is_whitespace() && !(value == ' ' && is_escaped_at(text, 0, abs_index)) {
+            end = abs_index;
+            break;
+        }
+    }
+    Some((start, end))
+}
+
+/// Shell-aware token bounds stopping at unescaped whitespace, shell operators
+/// (`|`, `&`, `;`, `<`, `>`, `(`, `)`), and atomic input element boundaries.
+/// Quoted paths are intentionally left untouched to avoid inserting `\ ` inside quotes.
+fn shell_token_bounds(
+    text: &str,
+    cursor: usize,
+    atom_ranges: &[std::ops::Range<usize>],
+) -> Option<(usize, usize)> {
+    if cursor > text.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
+    if atom_ranges
+        .iter()
+        .any(|range| range.start < cursor && cursor < range.end)
+    {
+        return None;
+    }
+    let min_start = atom_ranges
+        .iter()
+        .filter(|range| range.end <= cursor)
+        .map(|range| range.end)
+        .max()
+        .unwrap_or(0);
+    let max_end = atom_ranges
+        .iter()
+        .filter(|range| range.start >= cursor)
+        .map(|range| range.start)
+        .min()
+        .unwrap_or(text.len());
+    if !text.is_char_boundary(min_start) || !text.is_char_boundary(max_end) {
+        return None;
+    }
+
+    let mut start = cursor;
+    for (rel_index, value) in text[min_start..cursor].char_indices().rev() {
+        let abs_index = min_start + rel_index;
+        if is_shell_separator(value)
+            && (matches!(value, '\n' | '\r') || !is_escaped_at(text, min_start, abs_index))
+        {
+            break;
+        }
+        start = abs_index;
+    }
+
+    let mut end = max_end;
+    for (offset, value) in text[cursor..max_end].char_indices() {
+        let abs_index = cursor + offset;
+        if is_shell_separator(value)
+            && (matches!(value, '\n' | '\r') || !is_escaped_at(text, min_start, abs_index))
+        {
             end = abs_index;
             break;
         }
@@ -652,23 +753,28 @@ fn active_completion_token(text: &str, cursor: usize) -> Option<CompletionToken<
     let (start, end) = token_bounds(text, cursor)?;
     let token = &text[start..end];
     let mut chars = token.char_indices();
-    let (_, trigger) = chars.next()?;
-    if !matches!(trigger, '@' | '$' | '/') {
-        return None;
-    }
-    let query_start = start + trigger.len_utf8();
+    let (_, trigger_char) = chars.next()?;
+    let trigger = match trigger_char {
+        '@' => CompletionTrigger::At,
+        '$' => CompletionTrigger::Dollar,
+        '/' => CompletionTrigger::Slash,
+        _ => return None,
+    };
+    let query_start = start + trigger_char.len_utf8();
     if cursor < query_start {
         return None;
     }
-    if trigger == '/' && (start != 0 || text.contains(['\n', '\r'])) {
+    if trigger == CompletionTrigger::Slash && (start != 0 || text.contains(['\n', '\r'])) {
         return None;
     }
-    if token[trigger.len_utf8()..]
+    if token[trigger_char.len_utf8()..]
         .chars()
         .any(|value| match trigger {
-            '@' => matches!(value, '@' | '$'),
-            '$' | '/' => matches!(value, '@' | '$' | '/'),
-            _ => false,
+            CompletionTrigger::At => matches!(value, '@' | '$'),
+            CompletionTrigger::Dollar | CompletionTrigger::Slash => {
+                matches!(value, '@' | '$' | '/')
+            }
+            CompletionTrigger::ShellPath => false,
         })
     {
         return None;

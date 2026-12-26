@@ -76,7 +76,7 @@ impl TuiState {
             return;
         };
         if key.code == KeyCode::Backspace && key.modifiers.is_empty() && search.query().is_empty() {
-            self.refresh_completion_menu();
+            self.refresh_completion_menu(false);
             return;
         }
         search.handle_key(key, self.input_history.entries());
@@ -122,7 +122,7 @@ impl TuiState {
             self.input.replace_text(matched_text);
             self.sync_shell_mode_from_recalled_input();
         }
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(false);
     }
 
     pub(crate) fn accept_history_search_visible(
@@ -142,7 +142,7 @@ impl TuiState {
 
     pub(crate) fn cancel_history_search(&mut self) {
         if self.history_search.take().is_some() {
-            self.refresh_completion_menu();
+            self.refresh_completion_menu(false);
         }
     }
 }

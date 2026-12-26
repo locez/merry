@@ -524,7 +524,8 @@ mod tests {
         }
         let path_with_both = dir.path().as_os_str();
 
-        // Explicit `MERRY_SHELL` wins over `bash` (both absolute path and executable on PATH).
+        // Explicit `MERRY_SHELL` wins over `bash` (both absolute path and executable on PATH,
+        // including whitespace-padded overrides).
         assert_eq!(
             shell_argv::resolve_unix(Some(fake_fish.as_os_str()), Some(path_with_both)),
             fake_fish.to_string_lossy()
@@ -533,15 +534,26 @@ mod tests {
             shell_argv::resolve_unix(Some(OsStr::new("fish")), Some(path_with_both)),
             "fish"
         );
+        assert_eq!(
+            shell_argv::resolve_unix(Some(OsStr::new(" fish ")), Some(path_with_both)),
+            "fish"
+        );
         // Without `MERRY_SHELL`, Unix defaults to `bash` (ignoring login `$SHELL`, e.g. fish).
         assert_eq!(shell_argv::resolve_unix(None, Some(path_with_both)), "bash");
-        // Non-executable, relative-path, or missing overrides fall back to `/bin/bash` or `/bin/sh`.
+        // Non-executable, directory (`0o111`), relative-path, or missing overrides fall back to
+        // `bash` when on `PATH`, and `/bin/bash` or `/bin/sh` when `PATH` is empty.
         for bad in [
             no_x.as_os_str(),
+            dir.path().as_os_str(),
             OsStr::new("missing-sh"),
             OsStr::new("./fish"),
             OsStr::new("   "),
         ] {
+            assert_eq!(
+                shell_argv::resolve_unix(Some(bad), Some(path_with_both)),
+                "bash",
+                "expected bash fallback for {bad:?}"
+            );
             let fb = shell_argv::resolve_unix(Some(bad), Some(OsStr::new("")));
             assert!(fb == "/bin/bash" || fb == "/bin/sh", "unexpected {fb:?}");
         }

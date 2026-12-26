@@ -231,13 +231,18 @@ fn render_header_row(
         .or_else(|| hint.as_deref().map(|h| h.width() + rpad + 1))
         .unwrap_or(rpad);
 
-    let shown_t = truncate_columns(&title, w);
+    let left_lim = w.saturating_sub(reserved);
+    let title_lim = if clear_r.is_some() || send_r.is_some() {
+        left_lim
+    } else {
+        w
+    };
+    let shown_t = truncate_columns(&title, title_lim);
     let mut used = shown_t.width();
     let mut spans = vec![Span::styled(
         shown_t,
         st(C::Focus).add_modifier(Modifier::BOLD),
     )];
-    let left_lim = w.saturating_sub(reserved);
     if left_lim > used {
         let shown_s = truncate_columns(status, left_lim - used);
         used += shown_s.width();

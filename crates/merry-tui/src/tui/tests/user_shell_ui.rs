@@ -684,28 +684,42 @@ async fn shutdown_completes_promptly_when_completion_channel_is_full_and_unconsu
     sess.discard_if_empty().await;
 }
 
-#[test]
-fn shell_mode_path_completion_auto_popups_drills_dirs_handles_flags_and_tab() {
+fn shell_completion_workspace() -> (tempfile::TempDir, TuiState) {
     use crate::tui::{keymap::Keymap, theme::TuiTheme};
     use std::fs;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let ws = temp.path();
-    fs::create_dir_all(ws.join("src")).expect("mkdir src");
-    fs::write(ws.join("src/main.rs"), "").expect("write main.rs");
-    fs::write(ws.join("Cargo.toml"), "").expect("write Cargo.toml");
-    fs::write(ws.join("alpha.txt"), "").expect("write alpha.txt");
-    fs::write(ws.join("alpha.log"), "").expect("write alpha.log");
-    fs::create_dir_all(ws.join("my dir")).expect("mkdir spaced dir");
-    fs::write(ws.join("my dir/read me.md"), "").expect("write spaced file");
-    fs::write(ws.join("run.sh"), "").expect("write run.sh");
-
-    let mut s = TuiState::new(
+    for dir in ["src", "my dir", "中文"] {
+        fs::create_dir_all(ws.join(dir)).expect("mkdir");
+    }
+    for file in [
+        "src/main.rs",
+        "Cargo.toml",
+        "alpha.txt",
+        "alpha.log",
+        "my dir/read me.md",
+        "run.sh",
+        "foo",
+        "foobar",
+        "out",
+        ".env",
+        "中文/文档.txt",
+    ] {
+        fs::write(ws.join(file), "").expect("write fixture file");
+    }
+    let state = TuiState::new(
         ws.to_path_buf(),
         "model".to_owned(),
         Keymap::default(),
         TuiTheme::default(),
     );
+    (temp, state)
+}
+
+#[test]
+fn shell_mode_path_completion_auto_popups_drills_dirs_handles_flags_and_tab() {
+    let (_temp, mut s) = shell_completion_workspace();
 
     // `! cat ./` auto-opens popup; directory has no trailing space and drills into children;
     // file emits raw path without `@` plus trailing space and closes menu.
@@ -795,4 +809,171 @@ fn shell_mode_path_completion_auto_popups_drills_dirs_handles_flags_and_tab() {
     assert_eq!(press(&mut s, K::Down), E::None);
     assert_eq!(press(&mut s, K::Tab), E::None);
     assert_eq!(s.input_text(), "cat alpha.txt ");
+}
+
+#[test]
+fn shell_completion_passive_popup_never_traps_enter_and_skips_recall_or_paste() {
+    let (_temp, mut s) = shell_completion_workspace();
+
+    // Directory-ending commands open a passive popup that Enter dismisses and runs immediately.
+    for cmd in ["ls ./", "ls src/"] {
+        let _ = press(&mut s, K::Char('!'));
+        type_text(&mut s, cmd);
+        let menu = s.completion_menu().expect("passive popup");
+        assert!(!menu.accepts_on_enter());
+        assert_eq!(press(&mut s, K::Enter), E::RunUserShell(cmd.into()));
+        assert!(s.completion_menu().is_none());
+    }
+
+    // Exact file with fuzzy siblings (`./foo` vs `./foobar`) and backslash paths suppress passive
+    // popup and execute directly; explicit Tab still offers the siblings.
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "cat ./foo");
+    assert!(s.completion_menu().is_none());
+    assert_eq!(press(&mut s, K::Enter), E::RunUserShell("cat ./foo".into()));
+
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "cat ./foo");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert!(
+        s.completion_menu()
+            .expect("tab siblings")
+            .accepts_on_enter()
+    );
+    assert_eq!(press(&mut s, K::Down), E::None);
+    assert_eq!(press(&mut s, K::Enter), E::None);
+    assert_eq!(s.input_text(), "cat ./foobar ");
+
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "type .\\Cargo.toml");
+    assert!(s.completion_menu().is_none());
+    assert_eq!(
+        press(&mut s, K::Enter),
+        E::RunUserShell("type .\\Cargo.toml".into())
+    );
+
+    // Passive popup still lets Tab accept item 0, and Down engages Enter acceptance.
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "ls ./");
+    let first = s.completion_menu().unwrap().items()[0].value().to_owned();
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), format!("ls {}", first.replace(' ', "\\ ")));
+
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "ls ./");
+    let second = s.completion_menu().unwrap().items()[1].value().to_owned();
+    assert_eq!(press(&mut s, K::Down), E::None);
+    assert!(s.completion_menu().unwrap().accepts_on_enter());
+    assert_eq!(press(&mut s, K::Enter), E::None);
+    assert_eq!(s.input_text(), format!("ls {}", second.replace(' ', "\\ ")));
+
+    // Tab engages bare-arg completion so Down + Enter accepts the navigated item.
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "cat alpha");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert!(s.completion_menu().unwrap().accepts_on_enter());
+    assert_eq!(press(&mut s, K::Down), E::None);
+    assert_eq!(press(&mut s, K::Enter), E::None);
+    assert_eq!(s.input_text(), "cat alpha.txt ");
+
+    // History recall (Up, Ctrl+R) and bracketed paste skip passive popup so Enter runs cleanly.
+    s.clear_input();
+    s.record_input_history("!ls src/");
+    assert_eq!(press(&mut s, K::Up), E::None);
+    assert!(s.is_shell_mode() && s.completion_menu().is_none());
+    assert_eq!(press(&mut s, K::Enter), E::RunUserShell("ls src/".into()));
+
+    let _ = ctrl(&mut s, 'r');
+    type_text(&mut s, "ls src");
+    assert_eq!(press(&mut s, K::Enter), E::None);
+    assert!(s.is_shell_mode() && s.completion_menu().is_none());
+    assert_eq!(press(&mut s, K::Enter), E::RunUserShell("ls src/".into()));
+
+    assert_eq!(handle_paste_event("!ls src/", &mut s), E::None);
+    assert!(s.is_shell_mode() && s.completion_menu().is_none());
+    assert_eq!(press(&mut s, K::Enter), E::RunUserShell("ls src/".into()));
+}
+
+#[test]
+fn shell_completion_respects_operators_large_paste_utf8_and_special_dirs() {
+    use crate::tui::{keymap::Keymap, theme::TuiTheme};
+
+    let (temp, mut s) = shell_completion_workspace();
+
+    // Shell operators bound the completed token without deleting trailing pipeline/redirects.
+    for (draft, lefts, expected) in [
+        ("cat ./fo|grep", 5, "cat ./foo |grep"),
+        ("cat ./fo>out", 4, "cat ./foo >out"),
+        ("echo hi>./ou", 0, "echo hi>./out "),
+        ("$(cat ./fo)", 1, "$(cat ./foo )"),
+    ] {
+        s.clear_input();
+        let _ = press(&mut s, K::Char('!'));
+        type_text(&mut s, draft);
+        for _ in 0..lefts {
+            let _ = press(&mut s, K::Left);
+        }
+        assert_eq!(press(&mut s, K::Tab), E::None);
+        assert_eq!(s.input_text(), expected, "draft={draft:?}");
+    }
+
+    // Tab completion adjacent to a LargePaste placeholder preserves the pasted payload.
+    let payload = "x".repeat(300);
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "cat ");
+    assert_eq!(handle_paste_event(&payload, &mut s), E::None);
+    assert_eq!(s.input_text(), "cat [pasted 300 chars]");
+    let _ = press(&mut s, K::Left);
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(press(&mut s, K::Enter), E::None);
+    assert!(s.input_text().ends_with("[pasted 300 chars]"));
+    let E::RunUserShell(cmd) = press(&mut s, K::Enter) else {
+        panic!("expected RunUserShell");
+    };
+    assert!(cmd.ends_with(&payload), "paste payload was lost: {cmd}");
+
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "cat ");
+    assert_eq!(handle_paste_event(&payload, &mut s), E::None);
+    type_text(&mut s, "./Car");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), "cat [pasted 300 chars]./Cargo.toml ");
+
+    // CJK UTF-8 paths, hidden `./.`, parent `../`, and absolute `/tmp/`.
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "cat ./中");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), "cat ./中文/");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), "cat ./中文/文档.txt ");
+
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "cat ./.e");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), "cat ./.env ");
+
+    let mut nested = TuiState::new(
+        temp.path().join("src"),
+        "model".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let _ = press(&mut nested, K::Char('!'));
+    type_text(&mut nested, "cat ../Car");
+    assert_eq!(press(&mut nested, K::Tab), E::None);
+    assert_eq!(nested.input_text(), "cat ../Cargo.toml ");
+
+    #[cfg(unix)]
+    {
+        s.clear_input();
+        let _ = press(&mut s, K::Char('!'));
+        type_text(&mut s, "ls /tmp/");
+        assert_eq!(press(&mut s, K::Enter), E::RunUserShell("ls /tmp/".into()));
+    }
 }

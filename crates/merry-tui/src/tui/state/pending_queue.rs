@@ -291,7 +291,7 @@ impl TuiState {
         self.input = edit.stashed_draft;
         self.shell_mode = edit.shell_mode_before_edit;
         self.pending_empty_input_quit = false;
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(false);
         self.queue_preview.paused = !self.queue_preview.items.is_empty() && edit.paused_before_edit;
         self.pending_dock_focus = PendingDockFocus::default();
     }

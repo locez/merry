@@ -173,7 +173,7 @@ impl TextInput {
             .collect()
     }
 
-    pub(super) fn atom_ranges(&self) -> Vec<Range<usize>> {
+    pub(crate) fn atom_ranges(&self) -> Vec<Range<usize>> {
         self.elements.iter().map(|e| e.range.clone()).collect()
     }
 }

@@ -320,7 +320,7 @@ impl TuiState {
         };
         self.input.replace_text(comment.note);
         self.pending_empty_input_quit = false;
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(false);
         true
     }
 
@@ -353,7 +353,7 @@ impl TuiState {
         self.comments.active = true;
         self.input.replace_text(comment.note);
         self.pending_empty_input_quit = false;
-        self.refresh_completion_menu();
+        self.refresh_completion_menu(false);
         true
     }
 

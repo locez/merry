@@ -339,10 +339,9 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
         return pending_dock_key(key, state);
     }
 
-    if state.completion_menu().is_some() {
-        let slash_completion = state
-            .completion_menu()
-            .is_some_and(crate::tui::completion::CompletionMenu::is_slash);
+    if let Some(menu) = state.completion_menu() {
+        let slash_completion = menu.is_slash();
+        let accept_on_enter = menu.accepts_on_enter();
         match key.code {
             KeyCode::Enter if slash_completion => {
                 state.accept_completion();
@@ -351,7 +350,14 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
                 }
                 return ControllerEffect::None;
             }
-            KeyCode::Enter | KeyCode::Tab => {
+            KeyCode::Enter if accept_on_enter => {
+                state.accept_completion();
+                return ControllerEffect::None;
+            }
+            KeyCode::Enter => {
+                state.close_completion_menu();
+            }
+            KeyCode::Tab => {
                 state.accept_completion();
                 return ControllerEffect::None;
             }
