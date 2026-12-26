@@ -39,8 +39,9 @@ pub use merry_runtime::{
     AgentConfig, AgentControl, AgentError as RuntimeAgentError, AgentEventStream, AgentInput,
     AgentLoopConfig, AgentModelSelection, AgentProcessExecutionUpdate, AgentRun, AgentRunMessage,
     AgentSettingsUpdate, AgentSubagentSettings, AgentTurnResult, BackgroundProcessId,
-    BackgroundProcessLookupError, BackgroundProcessOutput, BackgroundProcessStop,
-    BackgroundProcessSummary, CatalogContextWindowHint, CitationCompactionPolicy,
+    BackgroundProcessLookupError, BackgroundProcessStop, BackgroundProcessSummary,
+    BackgroundReadQuery, BackgroundReadRange, BackgroundReadResult, BackgroundReadStream,
+    BackgroundStreamWindow, CatalogContextWindowHint, CitationCompactionPolicy,
     DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS, DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DurableMemory,
     FileSessionStore, GlobalInstructionSection, GlobalInstructions, HandoffDistillOutcome,
     InputDelivery, InterruptReason, MAX_GLOBAL_INSTRUCTIONS_BYTES, MemoryLayout, RuntimeError,
@@ -686,12 +687,28 @@ impl CodingSessionHandle {
         self.runtime.background_processes()
     }
 
-    /// Reads captured output for one retained background process.
-    pub fn read_background_process(
+    /// Reads a bounded output window for one retained background process.
+    pub async fn read_background_process_window(
         &self,
         id: &BackgroundProcessId,
-    ) -> Result<BackgroundProcessOutput, BackgroundProcessLookupError> {
-        self.runtime.read_background_process(id)
+        query: BackgroundReadQuery,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<BackgroundReadResult, BackgroundProcessLookupError> {
+        self.runtime
+            .read_background_process_window(id, query, cancel)
+            .await
+    }
+
+    /// Reads the latest bounded stdout and stderr tail snapshot for one retained
+    /// background process.
+    pub async fn read_background_process_tail(
+        &self,
+        id: &BackgroundProcessId,
+        max_bytes: usize,
+    ) -> Result<BackgroundReadResult, BackgroundProcessLookupError> {
+        self.runtime
+            .read_background_process_tail(id, max_bytes)
+            .await
     }
 
     /// Stops one retained background process group.

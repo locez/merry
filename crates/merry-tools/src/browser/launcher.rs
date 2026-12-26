@@ -6,8 +6,9 @@
 //! host runners) instead of bypassing it with raw OS process spawns.
 
 use merry_runtime::{
-    BackgroundProcessControl, BackgroundProcessId, BackgroundProcessState, ProcessActionIntent,
-    ProcessEnvPolicy, ProcessExitStatus, ProcessRunner, ProcessRunnerContext,
+    BackgroundProcessControl, BackgroundProcessId, BackgroundProcessState, BackgroundReadQuery,
+    BackgroundReadRange, BackgroundReadStream, ProcessActionIntent, ProcessEnvPolicy,
+    ProcessExitStatus, ProcessRunner, ProcessRunnerContext,
 };
 use std::{
     fmt, future::Future, path::PathBuf, pin::Pin, process::Stdio, sync::Arc, time::Duration,
@@ -16,10 +17,13 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, ChildStderr, Command},
 };
+use tokio_util::sync::CancellationToken;
 
 const BROWSER_STDOUT_LIMIT_BYTES: usize = 16 * 1024;
 const BROWSER_STDERR_LIMIT_BYTES: usize = 64 * 1024;
-const DEVTOOLS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const DEVTOOLS_READ_WINDOW_BYTES: usize = 64 * 1024;
+const DEVTOOLS_LINE_BUFFER_LIMIT_BYTES: usize = 64 * 1024;
+const MAX_RECENT_STDERR_LINES: usize = 20;
 
 /// Validated launch specification for a headless Chrome/Chromium child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,12 +118,18 @@ impl BrowserProcessLauncher for ProcessRunnerBrowserLauncher {
                     format!("failed spawning Chrome/Chromium through process backend: {error}")
                 })?;
 
-            let initial_stderr = output.stderr_text().to_owned();
+            let initial_stderr_head = output.stderr_text().to_owned();
+            let initial_stderr_tail = output.stderr_tail_text().map(str::to_owned);
+            let initial_stderr_offset = output.stderr_total_bytes();
             if output.status() != ProcessExitStatus::Running {
+                let diagnostic_source = initial_stderr_tail
+                    .as_deref()
+                    .filter(|tail| !tail.trim().is_empty())
+                    .unwrap_or(&initial_stderr_head);
                 return Err(format!(
                     "Chrome/Chromium did not stay running ({:?}): {}",
                     output.status(),
-                    summarize_stderr_lines(&initial_stderr)
+                    summarize_stderr_lines(diagnostic_source)
                 ));
             }
             let Some(bg_id) = output.background_process_id().cloned() else {
@@ -138,7 +148,9 @@ impl BrowserProcessLauncher for ProcessRunnerBrowserLauncher {
             Ok(Box::new(ProcessRunnerBrowserHandle {
                 bg_id,
                 control,
-                initial_stderr,
+                initial_stderr_head,
+                initial_stderr_tail,
+                initial_stderr_offset,
                 stopped: false,
             }) as Box<dyn BrowserProcessHandle>)
         })
@@ -148,7 +160,9 @@ impl BrowserProcessLauncher for ProcessRunnerBrowserLauncher {
 struct ProcessRunnerBrowserHandle {
     bg_id: BackgroundProcessId,
     control: Arc<dyn BackgroundProcessControl>,
-    initial_stderr: String,
+    initial_stderr_head: String,
+    initial_stderr_tail: Option<String>,
+    initial_stderr_offset: u64,
     stopped: bool,
 }
 
@@ -186,28 +200,81 @@ impl BrowserProcessHandle for ProcessRunnerBrowserHandle {
         timeout: Duration,
     ) -> BrowserLauncherFuture<'_, Result<String, String>> {
         Box::pin(async move {
-            if let Some(url) = extract_devtools_ws_url(&self.initial_stderr) {
+            if let Some(url) = extract_complete_line_devtools_ws_url(&self.initial_stderr_head) {
                 return Ok(url);
             }
+            let seed_text = match self.initial_stderr_tail.as_deref() {
+                Some(tail) => {
+                    if let Some(url) = extract_complete_line_devtools_ws_url(tail) {
+                        return Ok(url);
+                    }
+                    tail
+                }
+                None => &self.initial_stderr_head,
+            };
+
+            let mut recent_lines = Vec::new();
+            let mut line_buf = seed_line_buffer(seed_text, &mut recent_lines);
+            let mut stderr_offset = self.initial_stderr_offset;
             let deadline = tokio::time::Instant::now() + timeout;
-            let mut last_stderr = self.initial_stderr.clone();
+
             loop {
-                match self.control.read(&self.bg_id) {
-                    Ok(output) => {
-                        if let Some(url) = extract_devtools_ws_url(output.stderr()) {
-                            return Ok(url);
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let query = BackgroundReadQuery {
+                    stream: BackgroundReadStream::Stderr,
+                    range: BackgroundReadRange::FromOffsets {
+                        stdout_offset: 0,
+                        stderr_offset,
+                        prefer_tail_on_overflow: false,
+                    },
+                    max_bytes: DEVTOOLS_READ_WINDOW_BYTES,
+                    wait_timeout: remaining,
+                    wait_for_exit: false,
+                    coalesce_window: Duration::ZERO,
+                };
+                match self
+                    .control
+                    .read_window(&self.bg_id, query, CancellationToken::new())
+                    .await
+                {
+                    Ok(result) => {
+                        let window = result.stderr;
+                        if window.skipped_bytes > 0 {
+                            line_buf.clear();
                         }
-                        if !output.stderr().is_empty() {
-                            last_stderr = output.stderr().to_owned();
+                        if !window.text.is_empty() {
+                            line_buf.push_str(&window.text);
+                            if let Some(url) =
+                                drain_complete_lines(&mut line_buf, &mut recent_lines)
+                            {
+                                return Ok(url);
+                            }
+                            clamp_trailing_bytes(&mut line_buf, DEVTOOLS_LINE_BUFFER_LIMIT_BYTES);
                         }
-                        if !matches!(
-                            output.summary().state(),
+                        let advanced = window.next_offset > stderr_offset;
+                        stderr_offset = window.next_offset;
+
+                        let has_more_buffered = window.next_offset < window.total_bytes
+                            && (advanced || !window.text.is_empty());
+                        let exited = !matches!(
+                            result.summary.state(),
                             BackgroundProcessState::Running { .. }
-                        ) {
-                            self.stopped = true;
+                        );
+                        if (exited || window.eof) && !has_more_buffered {
+                            if !line_buf.is_empty() {
+                                if let Some(url) = extract_devtools_ws_url(&line_buf) {
+                                    return Ok(url);
+                                }
+                                record_recent_lines(&mut recent_lines, &line_buf);
+                            }
+                            if exited {
+                                self.stopped = true;
+                            } else {
+                                self.stop_async().await;
+                            }
                             return Err(format!(
                                 "Chrome exited without reporting DevTools WebSocket URL: {}",
-                                summarize_stderr_lines(&last_stderr)
+                                recent_lines.join(" | ")
                             ));
                         }
                     }
@@ -219,15 +286,10 @@ impl BrowserProcessHandle for ProcessRunnerBrowserHandle {
                         ));
                     }
                 }
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
+                if tokio::time::Instant::now() >= deadline {
                     self.stop_async().await;
                     return Err("timed out waiting for Chrome DevTools listening port".to_owned());
                 }
-                let sleep_for = deadline
-                    .saturating_duration_since(now)
-                    .min(DEVTOOLS_POLL_INTERVAL);
-                tokio::time::sleep(sleep_for).await;
             }
         })
     }
@@ -351,6 +413,11 @@ async fn read_devtools_ws_url_from_pipe(
     ))
 }
 
+fn extract_complete_line_devtools_ws_url(text: &str) -> Option<String> {
+    let last_newline = text.rfind('\n')?;
+    extract_devtools_ws_url(&text[..last_newline])
+}
+
 fn extract_devtools_ws_url(text: &str) -> Option<String> {
     for line in text.lines() {
         if let Some(pos) = line.find("ws://") {
@@ -363,178 +430,57 @@ fn extract_devtools_ws_url(text: &str) -> Option<String> {
     None
 }
 
+fn seed_line_buffer(text: &str, recent_lines: &mut Vec<String>) -> String {
+    let remainder = match text.rfind('\n') {
+        Some(last_nl) => {
+            record_recent_lines(recent_lines, &text[..last_nl]);
+            &text[last_nl + 1..]
+        }
+        None => text,
+    };
+    let mut buf = remainder.to_owned();
+    clamp_trailing_bytes(&mut buf, DEVTOOLS_LINE_BUFFER_LIMIT_BYTES);
+    buf
+}
+
+fn drain_complete_lines(line_buf: &mut String, recent_lines: &mut Vec<String>) -> Option<String> {
+    let last_nl = line_buf.rfind('\n')?;
+    let complete = &line_buf[..last_nl];
+    if let Some(url) = extract_devtools_ws_url(complete) {
+        return Some(url);
+    }
+    record_recent_lines(recent_lines, complete);
+    line_buf.drain(..=last_nl);
+    None
+}
+
+fn clamp_trailing_bytes(buf: &mut String, limit: usize) {
+    if buf.len() <= limit {
+        return;
+    }
+    let mut cut = buf.len() - limit;
+    while cut < buf.len() && !buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    buf.drain(..cut);
+}
+
+fn record_recent_lines(recent_lines: &mut Vec<String>, text: &str) {
+    for line in text.lines() {
+        if recent_lines.len() >= MAX_RECENT_STDERR_LINES {
+            break;
+        }
+        recent_lines.push(line.to_owned());
+    }
+}
+
 fn summarize_stderr_lines(text: &str) -> String {
-    text.lines().take(20).collect::<Vec<_>>().join(" | ")
+    text.lines()
+        .take(MAX_RECENT_STDERR_LINES)
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use merry_runtime::{
-        BackgroundProcessLookupError, BackgroundProcessOutput, BackgroundProcessStop,
-        BackgroundProcessSummary, ProcessRunnerError, ProcessRunnerFuture, ProcessRunnerOutput,
-    };
-    use std::sync::Mutex;
-
-    struct FakeBackgroundControl {
-        stderr_reads: Mutex<Vec<String>>,
-        stopped_ids: Mutex<Vec<BackgroundProcessId>>,
-    }
-
-    impl BackgroundProcessControl for FakeBackgroundControl {
-        fn list(&self) -> Vec<BackgroundProcessSummary> {
-            Vec::new()
-        }
-
-        fn read(
-            &self,
-            id: &BackgroundProcessId,
-        ) -> Result<BackgroundProcessOutput, BackgroundProcessLookupError> {
-            let mut reads = self.stderr_reads.lock().expect("reads lock");
-            let stderr = if reads.len() > 1 {
-                reads.remove(0)
-            } else {
-                reads.first().cloned().unwrap_or_default()
-            };
-            let summary = BackgroundProcessSummary::new(
-                id.clone(),
-                "chromium",
-                None,
-                BackgroundProcessState::Running { pid: 4242 },
-            );
-            Ok(BackgroundProcessOutput::new(
-                summary, "", stderr, false, false,
-            ))
-        }
-
-        fn stop(
-            &self,
-            id: &BackgroundProcessId,
-        ) -> Result<BackgroundProcessStop, BackgroundProcessLookupError> {
-            self.stopped_ids.lock().expect("stop lock").push(id.clone());
-            let summary = BackgroundProcessSummary::new(
-                id.clone(),
-                "chromium",
-                None,
-                BackgroundProcessState::Killed,
-            );
-            Ok(BackgroundProcessStop::new(summary, true))
-        }
-    }
-
-    struct FakeBrowserRunner {
-        control: Arc<FakeBackgroundControl>,
-        captured_intents: Mutex<Vec<ProcessActionIntent>>,
-        fail_launch: bool,
-    }
-
-    impl ProcessRunner for FakeBrowserRunner {
-        fn run<'a>(
-            &'a self,
-            intent: ProcessActionIntent,
-            _context: ProcessRunnerContext,
-        ) -> ProcessRunnerFuture<'a> {
-            Box::pin(async move {
-                self.captured_intents
-                    .lock()
-                    .expect("intents lock")
-                    .push(intent);
-                if self.fail_launch {
-                    return Err(ProcessRunnerError::infrastructure(
-                        "process execution disabled",
-                    ));
-                }
-                let bg_id = BackgroundProcessId::new("bg-chrome-1").expect("valid id");
-                let intent_ref = self.captured_intents.lock().expect("intents lock");
-                let output = ProcessRunnerOutput::new(
-                    &intent_ref[intent_ref.len() - 1],
-                    ProcessExitStatus::Running,
-                    "",
-                    false,
-                    "",
-                    false,
-                )
-                .expect("valid process output")
-                .with_background_process_id(bg_id);
-                Ok(output)
-            })
-        }
-
-        fn background_control(&self) -> Option<Arc<dyn BackgroundProcessControl>> {
-            Some(Arc::clone(&self.control) as Arc<dyn BackgroundProcessControl>)
-        }
-    }
-
-    #[tokio::test]
-    async fn process_runner_launcher_routes_chromium_through_runner_and_stops_on_shutdown() {
-        let control = Arc::new(FakeBackgroundControl {
-            stderr_reads: Mutex::new(vec![
-                "starting headless chrome\n".to_owned(),
-                "DevTools listening on ws://127.0.0.1:9222/devtools/browser/test-id\n".to_owned(),
-            ]),
-            stopped_ids: Mutex::new(Vec::new()),
-        });
-        let runner = Arc::new(FakeBrowserRunner {
-            control: Arc::clone(&control),
-            captured_intents: Mutex::new(Vec::new()),
-            fail_launch: false,
-        });
-        let launcher =
-            ProcessRunnerBrowserLauncher::new(Arc::clone(&runner) as Arc<dyn ProcessRunner>);
-
-        let mut handle = launcher
-            .launch(BrowserLaunchSpec {
-                executable: PathBuf::from("/usr/bin/chromium"),
-                args: vec!["--headless=new".to_owned(), "about:blank".to_owned()],
-                profile_dir: None,
-            })
-            .await
-            .expect("launch through process runner should succeed");
-
-        let ws_url = handle
-            .wait_for_devtools_ws_url(Duration::from_secs(2))
-            .await
-            .expect("should parse DevTools URL from background stderr");
-        assert_eq!(ws_url, "ws://127.0.0.1:9222/devtools/browser/test-id");
-
-        {
-            let intents = runner.captured_intents.lock().expect("intents lock");
-            assert_eq!(intents.len(), 1);
-            assert!(intents[0].background());
-            assert_eq!(
-                intents[0].argv(),
-                ["/usr/bin/chromium", "--headless=new", "about:blank"]
-            );
-        }
-
-        handle.shutdown().await;
-        let stopped = control.stopped_ids.lock().expect("stopped lock");
-        assert_eq!(stopped.len(), 1);
-        assert_eq!(stopped[0].as_str(), "bg-chrome-1");
-    }
-
-    #[tokio::test]
-    async fn process_runner_launcher_fails_closed_when_runner_rejects_spawn() {
-        let control = Arc::new(FakeBackgroundControl {
-            stderr_reads: Mutex::new(Vec::new()),
-            stopped_ids: Mutex::new(Vec::new()),
-        });
-        let runner = Arc::new(FakeBrowserRunner {
-            control,
-            captured_intents: Mutex::new(Vec::new()),
-            fail_launch: true,
-        });
-        let launcher = ProcessRunnerBrowserLauncher::new(runner);
-
-        let err = launcher
-            .launch(BrowserLaunchSpec {
-                executable: PathBuf::from("/usr/bin/chromium"),
-                args: vec!["--headless=new".to_owned()],
-                profile_dir: None,
-            })
-            .await
-            .err()
-            .expect("disabled runner must fail closed");
-        assert!(err.contains("process execution disabled"));
-    }
-}
+#[path = "launcher_tests.rs"]
+mod tests;

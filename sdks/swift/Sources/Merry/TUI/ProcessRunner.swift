@@ -110,8 +110,11 @@ public enum ProcessTerminalStatus: Sendable, Equatable, Hashable {
 
 /// Terminal output reported by a host [`ProcessRunner`].
 ///
-/// If `stdout` or `stderr` is empty, Rust retains any bytes previously streamed
-/// through [`ProcessOutputPipe`]; non-empty buffers replace the streamed capture.
+/// Streamed capture is monotonic: if any bytes were already streamed for a
+/// stream through [`ProcessOutputPipe`], Rust retains the streamed capture and
+/// only merges `stdoutTruncated` / `stderrTruncated`. Non-empty `stdout` or
+/// `stderr` buffers are ingested only when nothing was previously streamed for
+/// that stream.
 public struct ProcessOutput: Sendable, Equatable, Hashable {
     public var status: ProcessTerminalStatus
     public var stdout: Data

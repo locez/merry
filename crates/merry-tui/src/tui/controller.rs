@@ -30,9 +30,9 @@ pub(super) use effects::apply_preferences_and_sync_model;
 #[cfg(test)]
 pub(in crate::tui) use effects::apply_resolve_permission_effect;
 #[cfg(test)]
-use effects::drain_background_tasks;
-#[cfg(test)]
 pub(super) use effects::{apply_provider_tier_effect, persist_submitted_input_history};
+#[cfg(test)]
+use effects::{drain_background_tasks, spawn_background_task_read};
 pub(super) use input::project_local_effect;
 pub(crate) use input::{
     apply_clipboard_image_completion, handle_key_action, handle_key_event, handle_paste_event,
@@ -220,17 +220,20 @@ pub(crate) async fn run_controller(
                         if state.has_running_background_processes()
                             || state.inspected_background_process_id().is_some()
                         {
-                            state.sync_background_processes(session.handle().background_processes());
-                            state_changed = true;
-                            if let Some(process_id) = state.inspected_background_process_id()
-                                && let Ok(id) =
-                                    merry::process::BackgroundProcessId::new(process_id.clone())
+                            if state
+                                .sync_background_processes(session.handle().background_processes())
                             {
-                                match session.handle().read_background_process(&id) {
-                                    Ok(output) => state.update_background_task_output(output),
-                                    Err(err) => state
-                                        .update_background_task_error(&process_id, err.message()),
-                                }
+                                state_changed = true;
+                            }
+                            if let Some(process_id) = state.inspected_background_process_id() {
+                                effects::spawn_background_task_read(
+                                    session.handle(),
+                                    &mut state,
+                                    process_id,
+                                    false,
+                                    &completion_tx,
+                                    &mut background_tasks,
+                                );
                             }
                         }
                         if !state.subagents().is_empty()

@@ -7,7 +7,7 @@
 
 use crate::tui::subagent_view::{DescendantRollup, SubagentEntry, SubagentPhase};
 use crossterm::event::{KeyCode, KeyEvent};
-use merry::process::{BackgroundProcessOutput, BackgroundProcessState, BackgroundProcessSummary};
+use merry::process::{BackgroundProcessState, BackgroundProcessSummary, BackgroundReadResult};
 
 /// Maximum visible list rows inside the expanded inline dock drawer so 30+
 /// background tasks or subagents never take over the terminal viewport.
@@ -211,7 +211,7 @@ impl TaskDockState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BackgroundTaskOverlay {
     process_id: String,
-    output: Option<BackgroundProcessOutput>,
+    output: Option<BackgroundReadResult>,
     error: Option<String>,
     scroll: usize,
     max_scroll: super::modal_frame::ScrollLimit,
@@ -257,7 +257,7 @@ impl BackgroundTaskOverlay {
         &self.process_id
     }
 
-    pub(crate) fn output(&self) -> Option<&BackgroundProcessOutput> {
+    pub(crate) fn output(&self) -> Option<&BackgroundReadResult> {
         self.output.as_ref()
     }
 
@@ -267,10 +267,7 @@ impl BackgroundTaskOverlay {
 
     pub(crate) fn is_running(&self) -> bool {
         self.output.as_ref().is_some_and(|out| {
-            matches!(
-                out.summary().state(),
-                BackgroundProcessState::Running { .. }
-            )
+            matches!(out.summary.state(), BackgroundProcessState::Running { .. })
         })
     }
 
@@ -282,7 +279,7 @@ impl BackgroundTaskOverlay {
         self.follow_tail
     }
 
-    pub(crate) fn set_output(&mut self, output: BackgroundProcessOutput) {
+    pub(crate) fn set_output(&mut self, output: BackgroundReadResult) {
         self.output = Some(output);
         self.error = None;
     }

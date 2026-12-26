@@ -204,7 +204,7 @@ async fn binary_process_results_keep_lossless_artifacts_and_textual_model_bodies
         (
             ProcessExitStatus::Running,
             Some(
-                "The process is still running, so this turn can continue. Ending this tool call does not stop it. Use read_background_process with this id for later output and stop_background_process to stop it. Merry keeps it until the session ends or that stop.",
+                "The process is still running, so this turn can continue. Ending this tool call does not stop it. Use read_background_process with this id to read incremental new output (pass wait_secs to wait for output, wait_for_exit: true to wait until exit, or mode: \"tail\" for the latest tail); if large output is saved to a log file path, inspect it with run_process using rg, tail, or sed. Use stop_background_process to stop it. Merry keeps it until the session ends or that stop.",
             ),
         ),
     ];

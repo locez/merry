@@ -1,9 +1,21 @@
 use crate::process_runner::TokioProcessRunner;
 use merry_runtime::{
-    ProcessActionIntent, ProcessEnvPolicy, ProcessExitStatus, ProcessRunner, ProcessRunnerContext,
+    BackgroundReadQuery, BackgroundReadRange, BackgroundReadStream, ProcessActionIntent,
+    ProcessEnvPolicy, ProcessExitStatus, ProcessRunner, ProcessRunnerContext,
 };
-use std::ffi::OsString;
+use std::{ffi::OsString, time::Duration};
 use tokio_util::sync::CancellationToken;
+
+pub(crate) fn immediate_tail_query(max_bytes: usize) -> BackgroundReadQuery {
+    BackgroundReadQuery {
+        stream: BackgroundReadStream::Both,
+        range: BackgroundReadRange::Tail,
+        max_bytes,
+        wait_timeout: Duration::ZERO,
+        wait_for_exit: false,
+        coalesce_window: Duration::ZERO,
+    }
+}
 
 #[cfg(unix)]
 #[tokio::test]
@@ -223,9 +235,12 @@ async fn foreground_command_wait_timeout_retains_running_process_without_killing
     assert_eq!(id.as_str(), "proc-1");
 
     let control = runner.background_control().expect("background control");
-    let read = control.read(&id).expect("read retained output");
-    assert!(read.stdout().contains("started"));
-    assert_eq!(read.summary().display_name(), Some("echo started"));
+    let read = control
+        .read_window(&id, immediate_tail_query(4096), CancellationToken::new())
+        .await
+        .expect("read retained output");
+    assert!(read.stdout.text.contains("started"));
+    assert_eq!(read.summary.display_name(), Some("echo started"));
     let stopped = control.stop(&id).expect("stop retained process");
     assert!(stopped.changed());
     wait_until_dead(pid).await;
@@ -306,8 +321,11 @@ async fn stop_background_process_kills_the_retained_group() {
         .parse::<u32>()
         .expect("grandchild pid");
     let control = runner.background_control().expect("background control");
-    let read = control.read(&id).expect("read retained output");
-    assert!(read.stdout().contains("ready"));
+    let read = control
+        .read_window(&id, immediate_tail_query(4096), CancellationToken::new())
+        .await
+        .expect("read retained output");
+    assert!(read.stdout.text.contains("ready"));
     let stopped = control.stop(&id).expect("stop");
     assert!(stopped.changed());
     assert_eq!(stopped.summary().id(), &id);
@@ -317,7 +335,12 @@ async fn stop_background_process_kills_the_retained_group() {
     assert!(!again.changed());
     assert!(
         control
-            .read(&merry_runtime::BackgroundProcessId::new("bg-9").expect("id"))
+            .read_window(
+                &merry_runtime::BackgroundProcessId::new("bg-9").expect("id"),
+                immediate_tail_query(4096),
+                CancellationToken::new(),
+            )
+            .await
             .is_err()
     );
 }

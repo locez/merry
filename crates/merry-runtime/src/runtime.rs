@@ -64,10 +64,10 @@ use self::auto_compaction::{
 };
 pub use self::builder::RuntimeBuilder;
 pub use self::config::{ArchiveConfig, CompactionConfig, HistoryRetention};
+pub(crate) use self::diagnostics::diagnostic_from_text;
 use self::diagnostics::{
     DIAGNOSTIC_TOOL_ACTION_POLICY_DENIED, DIAGNOSTIC_TOOL_CALL_RESULT_REQUIRED,
-    DIAGNOSTIC_TOOL_NOT_REGISTERED, TOOL_ACTION_POLICY_DENIED_MESSAGE, diagnostic_from_text,
-    runtime_error_message,
+    DIAGNOSTIC_TOOL_NOT_REGISTERED, TOOL_ACTION_POLICY_DENIED_MESSAGE, runtime_error_message,
 };
 #[cfg(test)]
 use self::journal_emission::send_cancelled_event;
@@ -339,18 +339,41 @@ impl Runtime {
             .unwrap_or_default()
     }
 
-    /// Reads captured output for one retained background process.
-    pub fn read_background_process(
+    /// Reads a bounded output window for one retained background process.
+    pub async fn read_background_process_window(
         &self,
         id: &crate::BackgroundProcessId,
-    ) -> Result<crate::BackgroundProcessOutput, crate::BackgroundProcessLookupError> {
+        query: crate::BackgroundReadQuery,
+        cancel: CancellationToken,
+    ) -> Result<crate::BackgroundReadResult, crate::BackgroundProcessLookupError> {
         match &self.inner.background_control {
-            Some(control) => control.read(id),
+            Some(control) => control.read_window(id, query, cancel).await,
             None => Err(crate::BackgroundProcessLookupError::new(
                 id.clone(),
                 Vec::new(),
             )),
         }
+    }
+
+    /// Reads the latest bounded stdout and stderr tail snapshot for one retained background process.
+    pub async fn read_background_process_tail(
+        &self,
+        id: &crate::BackgroundProcessId,
+        max_bytes: usize,
+    ) -> Result<crate::BackgroundReadResult, crate::BackgroundProcessLookupError> {
+        self.read_background_process_window(
+            id,
+            crate::BackgroundReadQuery {
+                stream: crate::BackgroundReadStream::Both,
+                range: crate::BackgroundReadRange::Tail,
+                max_bytes,
+                wait_timeout: std::time::Duration::ZERO,
+                wait_for_exit: false,
+                coalesce_window: std::time::Duration::ZERO,
+            },
+            CancellationToken::new(),
+        )
+        .await
     }
 
     /// Stops one retained background process group.

@@ -34,8 +34,25 @@ impl TuiState {
     fn open_root_overlay(&mut self, overlay: Overlay) {
         self.completion_menu = None;
         self.revert_settings_choice();
+        self.invalidate_bg_inspect_if_present();
         self.overlays.stack.clear();
         self.overlays.stack.push(overlay);
+    }
+
+    fn invalidate_bg_inspect_if_present(&mut self) {
+        if self
+            .overlays
+            .stack
+            .iter()
+            .any(|overlay| matches!(overlay, Overlay::BackgroundTaskInspect(_)))
+        {
+            self.invalidate_bg_inspect();
+        }
+    }
+
+    pub(crate) fn invalidate_bg_inspect(&mut self) {
+        self.bg_inspect_generation = self.bg_inspect_generation.saturating_add(1);
+        self.bg_inspect_in_flight = false;
     }
 
     fn push_overlay(&mut self, overlay: Overlay) {
@@ -249,15 +266,52 @@ impl TuiState {
         ));
     }
 
-    pub(crate) fn update_background_task_output(
-        &mut self,
-        output: merry::process::BackgroundProcessOutput,
-    ) {
-        if let Some(Overlay::BackgroundTaskInspect(inspector)) = self.overlays.stack.last_mut()
-            && inspector.process_id() == output.summary().id().as_str()
-        {
-            inspector.set_output(output);
+    #[cfg(test)]
+    pub(crate) fn bg_inspect_generation(&self) -> u64 {
+        self.bg_inspect_generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bg_inspect_in_flight(&self) -> bool {
+        self.bg_inspect_in_flight
+    }
+
+    pub(crate) fn begin_background_task_inspect_read(&mut self, explicit: bool) -> Option<u64> {
+        self.inspected_background_process_id()?;
+        if !explicit && self.bg_inspect_in_flight {
+            return None;
         }
+        if explicit {
+            self.bg_inspect_generation = self.bg_inspect_generation.saturating_add(1);
+        }
+        self.bg_inspect_in_flight = true;
+        Some(self.bg_inspect_generation)
+    }
+
+    pub(crate) fn apply_background_task_inspect_completion(
+        &mut self,
+        process_id: &str,
+        generation: u64,
+        result: Result<
+            merry::process::BackgroundReadResult,
+            merry::process::BackgroundProcessLookupError,
+        >,
+    ) -> bool {
+        if generation != self.bg_inspect_generation {
+            return false;
+        }
+        self.bg_inspect_in_flight = false;
+        let Some(Overlay::BackgroundTaskInspect(inspector)) = self.overlays.stack.last_mut() else {
+            return false;
+        };
+        if inspector.process_id() != process_id {
+            return false;
+        }
+        match result {
+            Ok(output) => inspector.set_output(output),
+            Err(error) => inspector.set_error(error.message()),
+        }
+        true
     }
 
     pub(crate) fn update_background_task_error(&mut self, process_id: &str, message: String) {
@@ -327,6 +381,7 @@ impl TuiState {
             Some(Overlay::Settings(_) | Overlay::CommandPalette(_))
         ) {
             self.revert_settings_choice();
+            self.invalidate_bg_inspect_if_present();
             self.overlays.stack.clear();
         }
         self.push_overlay(Overlay::ProviderManager(Box::new(manager)));
@@ -604,6 +659,7 @@ impl TuiState {
 
     pub(crate) fn close_overlay(&mut self) {
         self.revert_settings_choice();
+        self.invalidate_bg_inspect_if_present();
         self.overlays.stack.clear();
     }
 
@@ -611,7 +667,12 @@ impl TuiState {
         if matches!(self.overlay(), Some(Overlay::Settings(_))) {
             self.revert_settings_choice();
         }
-        let _ = self.overlays.stack.pop();
+        if matches!(
+            self.overlays.stack.pop(),
+            Some(Overlay::BackgroundTaskInspect(_))
+        ) {
+            self.invalidate_bg_inspect();
+        }
     }
 
     pub(super) fn command_palette_overlay(&self) -> Overlay {

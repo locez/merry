@@ -346,3 +346,95 @@ async fn default_working_dir_anchors_cwd_without_narrowing_workspace_root_and_re
         );
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_log_dir_is_shared_across_children_and_live_replace_and_cleaned_on_drop() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let spill_cmd = || {
+        merry_runtime::ProcessActionIntent::new(
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "head -c 70000 /dev/zero | tr '\\0' 'X'".to_owned(),
+            ],
+            None,
+            merry_runtime::ProcessEnvPolicy::empty(),
+            None,
+            8192,
+            4096,
+        )
+        .expect("spill intent")
+    };
+
+    let session_dir = {
+        let backend = LiveProcessBackend::new(
+            workspace.path(),
+            ProcessBackendMode::Host,
+            ProcessBackendOptions::new(),
+        )
+        .expect("live host backend");
+        let parent = backend.new_session();
+        let child = backend
+            .new_session_with(ProcessSessionRequest::new())
+            .expect("child before replace");
+        let replaced = backend
+            .replace(
+                workspace.path(),
+                ProcessBackendMode::Host,
+                ProcessBackendOptions::new(),
+            )
+            .expect("replace backend");
+        let child_after_replace = backend
+            .new_session_with(ProcessSessionRequest::new())
+            .expect("child after replace");
+
+        let mut dirs = Vec::new();
+        for session in [&parent, &child, &replaced, &child_after_replace] {
+            let out = session
+                .runner()
+                .run(spill_cmd(), merry_runtime::ProcessRunnerContext::default())
+                .await
+                .expect("spill command runs");
+            let log_path = out
+                .stdout_log_path()
+                .expect("output > 64 KiB must spill to session log")
+                .to_path_buf();
+            assert_eq!(std::fs::read(&log_path).expect("readable").len(), 70_000);
+            dirs.push(log_path.parent().expect("log parent").to_path_buf());
+        }
+        assert!(
+            dirs.windows(2).all(|pair| pair[0] == pair[1]),
+            "parent, children, and post-replace sessions must share one SessionLogDir: {dirs:?}"
+        );
+        dirs[0].clone()
+    };
+    assert!(
+        !session_dir.exists(),
+        "shared SessionLogDir must clean up after backend and all sessions drop"
+    );
+
+    #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
+    if crate::probe_workspace_sandbox().is_ok() {
+        let iso = LocalProcessBackend::sandboxed(workspace.path(), ProcessBackendOptions::new())
+            .expect("sandboxed backend");
+        let p_out = iso
+            .new_session()
+            .runner()
+            .run(spill_cmd(), merry_runtime::ProcessRunnerContext::default())
+            .await
+            .expect("isolated parent spill");
+        let c_out = iso
+            .new_session_with(ProcessSessionRequest::new())
+            .expect("isolated child")
+            .runner()
+            .run(spill_cmd(), merry_runtime::ProcessRunnerContext::default())
+            .await
+            .expect("isolated child spill");
+        assert_eq!(
+            p_out.stdout_log_path().and_then(|p| p.parent()),
+            c_out.stdout_log_path().and_then(|p| p.parent()),
+            "isolated parent and new_session_with child must share one SessionLogDir"
+        );
+    }
+}

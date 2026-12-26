@@ -10,13 +10,15 @@ pub use merry_process::{
     default_development_path_rules_with_env, probe_workspace_sandbox,
 };
 pub use merry_runtime::{
-    AcceptedLocalWorkspaceProcessAdmission, BackgroundProcessControl, BackgroundProcessId,
-    BackgroundProcessLookupError, BackgroundProcessOutput, BackgroundProcessState,
-    BackgroundProcessStop, BackgroundProcessSummary, LocalWorkspaceProcessSandboxProfile,
-    PermissionedProcessRunnerFactory, ProcessActionIntent, ProcessEnvPolicy, ProcessExitStatus,
-    ProcessOutputChunk, ProcessOutputEnvelope, ProcessOutputSink, ProcessOutputStream,
-    ProcessRunner, ProcessRunnerContext, ProcessRunnerError, ProcessRunnerFuture,
-    ProcessRunnerOutput, StaticPermissionedProcessRunnerFactory, shell_command_for_argv,
+    AcceptedLocalWorkspaceProcessAdmission, BackgroundProcessControl, BackgroundProcessFuture,
+    BackgroundProcessId, BackgroundProcessLookupError, BackgroundProcessState,
+    BackgroundProcessStop, BackgroundProcessSummary, BackgroundReadQuery, BackgroundReadRange,
+    BackgroundReadResult, BackgroundReadStream, BackgroundStreamWindow, CapturedProcessStream,
+    LocalWorkspaceProcessSandboxProfile, PermissionedProcessRunnerFactory, ProcessActionIntent,
+    ProcessEnvPolicy, ProcessExitStatus, ProcessOutputChunk, ProcessOutputEnvelope,
+    ProcessOutputSink, ProcessOutputStream, ProcessRunner, ProcessRunnerContext,
+    ProcessRunnerError, ProcessRunnerFuture, ProcessRunnerOutput,
+    StaticPermissionedProcessRunnerFactory, process_output_head_tail_split, shell_command_for_argv,
     shell_command_from_argv,
 };
 

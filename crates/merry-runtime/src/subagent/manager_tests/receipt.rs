@@ -407,3 +407,51 @@ fn conditional_decision_context_emits_active_children_and_error_model_only_when_
     assert!(notif_failed.contains("model: gpt-5-mini\n"));
     assert!(notif_failed.contains("active_children: 2\n"));
 }
+
+#[test]
+fn command_summary_prefers_non_blank_tail_text_and_falls_back_to_head_text() {
+    use crate::subagent::receipt::command_summary_from_tool_output;
+    use merry_core::ToolOutput;
+
+    let with_tail = ToolOutput::json(
+        json!({
+            "kind": "process_action",
+            "ok": false,
+            "status": { "kind": "exited", "code": 1 },
+            "stdout": {
+                "text": "compiling 100 crates...\n",
+                "tail_text": "test result: FAILED. 1 failed\n",
+                "truncated": true
+            },
+            "stderr": {
+                "text": "warning: unused\n",
+                "tail_text": "error[E0425]: cannot find value `x`\n",
+                "truncated": true
+            },
+            "intent": { "summary": "cargo test", "command": "cargo test" }
+        })
+        .to_string(),
+    );
+    let summary = command_summary_from_tool_output(&with_tail, None).expect("summary");
+    let tail = summary.tail.as_deref().expect("failed tail");
+    assert!(
+        tail.contains("error[E0425]: cannot find value `x`"),
+        "{tail}"
+    );
+    assert!(tail.contains("test result: FAILED"), "{tail}");
+    assert!(!tail.contains("warning: unused"), "{tail}");
+
+    let blank_tail = ToolOutput::json(
+        json!({
+            "kind": "process_action",
+            "ok": false,
+            "status": { "kind": "exited", "code": 1 },
+            "stdout": { "text": "", "tail_text": "   \n", "truncated": true },
+            "stderr": { "text": "head failure message\n", "tail_text": "  \n", "truncated": true },
+            "intent": { "summary": "cargo check", "command": "cargo check" }
+        })
+        .to_string(),
+    );
+    let fallback = command_summary_from_tool_output(&blank_tail, None).expect("fallback summary");
+    assert_eq!(fallback.tail.as_deref(), Some("head failure message"));
+}

@@ -311,3 +311,159 @@ fn projector_limits_process_preview_to_five_output_lines() {
     assert_eq!(preview.lines, ["one", "two", "three", "four", "five"]);
     assert!(preview.truncated);
 }
+
+#[test]
+fn folded_process_output_renders_and_copies_head_omitted_tail_log_path_and_propagates_tail_utf8() {
+    let payload = json!({
+        "kind": "process_action",
+        "status": {"kind": "exited", "code": 1},
+        "stdout": {
+            "text": "build header\n",
+            "bytes": 40,
+            "total_bytes": 100_000,
+            "truncated": true,
+            "utf8": true,
+            "tail_text": "final summary\n",
+            "omitted_range": [13, 99_986],
+            "tail_utf8": false,
+            "log_path": "/tmp/merry-logs-1/p1-stdout.log",
+            "log_rotated": true
+        },
+        "stderr": {
+            "text": "stderr head\n",
+            "bytes": 24,
+            "total_bytes": 80_000,
+            "truncated": true,
+            "utf8": true,
+            "tail_text": "error: boom\n",
+            "omitted_range": [12, 79_988],
+            "tail_utf8": true,
+            "log_path": "/tmp/merry-logs-1/p1-stderr.log"
+        }
+    })
+    .to_string();
+
+    let captured = CapturedOutput::from_tool_output(ToolOutput::json(payload));
+    let CapturedOutput::Process { stdout, stderr } = &captured else {
+        panic!("expected structured process output");
+    };
+    assert!(stdout.truncated);
+    assert_eq!(
+        stdout.utf8,
+        Some(false),
+        "tail_utf8=false must propagate onto CapturedStream::utf8 even when head is UTF-8"
+    );
+    assert!(stdout.text.contains("build header"), "{}", stdout.text);
+    assert!(
+        stdout
+            .text
+            .contains("omitted 99973 bytes (13..99986 of 100000 total)"),
+        "{}",
+        stdout.text
+    );
+    assert!(stdout.text.contains("final summary"), "{}", stdout.text);
+    assert!(
+        stdout
+            .text
+            .contains("[full log: /tmp/merry-logs-1/p1-stdout.log (rotated: .prev)]"),
+        "{}",
+        stdout.text
+    );
+
+    assert_eq!(stderr.utf8, Some(true));
+    assert!(
+        stderr
+            .text
+            .contains("[full log: /tmp/merry-logs-1/p1-stderr.log]"),
+        "{}",
+        stderr.text
+    );
+
+    let copied = captured.copy_text();
+    assert!(copied.contains("build header"));
+    assert!(copied.contains("final summary"));
+    assert!(copied.contains("/tmp/merry-logs-1/p1-stdout.log"));
+    assert!(copied.contains("error: boom"));
+    assert!(copied.contains("/tmp/merry-logs-1/p1-stderr.log"));
+}
+
+#[test]
+fn five_line_preview_preserves_folded_stderr_tail_after_short_unfolded_stdout() {
+    // 2 lines of unfolded stdout + folded stderr -> remaining budget = 3 lines,
+    // so the omitted notice and final 2 stderr error lines are NEVER clipped.
+    let two_stdout = json!({
+        "kind": "process_action",
+        "status": {"kind": "exited", "code": 101},
+        "stdout": {
+            "text": "running 10 tests\ntest foo ... FAILED\n",
+            "bytes": 37,
+            "truncated": false,
+            "utf8": true
+        },
+        "stderr": {
+            "text": "Compiling crate v0.1.0\nwarning: noise\n",
+            "bytes": 65536,
+            "total_bytes": 120_000,
+            "truncated": true,
+            "utf8": true,
+            "tail_text": "noise 1\nnoise 2\nerror[E0308]: mismatched types\nerror: aborting due to 1 previous error\n",
+            "omitted_range": [8192, 62_656],
+            "tail_utf8": true
+        }
+    })
+    .to_string();
+
+    let preview = process_output_preview(&two_stdout).expect("valid process preview");
+    assert_eq!(preview.lines.len(), 5, "{:?}", preview.lines);
+    assert!(preview.truncated);
+    assert_eq!(preview.lines[0], "running 10 tests");
+    assert_eq!(preview.lines[1], "test foo ... FAILED");
+    assert!(preview.lines[2].contains("omitted"), "{:?}", preview.lines);
+    assert_eq!(preview.lines[3], "error[E0308]: mismatched types");
+    assert_eq!(preview.lines[4], "error: aborting due to 1 previous error");
+
+    // 4 lines of unfolded stdout + folded stderr -> remaining budget = 1 line -> keeps final stderr error line.
+    let four_stdout = json!({
+        "kind": "process_action",
+        "status": {"kind": "exited", "code": 1},
+        "stdout": {
+            "text": "s1\ns2\ns3\ns4\n",
+            "bytes": 12,
+            "truncated": false
+        },
+        "stderr": {
+            "text": "head err\n",
+            "bytes": 64,
+            "total_bytes": 90_000,
+            "truncated": true,
+            "tail_text": "mid\nfatal root cause\n",
+            "omitted_range": [9, 89_980]
+        }
+    })
+    .to_string();
+    let preview4 = process_output_preview(&four_stdout).expect("valid process preview");
+    assert_eq!(preview4.lines, ["s1", "s2", "s3", "s4", "fatal root cause"]);
+    assert!(preview4.truncated);
+
+    // Empty stdout + folded stderr -> keeps head line, omitted notice, and final 3 tail lines.
+    let empty_stdout = json!({
+        "kind": "process_action",
+        "status": {"kind": "exited", "code": 1},
+        "stdout": { "text": "", "bytes": 0, "truncated": false },
+        "stderr": {
+            "text": "stderr first\nstderr second\n",
+            "bytes": 64,
+            "total_bytes": 90_000,
+            "truncated": true,
+            "tail_text": "t1\nt2\nt3\nt4\n",
+            "omitted_range": [27, 89_988]
+        }
+    })
+    .to_string();
+    let preview_stderr_only = process_output_preview(&empty_stdout).expect("valid preview");
+    assert_eq!(preview_stderr_only.lines.len(), 5);
+    assert_eq!(preview_stderr_only.lines[0], "stderr first");
+    assert!(preview_stderr_only.lines[1].contains("omitted"));
+    assert_eq!(&preview_stderr_only.lines[2..], ["t2", "t3", "t4"]);
+    assert!(preview_stderr_only.truncated);
+}

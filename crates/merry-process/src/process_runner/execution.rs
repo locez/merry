@@ -82,6 +82,10 @@ pub(super) async fn run_spawned_process_with_stdin(
         };
         drop(stdin);
         if cancelled {
+            #[cfg(windows)]
+            if let Some(job) = windows_job.as_ref() {
+                job.terminate();
+            }
             background::kill_child_group(&mut child);
             let _ = child.wait().await;
             return Err(ProcessRunnerError::Cancelled);

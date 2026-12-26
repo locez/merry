@@ -12,9 +12,10 @@ mod session_permissions;
 mod validation;
 
 pub use background::{
-    BackgroundProcessControl, BackgroundProcessId, BackgroundProcessLookupError,
-    BackgroundProcessOutput, BackgroundProcessState, BackgroundProcessStop,
-    BackgroundProcessSummary,
+    BackgroundProcessControl, BackgroundProcessFuture, BackgroundProcessId,
+    BackgroundProcessLookupError, BackgroundProcessState, BackgroundProcessStop,
+    BackgroundProcessSummary, BackgroundReadQuery, BackgroundReadRange, BackgroundReadResult,
+    BackgroundReadStream, BackgroundStreamWindow,
 };
 pub use classification::{
     ActionReviewTrigger, ProcessIntentClass, ShellPathReference,
@@ -24,20 +25,21 @@ pub use classification::{
     shell_command_for_argv, shell_command_from_argv, summarize_action_review_triggers,
 };
 pub use contracts::{
-    AcceptedLocalWorkspaceProcessAdmission, DEFAULT_PROCESS_WAIT_TIMEOUT_SECS,
-    LocalWorkspaceProcessSandboxProfile, MAX_PROCESS_ARG_BYTES, MAX_PROCESS_ARGV_ITEMS,
-    MAX_PROCESS_CWD_BYTES, MAX_PROCESS_OUTPUT_LIMIT_BYTES, MAX_PROCESS_STDIN_TEXT_BYTES,
-    MAX_PROCESS_WAIT_TIMEOUT_SECS, PermissionedProcessRunnerFactory, ProcessActionIntent,
-    ProcessEnvPolicy, ProcessExecutionEvidence, ProcessExitStatus, ProcessOutputChunk,
-    ProcessOutputSink, ProcessPermissionProfileId, ProcessRunner, ProcessRunnerContext,
-    ProcessRunnerError, ProcessRunnerFuture, ProcessRunnerOutput, ProcessRunnerResult,
-    StaticPermissionedProcessRunnerFactory,
+    AcceptedLocalWorkspaceProcessAdmission, CapturedProcessStream,
+    DEFAULT_PROCESS_WAIT_TIMEOUT_SECS, LocalWorkspaceProcessSandboxProfile, MAX_PROCESS_ARG_BYTES,
+    MAX_PROCESS_ARGV_ITEMS, MAX_PROCESS_CWD_BYTES, MAX_PROCESS_OUTPUT_LIMIT_BYTES,
+    MAX_PROCESS_STDIN_TEXT_BYTES, MAX_PROCESS_WAIT_TIMEOUT_SECS, PermissionedProcessRunnerFactory,
+    ProcessActionIntent, ProcessEnvPolicy, ProcessExecutionEvidence, ProcessExitStatus,
+    ProcessOutputChunk, ProcessOutputSink, ProcessPermissionProfileId, ProcessRunner,
+    ProcessRunnerContext, ProcessRunnerError, ProcessRunnerFuture, ProcessRunnerOutput,
+    ProcessRunnerResult, StaticPermissionedProcessRunnerFactory, process_output_head_tail_split,
 };
 #[cfg(test)]
-pub(crate) use output::{NON_UTF8_GUIDANCE, STILL_RUNNING_GUIDANCE};
+pub(crate) use output::STILL_RUNNING_GUIDANCE;
 pub(crate) use output::{
-    OUTPUT_RECOVERY_GUIDANCE, TRUNCATION_GUIDANCE, derived_process_model_text,
-    recovery_guidance_for_output, render_process_model_text, sanitize_process_output_for_journal,
+    NON_UTF8_GUIDANCE, OUTPUT_RECOVERY_GUIDANCE, SPOOLED_LOG_INSPECTION_GUIDANCE,
+    TRUNCATION_GUIDANCE, derived_process_model_text, recovery_guidance_for_output,
+    render_process_model_text, sanitize_process_output_for_journal,
 };
 pub use output::{ProcessOutputEnvelope, ProcessOutputStream};
 pub use session_permissions::{

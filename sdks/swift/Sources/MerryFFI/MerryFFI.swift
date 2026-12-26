@@ -4149,9 +4149,11 @@ public func FfiConverterTypeHostBearerTokenRequest_lift(_ buf: RustBuffer) throw
 /**
  * Terminal output reported by a host [`HostProcessRunner`].
  *
- * If `stdout` or `stderr` is empty, Rust retains any bytes previously streamed
- * through [`ProcessExecutionResponder::emit_output`]; non-empty buffers
- * replace the streamed capture (clamped to the intent byte limits).
+ * Streamed capture is monotonic: if any bytes were already streamed for a
+ * stream through [`ProcessExecutionResponder::emit_output`], Rust retains the
+ * streamed capture and only merges `stdout_truncated` / `stderr_truncated`.
+ * Non-empty `stdout` or `stderr` buffers are ingested only when nothing was
+ * previously streamed for that stream (clamped to the intent byte limits).
  */
 public struct HostProcessOutput: Equatable, Hashable {
     public var status: HostProcessTerminalStatus

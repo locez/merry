@@ -406,3 +406,261 @@ fn stream_dirty_flushes_deltas_without_animations_and_fullscreen_modals_never_fr
         "Overlay::SubagentInspect must never freeze live child animations when parent is Idle"
     );
 }
+
+#[tokio::test]
+async fn background_task_inspect_dedups_ticks_bumps_on_explicit_and_drops_stale_on_close() {
+    use super::{ControllerCompletion, apply_controller_completion, spawn_background_task_read};
+    use crate::tui::{overlay::Overlay, projector::TuiProjector};
+    use merry::process::{
+        BackgroundProcessControl, BackgroundProcessFuture, BackgroundProcessId,
+        BackgroundProcessLookupError, BackgroundProcessState, BackgroundProcessStop,
+        BackgroundProcessSummary, BackgroundReadQuery, BackgroundReadRange, BackgroundReadResult,
+        BackgroundReadStream, BackgroundStreamWindow,
+    };
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+
+    type Gate = oneshot::Receiver<Result<BackgroundReadResult, BackgroundProcessLookupError>>;
+
+    struct GatedBackgroundControl {
+        gates: Mutex<VecDeque<Gate>>,
+        queries: Mutex<Vec<BackgroundReadQuery>>,
+    }
+
+    impl BackgroundProcessControl for GatedBackgroundControl {
+        fn list(&self) -> Vec<BackgroundProcessSummary> {
+            Vec::new()
+        }
+
+        fn read_window<'a>(
+            &'a self,
+            id: &'a BackgroundProcessId,
+            query: BackgroundReadQuery,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> BackgroundProcessFuture<'a, Result<BackgroundReadResult, BackgroundProcessLookupError>>
+        {
+            self.queries.lock().expect("queries lock").push(query);
+            let gate = self.gates.lock().expect("gates lock").pop_front();
+            let id = id.clone();
+            Box::pin(async move {
+                match gate {
+                    Some(rx) => rx
+                        .await
+                        .unwrap_or_else(|_| Err(BackgroundProcessLookupError::new(id, Vec::new()))),
+                    None => Err(BackgroundProcessLookupError::new(id, Vec::new())),
+                }
+            })
+        }
+
+        fn stop(
+            &self,
+            id: &BackgroundProcessId,
+        ) -> Result<BackgroundProcessStop, BackgroundProcessLookupError> {
+            let summary = BackgroundProcessSummary::new(
+                id.clone(),
+                "cargo test",
+                None,
+                BackgroundProcessState::Killed,
+            );
+            Ok(BackgroundProcessStop::new(summary, true))
+        }
+    }
+
+    fn read_result(id: &str, text: &str, running: bool) -> BackgroundReadResult {
+        let state = if running {
+            BackgroundProcessState::Running { pid: 99 }
+        } else {
+            BackgroundProcessState::Killed
+        };
+        let bytes = u64::try_from(text.len()).unwrap_or(0);
+        BackgroundReadResult {
+            summary: BackgroundProcessSummary::new(
+                BackgroundProcessId::new(id).unwrap(),
+                "cargo test",
+                Some(".".to_owned()),
+                state,
+            )
+            .with_output_bytes(bytes, 0),
+            stdout: BackgroundStreamWindow {
+                next_offset: bytes,
+                total_bytes: bytes,
+                text: text.to_owned(),
+                ..BackgroundStreamWindow::default()
+            },
+            stderr: BackgroundStreamWindow::default(),
+            waited_ms: 0,
+        }
+    }
+
+    let (tx1, rx1) = oneshot::channel();
+    let (tx2, rx2) = oneshot::channel();
+    let (tx3, rx3) = oneshot::channel();
+    let (tx4, rx4) = oneshot::channel();
+    let control = Arc::new(GatedBackgroundControl {
+        gates: Mutex::new(VecDeque::from([rx1, rx2, rx3, rx4])),
+        queries: Mutex::new(Vec::new()),
+    });
+    let runtime =
+        merry::runtime::Runtime::builder(merry::events::SessionId::new("bg-inspect-gen").unwrap())
+            .background_process_control(Arc::clone(&control) as Arc<dyn BackgroundProcessControl>)
+            .build()
+            .expect("runtime builds");
+    let handle = merry::coding::CodingSessionHandle::from_runtime(runtime);
+
+    let mut state = TuiState::new(
+        PathBuf::from("/repo"),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let mut projector = TuiProjector::default();
+    let mut handoff_cancel = None;
+    let (completion_tx, mut completion_rx) = mpsc::channel::<ControllerCompletion>(8);
+    let mut tasks = JoinSet::new();
+
+    // Opening modal + dispatching explicit read bumps generation ONCE (no double bump).
+    state.open_background_task_inspect("bg-1".to_owned());
+    assert_eq!(state.bg_inspect_generation(), 0);
+    assert!(spawn_background_task_read(
+        handle.clone(),
+        &mut state,
+        "bg-1".to_owned(),
+        true,
+        &completion_tx,
+        &mut tasks,
+    ));
+    assert_eq!(state.bg_inspect_generation(), 1);
+    assert!(state.bg_inspect_in_flight());
+    assert_eq!(tasks.len(), 1);
+
+    // Periodic tick while in-flight is skipped (deduped).
+    assert!(!spawn_background_task_read(
+        handle.clone(),
+        &mut state,
+        "bg-1".to_owned(),
+        false,
+        &completion_tx,
+        &mut tasks,
+    ));
+    assert_eq!(state.bg_inspect_generation(), 1);
+    assert_eq!(tasks.len(), 1);
+
+    // Explicit R/X bumps generation to 2 and dispatches immediately even while gen 1 is in flight.
+    assert!(spawn_background_task_read(
+        handle.clone(),
+        &mut state,
+        "bg-1".to_owned(),
+        true,
+        &completion_tx,
+        &mut tasks,
+    ));
+    assert_eq!(state.bg_inspect_generation(), 2);
+    assert_eq!(tasks.len(), 2);
+
+    // Stale gen 1 reply arrives first -> dropped without redraw or clearing in_flight!
+    tx1.send(Ok(read_result("bg-1", "stale-v1\n", true))).ok();
+    let stale = completion_rx.recv().await.expect("gen 1 completion");
+    assert!(!apply_controller_completion(
+        stale,
+        &mut state,
+        &mut projector,
+        &mut handoff_cancel,
+    ));
+    assert!(state.bg_inspect_in_flight());
+    let Some(Overlay::BackgroundTaskInspect(inspector)) = state.overlay() else {
+        panic!("modal still open");
+    };
+    assert!(inspector.output().is_none());
+
+    // Current gen 2 reply applies and clears in_flight.
+    tx2.send(Ok(read_result("bg-1", "fresh-v2\n", true))).ok();
+    let fresh = completion_rx.recv().await.expect("gen 2 completion");
+    assert!(apply_controller_completion(
+        fresh,
+        &mut state,
+        &mut projector,
+        &mut handoff_cancel,
+    ));
+    assert!(!state.bg_inspect_in_flight());
+    let Some(Overlay::BackgroundTaskInspect(inspector)) = state.overlay() else {
+        panic!("modal still open");
+    };
+    assert_eq!(
+        inspector.output().map(|out| out.stdout.text.as_str()),
+        Some("fresh-v2\n")
+    );
+
+    // Verify stateless Tail query shape (`64 KiB`).
+    {
+        let queries = control.queries.lock().expect("queries lock");
+        assert_eq!(queries.len(), 2);
+        assert_eq!(queries[0].stream, BackgroundReadStream::Both);
+        assert_eq!(queries[0].range, BackgroundReadRange::Tail);
+        assert_eq!(queries[0].max_bytes, 64 * 1024);
+    }
+
+    // Next periodic tick dispatches once in_flight is false; closing modal invalidates it
+    // so late reply causes zero spurious redraw.
+    assert!(spawn_background_task_read(
+        handle.clone(),
+        &mut state,
+        "bg-1".to_owned(),
+        false,
+        &completion_tx,
+        &mut tasks,
+    ));
+    assert_eq!(state.bg_inspect_generation(), 2);
+    assert!(state.bg_inspect_in_flight());
+
+    state.close_overlay();
+    assert_eq!(state.bg_inspect_generation(), 3);
+    assert!(!state.bg_inspect_in_flight());
+
+    tx3.send(Ok(read_result("bg-1", "late-after-close\n", true)))
+        .ok();
+    let late_close = completion_rx.recv().await.expect("late completion");
+    assert!(!apply_controller_completion(
+        late_close,
+        &mut state,
+        &mut projector,
+        &mut handoff_cancel,
+    ));
+
+    // Verify back_overlay() and open_root_overlay() (via open_command_palette()) also invalidate.
+    state.open_background_task_inspect("bg-1".to_owned());
+    assert!(spawn_background_task_read(
+        handle,
+        &mut state,
+        "bg-1".to_owned(),
+        true,
+        &completion_tx,
+        &mut tasks,
+    ));
+    assert_eq!(state.bg_inspect_generation(), 4);
+    assert!(state.bg_inspect_in_flight());
+    state.back_overlay();
+    assert_eq!(state.bg_inspect_generation(), 5);
+    assert!(!state.bg_inspect_in_flight());
+
+    tx4.send(Ok(read_result("bg-1", "late-after-back\n", false)))
+        .ok();
+    let late_back = completion_rx.recv().await.expect("late back completion");
+    assert!(!apply_controller_completion(
+        late_back,
+        &mut state,
+        &mut projector,
+        &mut handoff_cancel,
+    ));
+
+    state.open_background_task_inspect("bg-1".to_owned());
+    assert_eq!(state.begin_background_task_inspect_read(true), Some(6));
+    assert!(state.bg_inspect_in_flight());
+    state.open_command_palette();
+    assert_eq!(state.bg_inspect_generation(), 7);
+    assert!(!state.bg_inspect_in_flight());
+
+    drain_background_tasks(&mut tasks)
+        .await
+        .expect("tasks drain cleanly");
+}

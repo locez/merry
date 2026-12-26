@@ -162,6 +162,14 @@ pub(super) async fn execute_admitted_process_action(
         ))
     };
     let _ = (&policy_decision, &execution_evidence);
+    if output.status() == ProcessExitStatus::Running
+        && let Some(id) = output.background_process_id()
+    {
+        inner
+            .background_cursors
+            .seed(id, output.stdout_total_bytes(), output.stderr_total_bytes())
+            .await;
+    }
     let result = ToolCallResult::new(proposal.tool_call_id().clone(), status, diagnostic)?;
     let result_events = {
         let mut session = inner.session.lock().await;

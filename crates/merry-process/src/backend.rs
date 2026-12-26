@@ -1,5 +1,6 @@
 //! Local and live-swappable host-process backend implementations.
 
+use crate::process_runner::{BackgroundSupervisor, SessionLogDir};
 use crate::{
     ProcessBackend, ProcessBackendError, ProcessBackendMode, ProcessBackendOptions, ProcessSession,
     ProcessSessionPermissions, ProcessSessionRequest, TokioProcessRunner,
@@ -72,14 +73,15 @@ impl LocalProcessBackend {
         mode: ProcessBackendMode,
         options: ProcessBackendOptions,
     ) -> Result<Self, ProcessBackendError> {
-        Self::new_with_shared_state(workspace_root, mode, options, None, None)
+        Self::new_with_shared_state(workspace_root, mode, options, None, None, None)
     }
 
     fn new_with_shared_state(
         workspace_root: impl Into<PathBuf>,
         mode: ProcessBackendMode,
         options: ProcessBackendOptions,
-        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
+        shared_background: Option<BackgroundSupervisor>,
+        shared_log_dir: Option<Arc<SessionLogDir>>,
         shared_permissions: Option<ProcessSessionPermissions>,
     ) -> Result<Self, ProcessBackendError> {
         match mode {
@@ -87,12 +89,14 @@ impl LocalProcessBackend {
                 workspace_root,
                 options,
                 shared_background,
+                shared_log_dir,
                 shared_permissions,
             ),
             ProcessBackendMode::Isolated => Self::sandboxed_with_shared_state(
                 workspace_root,
                 options,
                 shared_background,
+                shared_log_dir,
                 shared_permissions,
             ),
         }
@@ -109,24 +113,26 @@ impl LocalProcessBackend {
         workspace_root: impl Into<PathBuf>,
         options: ProcessBackendOptions,
     ) -> Result<Self, ProcessBackendError> {
-        Self::unrestricted_with_shared_state(workspace_root, options, None, None)
+        Self::unrestricted_with_shared_state(workspace_root, options, None, None, None)
     }
 
     fn unrestricted_with_shared_state(
         workspace_root: impl Into<PathBuf>,
         options: ProcessBackendOptions,
-        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
+        shared_background: Option<BackgroundSupervisor>,
+        shared_log_dir: Option<Arc<SessionLogDir>>,
         shared_permissions: Option<ProcessSessionPermissions>,
     ) -> Result<Self, ProcessBackendError> {
         let workspace_root = workspace_root.into();
         let environment_overrides = options.environment_overrides;
         let env_isolation = options.env_isolation;
-        let mut runner = TokioProcessRunner::new_at_workspace_root(workspace_root.clone())
+        let log_dir = shared_log_dir.unwrap_or_else(|| Arc::new(SessionLogDir::new()));
+        let background = shared_background
+            .unwrap_or_else(|| BackgroundSupervisor::with_log_dir(Arc::clone(&log_dir)));
+        let runner = TokioProcessRunner::new_at_workspace_root(workspace_root.clone())
+            .with_background(background)
             .with_env_isolation(env_isolation.clone())?
             .with_environment_overrides(environment_overrides.clone())?;
-        if let Some(background) = shared_background {
-            runner = runner.with_background(background);
-        }
         let runner = Arc::new(runner);
         let path_rules = options.path_rules;
         let product_private_paths = merry_runtime::extract_product_private_paths(&path_rules);
@@ -165,6 +171,7 @@ impl LocalProcessBackend {
                 };
                 let runner = Arc::new(
                     TokioProcessRunner::new_at_workspace_root(default_cwd_root)
+                        .with_background(BackgroundSupervisor::with_log_dir(Arc::clone(&log_dir)))
                         .with_env_isolation(env_isolation.clone())?
                         .with_environment_overrides(environment_overrides.clone())?,
                 );
@@ -215,7 +222,7 @@ impl LocalProcessBackend {
         workspace_root: impl Into<PathBuf>,
         options: ProcessBackendOptions,
     ) -> Result<Self, ProcessBackendError> {
-        Self::sandboxed_with_shared_state(workspace_root, options, None, None)
+        Self::sandboxed_with_shared_state(workspace_root, options, None, None, None)
     }
 }
 
@@ -224,7 +231,8 @@ impl LocalProcessBackend {
     fn sandboxed_with_shared_state(
         workspace_root: impl Into<PathBuf>,
         options: ProcessBackendOptions,
-        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
+        shared_background: Option<BackgroundSupervisor>,
+        shared_log_dir: Option<Arc<SessionLogDir>>,
         shared_permissions: Option<ProcessSessionPermissions>,
     ) -> Result<Self, ProcessBackendError> {
         let workspace_root = workspace_root.into();
@@ -244,6 +252,7 @@ impl LocalProcessBackend {
             rules_runner = rules_runner.read_only_workspace();
         }
         rules_runner.ensure_sandbox_rules()?;
+        let log_dir = shared_log_dir.unwrap_or_else(|| Arc::new(SessionLogDir::new()));
         Ok(Self::from_sandboxed_parts(SandboxedBackendParts {
             workspace_root,
             environment,
@@ -254,6 +263,7 @@ impl LocalProcessBackend {
             denied_host_integrations: options.denied_host_integrations,
             workspace_writable: options.workspace_writable,
             shared_background,
+            log_dir,
             shared_permissions,
         }))
     }
@@ -269,6 +279,7 @@ impl LocalProcessBackend {
             denied_host_integrations,
             workspace_writable,
             shared_background,
+            log_dir,
             shared_permissions,
         } = parts;
         let child_workspace_root = workspace_root.clone();
@@ -276,6 +287,7 @@ impl LocalProcessBackend {
         let child_path_rules = path_rules.clone();
         let child_allowed_domains = allowed_domains.clone();
         let child_denied_integrations = denied_host_integrations.clone();
+        let parent_log_dir = Arc::clone(&log_dir);
         let scoped_workspace_root = workspace_root;
         let scoped_environment = environment;
         let scoped_path_rules = path_rules;
@@ -292,7 +304,9 @@ impl LocalProcessBackend {
                     denied_host_integrations: &child_denied_integrations,
                     workspace_writable,
                     session_permissions: shared_permissions.clone().unwrap_or_default(),
-                    background: shared_background.clone().unwrap_or_default(),
+                    background: shared_background.clone().unwrap_or_else(|| {
+                        BackgroundSupervisor::with_log_dir(Arc::clone(&parent_log_dir))
+                    }),
                 })
             }),
             new_session_with: Arc::new(move |request| {
@@ -320,7 +334,7 @@ impl LocalProcessBackend {
                     denied_host_integrations: &denied_host_integrations,
                     workspace_writable: effective_writable,
                     session_permissions,
-                    background: crate::process_runner::BackgroundSupervisor::new(),
+                    background: BackgroundSupervisor::with_log_dir(Arc::clone(&log_dir)),
                 }))
             }),
         }
@@ -389,7 +403,8 @@ struct SandboxedBackendParts {
     browser_allow_local: bool,
     denied_host_integrations: Vec<HostIntegration>,
     workspace_writable: bool,
-    shared_background: Option<crate::process_runner::BackgroundSupervisor>,
+    shared_background: Option<BackgroundSupervisor>,
+    log_dir: Arc<SessionLogDir>,
     shared_permissions: Option<ProcessSessionPermissions>,
 }
 
@@ -405,7 +420,7 @@ struct SandboxedSessionParts<'a> {
     denied_host_integrations: &'a [HostIntegration],
     workspace_writable: bool,
     session_permissions: ProcessSessionPermissions,
-    background: crate::process_runner::BackgroundSupervisor,
+    background: BackgroundSupervisor,
 }
 
 #[cfg(not(all(feature = "sandbox", any(target_os = "linux", target_os = "macos"))))]
@@ -413,13 +428,15 @@ impl LocalProcessBackend {
     fn sandboxed_with_shared_state(
         workspace_root: impl Into<PathBuf>,
         options: ProcessBackendOptions,
-        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
+        shared_background: Option<BackgroundSupervisor>,
+        shared_log_dir: Option<Arc<SessionLogDir>>,
         shared_permissions: Option<ProcessSessionPermissions>,
     ) -> Result<Self, ProcessBackendError> {
         let _ = (
             workspace_root.into(),
             options,
             shared_background,
+            shared_log_dir,
             shared_permissions,
         );
         Err(ProcessBackendError::UnsupportedIsolation {
@@ -533,7 +550,8 @@ impl PreparedLiveReplace<'_> {
 
 pub struct LiveProcessBackend {
     state: std::sync::RwLock<LocalProcessBackend>,
-    session_background: crate::process_runner::BackgroundSupervisor,
+    session_log_dir: Arc<SessionLogDir>,
+    session_background: BackgroundSupervisor,
     session_permissions: ProcessSessionPermissions,
     live_policy: Option<merry_runtime::LivePolicyHandle>,
     live_env_isolation: Option<Arc<std::sync::RwLock<crate::ProcessEnvIsolation>>>,
@@ -552,13 +570,15 @@ impl LiveProcessBackend {
         options: ProcessBackendOptions,
     ) -> Result<Self, ProcessBackendError> {
         let workspace_root = workspace_root.into();
-        let session_background = crate::process_runner::BackgroundSupervisor::new();
+        let session_log_dir = Arc::new(SessionLogDir::new());
+        let session_background = BackgroundSupervisor::with_log_dir(Arc::clone(&session_log_dir));
         let session_permissions = ProcessSessionPermissions::new();
         let backend = LocalProcessBackend::new_with_shared_state(
             workspace_root.clone(),
             mode,
             options,
             Some(session_background.clone()),
+            Some(Arc::clone(&session_log_dir)),
             Some(session_permissions.clone()),
         )?;
         let initial_session = backend.new_session();
@@ -570,6 +590,7 @@ impl LiveProcessBackend {
         ));
         Ok(Self {
             state: std::sync::RwLock::new(backend),
+            session_log_dir,
             session_background,
             session_permissions,
             live_policy: Some(live_policy),
@@ -580,9 +601,12 @@ impl LiveProcessBackend {
     /// Wraps a fixed process session (primarily for tests and custom adapters).
     #[must_use]
     pub fn from_session(session: ProcessSession) -> Self {
+        let session_log_dir = Arc::new(SessionLogDir::new());
+        let session_background = BackgroundSupervisor::with_log_dir(Arc::clone(&session_log_dir));
         Self {
             state: std::sync::RwLock::new(LocalProcessBackend::from_session(session)),
-            session_background: crate::process_runner::BackgroundSupervisor::new(),
+            session_log_dir,
+            session_background,
             session_permissions: ProcessSessionPermissions::new(),
             live_policy: None,
             live_env_isolation: None,
@@ -610,6 +634,7 @@ impl LiveProcessBackend {
             mode,
             options,
             Some(self.session_background.clone()),
+            Some(Arc::clone(&self.session_log_dir)),
             Some(self.session_permissions.clone()),
         )?;
         let mut next_session = next_backend.new_session();

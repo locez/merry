@@ -113,6 +113,31 @@ fn coding_agent_profile_owns_process_permission_and_patch_order() {
             .description()
             .contains("read_background_process")
     );
+    assert!(process.spec().description().contains("wait_secs"));
+    assert!(process.spec().description().contains("wait_for_exit"));
+    assert!(
+        process
+            .spec()
+            .description()
+            .contains("rg, tail, sed, or head")
+    );
+    let read_bg = &profile.registered_tools()[2];
+    let read_bg_props = &read_bg.spec().input_schema().as_schema().as_value()["properties"];
+    for field in [
+        "process_id",
+        "mode",
+        "stream",
+        "max_bytes",
+        "wait_secs",
+        "wait_for_exit",
+    ] {
+        assert!(
+            read_bg_props.get(field).is_some(),
+            "missing {field}: {read_bg_props}"
+        );
+    }
+    assert!(read_bg_props.get("slice").is_none());
+    assert!(read_bg_props.get("offset").is_none());
     let schema = process.spec().input_schema().as_schema().as_value();
     assert_eq!(schema["required"], json!(["command"]));
     assert!(schema["properties"]["permissions"].is_object());
@@ -318,6 +343,17 @@ fn coding_agent_profile_owns_the_coding_prompt_and_hashes_its_exact_text() {
         prompt.stable_blocks()[0]
             .text()
             .contains("`read_background_process`")
+    );
+    assert!(prompt.stable_blocks()[0].text().contains("`wait_secs`"));
+    assert!(
+        prompt.stable_blocks()[0]
+            .text()
+            .contains("`wait_for_exit: true`")
+    );
+    assert!(
+        prompt.stable_blocks()[0]
+            .text()
+            .contains("saved `/tmp` log path")
     );
 }
 

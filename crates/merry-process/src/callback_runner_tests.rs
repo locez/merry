@@ -1,6 +1,9 @@
 use super::*;
 use merry_core::ToolCallId;
-use merry_runtime::{ProcessEnvPolicy, ProcessOutputChunk};
+use merry_runtime::{
+    BackgroundReadQuery, BackgroundReadRange, BackgroundReadStream, ProcessEnvPolicy,
+    ProcessOutputChunk,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -14,6 +17,58 @@ fn test_intent(argv: &[&str]) -> ProcessActionIntent {
         64,
     )
     .expect("valid test process intent")
+}
+
+fn read_query(
+    stream: BackgroundReadStream,
+    range: BackgroundReadRange,
+    max_bytes: usize,
+    wait_timeout: Duration,
+    wait_for_exit: bool,
+) -> BackgroundReadQuery {
+    BackgroundReadQuery {
+        stream,
+        range,
+        max_bytes,
+        wait_timeout,
+        wait_for_exit,
+        coalesce_window: Duration::ZERO,
+    }
+}
+
+async fn spawn_retained_callback_process(
+    intent: ProcessActionIntent,
+    ctx: ProcessRunnerContext,
+) -> (
+    CallbackProcessRunner,
+    Arc<dyn BackgroundProcessControl>,
+    BackgroundProcessId,
+    Arc<Mutex<Vec<CallbackProcessResponder>>>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let cancelled = Arc::new(Mutex::new(Vec::new()));
+    let responders: Arc<Mutex<Vec<CallbackProcessResponder>>> = Arc::new(Mutex::new(Vec::new()));
+    let responders_clone = Arc::clone(&responders);
+    let executor = Arc::new(ScriptedExecutor::new(
+        Arc::clone(&cancelled),
+        move |_req, responder| {
+            responder.emit_output(ToolOutputStream::Stdout, b"booting\n");
+            responders_clone.lock().expect("responders").push(responder);
+        },
+    ));
+    let runner = CallbackProcessRunner::new(executor);
+    let output = runner
+        .run(intent, ctx)
+        .await
+        .expect("process should hand off to background");
+    let bg_id = output
+        .background_process_id()
+        .expect("background id assigned")
+        .clone();
+    let control = runner
+        .background_control()
+        .expect("runner provides background control");
+    (runner, control, bg_id, responders, cancelled)
 }
 
 struct ScriptedExecutor {
@@ -208,10 +263,24 @@ async fn foreground_timeout_retains_in_background_supervisor_with_list_read_stop
     assert_eq!(list[0].display_label(), "dev server");
     assert_eq!(list[0].state(), &BackgroundProcessState::Running { pid: 0 });
 
-    // Additional output streamed after handoff is visible via `read`.
+    // Additional output streamed after handoff is visible via `read_window`.
     responders.lock().expect("responders")[0].emit_output(ToolOutputStream::Stdout, b"ready\n");
-    let read = control.read(&bg_id).expect("read background process");
-    assert_eq!(read.stdout(), "booting\nready\n");
+    let read = control
+        .read_window(
+            &bg_id,
+            read_query(
+                BackgroundReadStream::Both,
+                BackgroundReadRange::Tail,
+                4096,
+                Duration::ZERO,
+                false,
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("read background process");
+    assert_eq!(read.stdout.text, "booting\nready\n");
+    assert_eq!(read.summary.stdout_bytes(), 14);
 
     // `stop` cancels via executor and marks Killed; late output after stop is ignored.
     let stop_first = control.stop(&bg_id).expect("stop background process");
@@ -224,8 +293,21 @@ async fn foreground_timeout_retains_in_background_supervisor_with_list_read_stop
 
     responders.lock().expect("responders")[0]
         .emit_output(ToolOutputStream::Stdout, b"after-stop\n");
-    let read_after_stop = control.read(&bg_id).expect("read after stop");
-    assert_eq!(read_after_stop.stdout(), "booting\nready\n");
+    let read_after_stop = control
+        .read_window(
+            &bg_id,
+            read_query(
+                BackgroundReadStream::Both,
+                BackgroundReadRange::Tail,
+                4096,
+                Duration::ZERO,
+                false,
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("read after stop");
+    assert_eq!(read_after_stop.stdout.text, "booting\nready\n");
 
     let stop_second = control.stop(&bg_id).expect("second stop is idempotent");
     assert!(!stop_second.changed());
@@ -284,4 +366,201 @@ fn callback_runner_forwards_executor_extra_commands() {
         custom_runner.extra_commands(),
         vec!["rg".to_owned(), "fd".to_owned(), "jq".to_owned()]
     );
+}
+
+#[tokio::test]
+async fn non_tokio_thread_responder_drives_waiting_read_window_and_monotonic_apply_final() {
+    let (runner, control, bg_id, responders, _cancelled) = spawn_retained_callback_process(
+        test_intent(&["ffi-worker"]).with_background(true),
+        ProcessRunnerContext::new(CancellationToken::new()),
+    )
+    .await;
+    let responder = responders
+        .lock()
+        .expect("responders")
+        .pop()
+        .expect("responder");
+
+    let reader = tokio::spawn({
+        let control = Arc::clone(&control);
+        let bg_id = bg_id.clone();
+        async move {
+            control
+                .read_window(
+                    &bg_id,
+                    read_query(
+                        BackgroundReadStream::Both,
+                        BackgroundReadRange::FromOffsets {
+                            stdout_offset: 8,
+                            stderr_offset: 0,
+                            prefer_tail_on_overflow: true,
+                        },
+                        4096,
+                        Duration::from_secs(5),
+                        true,
+                    ),
+                    CancellationToken::new(),
+                )
+                .await
+        }
+    });
+
+    // Emit and complete from a plain OS thread with no Tokio runtime context.
+    let worker = std::thread::spawn(move || {
+        responder.emit_output(ToolOutputStream::Stdout, b"from-ffi\n");
+        responder.complete(CallbackProcessOutput {
+            status: CallbackProcessTerminalStatus::Exited { code: 0 },
+            // Non-empty replacement must be ignored once streamed bytes exist;
+            // stderr (0 streamed bytes) still adopts final bytes.
+            stdout: b"SHOULD-NOT-REPLACE".to_vec(),
+            stdout_truncated: true,
+            stderr: b"final-stderr".to_vec(),
+            stderr_truncated: false,
+        });
+    });
+    worker.join().expect("ffi thread join");
+
+    let res = reader.await.expect("reader join").expect("read ok");
+    assert_eq!(
+        res.summary.state(),
+        &BackgroundProcessState::Exited { code: 0 }
+    );
+    assert_eq!(res.stdout.text, "from-ffi\n");
+    assert_eq!(res.stdout.total_bytes, 17);
+    assert_eq!(res.stderr.text, "final-stderr");
+    assert!(res.stdout.eof && res.stderr.eof);
+    drop(runner);
+
+    // Foreground monotonicity: streamed bytes are kept while host_truncated still merges.
+    let fg_exec = Arc::new(ScriptedExecutor::new(
+        Arc::new(Mutex::new(Vec::new())),
+        |_req, responder| {
+            responder.emit_output(ToolOutputStream::Stdout, b"streamed");
+            responder.complete(CallbackProcessOutput {
+                status: CallbackProcessTerminalStatus::Exited { code: 0 },
+                stdout: b"replaced".to_vec(),
+                stdout_truncated: true,
+                stderr: b"err-only-final".to_vec(),
+                stderr_truncated: false,
+            });
+        },
+    ));
+    let fg_out = CallbackProcessRunner::new(fg_exec)
+        .run(
+            test_intent(&["mono"]),
+            ProcessRunnerContext::new(CancellationToken::new()),
+        )
+        .await
+        .expect("fg run");
+    assert_eq!(fg_out.stdout_text(), "streamed");
+    assert!(fg_out.stdout_truncated());
+    assert_eq!(fg_out.stderr_text(), "err-only-final");
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_sink_is_omitted_for_explicit_background_and_detached_on_handoff() {
+    // 1. Explicit background never forwards chunks to live_sink.
+    let (tx_bg, mut rx_bg) = mpsc::channel::<ProcessOutputChunk>(8);
+    let sink_bg = ProcessOutputSink::new(ToolCallId::new("call-bg").expect("call id"), tx_bg);
+    let (_runner_bg, _ctl_bg, _id_bg, responders_bg, _) = spawn_retained_callback_process(
+        test_intent(&["bg-srv"]).with_background(true),
+        ProcessRunnerContext::new(CancellationToken::new()).with_output_sink(sink_bg),
+    )
+    .await;
+    responders_bg.lock().expect("responders")[0].emit_output(ToolOutputStream::Stdout, b"silent\n");
+    assert!(
+        rx_bg.try_recv().is_err(),
+        "explicit background must not emit live_sink"
+    );
+
+    // 2. Foreground timeout emits before handoff, then detaches live_sink after handoff.
+    let (tx_fg, mut rx_fg) = mpsc::channel::<ProcessOutputChunk>(8);
+    let sink_fg = ProcessOutputSink::new(ToolCallId::new("call-fg").expect("call id"), tx_fg);
+    let (_runner_fg, _ctl_fg, _id_fg, responders_fg, _) = spawn_retained_callback_process(
+        test_intent(&["fg-srv"])
+            .with_timeout_secs(Some(1))
+            .expect("timeout"),
+        ProcessRunnerContext::new(CancellationToken::new()).with_output_sink(sink_fg),
+    )
+    .await;
+    assert_eq!(
+        rx_fg.try_recv().expect("pre-handoff chunk").delta,
+        "booting\n"
+    );
+    responders_fg.lock().expect("responders")[0]
+        .emit_output(ToolOutputStream::Stdout, b"post-handoff\n");
+    assert!(
+        rx_fg.try_recv().is_err(),
+        "live_sink must detach on background handoff"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn callback_stop_is_lock_free_reentrant_safe_and_wakes_waiter() {
+    struct ReentrantCancelExecutor {
+        control: Mutex<Option<Arc<dyn BackgroundProcessControl>>>,
+        responders: Mutex<Vec<CallbackProcessResponder>>,
+        reentrant_list_len: Mutex<Option<usize>>,
+    }
+
+    impl CallbackProcessExecutor for ReentrantCancelExecutor {
+        fn start(&self, _request: CallbackProcessRequest, responder: CallbackProcessResponder) {
+            self.responders.lock().expect("responders").push(responder);
+        }
+
+        fn cancel(&self, _request_id: String) {
+            // Re-entering `list()` from `cancel()` would deadlock if `stop()` held `processes` lock.
+            if let Some(control) = self.control.lock().expect("control").as_ref() {
+                *self.reentrant_list_len.lock().expect("len") = Some(control.list().len());
+            }
+        }
+    }
+
+    let executor = Arc::new(ReentrantCancelExecutor {
+        control: Mutex::new(None),
+        responders: Mutex::new(Vec::new()),
+        reentrant_list_len: Mutex::new(None),
+    });
+    let runner =
+        CallbackProcessRunner::new(Arc::clone(&executor) as Arc<dyn CallbackProcessExecutor>);
+    let control = runner.background_control().expect("control");
+    *executor.control.lock().expect("control") = Some(Arc::clone(&control));
+
+    let out = runner
+        .run(
+            test_intent(&["hang"]).with_background(true),
+            ProcessRunnerContext::new(CancellationToken::new()),
+        )
+        .await
+        .expect("retained");
+    let bg_id = out.background_process_id().expect("id").clone();
+
+    let waiter = tokio::spawn({
+        let control = Arc::clone(&control);
+        let bg_id = bg_id.clone();
+        async move {
+            control
+                .read_window(
+                    &bg_id,
+                    read_query(
+                        BackgroundReadStream::Both,
+                        BackgroundReadRange::Tail,
+                        4096,
+                        Duration::from_secs(10),
+                        true,
+                    ),
+                    CancellationToken::new(),
+                )
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    let stopped = control.stop(&bg_id).expect("stop");
+    assert!(stopped.changed());
+    assert_eq!(*executor.reentrant_list_len.lock().expect("len"), Some(1));
+    let waited = waiter.await.expect("join").expect("read ok");
+    assert_eq!(waited.summary.state(), &BackgroundProcessState::Killed);
+    assert!(waited.stdout.eof && waited.stderr.eof);
+    // Break Arc cycle cleanly before drop.
+    *executor.control.lock().expect("control") = None;
 }

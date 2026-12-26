@@ -457,23 +457,28 @@ pub(super) async fn dispatch_effect(
         }
         ControllerEffect::InspectBackgroundProcess(process_id) => {
             state.sync_background_processes(session.handle().background_processes());
-            match merry::process::BackgroundProcessId::new(process_id.clone()) {
-                Ok(id) => match session.handle().read_background_process(&id) {
-                    Ok(output) => state.update_background_task_output(output),
-                    Err(err) => state.update_background_task_error(&process_id, err.message()),
-                },
-                Err(message) => state.update_background_task_error(&process_id, message),
-            }
+            spawn_background_task_read(
+                session.handle(),
+                state,
+                process_id,
+                true,
+                completion_tx,
+                background_tasks,
+            );
             Ok(None)
         }
         ControllerEffect::StopBackgroundProcess(process_id) => {
             if let Ok(id) = merry::process::BackgroundProcessId::new(process_id.clone()) {
                 let _ = session.handle().stop_background_process(&id);
                 if state.inspected_background_process_id().as_deref() == Some(process_id.as_str()) {
-                    match session.handle().read_background_process(&id) {
-                        Ok(output) => state.update_background_task_output(output),
-                        Err(err) => state.update_background_task_error(&process_id, err.message()),
-                    }
+                    spawn_background_task_read(
+                        session.handle(),
+                        state,
+                        process_id,
+                        true,
+                        completion_tx,
+                        background_tasks,
+                    );
                 }
             }
             state.sync_background_processes(session.handle().background_processes());
@@ -779,6 +784,46 @@ pub(super) fn start_clipboard_image_read(
             )))
             .await;
     });
+}
+
+const BACKGROUND_INSPECT_TAIL_MAX_BYTES: usize = 64 * 1024;
+
+pub(super) fn spawn_background_task_read(
+    runtime: merry::coding::CodingSessionHandle,
+    state: &mut TuiState,
+    process_id: String,
+    explicit: bool,
+    completion_tx: &mpsc::Sender<ControllerCompletion>,
+    background_tasks: &mut JoinSet<()>,
+) -> bool {
+    let id = match merry::process::BackgroundProcessId::new(process_id.clone()) {
+        Ok(id) => id,
+        Err(message) => {
+            if explicit {
+                state.invalidate_bg_inspect();
+            }
+            state.update_background_task_error(&process_id, message);
+            return false;
+        }
+    };
+    let Some(generation) = state.begin_background_task_inspect_read(explicit) else {
+        return false;
+    };
+    let sender = completion_tx.clone();
+    background_tasks.spawn(async move {
+        let result = runtime
+            .read_background_process_tail(&id, BACKGROUND_INSPECT_TAIL_MAX_BYTES)
+            .await
+            .map(Box::new);
+        let _ = sender
+            .send(ControllerCompletion::BackgroundTaskOutput {
+                process_id,
+                generation,
+                result,
+            })
+            .await;
+    });
+    true
 }
 
 pub(super) async fn drain_background_tasks(tasks: &mut JoinSet<()>) -> Result<(), CliError> {

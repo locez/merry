@@ -259,6 +259,8 @@ impl RuntimeBuilder {
                 permissioned_runner_factory: self.permissioned_process_runner_factory,
             }),
             background_control: self.background_process_control,
+            background_cursors: crate::process_background_tool::ModelBackgroundCursorTable::default(
+            ),
             permissions: PermissionGovernanceState {
                 trust_level: self.runtime_trust_level,
                 governance,

@@ -3,16 +3,23 @@
 //! Host embedders (such as foreign-language runtimes or remote/SSH executors)
 //! implement only [`CallbackProcessExecutor`] (`start` + `cancel`) and settle
 //! executions through [`CallbackProcessResponder`]. Rust owns settle windows,
-//! foreground timeout handoff-to-background, bounded stdout/stderr capture,
-//! and [`BackgroundProcessControl`] (`list` / `read` / `stop`).
+//! foreground timeout handoff-to-background, pure-RAM bounded head/tail capture,
+//! and [`BackgroundProcessControl`] (`list` / `read_window` / `stop`).
 
+use crate::process_runner::{
+    capture::{
+        DEFAULT_INLINE_CAP_BYTES, DEFAULT_MAX_EXITED_RETAINED, DEFAULT_TAIL_RAM_BYTES,
+        StreamCapture, execute_read_window, lock_unpoisoned,
+    },
+    prune_exited_vec,
+};
 use merry_core::ToolOutputStream;
 use merry_runtime::{
-    BackgroundProcessControl, BackgroundProcessId, BackgroundProcessLookupError,
-    BackgroundProcessOutput, BackgroundProcessState, BackgroundProcessStop,
-    BackgroundProcessSummary, ProcessActionIntent, ProcessExitStatus, ProcessOutputSink,
-    ProcessRunner, ProcessRunnerContext, ProcessRunnerError, ProcessRunnerFuture,
-    ProcessRunnerOutput,
+    BackgroundProcessControl, BackgroundProcessFuture, BackgroundProcessId,
+    BackgroundProcessLookupError, BackgroundProcessState, BackgroundProcessStop,
+    BackgroundProcessSummary, BackgroundReadQuery, BackgroundReadResult, CapturedProcessStream,
+    ProcessActionIntent, ProcessExitStatus, ProcessOutputSink, ProcessRunner, ProcessRunnerContext,
+    ProcessRunnerError, ProcessRunnerFuture, ProcessRunnerOutput,
 };
 use std::{
     sync::{
@@ -22,6 +29,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// Settle window for explicit `background: true` commands before retaining.
 const BACKGROUND_SETTLE: Duration = Duration::from_secs(1);
@@ -80,18 +88,19 @@ impl From<CallbackProcessTerminalStatus> for ProcessExitStatus {
 
 /// Terminal output reported by a [`CallbackProcessExecutor`].
 ///
-/// If `stdout` or `stderr` is empty, Rust retains any bytes previously streamed
-/// through [`CallbackProcessResponder::emit_output`]; non-empty buffers replace
-/// the streamed capture (clamped to the intent byte limits).
+/// When no bytes were streamed through [`CallbackProcessResponder::emit_output`],
+/// non-empty `stdout`/`stderr` buffers populate the capture. Once bytes have
+/// already been streamed, Rust preserves the streamed capture for monotonic
+/// offset reads and only merges `stdout_truncated`/`stderr_truncated`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallbackProcessOutput {
     /// Terminal completion status.
     pub status: CallbackProcessTerminalStatus,
-    /// Optional final stdout bytes overriding streamed capture.
+    /// Final stdout bytes used only when no stdout chunks were streamed.
     pub stdout: Vec<u8>,
     /// Whether host stdout was truncated.
     pub stdout_truncated: bool,
-    /// Optional final stderr bytes overriding streamed capture.
+    /// Final stderr bytes used only when no stderr chunks were streamed.
     pub stderr: Vec<u8>,
     /// Whether host stderr was truncated.
     pub stderr_truncated: bool,
@@ -115,53 +124,7 @@ pub trait CallbackProcessExecutor: Send + Sync {
     }
 }
 
-#[derive(Debug, Clone)]
-struct BoundedCapture {
-    bytes: Vec<u8>,
-    limit: usize,
-    truncated: bool,
-}
-
-impl BoundedCapture {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            limit,
-            truncated: false,
-        }
-    }
-
-    fn append(&mut self, chunk: &[u8]) {
-        if chunk.is_empty() {
-            return;
-        }
-        let remaining = self.limit.saturating_sub(self.bytes.len());
-        if remaining == 0 {
-            self.truncated = true;
-            return;
-        }
-        if chunk.len() > remaining {
-            self.bytes.extend_from_slice(&chunk[..remaining]);
-            self.truncated = true;
-        } else {
-            self.bytes.extend_from_slice(chunk);
-        }
-    }
-
-    fn apply_final(&mut self, final_bytes: Vec<u8>, host_truncated: bool) {
-        if !final_bytes.is_empty() {
-            self.bytes.clear();
-            self.truncated = host_truncated;
-            self.append(&final_bytes);
-        } else if host_truncated {
-            self.truncated = true;
-        }
-    }
-}
-
 struct SlotState {
-    stdout: BoundedCapture,
-    stderr: BoundedCapture,
     live_sink: Option<ProcessOutputSink>,
     terminal: Option<Result<CallbackProcessTerminalStatus, ProcessRunnerError>>,
     killed_by_supervisor: bool,
@@ -170,26 +133,29 @@ struct SlotState {
 struct ExecutionSlot {
     request_id: String,
     state: Mutex<SlotState>,
-    completed: Notify,
+    stdout: Arc<StreamCapture>,
+    stderr: Arc<StreamCapture>,
+    state_notify: Arc<Notify>,
 }
 
 impl ExecutionSlot {
-    fn new(
-        request_id: String,
-        stdout_limit: usize,
-        stderr_limit: usize,
-        live_sink: Option<ProcessOutputSink>,
-    ) -> Self {
+    fn new(request_id: String, live_sink: Option<ProcessOutputSink>) -> Self {
         Self {
             request_id,
             state: Mutex::new(SlotState {
-                stdout: BoundedCapture::new(stdout_limit),
-                stderr: BoundedCapture::new(stderr_limit),
                 live_sink,
                 terminal: None,
                 killed_by_supervisor: false,
             }),
-            completed: Notify::new(),
+            stdout: Arc::new(StreamCapture::new(
+                DEFAULT_INLINE_CAP_BYTES,
+                DEFAULT_TAIL_RAM_BYTES,
+            )),
+            stderr: Arc::new(StreamCapture::new(
+                DEFAULT_INLINE_CAP_BYTES,
+                DEFAULT_TAIL_RAM_BYTES,
+            )),
+            state_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -198,112 +164,99 @@ impl ExecutionSlot {
             return;
         }
         let sink = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let guard = lock_unpoisoned(&self.state);
             if guard.terminal.is_some() {
                 return;
             }
             match stream {
-                ToolOutputStream::Stdout => guard.stdout.append(bytes),
-                ToolOutputStream::Stderr => guard.stderr.append(bytes),
+                ToolOutputStream::Stdout => self.stdout.push_ram(bytes),
+                ToolOutputStream::Stderr => self.stderr.push_ram(bytes),
             }
             guard.live_sink.clone()
         };
         if let Some(sink) = sink {
             sink.emit(stream, bytes);
         }
+        self.state_notify.notify_waiters();
+    }
+
+    fn detach_live_sink(&self) {
+        lock_unpoisoned(&self.state).live_sink = None;
     }
 
     fn settle_output(&self, output: CallbackProcessOutput) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if guard.terminal.is_some() {
-            return;
+        {
+            let mut guard = lock_unpoisoned(&self.state);
+            if guard.terminal.is_some() {
+                return;
+            }
+            self.stdout
+                .apply_final(&output.stdout, output.stdout_truncated);
+            self.stderr
+                .apply_final(&output.stderr, output.stderr_truncated);
+            guard.live_sink = None;
+            guard.terminal = Some(Ok(output.status));
         }
-        guard
-            .stdout
-            .apply_final(output.stdout, output.stdout_truncated);
-        guard
-            .stderr
-            .apply_final(output.stderr, output.stderr_truncated);
-        guard.live_sink = None;
-        guard.terminal = Some(Ok(output.status));
-        drop(guard);
-        self.completed.notify_waiters();
+        self.state_notify.notify_waiters();
     }
 
     fn settle_error(&self, error: ProcessRunnerError) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if guard.terminal.is_some() {
-            return;
+        {
+            let mut guard = lock_unpoisoned(&self.state);
+            if guard.terminal.is_some() {
+                return;
+            }
+            self.stdout.mark_eof();
+            self.stderr.mark_eof();
+            guard.live_sink = None;
+            guard.terminal = Some(Err(error));
         }
-        guard.live_sink = None;
-        guard.terminal = Some(Err(error));
-        drop(guard);
-        self.completed.notify_waiters();
+        self.state_notify.notify_waiters();
     }
 
     async fn wait_until_settled(&self) {
         loop {
-            let notified = self.completed.notified();
+            let notified = self.state_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .terminal
-                .is_some()
-            {
+            if lock_unpoisoned(&self.state).terminal.is_some() {
                 return;
             }
             notified.await;
         }
     }
 
-    fn snapshot_terminal(&self) -> Option<Result<ProcessRunnerOutputParts, ProcessRunnerError>> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+    fn snapshot_terminal(
+        &self,
+        stdout_limit: usize,
+        stderr_limit: usize,
+    ) -> Option<Result<ProcessRunnerOutputParts, ProcessRunnerError>> {
+        let guard = lock_unpoisoned(&self.state);
         let terminal = guard.terminal.as_ref()?;
         match terminal {
             Ok(status) => Some(Ok(ProcessRunnerOutputParts {
                 status: ProcessExitStatus::from(*status),
-                stdout: guard.stdout.bytes.clone(),
-                stdout_truncated: guard.stdout.truncated,
-                stderr: guard.stderr.bytes.clone(),
-                stderr_truncated: guard.stderr.truncated,
+                stdout: self.stdout.snapshot_captured(stdout_limit),
+                stderr: self.stderr.snapshot_captured(stderr_limit),
             })),
             Err(error) => Some(Err(error.clone())),
         }
     }
 
-    fn snapshot_running_capture(&self) -> (Vec<u8>, bool, Vec<u8>, bool) {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+    fn snapshot_running_capture(
+        &self,
+        stdout_limit: usize,
+        stderr_limit: usize,
+    ) -> (CapturedProcessStream, CapturedProcessStream) {
+        let _guard = lock_unpoisoned(&self.state);
         (
-            guard.stdout.bytes.clone(),
-            guard.stdout.truncated,
-            guard.stderr.bytes.clone(),
-            guard.stderr.truncated,
+            self.stdout.snapshot_captured(stdout_limit),
+            self.stderr.snapshot_captured(stderr_limit),
         )
     }
 
     fn background_state(&self) -> BackgroundProcessState {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let guard = lock_unpoisoned(&self.state);
         if guard.killed_by_supervisor {
             return BackgroundProcessState::Killed;
         }
@@ -322,28 +275,23 @@ impl ExecutionSlot {
     }
 
     fn mark_killed_if_running(&self) -> bool {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut guard = lock_unpoisoned(&self.state);
         if guard.killed_by_supervisor || guard.terminal.is_some() {
             return false;
         }
         guard.killed_by_supervisor = true;
         guard.live_sink = None;
         guard.terminal = Some(Ok(CallbackProcessTerminalStatus::Cancelled));
-        drop(guard);
-        self.completed.notify_waiters();
+        self.stdout.mark_eof();
+        self.stderr.mark_eof();
         true
     }
 }
 
 struct ProcessRunnerOutputParts {
     status: ProcessExitStatus,
-    stdout: Vec<u8>,
-    stdout_truncated: bool,
-    stderr: Vec<u8>,
-    stderr_truncated: bool,
+    stdout: CapturedProcessStream,
+    stderr: CapturedProcessStream,
 }
 
 /// Completion and live-output handle passed to [`CallbackProcessExecutor::start`].
@@ -399,14 +347,31 @@ struct RetainedCallbackProcess {
 
 impl RetainedCallbackProcess {
     fn summary(&self) -> BackgroundProcessSummary {
-        BackgroundProcessSummary::new(
-            self.id.clone(),
-            self.command.clone(),
-            self.cwd.clone(),
-            self.slot.background_state(),
+        summary_for_slot(
+            &self.id,
+            self.display_name.as_ref(),
+            &self.command,
+            self.cwd.as_ref(),
+            &self.slot,
         )
-        .with_display_name(self.display_name.clone())
     }
+}
+
+fn summary_for_slot(
+    id: &BackgroundProcessId,
+    display_name: Option<&String>,
+    command: &str,
+    cwd: Option<&String>,
+    slot: &ExecutionSlot,
+) -> BackgroundProcessSummary {
+    BackgroundProcessSummary::new(
+        id.clone(),
+        command.to_owned(),
+        cwd.cloned(),
+        slot.background_state(),
+    )
+    .with_display_name(display_name.cloned())
+    .with_output_bytes(slot.stdout.total_written(), slot.stderr.total_written())
 }
 
 struct CallbackBackgroundSupervisorInner {
@@ -420,10 +385,11 @@ impl Drop for CallbackBackgroundSupervisorInner {
         let processes = std::mem::take(
             self.processes
                 .get_mut()
-                .unwrap_or_else(|poison| poison.into_inner()),
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         for process in processes {
             if process.slot.mark_killed_if_running() {
+                process.slot.state_notify.notify_waiters();
                 self.executor.cancel(process.slot.request_id.clone());
             }
         }
@@ -464,74 +430,84 @@ impl CallbackBackgroundSupervisor {
             cwd: intent.cwd().map(str::to_owned),
             slot,
         };
-        let mut processes = self
-            .inner
-            .processes
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut processes = lock_unpoisoned(&self.inner.processes);
         processes.push(entry);
+        prune_exited_vec(&mut processes, DEFAULT_MAX_EXITED_RETAINED, |item| {
+            matches!(
+                item.slot.background_state(),
+                BackgroundProcessState::Running { .. }
+            )
+        });
         id
     }
 }
 
 impl BackgroundProcessControl for CallbackBackgroundSupervisor {
     fn list(&self) -> Vec<BackgroundProcessSummary> {
-        let processes = self
-            .inner
-            .processes
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let processes = lock_unpoisoned(&self.inner.processes);
         processes
             .iter()
             .map(RetainedCallbackProcess::summary)
             .collect()
     }
 
-    fn read(
-        &self,
-        id: &BackgroundProcessId,
-    ) -> Result<BackgroundProcessOutput, BackgroundProcessLookupError> {
-        let processes = self
-            .inner
-            .processes
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let Some(process) = processes.iter().find(|item| item.id == *id) else {
-            let known = processes.iter().map(|item| item.id.clone()).collect();
-            return Err(BackgroundProcessLookupError::new(id.clone(), known));
-        };
-        let summary = process.summary();
-        let (stdout, stdout_truncated, stderr, stderr_truncated) =
-            process.slot.snapshot_running_capture();
-        Ok(BackgroundProcessOutput::new(
-            summary,
-            String::from_utf8_lossy(&stdout),
-            String::from_utf8_lossy(&stderr),
-            stdout_truncated,
-            stderr_truncated,
-        ))
+    fn read_window<'a>(
+        &'a self,
+        id: &'a BackgroundProcessId,
+        query: BackgroundReadQuery,
+        cancel: CancellationToken,
+    ) -> BackgroundProcessFuture<'a, Result<BackgroundReadResult, BackgroundProcessLookupError>>
+    {
+        Box::pin(async move {
+            let (id, display_name, command, cwd, slot) = {
+                let processes = lock_unpoisoned(&self.inner.processes);
+                let Some(process) = processes.iter().find(|item| item.id == *id) else {
+                    let known = processes.iter().map(|item| item.id.clone()).collect();
+                    return Err(BackgroundProcessLookupError::new(id.clone(), known));
+                };
+                (
+                    process.id.clone(),
+                    process.display_name.clone(),
+                    process.command.clone(),
+                    process.cwd.clone(),
+                    Arc::clone(&process.slot),
+                )
+            };
+            let result = execute_read_window(
+                &slot.stdout,
+                &slot.stderr,
+                &slot.state_notify,
+                || summary_for_slot(&id, display_name.as_ref(), &command, cwd.as_ref(), &slot),
+                query,
+                cancel,
+            )
+            .await;
+            Ok(result)
+        })
     }
 
     fn stop(
         &self,
         id: &BackgroundProcessId,
     ) -> Result<BackgroundProcessStop, BackgroundProcessLookupError> {
-        let (summary, cancel_request_id) = {
-            let processes = self
-                .inner
-                .processes
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+        let (summary, cancel_action) = {
+            let processes = lock_unpoisoned(&self.inner.processes);
             let Some(process) = processes.iter().find(|item| item.id == *id) else {
                 let known = processes.iter().map(|item| item.id.clone()).collect();
                 return Err(BackgroundProcessLookupError::new(id.clone(), known));
             };
             let changed = process.slot.mark_killed_if_running();
-            let cancel_id = changed.then(|| process.slot.request_id.clone());
-            (process.summary(), cancel_id)
+            let action = changed.then(|| {
+                (
+                    process.slot.request_id.clone(),
+                    Arc::clone(&process.slot.state_notify),
+                )
+            });
+            (process.summary(), action)
         };
-        let changed = cancel_request_id.is_some();
-        if let Some(request_id) = cancel_request_id {
+        let changed = cancel_action.is_some();
+        if let Some((request_id, state_notify)) = cancel_action {
+            state_notify.notify_waiters();
             self.inner.executor.cancel(request_id);
         }
         Ok(BackgroundProcessStop::new(summary, changed))
@@ -588,6 +564,7 @@ impl ForegroundCancelGuard {
 impl Drop for ForegroundCancelGuard {
     fn drop(&mut self) {
         if self.armed && self.slot.mark_killed_if_running() {
+            self.slot.state_notify.notify_waiters();
             self.executor.cancel(self.slot.request_id.clone());
         }
     }
@@ -600,13 +577,14 @@ impl ProcessRunner for CallbackProcessRunner {
         context: ProcessRunnerContext,
     ) -> ProcessRunnerFuture<'a> {
         Box::pin(async move {
+            let explicit_background = intent.background();
             let request_id = self.mint_request_id();
-            let slot = Arc::new(ExecutionSlot::new(
-                request_id.clone(),
-                intent.stdout_limit_bytes(),
-                intent.stderr_limit_bytes(),
-                context.output_sink().cloned(),
-            ));
+            let live_sink = if explicit_background {
+                None
+            } else {
+                context.output_sink().cloned()
+            };
+            let slot = Arc::new(ExecutionSlot::new(request_id.clone(), live_sink));
             let request = CallbackProcessRequest {
                 request_id: request_id.clone(),
                 summary: intent.summary().to_owned(),
@@ -622,7 +600,6 @@ impl ProcessRunner for CallbackProcessRunner {
             let mut cancel_guard =
                 ForegroundCancelGuard::new(Arc::clone(&self.executor), Arc::clone(&slot));
 
-            let explicit_background = intent.background();
             let wait_timeout_secs =
                 (!explicit_background).then(|| intent.effective_wait_timeout_secs());
             let wait_window = match wait_timeout_secs {
@@ -635,6 +612,7 @@ impl ProcessRunner for CallbackProcessRunner {
                 _ = context.cancellation_token().cancelled() => {
                     cancel_guard.disarm();
                     if slot.mark_killed_if_running() {
+                        slot.state_notify.notify_waiters();
                         self.executor.cancel(request_id);
                     }
                     return Err(ProcessRunnerError::Cancelled);
@@ -645,37 +623,44 @@ impl ProcessRunner for CallbackProcessRunner {
 
             if !timed_out {
                 cancel_guard.disarm();
-                let parts = slot.snapshot_terminal().unwrap_or_else(|| {
-                    Err(ProcessRunnerError::infrastructure(
-                        "host process execution settled without terminal state",
-                    ))
-                })?;
-                return ProcessRunnerOutput::from_bytes(
+                let parts = slot
+                    .snapshot_terminal(intent.stdout_limit_bytes(), intent.stderr_limit_bytes())
+                    .unwrap_or_else(|| {
+                        Err(ProcessRunnerError::infrastructure(
+                            "host process execution settled without terminal state",
+                        ))
+                    })?;
+                return ProcessRunnerOutput::from_captured_streams(
                     &intent,
                     parts.status,
                     parts.stdout,
-                    parts.stdout_truncated,
                     parts.stderr,
-                    parts.stderr_truncated,
                 )
                 .map_err(|err| ProcessRunnerError::infrastructure(err.to_string()));
             }
 
             // Still running past the settle window or foreground wait timeout:
-            // hand ownership to Rust's background supervisor without cancelling.
+            // detach foreground live sink, re-check cancellation, then hand off.
+            slot.detach_live_sink();
+            if context.cancellation_token().is_cancelled() {
+                cancel_guard.disarm();
+                if slot.mark_killed_if_running() {
+                    slot.state_notify.notify_waiters();
+                    self.executor.cancel(request_id);
+                }
+                return Err(ProcessRunnerError::Cancelled);
+            }
             let bg_id = self
                 .supervisor
                 .retain(&intent, explicit_background, Arc::clone(&slot));
             cancel_guard.disarm();
-            let (stdout, stdout_truncated, stderr, stderr_truncated) =
-                slot.snapshot_running_capture();
-            let mut output = ProcessRunnerOutput::from_bytes(
+            let (stdout, stderr) = slot
+                .snapshot_running_capture(intent.stdout_limit_bytes(), intent.stderr_limit_bytes());
+            let mut output = ProcessRunnerOutput::from_captured_streams(
                 &intent,
                 ProcessExitStatus::Running,
                 stdout,
-                stdout_truncated,
                 stderr,
-                stderr_truncated,
             )
             .map_err(|err| ProcessRunnerError::infrastructure(err.to_string()))?
             .with_background_process_id(bg_id);

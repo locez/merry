@@ -4,6 +4,7 @@
 //! execution components while keeping host-process details out of runtime.
 
 mod background;
+pub(crate) mod capture;
 mod env_isolation;
 mod environment;
 mod execution;
@@ -24,7 +25,8 @@ pub use merry_runtime::ProcessSessionPermissions;
 pub use permissions::{WorkspaceProcessRunner, WorkspaceProcessRunnerFactory};
 pub use tokio_runner::TokioProcessRunner;
 
-pub(crate) use background::BackgroundSupervisor;
+pub(crate) use background::{BackgroundSupervisor, prune_exited_vec};
+pub(crate) use capture::SessionLogDir;
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 pub(crate) use environment::process_current_dir;
 

@@ -8,7 +8,7 @@ pub(super) const DIAGNOSTIC_TOOL_NOT_REGISTERED: &str = "tool_not_registered";
 pub(super) const TOOL_ACTION_POLICY_DENIED_MESSAGE: &str =
     "tool action was blocked by runtime policy";
 
-pub(super) fn diagnostic_from_text(code: &'static str, message: impl AsRef<str>) -> ErrorInfo {
+pub(crate) fn diagnostic_from_text(code: &'static str, message: impl AsRef<str>) -> ErrorInfo {
     let message = sanitize_diagnostic_message(message.as_ref());
     ErrorInfo::new(code, &message).expect("runtime diagnostic is sanitized and uses static code")
 }

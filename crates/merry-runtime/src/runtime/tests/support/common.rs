@@ -179,6 +179,7 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
         },
         process_lanes: RwLock::new(ProcessExecutionLanes::default()),
         background_control: None,
+        background_cursors: crate::process_background_tool::ModelBackgroundCursorTable::default(),
         permissions: PermissionGovernanceState {
             trust_level: RuntimeTrustLevel::Agent,
             governance: crate::LivePermissionGovernance::new(

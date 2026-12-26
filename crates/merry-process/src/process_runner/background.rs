@@ -5,24 +5,32 @@
 //! and each long-lived runner therefore share this supervisor and drop it
 //! with the session.
 
+#[cfg(test)]
+use super::capture::CaptureConfig;
+use super::capture::{
+    AbortOnDropHandle, SessionLogDir, StreamCapture, drain_capture, execute_read_window,
+    lock_unpoisoned,
+};
 use merry_runtime::{
-    BackgroundProcessControl, BackgroundProcessId, BackgroundProcessLookupError,
-    BackgroundProcessOutput, BackgroundProcessState, BackgroundProcessStop,
-    BackgroundProcessSummary, ProcessActionIntent, ProcessExitStatus, ProcessOutputSink,
-    ProcessRunnerContext, ProcessRunnerError, ProcessRunnerOutput, ToolOutputStream,
+    BackgroundProcessControl, BackgroundProcessFuture, BackgroundProcessId,
+    BackgroundProcessLookupError, BackgroundProcessState, BackgroundProcessStop,
+    BackgroundProcessSummary, BackgroundReadQuery, BackgroundReadResult, ProcessActionIntent,
+    ProcessExitStatus, ProcessOutputSink, ProcessRunnerContext, ProcessRunnerError,
+    ProcessRunnerOutput, ToolOutputStream,
 };
 use std::{
     sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::AsyncRead,
     process::Child,
-    task::JoinHandle,
+    sync::{Notify, oneshot},
 };
+use tokio_util::sync::CancellationToken;
 
 /// How long a background command may run before the tool returns.
 ///
@@ -30,11 +38,32 @@ use tokio::{
 /// startup failure stays visible. A process that is still alive is retained.
 const BACKGROUND_SETTLE: Duration = Duration::from_secs(1);
 
-/// How long to collect output after a background command exits during settle.
+/// How long to collect output after a background command exits.
 ///
-/// A shell that backgrounds another process can leave the pipe open. Waiting
-/// for EOF would block the turn again.
+/// A shell that backgrounds another process can leave a pipe open. Waiting
+/// indefinitely for EOF would block completion or hang background exit state.
 const BACKGROUND_EXIT_OUTPUT_WAIT: Duration = Duration::from_millis(200);
+
+/// Evicts the oldest non-running entries once exited count exceeds `max_exited_retained`.
+pub(crate) fn prune_exited_vec<T>(
+    processes: &mut Vec<T>,
+    max_exited_retained: usize,
+    mut is_running: impl FnMut(&T) -> bool,
+) {
+    let exited_count = processes.iter().filter(|item| !is_running(item)).count();
+    let mut to_remove = exited_count.saturating_sub(max_exited_retained);
+    if to_remove == 0 {
+        return;
+    }
+    processes.retain(|item| {
+        if to_remove > 0 && !is_running(item) {
+            to_remove -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct BackgroundSupervisor {
@@ -44,24 +73,53 @@ pub(crate) struct BackgroundSupervisor {
 #[derive(Debug)]
 struct SupervisorInner {
     next_id: AtomicU64,
+    log_dir: Arc<SessionLogDir>,
     processes: Mutex<Vec<RetainedProcess>>,
 }
 
-struct RetainedProcess {
+struct RetainedShared {
+    life: Mutex<Life>,
+    stdout: Arc<StreamCapture>,
+    stderr: Arc<StreamCapture>,
+    state_notify: Arc<Notify>,
+}
+
+#[derive(Clone)]
+struct RetainedMeta {
     id: BackgroundProcessId,
     display_name: Option<String>,
     command: String,
     cwd: Option<String>,
     pid: u32,
-    life: Life,
-    child: Child,
-    #[cfg(windows)]
-    windows_job: Option<super::windows_job::WindowsProcessJob>,
-    readers: Vec<JoinHandle<Result<(), ProcessRunnerError>>>,
-    stdout: Arc<Capture>,
-    stderr: Arc<Capture>,
 }
 
+impl RetainedMeta {
+    fn summary(&self, life: Life, shared: &RetainedShared) -> BackgroundProcessSummary {
+        BackgroundProcessSummary::new(
+            self.id.clone(),
+            self.command.clone(),
+            self.cwd.clone(),
+            match life {
+                Life::Running => BackgroundProcessState::Running { pid: self.pid },
+                Life::Exited(code) => BackgroundProcessState::Exited { code },
+                Life::Killed => BackgroundProcessState::Killed,
+            },
+        )
+        .with_display_name(self.display_name.clone())
+        .with_output_bytes(shared.stdout.total_written(), shared.stderr.total_written())
+    }
+}
+
+struct RetainedProcess {
+    meta: RetainedMeta,
+    shared: Arc<RetainedShared>,
+    stop_tx: Option<oneshot::Sender<()>>,
+    #[cfg(windows)]
+    windows_job: Option<Arc<super::windows_job::WindowsProcessJob>>,
+    _waiter: AbortOnDropHandle<()>,
+}
+
+#[derive(Debug, Clone, Copy)]
 enum Life {
     Running,
     Exited(i32),
@@ -72,20 +130,41 @@ impl std::fmt::Debug for RetainedProcess {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("RetainedProcess")
-            .field("id", &self.id)
-            .field("pid", &self.pid)
+            .field("id", &self.meta.id)
+            .field("pid", &self.meta.pid)
             .finish_non_exhaustive()
+    }
+}
+
+impl RetainedProcess {
+    fn summary(&self) -> BackgroundProcessSummary {
+        self.meta
+            .summary(*lock_unpoisoned(&self.shared.life), &self.shared)
     }
 }
 
 impl BackgroundSupervisor {
     pub(crate) fn new() -> Self {
+        Self::with_log_dir(Arc::new(SessionLogDir::new()))
+    }
+
+    pub(crate) fn with_log_dir(log_dir: Arc<SessionLogDir>) -> Self {
         Self {
             inner: Arc::new(SupervisorInner {
                 next_id: AtomicU64::new(0),
+                log_dir,
                 processes: Mutex::new(Vec::new()),
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_config(config: CaptureConfig) -> Self {
+        Self::with_log_dir(Arc::new(SessionLogDir::with_config(config)))
+    }
+
+    pub(crate) fn log_dir(&self) -> &Arc<SessionLogDir> {
+        &self.inner.log_dir
     }
 
     fn mint_id(&self, explicit_background: bool) -> BackgroundProcessId {
@@ -96,12 +175,13 @@ impl BackgroundSupervisor {
     }
 
     fn retain(&self, process: RetainedProcess) {
-        let mut processes = self
-            .inner
-            .processes
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut processes = lock_unpoisoned(&self.inner.processes);
         processes.push(process);
+        prune_exited_vec(
+            &mut processes,
+            self.inner.log_dir.config().max_exited_retained,
+            |item| matches!(*lock_unpoisoned(&item.shared.life), Life::Running),
+        );
     }
 }
 
@@ -116,10 +196,26 @@ impl Drop for SupervisorInner {
         let processes = std::mem::take(
             self.processes
                 .get_mut()
-                .unwrap_or_else(|error| error.into_inner()),
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         for mut process in processes {
-            stop_retained(&mut process);
+            let mut life = lock_unpoisoned(&process.shared.life);
+            let was_running = matches!(*life, Life::Running);
+            if was_running {
+                *life = Life::Killed;
+            }
+            drop(life);
+            if was_running {
+                #[cfg(windows)]
+                if let Some(job) = process.windows_job.as_ref() {
+                    job.terminate();
+                }
+                kill_tree(Some(process.meta.pid));
+                if let Some(tx) = process.stop_tx.take() {
+                    let _ = tx.send(());
+                }
+                process.shared.state_notify.notify_waiters();
+            }
         }
     }
 }
@@ -162,8 +258,18 @@ where
         None => BACKGROUND_SETTLE,
     };
 
-    let stdout_capture = Arc::new(Capture::default());
-    let stderr_capture = Arc::new(Capture::default());
+    let log_dir = Arc::clone(supervisor.log_dir());
+    let config = log_dir.config();
+    let log_prefix = log_dir.next_prefix(explicit_background);
+    let stdout_capture = Arc::new(StreamCapture::new(
+        config.inline_cap_bytes,
+        config.tail_ram_bytes,
+    ));
+    let stderr_capture = Arc::new(StreamCapture::new(
+        config.inline_cap_bytes,
+        config.tail_ram_bytes,
+    ));
+    let state_notify = Arc::new(Notify::new());
     let live_sink = if explicit_background {
         None
     } else {
@@ -172,20 +278,24 @@ where
             .cloned()
             .map(|sink| Arc::new(Mutex::new(Some(sink))))
     };
-    let mut stdout_task = tokio::spawn(drain_capture(
+    let stdout_task = AbortOnDropHandle::new(tokio::spawn(drain_capture(
         stdout,
-        intent.stdout_limit_bytes(),
         Arc::clone(&stdout_capture),
-        live_sink.clone(),
+        Arc::clone(&log_dir),
+        log_prefix.clone(),
         ToolOutputStream::Stdout,
-    ));
-    let mut stderr_task = tokio::spawn(drain_capture(
-        stderr,
-        intent.stderr_limit_bytes(),
-        Arc::clone(&stderr_capture),
         live_sink.clone(),
+        Arc::clone(&state_notify),
+    )));
+    let stderr_task = AbortOnDropHandle::new(tokio::spawn(drain_capture(
+        stderr,
+        Arc::clone(&stderr_capture),
+        log_dir,
+        log_prefix,
         ToolOutputStream::Stderr,
-    ));
+        live_sink.clone(),
+        Arc::clone(&state_notify),
+    )));
 
     let settled = tokio::select! {
         biased;
@@ -197,14 +307,14 @@ where
     match settled {
         Settle::Cancelled => {
             detach_live_sink(&live_sink);
-            stdout_task.abort();
-            stderr_task.abort();
-            #[cfg(windows)]
-            if let Some(job) = windows_job.as_ref() {
-                job.terminate();
-            }
-            kill_child_group(&mut child);
-            let _ = child.wait().await;
+            terminate_and_abort(
+                &mut child,
+                #[cfg(windows)]
+                windows_job.as_ref(),
+                stdout_task,
+                stderr_task,
+            )
+            .await;
             Err(ProcessRunnerError::Cancelled)
         }
         Settle::Exited(status) => {
@@ -214,64 +324,61 @@ where
                 ))
             })?;
             if explicit_background {
-                collect_exit_output(&mut stdout_task, &mut stderr_task).await?;
+                collect_exit_output(stdout_task, stderr_task).await?;
             } else {
-                join_exit_output(&mut stdout_task, &mut stderr_task).await?;
+                join_exit_output(stdout_task, stderr_task).await?;
             }
             detach_live_sink(&live_sink);
             finish_exited(&intent, status, &stdout_capture, &stderr_capture)
         }
         Settle::StillRunning => {
             detach_live_sink(&live_sink);
-            if context.cancellation_token().is_cancelled() {
-                stdout_task.abort();
-                stderr_task.abort();
-                #[cfg(windows)]
-                if let Some(job) = windows_job.as_ref() {
-                    job.terminate();
-                }
-                kill_child_group(&mut child);
-                let _ = child.wait().await;
-                return Err(ProcessRunnerError::Cancelled);
-            }
-            let (stdout_bytes, stdout_truncated) = stdout_capture.snapshot();
-            let (stderr_bytes, stderr_truncated) = stderr_capture.snapshot();
-            if let Some(message) = crate::confinement::setup_failure(&stderr_bytes) {
-                stdout_task.abort();
-                stderr_task.abort();
-                #[cfg(windows)]
-                if let Some(job) = windows_job.as_ref() {
-                    job.terminate();
-                }
-                kill_child_group(&mut child);
-                let _ = child.wait().await;
-                return Err(ProcessRunnerError::infrastructure(message));
-            }
-            let pid = child.id();
-            let command = display_command(&intent);
-            let cwd = intent.cwd().map(str::to_owned);
-            let mut output = ProcessRunnerOutput::from_bytes(
+            let bail_error = if context.cancellation_token().is_cancelled() {
+                Some(ProcessRunnerError::Cancelled)
+            } else {
+                crate::confinement::setup_failure(&stderr_capture.head_bytes())
+                    .map(ProcessRunnerError::infrastructure)
+            };
+            let Some(pid) = (if bail_error.is_none() {
+                child.id()
+            } else {
+                None
+            }) else {
+                terminate_and_abort(
+                    &mut child,
+                    #[cfg(windows)]
+                    windows_job.as_ref(),
+                    stdout_task,
+                    stderr_task,
+                )
+                .await;
+                return Err(bail_error.unwrap_or_else(|| {
+                    ProcessRunnerError::infrastructure("background process started without a pid")
+                }));
+            };
+            let stdout_captured = stdout_capture.snapshot_captured(intent.stdout_limit_bytes());
+            let stderr_captured = stderr_capture.snapshot_captured(intent.stderr_limit_bytes());
+            let mut output = match ProcessRunnerOutput::from_captured_streams(
                 &intent,
                 ProcessExitStatus::Running,
-                stdout_bytes,
-                stdout_truncated,
-                stderr_bytes,
-                stderr_truncated,
-            )
-            .map_err(|source| ProcessRunnerError::infrastructure(source.to_string()))?;
-            let Some(pid) = pid else {
-                stdout_task.abort();
-                stderr_task.abort();
-                #[cfg(windows)]
-                if let Some(job) = windows_job.as_ref() {
-                    job.terminate();
+                stdout_captured,
+                stderr_captured,
+            ) {
+                Ok(output) => output,
+                Err(source) => {
+                    terminate_and_abort(
+                        &mut child,
+                        #[cfg(windows)]
+                        windows_job.as_ref(),
+                        stdout_task,
+                        stderr_task,
+                    )
+                    .await;
+                    return Err(ProcessRunnerError::infrastructure(source.to_string()));
                 }
-                kill_child_group(&mut child);
-                let _ = child.wait().await;
-                return Err(ProcessRunnerError::infrastructure(
-                    "background process started without a pid",
-                ));
             };
+            let command = display_command(&intent);
+            let cwd = intent.cwd().map(str::to_owned);
             let id = supervisor.mint_id(explicit_background);
             let display_name = intent
                 .display_name()
@@ -283,19 +390,34 @@ where
             if let Some(secs) = wait_timeout_secs {
                 output = output.with_wait_timed_out_secs(secs);
             }
-            supervisor.retain(RetainedProcess {
-                id,
-                display_name,
-                command,
-                cwd,
-                pid,
-                life: Life::Running,
-                child,
-                #[cfg(windows)]
-                windows_job,
-                readers: vec![stdout_task, stderr_task],
+            let shared = Arc::new(RetainedShared {
+                life: Mutex::new(Life::Running),
                 stdout: stdout_capture,
                 stderr: stderr_capture,
+                state_notify,
+            });
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let waiter = AbortOnDropHandle::new(tokio::spawn(run_background_waiter(
+                child,
+                stdout_task,
+                stderr_task,
+                stop_rx,
+                Arc::clone(&shared),
+                Arc::downgrade(&supervisor.inner),
+            )));
+            supervisor.retain(RetainedProcess {
+                meta: RetainedMeta {
+                    id,
+                    display_name,
+                    command,
+                    cwd,
+                    pid,
+                },
+                shared,
+                stop_tx: Some(stop_tx),
+                #[cfg(windows)]
+                windows_job: windows_job.map(Arc::new),
+                _waiter: waiter,
             });
             tracing::debug!(
                 pid,
@@ -307,29 +429,130 @@ where
     }
 }
 
+struct WaiterEofGuard {
+    shared: Arc<RetainedShared>,
+    armed: bool,
+}
+
+impl Drop for WaiterEofGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.stdout.mark_eof();
+            self.shared.stderr.mark_eof();
+            self.shared.state_notify.notify_waiters();
+        }
+    }
+}
+
+async fn run_background_waiter(
+    mut child: Child,
+    stdout_reader: AbortOnDropHandle<Result<(), ProcessRunnerError>>,
+    stderr_reader: AbortOnDropHandle<Result<(), ProcessRunnerError>>,
+    mut stop_rx: oneshot::Receiver<()>,
+    shared: Arc<RetainedShared>,
+    supervisor: Weak<SupervisorInner>,
+) {
+    // Declared BEFORE moving readers so reverse drop order aborts readers first
+    // and then guarantees EOF + wakeup even if `prune_exited_vec` aborts this task.
+    let mut eof_guard = WaiterEofGuard {
+        shared: Arc::clone(&shared),
+        armed: true,
+    };
+    let (mut stdout_reader, mut stderr_reader) = (stdout_reader, stderr_reader);
+
+    enum WaitOutcome {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        Stopped,
+    }
+
+    let outcome = tokio::select! {
+        biased;
+        _ = &mut stop_rx => WaitOutcome::Stopped,
+        status = child.wait() => WaitOutcome::Exited(status),
+    };
+
+    let final_life = match outcome {
+        WaitOutcome::Exited(status) => {
+            let readers = async {
+                let _ = (&mut stdout_reader).await;
+                let _ = (&mut stderr_reader).await;
+            };
+            tokio::select! {
+                biased;
+                () = readers => {}
+                () = tokio::time::sleep(BACKGROUND_EXIT_OUTPUT_WAIT) => {}
+                _ = &mut stop_rx => {}
+            }
+            stdout_reader.abort_and_wait().await;
+            stderr_reader.abort_and_wait().await;
+            Life::Exited(status.ok().and_then(|value| value.code()).unwrap_or(-1))
+        }
+        WaitOutcome::Stopped => {
+            stdout_reader.abort_and_wait().await;
+            stderr_reader.abort_and_wait().await;
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            Life::Killed
+        }
+    };
+    shared.stdout.mark_eof();
+    shared.stderr.mark_eof();
+    {
+        let mut life = lock_unpoisoned(&shared.life);
+        if matches!(*life, Life::Running) {
+            *life = final_life;
+        }
+    }
+    shared.state_notify.notify_waiters();
+    eof_guard.armed = false;
+
+    if let Some(inner) = supervisor.upgrade() {
+        let mut processes = lock_unpoisoned(&inner.processes);
+        prune_exited_vec(
+            &mut processes,
+            inner.log_dir.config().max_exited_retained,
+            |item| matches!(*lock_unpoisoned(&item.shared.life), Life::Running),
+        );
+    }
+}
+
+async fn terminate_and_abort(
+    child: &mut Child,
+    #[cfg(windows)] windows_job: Option<&super::windows_job::WindowsProcessJob>,
+    stdout_task: AbortOnDropHandle<Result<(), ProcessRunnerError>>,
+    stderr_task: AbortOnDropHandle<Result<(), ProcessRunnerError>>,
+) {
+    #[cfg(windows)]
+    if let Some(job) = windows_job {
+        job.terminate();
+    }
+    kill_child_group(child);
+    let _ = child.wait().await;
+    stdout_task.abort_and_wait().await;
+    stderr_task.abort_and_wait().await;
+}
+
 fn detach_live_sink(slot: &Option<Arc<Mutex<Option<ProcessOutputSink>>>>) {
     if let Some(slot) = slot {
-        let mut guard = slot.lock().unwrap_or_else(|error| error.into_inner());
-        *guard = None;
+        *lock_unpoisoned(slot) = None;
     }
 }
 
 async fn join_exit_output(
-    stdout_task: &mut JoinHandle<Result<(), ProcessRunnerError>>,
-    stderr_task: &mut JoinHandle<Result<(), ProcessRunnerError>>,
+    stdout_task: AbortOnDropHandle<Result<(), ProcessRunnerError>>,
+    stderr_task: AbortOnDropHandle<Result<(), ProcessRunnerError>>,
 ) -> Result<(), ProcessRunnerError> {
-    let stdout_result = (&mut *stdout_task).await.map_err(|source| {
+    let stdout_result = stdout_task.await.map_err(|source| {
         ProcessRunnerError::infrastructure(format!("process stdout reader task failed: {source}"))
     });
-    if let Err(error) = stdout_result {
-        stderr_task.abort();
-        return Err(error);
+    match stdout_result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) | Err(error) => {
+            stderr_task.abort_and_wait().await;
+            return Err(error);
+        }
     }
-    if let Err(error) = stdout_result.expect("checked above") {
-        stderr_task.abort();
-        return Err(error);
-    }
-    (&mut *stderr_task).await.map_err(|source| {
+    stderr_task.await.map_err(|source| {
         ProcessRunnerError::infrastructure(format!("process stderr reader task failed: {source}"))
     })??;
     Ok(())
@@ -342,16 +565,16 @@ enum Settle {
 }
 
 async fn collect_exit_output(
-    stdout_task: &mut JoinHandle<Result<(), ProcessRunnerError>>,
-    stderr_task: &mut JoinHandle<Result<(), ProcessRunnerError>>,
+    mut stdout_task: AbortOnDropHandle<Result<(), ProcessRunnerError>>,
+    mut stderr_task: AbortOnDropHandle<Result<(), ProcessRunnerError>>,
 ) -> Result<(), ProcessRunnerError> {
     let readers = async {
-        (&mut *stdout_task).await.map_err(|source| {
+        (&mut stdout_task).await.map_err(|source| {
             ProcessRunnerError::infrastructure(format!(
                 "process stdout reader task failed: {source}"
             ))
         })??;
-        (&mut *stderr_task).await.map_err(|source| {
+        (&mut stderr_task).await.map_err(|source| {
             ProcessRunnerError::infrastructure(format!(
                 "process stderr reader task failed: {source}"
             ))
@@ -361,99 +584,114 @@ async fn collect_exit_output(
     let result = tokio::select! {
         biased;
         result = readers => result,
-        () = tokio::time::sleep(BACKGROUND_EXIT_OUTPUT_WAIT) => {
-            stdout_task.abort();
-            stderr_task.abort();
-            Ok(())
-        }
+        () = tokio::time::sleep(BACKGROUND_EXIT_OUTPUT_WAIT) => Ok(()),
     };
-    if result.is_err() {
-        stdout_task.abort();
-        stderr_task.abort();
-    }
+    stdout_task.abort_and_wait().await;
+    stderr_task.abort_and_wait().await;
     result
 }
 
 fn finish_exited(
     intent: &ProcessActionIntent,
     status: std::process::ExitStatus,
-    stdout_capture: &Capture,
-    stderr_capture: &Capture,
+    stdout_capture: &StreamCapture,
+    stderr_capture: &StreamCapture,
 ) -> Result<ProcessRunnerOutput, ProcessRunnerError> {
-    let (stdout, stdout_truncated) = stdout_capture.snapshot();
-    let (stderr, stderr_truncated) = stderr_capture.snapshot();
-    if let Some(message) = crate::confinement::setup_failure(&stderr) {
+    if let Some(message) = crate::confinement::setup_failure(&stderr_capture.head_bytes()) {
         return Err(ProcessRunnerError::infrastructure(message));
     }
     let status = status
         .code()
         .map(ProcessExitStatus::Exited)
         .unwrap_or(ProcessExitStatus::DomainFailed);
-    ProcessRunnerOutput::from_bytes(
-        intent,
-        status,
-        stdout,
-        stdout_truncated,
-        stderr,
-        stderr_truncated,
-    )
-    .map_err(|source| ProcessRunnerError::infrastructure(source.to_string()))
+    let stdout = stdout_capture.snapshot_captured(intent.stdout_limit_bytes());
+    let stderr = stderr_capture.snapshot_captured(intent.stderr_limit_bytes());
+    ProcessRunnerOutput::from_captured_streams(intent, status, stdout, stderr)
+        .map_err(|source| ProcessRunnerError::infrastructure(source.to_string()))
 }
 
 impl BackgroundProcessControl for BackgroundSupervisor {
     fn list(&self) -> Vec<BackgroundProcessSummary> {
-        let mut processes = lock_processes(self);
-        processes.iter_mut().map(summary_of).collect()
+        let processes = lock_unpoisoned(&self.inner.processes);
+        processes.iter().map(RetainedProcess::summary).collect()
     }
 
-    fn read(
-        &self,
-        id: &BackgroundProcessId,
-    ) -> Result<BackgroundProcessOutput, BackgroundProcessLookupError> {
-        let mut processes = lock_processes(self);
-        let Some(process) = processes.iter_mut().find(|process| &process.id == id) else {
-            return Err(missing(id, &processes));
-        };
-        let (stdout, stdout_truncated) = process.stdout.snapshot();
-        let (stderr, stderr_truncated) = process.stderr.snapshot();
-        Ok(BackgroundProcessOutput::new(
-            summary_of(process),
-            String::from_utf8_lossy(&stdout),
-            String::from_utf8_lossy(&stderr),
-            stdout_truncated,
-            stderr_truncated,
-        ))
+    fn read_window<'a>(
+        &'a self,
+        id: &'a BackgroundProcessId,
+        query: BackgroundReadQuery,
+        cancel: CancellationToken,
+    ) -> BackgroundProcessFuture<'a, Result<BackgroundReadResult, BackgroundProcessLookupError>>
+    {
+        Box::pin(async move {
+            let (meta, shared) = {
+                let processes = lock_unpoisoned(&self.inner.processes);
+                let Some(process) = processes.iter().find(|p| &p.meta.id == id) else {
+                    return Err(missing(id, &processes));
+                };
+                (process.meta.clone(), Arc::clone(&process.shared))
+            };
+            Ok(execute_read_window(
+                &shared.stdout,
+                &shared.stderr,
+                &shared.state_notify,
+                || meta.summary(*lock_unpoisoned(&shared.life), &shared),
+                query,
+                cancel,
+            )
+            .await)
+        })
     }
 
     fn stop(
         &self,
         id: &BackgroundProcessId,
     ) -> Result<BackgroundProcessStop, BackgroundProcessLookupError> {
-        let mut processes = lock_processes(self);
-        let Some(process) = processes.iter_mut().find(|process| &process.id == id) else {
-            return Err(missing(id, &processes));
-        };
-        refresh(process);
-        if !matches!(process.life, Life::Running) {
-            return Ok(BackgroundProcessStop::new(summary_of(process), false));
+        struct StopAction {
+            pid: u32,
+            #[cfg(windows)]
+            windows_job: Option<Arc<super::windows_job::WindowsProcessJob>>,
+            stop_tx: Option<oneshot::Sender<()>>,
+            state_notify: Arc<Notify>,
         }
-        process.life = Life::Killed;
-        kill_tree(Some(process.pid));
-        let _ = process.child.start_kill();
-        reap_child(&mut process.child);
-        for reader in &process.readers {
-            reader.abort();
-        }
-        Ok(BackgroundProcessStop::new(summary_of(process), true))
-    }
-}
 
-fn lock_processes(supervisor: &BackgroundSupervisor) -> MutexGuard<'_, Vec<RetainedProcess>> {
-    supervisor
-        .inner
-        .processes
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        let (summary, action) = {
+            let mut processes = lock_unpoisoned(&self.inner.processes);
+            let Some(process) = processes.iter_mut().find(|p| &p.meta.id == id) else {
+                return Err(missing(id, &processes));
+            };
+            let mut life = lock_unpoisoned(&process.shared.life);
+            if !matches!(*life, Life::Running) {
+                let current = *life;
+                drop(life);
+                return Ok(BackgroundProcessStop::new(
+                    process.meta.summary(current, &process.shared),
+                    false,
+                ));
+            }
+            *life = Life::Killed;
+            drop(life);
+            let summary = process.meta.summary(Life::Killed, &process.shared);
+            let action = StopAction {
+                pid: process.meta.pid,
+                #[cfg(windows)]
+                windows_job: process.windows_job.clone(),
+                stop_tx: process.stop_tx.take(),
+                state_notify: Arc::clone(&process.shared.state_notify),
+            };
+            (summary, action)
+        };
+        #[cfg(windows)]
+        if let Some(job) = action.windows_job.as_ref() {
+            job.terminate();
+        }
+        kill_tree(Some(action.pid));
+        if let Some(tx) = action.stop_tx {
+            let _ = tx.send(());
+        }
+        action.state_notify.notify_waiters();
+        Ok(BackgroundProcessStop::new(summary, true))
+    }
 }
 
 fn missing(
@@ -462,38 +700,8 @@ fn missing(
 ) -> BackgroundProcessLookupError {
     BackgroundProcessLookupError::new(
         id.clone(),
-        processes.iter().map(|process| process.id.clone()).collect(),
+        processes.iter().map(|p| p.meta.id.clone()).collect(),
     )
-}
-
-fn summary_of(process: &mut RetainedProcess) -> BackgroundProcessSummary {
-    refresh(process);
-    BackgroundProcessSummary::new(
-        process.id.clone(),
-        process.command.clone(),
-        process.cwd.clone(),
-        match process.life {
-            Life::Running => BackgroundProcessState::Running { pid: process.pid },
-            Life::Exited(code) => BackgroundProcessState::Exited { code },
-            Life::Killed => BackgroundProcessState::Killed,
-        },
-    )
-    .with_display_name(process.display_name.clone())
-}
-
-fn refresh(process: &mut RetainedProcess) {
-    if !matches!(process.life, Life::Running) {
-        return;
-    }
-    match process.child.try_wait() {
-        Ok(Some(status)) => {
-            process.life = Life::Exited(status.code().unwrap_or(-1));
-        }
-        Ok(None) => {}
-        Err(_) => {
-            process.life = Life::Exited(-1);
-        }
-    }
 }
 
 const DISPLAY_COMMAND_LIMIT: usize = 240;
@@ -560,33 +768,9 @@ fn unwrap_shell_display_command(argv: &[String]) -> String {
     }
 }
 
-fn stop_retained(process: &mut RetainedProcess) {
-    for reader in &process.readers {
-        reader.abort();
-    }
-    #[cfg(windows)]
-    if let Some(job) = process.windows_job.as_ref() {
-        job.terminate();
-    }
-    reap_child(&mut process.child);
-}
-
 pub(super) fn kill_child_group(child: &mut Child) {
     kill_tree(child.id());
     let _ = child.start_kill();
-}
-
-/// Reaps a killed child so its pid does not remain a zombie.
-///
-/// Drop cannot await. `SIGKILL` is bounded by a short poll of `try_wait`.
-fn reap_child(child: &mut Child) {
-    kill_child_group(child);
-    for _ in 0..20 {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-        }
-    }
 }
 
 fn kill_tree(pid: Option<u32>) {
@@ -604,65 +788,6 @@ fn kill_tree(pid: Option<u32>) {
     {
         let _ = pid;
     }
-}
-
-#[derive(Debug, Default)]
-struct Capture {
-    bytes: Mutex<Vec<u8>>,
-    truncated: AtomicBool,
-}
-
-impl Capture {
-    fn snapshot(&self) -> (Vec<u8>, bool) {
-        let bytes = self
-            .bytes
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        (bytes, self.truncated.load(Ordering::Relaxed))
-    }
-}
-
-async fn drain_capture<R>(
-    mut reader: R,
-    limit: usize,
-    capture: Arc<Capture>,
-    live_sink: Option<Arc<Mutex<Option<ProcessOutputSink>>>>,
-    stream: ToolOutputStream,
-) -> Result<(), ProcessRunnerError>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut scratch = [0_u8; 8192];
-    loop {
-        let count = reader.read(&mut scratch).await.map_err(|source| {
-            ProcessRunnerError::infrastructure(format!("failed to read process output: {source}"))
-        })?;
-        if count == 0 {
-            break;
-        }
-        if let Some(slot) = &live_sink {
-            let guard = slot.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some(sink) = guard.as_ref() {
-                sink.emit(stream, &scratch[..count]);
-            }
-        }
-        let mut bytes = capture
-            .bytes
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if bytes.len() < limit {
-            let remaining = limit - bytes.len();
-            let kept = count.min(remaining);
-            bytes.extend_from_slice(&scratch[..kept]);
-            if kept < count {
-                capture.truncated.store(true, Ordering::Relaxed);
-            }
-        } else {
-            capture.truncated.store(true, Ordering::Relaxed);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

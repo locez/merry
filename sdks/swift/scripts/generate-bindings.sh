@@ -21,7 +21,8 @@ LIB_EXT="so"
 if [[ "$(uname -s)" == "Darwin" ]]; then
   LIB_EXT="dylib"
 fi
-LIB_PATH="${REPO_ROOT}/target/${TARGET_SUBDIR}/libmerry_uniffi.${LIB_EXT}"
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+LIB_PATH="${TARGET_DIR}/${TARGET_SUBDIR}/libmerry_uniffi.${LIB_EXT}"
 if [[ ! -f "${LIB_PATH}" ]]; then
   echo "error: expected built library at ${LIB_PATH}" >&2
   exit 1

@@ -121,7 +121,10 @@ pub(super) fn command_summary_from_tool_output(
     };
 
     let tail = if failed || envelope.ok() == Some(false) {
-        extract_failed_tail(envelope.stdout().text(), envelope.stderr().text())
+        extract_failed_tail(
+            preferred_tail_source(envelope.stdout()),
+            preferred_tail_source(envelope.stderr()),
+        )
     } else {
         None
     };
@@ -134,6 +137,13 @@ pub(super) fn command_summary_from_tool_output(
         status,
         tail,
     })
+}
+
+fn preferred_tail_source<'a>(stream: &'a crate::process::ProcessOutputStream<'a>) -> &'a str {
+    stream
+        .tail_text()
+        .filter(|tail| !tail.trim().is_empty())
+        .unwrap_or_else(|| stream.text())
 }
 
 fn extract_raw_command(

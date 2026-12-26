@@ -44,6 +44,8 @@ pub(crate) enum PlanIntrinsicTool {
 pub(crate) enum RuntimeIntrinsicTool {
     Plan(PlanIntrinsicTool),
     RequestPermissions,
+    ReadBackgroundProcess,
+    StopBackgroundProcess,
 }
 
 /// Proposal preflight and low-risk workspace patch lane policy for a registered tool.
@@ -105,15 +107,26 @@ impl RegisteredTool {
     /// Creates a runtime-owned intrinsic control tool bound to its typed
     /// dispatch target.
     ///
-    /// Intrinsic tools always carry [`ToolActionKind::RuntimeControl`] and are
-    /// intercepted by runtime dispatch before the generic executor path.
+    /// Intrinsic tools created through this constructor carry
+    /// [`ToolActionKind::RuntimeControl`] and are intercepted by runtime
+    /// dispatch before the generic executor path.
     #[must_use]
     pub(crate) fn intrinsic(spec: ToolSpec, intrinsic: RuntimeIntrinsicTool) -> Self {
+        Self::intrinsic_with_kind(spec, intrinsic, ToolActionKind::RuntimeControl)
+    }
+
+    /// Creates a runtime-owned intrinsic tool with an explicit action category.
+    #[must_use]
+    pub(crate) fn intrinsic_with_kind(
+        spec: ToolSpec,
+        intrinsic: RuntimeIntrinsicTool,
+        action_kind: ToolActionKind,
+    ) -> Self {
         Self {
             spec,
             external_binding: None,
             executor: Arc::new(IntrinsicToolExecutor),
-            action_kind: ToolActionKind::RuntimeControl,
+            action_kind,
             proposal_mode: ToolActionProposalMode::Disabled,
             permissioned_network_lane: false,
             intrinsic: Some(intrinsic),

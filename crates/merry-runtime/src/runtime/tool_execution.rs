@@ -129,8 +129,23 @@ pub(super) async fn execute_tool_call_with_active_permit(
         return Ok(events);
     }
 
-    if registered_tool.runtime_intrinsic() == Some(RuntimeIntrinsicTool::RequestPermissions) {
-        return execute_permission_request_tool_call(inner, &pending, context, false).await;
+    match registered_tool.runtime_intrinsic() {
+        Some(RuntimeIntrinsicTool::RequestPermissions) => {
+            return execute_permission_request_tool_call(inner, &pending, context, false).await;
+        }
+        Some(RuntimeIntrinsicTool::ReadBackgroundProcess) => {
+            return crate::process_background_tool::execute_read_background_process_tool_call(
+                inner, &pending, context,
+            )
+            .await;
+        }
+        Some(RuntimeIntrinsicTool::StopBackgroundProcess) => {
+            return crate::process_background_tool::execute_stop_background_process_tool_call(
+                inner, &pending, context,
+            )
+            .await;
+        }
+        _ => {}
     }
 
     let plan_mode_active = if matches!(

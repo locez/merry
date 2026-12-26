@@ -5,7 +5,9 @@
 //! Readers accept historical omissions, but a present stream must contain
 //! text so malformed output cannot silently become empty.
 
-use super::{ProcessExitStatus, ProcessPermissionProfileId, ProcessRunnerOutput};
+use super::{
+    ProcessExitStatus, ProcessPermissionProfileId, ProcessRunnerOutput, contracts::NormalizedStream,
+};
 use crate::PermissionAdmissionReview;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use merry_core::{ToolOutput, ToolOutputKind};
@@ -17,7 +19,8 @@ pub(crate) const TRUNCATION_GUIDANCE: &str =
 pub(crate) const NON_UTF8_GUIDANCE: &str = "Non-UTF-8 bytes are shown as \u{FFFD}; inspect the source with xxd or a format-aware tool for exact bytes.";
 pub(crate) const OUTPUT_RECOVERY_GUIDANCE: &str =
     "Do not repeat a side-effecting command to recover output.";
-pub(crate) const STILL_RUNNING_GUIDANCE: &str = "The process is still running, so this turn can continue. Ending this tool call does not stop it. Use read_background_process with this id for later output and stop_background_process to stop it. Merry keeps it until the session ends or that stop.";
+pub(crate) const SPOOLED_LOG_INSPECTION_GUIDANCE: &str = "Large output is saved to the log file path(s) above. Use run_process with rg, tail, sed, or head on that file to inspect specific lines or matches instead of polling blindly.";
+pub(crate) const STILL_RUNNING_GUIDANCE: &str = "The process is still running, so this turn can continue. Ending this tool call does not stop it. Use read_background_process with this id to read incremental new output (pass wait_secs to wait for output, wait_for_exit: true to wait until exit, or mode: \"tail\" for the latest tail); if large output is saved to a log file path, inspect it with run_process using rg, tail, or sed. Use stop_background_process to stop it. Merry keeps it until the session ends or that stop.";
 
 /// Shared fields of a full process result artifact, including lossless captures.
 ///
@@ -54,16 +57,8 @@ impl<'a> ProcessOutputEnvelope<'a> {
             permission_profile_id: Some(permission_profile_id.as_str().into()),
             status: Some(ProcessExitStatusWire::from(output.status())),
             wait_timed_out_secs: output.wait_timed_out_secs(),
-            stdout: ProcessOutputStream::new(
-                output.stdout_data(),
-                output.stdout_text(),
-                output.stdout_truncated(),
-            ),
-            stderr: ProcessOutputStream::new(
-                output.stderr_data(),
-                output.stderr_text(),
-                output.stderr_truncated(),
-            ),
+            stdout: ProcessOutputStream::from_normalized(output.stdout_stream()),
+            stderr: ProcessOutputStream::from_normalized(output.stderr_stream()),
             permission_review: permission_review.map(ProcessOutputReview::from),
         }
     }
@@ -125,12 +120,8 @@ impl<'a> ProcessOutputEnvelope<'a> {
 
     fn derived_model_text(&self) -> Option<String> {
         let streams = ModelTextStreams {
-            stdout: self.stdout.text(),
-            stdout_truncated: self.stdout.truncated,
-            stdout_utf8: self.stdout.utf8.unwrap_or(true),
-            stderr: self.stderr.text(),
-            stderr_truncated: self.stderr.truncated,
-            stderr_utf8: self.stderr.utf8.unwrap_or(true),
+            stdout: ModelTextStreamView::from_envelope(&self.stdout),
+            stderr: ModelTextStreamView::from_envelope(&self.stderr),
         };
         let status = self.status?.into_status();
         let header = match status {
@@ -173,12 +164,8 @@ pub(crate) fn render_process_model_text(output: &ProcessRunnerOutput, sandboxed:
     render_model_text_parts(
         header,
         ModelTextStreams {
-            stdout: output.stdout_text(),
-            stdout_truncated: output.stdout_truncated(),
-            stdout_utf8: output.stdout_is_utf8(),
-            stderr: output.stderr_text(),
-            stderr_truncated: output.stderr_truncated(),
-            stderr_utf8: output.stderr_is_utf8(),
+            stdout: ModelTextStreamView::from_normalized(output.stdout_stream()),
+            stderr: ModelTextStreamView::from_normalized(output.stderr_stream()),
         },
         recovery.as_deref(),
     )
@@ -246,7 +233,7 @@ pub(crate) fn recovery_guidance_for_output(
         && let Some(secs) = output.wait_timed_out_secs()
     {
         return Some(Cow::Owned(format!(
-            "The command did not exit within {secs}s and was NOT killed; it is still running in the background. Use read_background_process with this id to check whether it is still making progress or read later output, or use stop_background_process to terminate it and adjust/retry if it is stuck. If this is a long-lived service (such as a web API, dev server, or daemon), leave it running and use background=true with a short display_name next time; for slow finite commands, pass a larger timeout_secs on future run_process calls."
+            "The command did not exit within {secs}s and was NOT killed; it is still running in the background. Use read_background_process with this id for incremental output (pass wait_secs to wait for progress, wait_for_exit: true to wait for exit, or mode: \"tail\" for the latest tail; if large output is saved to a log file, inspect it with run_process using rg, tail, or sed), or use stop_background_process to terminate it and adjust/retry if it is stuck. If this is a long-lived service (such as a web API, dev server, or daemon), leave it running and use background=true with a short display_name next time; for slow finite commands, pass a larger timeout_secs on future run_process calls."
         )));
     }
     if sandboxed
@@ -270,22 +257,67 @@ fn output_looks_like_sandbox_denial(output: &ProcessRunnerOutput) -> bool {
         "temporary failure in name resolution",
         "could not resolve host",
     ];
-    let text = if output.stderr_text().is_empty() {
-        output.stdout_text()
+    let has_stderr = !output.stderr_text().is_empty()
+        || output
+            .stderr_tail_text()
+            .is_some_and(|tail| !tail.is_empty());
+    let slices: [Option<&str>; 2] = if has_stderr {
+        [Some(output.stderr_text()), output.stderr_tail_text()]
     } else {
-        output.stderr_text()
+        [Some(output.stdout_text()), output.stdout_tail_text()]
     };
-    let lower = text.to_ascii_lowercase();
-    MARKERS.iter().any(|m| lower.contains(m))
+    slices.into_iter().flatten().any(|text| {
+        let lower = text.to_ascii_lowercase();
+        MARKERS.iter().any(|m| lower.contains(m))
+    })
+}
+
+struct ModelTextStreamView<'a> {
+    head_text: &'a str,
+    tail_text: Option<&'a str>,
+    truncated: bool,
+    utf8: bool,
+    omitted_range: Option<(u64, u64)>,
+    total_bytes: Option<u64>,
+    log_path: Option<Cow<'a, str>>,
+    log_rotated: bool,
+}
+
+impl<'a> ModelTextStreamView<'a> {
+    fn from_normalized(stream: &'a NormalizedStream) -> Self {
+        let captured_u64 = u64::try_from(stream.captured_bytes).unwrap_or(u64::MAX);
+        Self {
+            head_text: &stream.head_text,
+            tail_text: stream.tail_text.as_deref(),
+            truncated: stream.truncated,
+            utf8: stream.head_utf8 && stream.tail_utf8.unwrap_or(true),
+            omitted_range: stream.omitted_range,
+            total_bytes: (stream.total_bytes > captured_u64).then_some(stream.total_bytes),
+            log_path: stream
+                .log_path
+                .as_deref()
+                .map(|path| Cow::Owned(path.to_string_lossy().into_owned())),
+            log_rotated: stream.log_rotated,
+        }
+    }
+
+    fn from_envelope(stream: &'a ProcessOutputStream<'a>) -> Self {
+        Self {
+            head_text: stream.text(),
+            tail_text: stream.tail_text(),
+            truncated: stream.truncated,
+            utf8: stream.utf8.unwrap_or(true) && stream.tail_utf8.unwrap_or(true),
+            omitted_range: stream.omitted_range,
+            total_bytes: stream.total_bytes,
+            log_path: stream.log_path.as_deref().map(Cow::Borrowed),
+            log_rotated: stream.log_rotated(),
+        }
+    }
 }
 
 struct ModelTextStreams<'a> {
-    stdout: &'a str,
-    stdout_truncated: bool,
-    stdout_utf8: bool,
-    stderr: &'a str,
-    stderr_truncated: bool,
-    stderr_utf8: bool,
+    stdout: ModelTextStreamView<'a>,
+    stderr: ModelTextStreamView<'a>,
 }
 
 fn render_model_text_parts(
@@ -293,23 +325,12 @@ fn render_model_text_parts(
     streams: ModelTextStreams<'_>,
     recovery: Option<&str>,
 ) -> String {
-    append_model_stream(
-        &mut text,
-        "stdout",
-        streams.stdout,
-        streams.stdout_truncated,
-        streams.stdout_utf8,
-    );
-    append_model_stream(
-        &mut text,
-        "stderr",
-        streams.stderr,
-        streams.stderr_truncated,
-        streams.stderr_utf8,
-    );
-    let mut guidance = Vec::with_capacity(4);
-    let non_utf8 = !streams.stdout_utf8 || !streams.stderr_utf8;
-    let truncated = streams.stdout_truncated || streams.stderr_truncated;
+    append_model_stream(&mut text, "stdout", &streams.stdout);
+    append_model_stream(&mut text, "stderr", &streams.stderr);
+    let mut guidance = Vec::with_capacity(5);
+    let non_utf8 = !streams.stdout.utf8 || !streams.stderr.utf8;
+    let truncated = streams.stdout.truncated || streams.stderr.truncated;
+    let has_log_path = streams.stdout.log_path.is_some() || streams.stderr.log_path.is_some();
     if non_utf8 {
         guidance.push(NON_UTF8_GUIDANCE);
     }
@@ -318,6 +339,9 @@ fn render_model_text_parts(
     }
     if non_utf8 || truncated {
         guidance.push(OUTPUT_RECOVERY_GUIDANCE);
+    }
+    if has_log_path {
+        guidance.push(SPOOLED_LOG_INSPECTION_GUIDANCE);
     }
     if let Some(recovery) = recovery {
         guidance.push(recovery);
@@ -328,16 +352,54 @@ fn render_model_text_parts(
     text
 }
 
-fn append_model_stream(text: &mut String, name: &str, content: &str, truncated: bool, utf8: bool) {
-    if content.is_empty() && !truncated {
+fn append_model_stream(text: &mut String, name: &str, stream: &ModelTextStreamView<'_>) {
+    if stream.head_text.is_empty()
+        && !stream.truncated
+        && stream.tail_text.is_none()
+        && stream.log_path.is_none()
+    {
         return;
     }
-    match (truncated, utf8) {
-        (false, true) => append_model_section(text, name, content),
-        (true, true) => append_model_section(text, &format!("{name} (truncated)"), content),
-        (false, false) => append_model_section(text, &format!("{name} (non-UTF-8)"), content),
-        (true, false) => {
-            append_model_section(text, &format!("{name} (truncated, non-UTF-8)"), content);
+    let label = match (stream.truncated, stream.utf8) {
+        (false, true) => Cow::Borrowed(name),
+        (true, true) => Cow::Owned(format!("{name} (truncated)")),
+        (false, false) => Cow::Owned(format!("{name} (non-UTF-8)")),
+        (true, false) => Cow::Owned(format!("{name} (truncated, non-UTF-8)")),
+    };
+    append_model_section(text, &label, stream.head_text);
+    if let Some(tail) = stream.tail_text {
+        if !stream.head_text.is_empty() && !stream.head_text.ends_with('\n') {
+            text.push('\n');
+        }
+        match (stream.omitted_range, stream.total_bytes) {
+            (Some((start, end)), Some(total)) => {
+                let omitted = end.saturating_sub(start);
+                text.push_str(&format!(
+                    "[... {omitted} bytes omitted (bytes {start}..{end} of {total}) ...]\n"
+                ));
+            }
+            (Some((start, end)), None) => {
+                let omitted = end.saturating_sub(start);
+                text.push_str(&format!(
+                    "[... {omitted} bytes omitted (bytes {start}..{end}) ...]\n"
+                ));
+            }
+            (None, _) => {
+                text.push_str("[... middle output omitted ...]\n");
+            }
+        }
+        text.push_str(tail);
+    }
+    if let Some(log_path) = stream.log_path.as_deref() {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        if stream.log_rotated {
+            text.push_str(&format!(
+                "full log: {log_path} (rotated; older segment in {log_path}.prev)"
+            ));
+        } else {
+            text.push_str(&format!("full log: {log_path}"));
         }
     }
 }
@@ -357,23 +419,45 @@ pub struct ProcessOutputStream<'a> {
     text: Cow<'a, str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    total_bytes: Option<u64>,
     #[serde(default)]
     truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     utf8: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bytes_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tail_text: Option<Cow<'a, str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    omitted_range: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tail_utf8: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log_path: Option<Cow<'a, str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log_rotated: Option<bool>,
 }
 
 impl<'a> ProcessOutputStream<'a> {
-    fn new(bytes: &[u8], text: &'a str, truncated: bool) -> Self {
-        let utf8 = std::str::from_utf8(bytes).is_ok();
+    fn from_normalized(stream: &'a NormalizedStream) -> Self {
+        let captured_bytes_u64 = u64::try_from(stream.captured_bytes).unwrap_or(u64::MAX);
         Self {
-            text: Cow::Borrowed(text),
-            bytes: Some(bytes.len()),
-            truncated,
-            utf8: Some(utf8),
-            bytes_base64: (!utf8).then(|| BASE64.encode(bytes)),
+            text: Cow::Borrowed(&stream.head_text),
+            bytes: Some(stream.captured_bytes),
+            total_bytes: (stream.total_bytes > captured_bytes_u64).then_some(stream.total_bytes),
+            truncated: stream.truncated,
+            utf8: Some(stream.head_utf8),
+            bytes_base64: (stream.tail_data.is_none() && !stream.head_utf8)
+                .then(|| BASE64.encode(&stream.head_data)),
+            tail_text: stream.tail_text.as_deref().map(Cow::Borrowed),
+            omitted_range: stream.omitted_range,
+            tail_utf8: stream.tail_utf8,
+            log_path: stream
+                .log_path
+                .as_deref()
+                .map(|path| Cow::Owned(path.to_string_lossy().into_owned())),
+            log_rotated: stream.log_rotated.then_some(true),
         }
     }
 
@@ -381,6 +465,18 @@ impl<'a> ProcessOutputStream<'a> {
     #[must_use]
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Returns captured byte count (`head + tail`), if recorded.
+    #[must_use]
+    pub const fn bytes(&self) -> Option<usize> {
+        self.bytes
+    }
+
+    /// Returns total observed stream bytes before truncation when larger than `bytes()`.
+    #[must_use]
+    pub const fn total_bytes(&self) -> Option<u64> {
+        self.total_bytes
     }
 
     /// Returns whether the capture limit discarded output bytes.
@@ -393,6 +489,36 @@ impl<'a> ProcessOutputStream<'a> {
     #[must_use]
     pub fn utf8(&self) -> Option<bool> {
         self.utf8
+    }
+
+    /// Borrows captured tail text when middle bytes were omitted.
+    #[must_use]
+    pub fn tail_text(&self) -> Option<&str> {
+        self.tail_text.as_deref()
+    }
+
+    /// Returns the half-open byte range omitted between head and tail, if recorded.
+    #[must_use]
+    pub const fn omitted_range(&self) -> Option<(u64, u64)> {
+        self.omitted_range
+    }
+
+    /// Returns encoding validity of `tail_text()`, or `None` if absent.
+    #[must_use]
+    pub const fn tail_utf8(&self) -> Option<bool> {
+        self.tail_utf8
+    }
+
+    /// Borrows the session log file path if this stream spooled to disk.
+    #[must_use]
+    pub fn log_path(&self) -> Option<&str> {
+        self.log_path.as_deref()
+    }
+
+    /// Returns whether the spooled session log file rotated into `<log_path>.prev`.
+    #[must_use]
+    pub const fn log_rotated(&self) -> bool {
+        self.log_path.is_some() && matches!(self.log_rotated, Some(true))
     }
 
     /// Takes decoded text, allocating only when this envelope borrowed it.
@@ -462,5 +588,98 @@ impl<'a> From<&'a PermissionAdmissionReview> for ProcessOutputReview<'a> {
             user_authorization: Some(review.user_authorization().as_str().into()),
             rationale: Some(review.rationale().into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::{CapturedProcessStream, ProcessActionIntent, ProcessEnvPolicy};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    #[test]
+    fn process_output_stream_serializes_head_tail_spool_fields_and_suppresses_base64_on_tail() {
+        let intent = ProcessActionIntent::new(
+            vec!["cargo".to_owned(), "test".to_owned()],
+            None,
+            ProcessEnvPolicy::empty(),
+            None,
+            64,
+            64,
+        )
+        .expect("valid intent");
+        let output = ProcessRunnerOutput::from_captured_streams(
+            &intent,
+            ProcessExitStatus::Exited(1),
+            CapturedProcessStream {
+                head_data: b"head\xff".to_vec(),
+                tail_data: Some(b"tail\xfe".to_vec()),
+                total_bytes: 500,
+                truncated: true,
+                omitted_range: Some((5, 495)),
+                log_path: Some(PathBuf::from("/tmp/merry-logs/p1-stdout.log")),
+                log_rotated: true,
+            },
+            CapturedProcessStream {
+                head_data: b"short".to_vec(),
+                tail_data: None,
+                total_bytes: 5,
+                truncated: false,
+                omitted_range: None,
+                log_path: None,
+                log_rotated: false,
+            },
+        )
+        .expect("valid output");
+
+        let envelope =
+            ProcessOutputEnvelope::new(&output, ProcessPermissionProfileId::READ_ONLY, None);
+        let value = serde_json::to_value(&envelope).expect("serialize");
+        assert_eq!(
+            value["stdout"],
+            json!({
+                "text": "head\u{fffd}",
+                "bytes": 10,
+                "total_bytes": 500,
+                "truncated": true,
+                "utf8": false,
+                "tail_text": "tail\u{fffd}",
+                "omitted_range": [5, 495],
+                "tail_utf8": false,
+                "log_path": "/tmp/merry-logs/p1-stdout.log",
+                "log_rotated": true,
+            })
+        );
+        assert_eq!(
+            value["stderr"],
+            json!({
+                "text": "short",
+                "bytes": 5,
+                "truncated": false,
+                "utf8": true,
+            })
+        );
+
+        let decoded: ProcessOutputEnvelope<'_> =
+            serde_json::from_value(value).expect("deserialize");
+        assert_eq!(decoded.stdout().bytes(), Some(10));
+        assert_eq!(decoded.stdout().total_bytes(), Some(500));
+        assert_eq!(decoded.stdout().tail_text(), Some("tail\u{fffd}"));
+        assert_eq!(decoded.stdout().omitted_range(), Some((5, 495)));
+        assert_eq!(decoded.stdout().tail_utf8(), Some(false));
+        assert_eq!(
+            decoded.stdout().log_path(),
+            Some("/tmp/merry-logs/p1-stdout.log")
+        );
+        assert!(decoded.stdout().log_rotated());
+
+        assert_eq!(decoded.stderr().bytes(), Some(5));
+        assert_eq!(decoded.stderr().total_bytes(), None);
+        assert_eq!(decoded.stderr().tail_text(), None);
+        assert_eq!(decoded.stderr().omitted_range(), None);
+        assert_eq!(decoded.stderr().tail_utf8(), None);
+        assert_eq!(decoded.stderr().log_path(), None);
+        assert!(!decoded.stderr().log_rotated());
     }
 }

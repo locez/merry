@@ -32,6 +32,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net"] }
+tokio-util.workspace = true
 tracing.workspace = true
 url = "2"
 zip.workspace = true
@@ -43,7 +44,6 @@ libc.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 merry-llm = { path = "../merry-llm", version = "0.2.0", features = ["test-utils"] }
-tokio-util.workspace = true
 tracing-subscriber.workspace = true
 
 [lints]

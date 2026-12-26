@@ -411,4 +411,75 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn head_tail_log_path_renders_identically_for_live_and_journal_replay_and_detects_tail_sandbox_denial()
+     {
+        let output = ProcessRunnerOutput::from_captured_streams(
+            &intent(),
+            ProcessExitStatus::Exited(1),
+            crate::CapturedProcessStream {
+                head_data: b"build start\n".to_vec(),
+                tail_data: Some(b"error[E0308]: mismatched types\n".to_vec()),
+                total_bytes: 120_000,
+                truncated: true,
+                omitted_range: Some((12, 119_969)),
+                log_path: Some(std::path::PathBuf::from("/tmp/merry-logs/p1-stdout.log")),
+                log_rotated: true,
+            },
+            crate::CapturedProcessStream {
+                head_data: b"compiling...\n".to_vec(),
+                tail_data: Some(b"fatal: Permission denied\n".to_vec()),
+                total_bytes: 90_000,
+                truncated: true,
+                omitted_range: Some((13, 89_975)),
+                log_path: Some(std::path::PathBuf::from("/tmp/merry-logs/p1-stderr.log")),
+                log_rotated: false,
+            },
+        )
+        .expect("captured output");
+
+        let live = render_process_model_text(&output, false);
+        assert!(live.contains("build start\n"), "{live}");
+        assert!(
+            live.contains("[... 119957 bytes omitted (bytes 12..119969 of 120000) ...]"),
+            "{live}"
+        );
+        assert!(live.contains("error[E0308]: mismatched types\n"), "{live}");
+        assert!(
+            live.contains(
+                "full log: /tmp/merry-logs/p1-stdout.log (rotated; older segment in /tmp/merry-logs/p1-stdout.log.prev)"
+            ),
+            "{live}"
+        );
+        assert!(
+            live.contains("full log: /tmp/merry-logs/p1-stderr.log"),
+            "{live}"
+        );
+        assert!(
+            live.contains("run_process with rg, tail, sed, or head"),
+            "{live}"
+        );
+
+        let content = result_content(
+            &intent(),
+            &output,
+            crate::ProcessPermissionProfileId::READ_ONLY,
+            None,
+            false,
+        );
+        let sanitized = crate::process::sanitize_process_output_for_journal(content.full());
+        assert_eq!(
+            crate::process::derived_process_model_text(sanitized.as_str()).as_deref(),
+            Some(live.as_str()),
+            "journal dedup & replay must match live head+tail+log_path rendering byte-for-byte"
+        );
+
+        // Sandbox denial marker present ONLY in stderr_tail_text must still be detected.
+        let sandboxed_text = render_process_model_text(&output, true);
+        assert!(
+            sandboxed_text.contains("permissions.paths"),
+            "{sandboxed_text}"
+        );
+    }
 }

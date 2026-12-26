@@ -3,7 +3,11 @@
 //! The process backend owns the live child. This module is the typed view the
 //! runtime, the model tools, and `/tasks` share.
 
-use std::fmt;
+use std::{fmt, future::Future, path::PathBuf, pin::Pin, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+/// Boxed async future returned by object-safe [`BackgroundProcessControl`] reads.
+pub type BackgroundProcessFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Identifier returned to the model when a background process is retained.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -76,6 +80,8 @@ pub struct BackgroundProcessSummary {
     command: String,
     cwd: Option<String>,
     state: BackgroundProcessState,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
 }
 
 impl BackgroundProcessSummary {
@@ -93,6 +99,8 @@ impl BackgroundProcessSummary {
             command: command.into(),
             cwd,
             state,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
         }
     }
 
@@ -102,6 +110,14 @@ impl BackgroundProcessSummary {
         self.display_name = display_name
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
+        self
+    }
+
+    /// Records the observed stdout and stderr byte totals for this process.
+    #[must_use]
+    pub fn with_output_bytes(mut self, stdout_bytes: u64, stderr_bytes: u64) -> Self {
+        self.stdout_bytes = stdout_bytes;
+        self.stderr_bytes = stderr_bytes;
         self
     }
 
@@ -141,66 +157,100 @@ impl BackgroundProcessSummary {
     pub fn state(&self) -> &BackgroundProcessState {
         &self.state
     }
+
+    /// Returns total stdout bytes observed for this process so far.
+    #[must_use]
+    pub const fn stdout_bytes(&self) -> u64 {
+        self.stdout_bytes
+    }
+
+    /// Returns total stderr bytes observed for this process so far.
+    #[must_use]
+    pub const fn stderr_bytes(&self) -> u64 {
+        self.stderr_bytes
+    }
 }
 
-/// Captured output for one retained background process.
+/// Which output stream(s) to read from a retained background process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BackgroundReadStream {
+    /// Read both stdout and stderr.
+    #[default]
+    Both,
+    /// Read stdout only.
+    Stdout,
+    /// Read stderr only.
+    Stderr,
+}
+
+/// Byte range selection for an async background process window read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundReadRange {
+    /// Read incrementally from per-stream byte offsets.
+    FromOffsets {
+        /// Byte offset in stdout to resume from.
+        stdout_offset: u64,
+        /// Byte offset in stderr to resume from.
+        stderr_offset: u64,
+        /// When unread bytes exceed the budget, jump to the latest tail window
+        /// instead of reading sequentially from the requested offset.
+        prefer_tail_on_overflow: bool,
+    },
+    /// Read the latest bounded tail window of the selected stream(s).
+    Tail,
+}
+
+/// Parameters for an async bounded window read of a retained background process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundReadQuery {
+    /// Which stream(s) to include in the read and wait condition.
+    pub stream: BackgroundReadStream,
+    /// Offset-based incremental read or latest-tail snapshot.
+    pub range: BackgroundReadRange,
+    /// Maximum combined byte budget across the selected stream(s).
+    pub max_bytes: usize,
+    /// Maximum duration to wait for new output or process exit (`Duration::ZERO` returns immediately).
+    pub wait_timeout: Duration,
+    /// Wait until the process exits (or `wait_timeout` expires) instead of returning on first new output.
+    pub wait_for_exit: bool,
+    /// Short grace window after first output arrival to coalesce bursty chunks.
+    pub coalesce_window: Duration,
+}
+
+/// Bounded decoded window returned for one stream of a background process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackgroundStreamWindow {
+    /// Starting byte offset of `text` in the full logical stream.
+    pub start_offset: u64,
+    /// Next byte offset to request for a subsequent incremental read.
+    pub next_offset: u64,
+    /// Total bytes observed on this stream so far.
+    pub total_bytes: u64,
+    /// Unread bytes skipped before `start_offset` (e.g., tail overflow or eviction).
+    pub skipped_bytes: u64,
+    /// Path to the session log file on disk if this stream has spooled.
+    pub log_path: Option<PathBuf>,
+    /// Whether the session log file rotated into `<log_path>.prev`.
+    pub log_rotated: bool,
+    /// Decoded UTF-8 (or lossy UTF-8) text for this window.
+    pub text: String,
+    /// Whether this stream pipe has reached EOF.
+    pub eof: bool,
+    /// Whether any bytes in this window were lossily decoded as non-UTF-8.
+    pub non_utf8: bool,
+}
+
+/// Result of an async bounded window read of one retained background process.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BackgroundProcessOutput {
-    summary: BackgroundProcessSummary,
-    stdout: String,
-    stderr: String,
-    stdout_truncated: bool,
-    stderr_truncated: bool,
-}
-
-impl BackgroundProcessOutput {
-    /// Creates a read result from the retained capture.
-    #[must_use]
-    pub fn new(
-        summary: BackgroundProcessSummary,
-        stdout: impl Into<String>,
-        stderr: impl Into<String>,
-        stdout_truncated: bool,
-        stderr_truncated: bool,
-    ) -> Self {
-        Self {
-            summary,
-            stdout: stdout.into(),
-            stderr: stderr.into(),
-            stdout_truncated,
-            stderr_truncated,
-        }
-    }
-
-    /// Returns the process row.
-    #[must_use]
-    pub fn summary(&self) -> &BackgroundProcessSummary {
-        &self.summary
-    }
-
-    /// Returns captured stdout since the process started, bounded by the original call.
-    #[must_use]
-    pub fn stdout(&self) -> &str {
-        &self.stdout
-    }
-
-    /// Returns captured stderr since the process started, bounded by the original call.
-    #[must_use]
-    pub fn stderr(&self) -> &str {
-        &self.stderr
-    }
-
-    /// Returns whether stdout capture hit its limit.
-    #[must_use]
-    pub const fn stdout_truncated(&self) -> bool {
-        self.stdout_truncated
-    }
-
-    /// Returns whether stderr capture hit its limit.
-    #[must_use]
-    pub const fn stderr_truncated(&self) -> bool {
-        self.stderr_truncated
-    }
+pub struct BackgroundReadResult {
+    /// Current process metadata and lifecycle snapshot.
+    pub summary: BackgroundProcessSummary,
+    /// Returned stdout window (default/empty when only stderr was requested).
+    pub stdout: BackgroundStreamWindow,
+    /// Returned stderr window (default/empty when only stdout was requested).
+    pub stderr: BackgroundStreamWindow,
+    /// Wall-clock milliseconds spent waiting before producing this snapshot.
+    pub waited_ms: u64,
 }
 
 /// Result of asking a retained process to stop.
@@ -273,11 +323,14 @@ pub trait BackgroundProcessControl: Send + Sync {
     /// Lists retained processes, refreshing exit state first.
     fn list(&self) -> Vec<BackgroundProcessSummary>;
 
-    /// Returns one process and the output captured since it started.
-    fn read(
-        &self,
-        id: &BackgroundProcessId,
-    ) -> Result<BackgroundProcessOutput, BackgroundProcessLookupError>;
+    /// Reads a bounded output window from one retained process, optionally
+    /// waiting for new output or process exit until `cancel` triggers.
+    fn read_window<'a>(
+        &'a self,
+        id: &'a BackgroundProcessId,
+        query: BackgroundReadQuery,
+        cancel: CancellationToken,
+    ) -> BackgroundProcessFuture<'a, Result<BackgroundReadResult, BackgroundProcessLookupError>>;
 
     /// Kills one retained process group.
     ///
@@ -287,4 +340,26 @@ pub trait BackgroundProcessControl: Send + Sync {
         &self,
         id: &BackgroundProcessId,
     ) -> Result<BackgroundProcessStop, BackgroundProcessLookupError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_defaults_and_updates_output_bytes() {
+        let id = BackgroundProcessId::new("bg-1").expect("valid id");
+        let summary = BackgroundProcessSummary::new(
+            id,
+            "cargo test",
+            None,
+            BackgroundProcessState::Running { pid: 7 },
+        );
+        assert_eq!(summary.stdout_bytes(), 0);
+        assert_eq!(summary.stderr_bytes(), 0);
+
+        let updated = summary.with_output_bytes(1024, 512);
+        assert_eq!(updated.stdout_bytes(), 1024);
+        assert_eq!(updated.stderr_bytes(), 512);
+    }
 }
