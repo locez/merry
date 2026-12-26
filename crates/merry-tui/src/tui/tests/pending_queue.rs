@@ -269,12 +269,17 @@ fn alt_up_dock_navigation_scrolls_to_items_5_and_6_and_supports_edit_delete_send
         }
     );
     assert!(s.is_pending_dock_focused() && focus_pos(&s) == (4, 1));
+    assert!(
+        render_to_text(&s, 96, 24)
+            .contains("paused · ↑/↓ select · e edit · x drop · s send · Esc back")
+    );
     assert_eq!(press(&mut s, K::Char('s')), E::FlushPendingInputs);
     assert!(!s.is_pending_dock_focused());
 
     // `s` is a no-op when unpaused; Backspace removes & exits focus when empty.
     let mut one = state_with_pending(&["only-one"], false);
     focus_dock_at(&mut one, 0);
+    assert!(render_to_text(&one, 96, 24).contains("↑/↓ select · e edit · x drop · Esc back"));
     assert_eq!(press(&mut one, K::Char('s')), E::None);
     assert!(one.is_pending_dock_focused());
     assert_eq!(

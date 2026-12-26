@@ -37,7 +37,7 @@ pub(crate) enum TimelineMouseDown {
     TaskDock(TaskDockPointer),
     /// Handles a click inside the inline Todo checklist dock.
     TodoDock(crate::tui::todo_dock::TodoDockPointer),
-    /// Handles a clickable chip (`[×]`, `[+ 引用]`, `[Alt+T 查看全文]`) on a user `!` card.
+    /// Handles a clickable chip (`[queued ×]`, `[+ quote]`, `[Alt+T full]`) on a user `!` card.
     UserShellAction(UserShellCardAction),
     Select(TextSelection),
 }

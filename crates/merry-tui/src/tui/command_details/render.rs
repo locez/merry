@@ -390,7 +390,7 @@ fn history_row_line(
     };
     let mut num_s = semantic_style(state, SemanticColor::Muted);
     let mut icon_s = semantic_style(state, icon_color).add_modifier(Modifier::BOLD);
-    let mut shell_s = semantic_style(state, SemanticColor::Warning).add_modifier(Modifier::BOLD);
+    let mut shell_s = semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD);
     if selected && let Some(bg) = state.theme().bg_color(SemanticColor::SelectionBackground) {
         for style in [
             &mut marker_s,
@@ -434,7 +434,7 @@ fn render_footer_chips(
             FooterChipAction::CopyOutput if matches!(details.output, DetailsOutput::Ready(_)) => {
                 (SemanticColor::ToolKeyword, false)
             }
-            FooterChipAction::UnstageShell => (SemanticColor::Warning, false),
+            FooterChipAction::UnstageShell => (SemanticColor::Muted, false),
             FooterChipAction::QuoteShell => (SemanticColor::Focus, false),
             FooterChipAction::Close => (SemanticColor::Muted, false),
             _ => (SemanticColor::Muted, true),

@@ -44,7 +44,7 @@ pub(super) fn user_shell_command_lines(
     let st = |c| semantic_style(state, c);
     let bold = |c| st(c).add_modifier(Modifier::BOLD);
     let body_w = width.saturating_sub(RAIL_COLS).max(1);
-    let bang = Span::styled("! ", bold(C::Warning));
+    let bang = Span::styled("! ", bold(C::Focus));
     let (hdr, expanded, out, err, live_mode, trunc) = match view {
         CommandView::Running {
             detail,
@@ -225,7 +225,7 @@ fn chip_span(
     label: impl Into<std::borrow::Cow<'static, str>>,
     color: C,
 ) -> Span<'static> {
-    let base = semantic_style(state, color).add_modifier(Modifier::BOLD);
+    let base = semantic_style(state, color);
     Span::styled(
         label,
         state
@@ -278,15 +278,15 @@ fn footer_parts(state: &TuiState, hidden: usize) -> (String, String) {
     } else {
         "… output truncated · ".into()
     };
-    (lead, format!("[{key} 查看全文]"))
+    (lead, format!("[{key} full]"))
 }
 
 fn header_chip(id: UserShellId, state: Option<S>, width: u16) -> Option<ChipSpec> {
     use UserShellCardAction as A;
     let (label, color, action) = match state? {
-        S::Staged => ("[● 待发送 ×]", C::Warning, A::Unstage(id)),
-        S::Local => ("[local · + 引用]", C::Focus, A::Quote(id)),
-        S::Sent => ("[✓ 已发送 · + 引用]", C::Success, A::Quote(id)),
+        S::Staged => ("[queued ×]", C::Muted, A::Unstage(id)),
+        S::Local => ("[+ quote]", C::Focus, A::Quote(id)),
+        S::Sent => ("[sent · + quote]", C::Muted, A::Quote(id)),
     };
     let (w, total) = (label.width(), usize::from(width));
     (total >= w + 10).then(|| (label, color, action, total.saturating_sub(w), w))

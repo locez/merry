@@ -404,14 +404,17 @@ fn readable_card_ignores_hide_setting_preserves_ansi_indent_stderr_multiline_hea
         &[
             "▾ ! cargo test",
             "exit 101",
-            "[● 待 发 送  ×]",
+            "[queued ×]",
             "▎   indented line",
             "▎ green-ok",
             "── stderr ─",
             "▎ stderr fail",
         ],
     );
-    assert!(!text.contains("AI-SECRET-LINE"));
+    assert!(!text.contains("AI-SECRET-LINE") && !text.contains('●') && !text.contains("local ·"));
+    let queued_style = find_cell_style(&buf, "[queued ×]").expect("queued chip");
+    assert_eq!(queued_style.fg, s.theme().color(C::Muted));
+    assert!(!queued_style.add_modifier.contains(Modifier::BOLD));
     assert_eq!(
         find_cell_style(&buf, "green-ok").and_then(|st| st.fg),
         Some(Color::Green)
@@ -431,13 +434,17 @@ fn readable_card_ignores_hide_setting_preserves_ansi_indent_stderr_multiline_hea
         other => panic!("expected CopyText, got {other:?}"),
     }
 
-    // Clicking `×` unstages without drag selection; clicking `[local · + 引用]` quotes chip.
-    assert_eq!(click_txt(&mut s, sz, &buf, "×]"), E::None);
+    // Clicking `[queued ×]` unstages without drag selection; clicking `[+ quote]` quotes chip.
+    assert_eq!(click_txt(&mut s, sz, &buf, "[queued ×]"), E::None);
     assert!(s.text_selection().is_none() && s.staged_user_shells().is_empty());
     assert_eq!(card_state(&s, id), Some(S::Local));
     let lbuf = draw_buffer(&mut s, sz);
-    assert!(rendered_buffer_text(&lbuf).contains("[local · + 引 用 ]"));
-    assert_eq!(click_txt(&mut s, sz, &lbuf, "[local · +"), E::None);
+    let ltxt = rendered_buffer_text(&lbuf);
+    assert!(ltxt.contains("[+ quote]") && !ltxt.contains("local ·"));
+    let quote_style = find_cell_style(&lbuf, "[+ quote]").expect("quote chip");
+    assert_eq!(quote_style.fg, s.theme().color(C::Focus));
+    assert!(!quote_style.add_modifier.contains(Modifier::BOLD));
+    assert_eq!(click_txt(&mut s, sz, &lbuf, "[+ quote]"), E::None);
     assert!(s.input_text().contains("[! cargo test]"));
     let cstyle = find_cell_style(&draw_buffer(&mut s, sz), "[! cargo test]").expect("chip");
     assert_eq!(cstyle.fg, s.theme().color(C::Status));
@@ -448,13 +455,13 @@ fn readable_card_ignores_hide_setting_preserves_ansi_indent_stderr_multiline_hea
     let mbuf = draw_buffer(&mut s, sz);
     let (hpos, cpos) = (
         point_in_buffer(&mbuf, "! echo one ↵ echo two"),
-        point_in_buffer(&mbuf, "×]"),
+        point_in_buffer(&mbuf, "[queued ×]"),
     );
     assert_eq!(cpos.y, hpos.y);
     assert_eq!(click_mouse(&mut s, sz, cpos), E::None);
     assert_eq!(card_state(&s, mid), Some(S::Local));
 
-    // Long finished output shows 22 inline lines + `[Alt+T 查看全文]`; click opens locally.
+    // Long finished output shows 22 inline lines + `[Alt+T full]`; click opens locally.
     let long_out = (1..=30)
         .map(|i| format!("line-{i:02}"))
         .collect::<Vec<_>>()
@@ -463,23 +470,28 @@ fn readable_card_ignores_hide_setting_preserves_ansi_indent_stderr_multiline_hea
     let lsz = Size::new(100, 34);
     let fbuf = draw_buffer(&mut s, lsz);
     let ftxt = rendered_buffer_text(&fbuf);
-    has_all(&ftxt, &["line-22", "+8 more lines", "查 看 全 文 ]"]);
+    has_all(&ftxt, &["line-22", "+8 more lines", "full]"]);
     assert!(!ftxt.contains("line-23"));
 
-    assert_eq!(click_txt(&mut s, lsz, &fbuf, "查 看 全 文 ]"), E::None);
+    assert_eq!(click_txt(&mut s, lsz, &fbuf, "full]"), E::None);
     assert!(matches!(
         s.overlay(),
         Some(Overlay::CommandDetails(CommandDetails { .. }))
     ));
+    let dbuf = draw_buffer(&mut s, Size::new(110, 28));
     has_all(
-        &render_to_text(&s, 110, 28),
-        &["! Command", "! seq 30", "[× 移 出 待 发 ]"],
+        &rendered_buffer_text(&dbuf),
+        &["! Command", "! seq 30", "[Unstage]"],
+    );
+    assert_eq!(
+        find_cell_style(&dbuf, "[Unstage]").and_then(|st| st.fg),
+        s.theme().color(C::Muted)
     );
 
-    // `x` inside CommandDetails unstages -> `[+ 引用]`; `a` quotes into Composer and closes.
+    // `x` inside CommandDetails unstages -> `[+ Quote]`; `a` quotes into Composer and closes.
     assert_eq!(press(&mut s, K::Char('x')), E::None);
     assert_eq!(card_state(&s, lid), Some(S::Local));
-    assert!(render_to_text(&s, 110, 28).contains("[+ 引 用 ]"));
+    assert!(render_to_text(&s, 110, 28).contains("[+ Quote]"));
     assert_eq!(press(&mut s, K::Char('a')), E::None);
     assert!(s.overlay().is_none() && s.input_text().contains("[! seq 30]"));
 }
@@ -494,8 +506,9 @@ fn unified_dock_navigation_mixed_scroll_clear_shell_and_submit_dedup() {
 
     // 3 staged shells + 2 queued messages = 5 rows (> MAX_PENDING_VISIBLE_ITEMS = 4).
     let sz = Size::new(100, 28);
+    let dock_buf = draw_buffer(&mut s, sz);
     has_all(
-        &rendered_buffer_text(&draw_buffer(&mut s, sz)),
+        &rendered_buffer_text(&dock_buf),
         &[
             "Pending · 2 messages · 3 shell outputs",
             "[Clear shell]",
@@ -503,6 +516,21 @@ fn unified_dock_navigation_mixed_scroll_clear_shell_and_submit_dedup() {
             "! cargo check (exit 0 · 2 lines)",
             "[view]",
         ],
+    );
+    let clear_style = find_cell_style(&dock_buf, "[Clear shell]").expect("clear chip");
+    assert_eq!(clear_style.fg, s.theme().color(C::Muted));
+    assert!(!clear_style.add_modifier.contains(Modifier::BOLD));
+    assert_eq!(
+        find_cell_style(&dock_buf, "! git status").and_then(|st| st.fg),
+        s.theme().color(C::Focus)
+    );
+    assert_eq!(
+        find_cell_style(&dock_buf, "git status (exit 0").and_then(|st| st.fg),
+        s.theme().color(C::TextSecondary)
+    );
+    assert_eq!(
+        find_cell_style(&dock_buf, "(exit 0 · 1 line)").and_then(|st| st.fg),
+        s.theme().color(C::Muted)
     );
 
     // Alt+Up scrolls past MAX_PENDING_VISIBLE_ITEMS across mixed shells + queued messages.
@@ -554,6 +582,21 @@ fn unified_dock_navigation_mixed_scroll_clear_shell_and_submit_dedup() {
     assert!(sub.text.contains("check this") && !sub.history_text.contains("UNIQUE-BODY"));
     assert!(sub.history_text.contains("check this") && s.staged_user_shells().is_empty());
     assert_eq!(card_state(&s, dup), Some(S::Sent));
+
+    // Empty-output staged shell renders `(exit 0 · no output)` instead of `0 lines`;
+    // after submit, its timeline card switches to calm `[sent · + quote]`.
+    let empty_id = finish_shell(&mut s, "true", Some(0), "", "");
+    let empty_text = rendered_buffer_text(&draw_buffer(&mut s, sz));
+    assert!(
+        empty_text.contains("! true (exit 0 · no output)") && !empty_text.contains("0 lines"),
+        "{empty_text}"
+    );
+    let _ = enter_submit(&mut s);
+    assert_eq!(card_state(&s, empty_id), Some(S::Sent));
+    let sent_buf = draw_buffer(&mut s, sz);
+    let sent_style = find_cell_style(&sent_buf, "[sent · + quote]").expect("sent chip");
+    assert_eq!(sent_style.fg, s.theme().color(C::Muted));
+    assert!(!sent_style.add_modifier.contains(Modifier::BOLD));
 
     // Empty prose + staged shell submits cleanly and opens locally without loading state.
     let solo_id = finish_shell(&mut s, "echo solo", Some(0), "SOLO-OUT\n", "");
@@ -639,4 +682,117 @@ async fn shutdown_completes_promptly_when_completion_channel_is_full_and_unconsu
         .await
         .expect("shutdown must not deadlock when completion_tx is full");
     sess.discard_if_empty().await;
+}
+
+#[test]
+fn shell_mode_path_completion_auto_popups_drills_dirs_handles_flags_and_tab() {
+    use crate::tui::{keymap::Keymap, theme::TuiTheme};
+    use std::fs;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ws = temp.path();
+    fs::create_dir_all(ws.join("src")).expect("mkdir src");
+    fs::write(ws.join("src/main.rs"), "").expect("write main.rs");
+    fs::write(ws.join("Cargo.toml"), "").expect("write Cargo.toml");
+    fs::write(ws.join("alpha.txt"), "").expect("write alpha.txt");
+    fs::write(ws.join("alpha.log"), "").expect("write alpha.log");
+    fs::create_dir_all(ws.join("my dir")).expect("mkdir spaced dir");
+    fs::write(ws.join("my dir/read me.md"), "").expect("write spaced file");
+    fs::write(ws.join("run.sh"), "").expect("write run.sh");
+
+    let mut s = TuiState::new(
+        ws.to_path_buf(),
+        "model".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+
+    // `! cat ./` auto-opens popup; directory has no trailing space and drills into children;
+    // file emits raw path without `@` plus trailing space and closes menu.
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "cat ./");
+    let menu = s.completion_menu().expect("auto-popup for ./");
+    assert!(menu.items().iter().any(|i| i.value() == "./src/"));
+    type_text(&mut s, "sr");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), "cat ./src/");
+    let sub = s.completion_menu().expect("drilled into ./src/");
+    assert_eq!(sub.items()[0].value(), "./src/main.rs");
+    assert_eq!(press(&mut s, K::Enter), E::None);
+    assert_eq!(s.input_text(), "cat ./src/main.rs ");
+    assert!(s.completion_menu().is_none());
+
+    // Exact manually typed file suppresses auto-popup so Enter runs immediately.
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "cat ./Cargo.toml");
+    assert!(s.completion_menu().is_none());
+    assert_eq!(
+        press(&mut s, K::Enter),
+        E::RunUserShell("cat ./Cargo.toml".into())
+    );
+
+    // `src/` auto-opens children without looping on `src/` itself.
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "ls src/");
+    let src_menu = s.completion_menu().expect("src/ children menu");
+    assert_eq!(src_menu.items()[0].value(), "src/main.rs");
+    assert!(src_menu.items().iter().all(|i| i.value() != "src/"));
+
+    // `--file=./` and `FOO=./` preserve the flag/env prefix and replace only the path.
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "cat --file=./Car");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), "cat --file=./Cargo.toml ");
+
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "FOO=./run");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), "FOO=./run.sh ");
+
+    // Escaped spaces round-trip cleanly into shell-escaped paths without `@`.
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "cat ./my");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), "cat ./my\\ dir/");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), "cat ./my\\ dir/read\\ me.md ");
+
+    // Bare command word 0 ignores Tab; path at word 0 completes; bare arg Tab accepts unique
+    // match immediately and opens menu for multiple matches.
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "Car");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), "Car");
+    assert!(s.completion_menu().is_none());
+
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "./ru");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), "./run.sh ");
+
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "cat Cargo");
+    assert!(s.completion_menu().is_none());
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), "cat Cargo.toml ");
+    assert!(s.completion_menu().is_none());
+
+    s.clear_input();
+    let _ = press(&mut s, K::Char('!'));
+    type_text(&mut s, "cat alpha");
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(
+        s.completion_menu().expect("multi-match menu").items().len(),
+        2
+    );
+    assert_eq!(press(&mut s, K::Down), E::None);
+    assert_eq!(press(&mut s, K::Tab), E::None);
+    assert_eq!(s.input_text(), "cat alpha.txt ");
 }

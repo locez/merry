@@ -182,16 +182,27 @@ fn render_header_row(
         ),
     };
     let edit_lbl;
+    let shell_selected = matches!(
+        state.selected_pending_dock_item(),
+        Some(crate::tui::state::PendingDockItemId::UserShell(_))
+    );
     let (status, sc) = match (edit_pos, state.is_pending_dock_focused(), paused) {
         (Some(p), _, _) => {
             edit_lbl = format!(" · editing #{p} (paused)");
             (edit_lbl.as_str(), C::Warning)
         }
-        (None, true, true) => (
-            " · paused · ↑↓ nav · Enter open/edit · x del · s send · Esc",
-            C::Warning,
+        (None, true, true) if shell_selected => (
+            " · paused · ↑/↓ select · Enter view · x drop · s send · Esc back",
+            C::Focus,
         ),
-        (None, true, false) => (" · ↑↓ nav · Enter open/edit · x del · Esc", C::Focus),
+        (None, true, false) if shell_selected => {
+            (" · ↑/↓ select · Enter view · x drop · Esc back", C::Focus)
+        }
+        (None, true, true) => (
+            " · paused · ↑/↓ select · e edit · x drop · s send · Esc back",
+            C::Focus,
+        ),
+        (None, true, false) => (" · ↑/↓ select · e edit · x drop · Esc back", C::Focus),
         (None, false, true) => (" · paused", C::Warning),
         (None, false, false) if msgs == 0 => (" · sent with next message", C::Muted),
         (None, false, false) => (" · sends together when ready", C::Muted),
@@ -234,9 +245,9 @@ fn render_header_row(
     }
 
     let chip_bg = state.theme().bg_color(C::ChipBackground);
-    for (rect, label, color) in [
-        (clear_r, CLEAR_SHELL_CHIP, C::Warning),
-        (send_r, SEND_CHIP, C::Focus),
+    for (rect, label, color, is_bold) in [
+        (clear_r, CLEAR_SHELL_CHIP, C::Muted, false),
+        (send_r, SEND_CHIP, C::Focus, true),
     ] {
         if let Some(r) = rect {
             let off = usize::from(r.x - row.x);
@@ -244,7 +255,11 @@ fn render_header_row(
                 spans.push(Span::styled(" ".repeat(off - used), surface));
                 used = off;
             }
-            let base = st(color).add_modifier(Modifier::BOLD);
+            let base = if is_bold {
+                st(color).add_modifier(Modifier::BOLD)
+            } else {
+                st(color)
+            };
             spans.push(Span::styled(label, chip_bg.map_or(base, |b| base.bg(b))));
             used += label.width();
         }
@@ -291,18 +306,20 @@ fn render_item_row(
         ""
     };
 
-    let (prefix, pre_c, body, chip_lbl, chip_st) = match item {
+    let (prefix, pre_st, body, meta, chip_lbl, chip_st) = match item {
         DockRow::Shell(c) => {
             let cmd = c.command.replace('\n', " ↵ ");
-            let info = format!(
-                "{cmd} ({} · {})",
-                c.status_label(),
-                plural(c.line_count(), "line")
-            );
+            let out_lbl = match c.line_count() {
+                0 => "no output".to_owned(),
+                n => plural(n, "line"),
+            };
+            let meta = format!(" ({} · {out_lbl})", c.status_label());
+            let bang_st = if hi { bold(C::Focus) } else { st(C::Focus) };
             (
                 format!("{pad}{mark}! "),
-                C::Warning,
-                info,
+                bang_st,
+                cmd,
+                Some(meta),
                 "[view]",
                 st(C::Focus),
             )
@@ -310,13 +327,13 @@ fn render_item_row(
         DockRow::Msg(_, ord, txt, ed) => {
             let txt = txt.replace('\n', " ↵ ");
             let body = if *ed { format!("{txt} (editing)") } else { txt };
-            let pre_c = if hi { C::Focus } else { C::Muted };
+            let pre_st = bold(if hi { C::Focus } else { C::Muted });
             let (lbl, cst) = if *ed {
                 ("[Save]", bold(C::Focus))
             } else {
                 ("[edit]", st(C::Muted))
             };
-            (format!("{pad}{mark}{ord}. "), pre_c, body, lbl, cst)
+            (format!("{pad}{mark}{ord}. "), pre_st, body, None, lbl, cst)
         }
     };
     let pre_w = u16::try_from(prefix.width()).unwrap_or(row.width);
@@ -326,10 +343,16 @@ fn render_item_row(
     } else {
         st(C::TextSecondary)
     };
-    let line = Line::from(vec![
-        Span::styled(prefix, bold(pre_c)),
-        Span::styled(truncate_columns(&body, body_w), txt_st),
-    ]);
+    let mut spans = vec![Span::styled(prefix, pre_st)];
+    match meta {
+        Some(m) if m.width() + 4 <= body_w => {
+            let cmd_w = body_w.saturating_sub(m.width());
+            spans.push(Span::styled(truncate_columns(&body, cmd_w), txt_st));
+            spans.push(Span::styled(m, st(C::Muted)));
+        }
+        _ => spans.push(Span::styled(truncate_columns(&body, body_w), txt_st)),
+    }
+    let line = Line::from(spans);
     frame.render_widget(Paragraph::new(line).style(row_st), row);
     if let Some(r) = primary_r {
         frame.render_widget(Paragraph::new(Span::styled(chip_lbl, chip_st)), r);

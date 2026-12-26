@@ -65,8 +65,8 @@ impl FooterChipAction {
             Self::Next => "Next ▶",
             Self::CopyCommand => "Copy cmd",
             Self::CopyOutput => "Copy out",
-            Self::UnstageShell => "× 移出待发",
-            Self::QuoteShell => "+ 引用",
+            Self::UnstageShell => "Unstage",
+            Self::QuoteShell => "+ Quote",
             Self::Close => "Close",
         }
     }

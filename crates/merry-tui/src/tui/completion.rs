@@ -176,10 +176,11 @@ impl CompletionMenu {
     pub(crate) fn replacement_text(&self) -> Option<String> {
         let item = self.selected_item()?;
         Some(match item.kind() {
-            CompletionKind::Path if item.append_space => {
-                format!("@{} ", escape_path_spaces(item.value()))
+            CompletionKind::Path => {
+                let prefix = if self.trigger == '@' { "@" } else { "" };
+                let suffix = if item.append_space { " " } else { "" };
+                format!("{prefix}{}{suffix}", escape_path_spaces(item.value()))
             }
-            CompletionKind::Path => format!("@{}", escape_path_spaces(item.value())),
             CompletionKind::Skill => format!("${} ", item.value()),
             CompletionKind::Slash if item.append_space => format!("{} ", item.value()),
             CompletionKind::Slash => item.value().to_owned(),
@@ -328,6 +329,74 @@ impl CompletionSources {
             query: token.query.to_owned(),
             items,
             selected,
+        })
+    }
+
+    pub(crate) fn menu_for_shell_input(
+        &self,
+        text: &str,
+        cursor: usize,
+        previous: Option<&CompletionMenu>,
+        explicit_tab: bool,
+    ) -> Option<CompletionMenu> {
+        let (start, end) = token_bounds(text, cursor)?;
+        let before_cursor = &text[start..cursor];
+        let path_start = before_cursor
+            .find('=')
+            .filter(|&eq| !before_cursor[..eq].contains('/'))
+            .map_or(start, |eq| start + eq + 1);
+        let query = &text[path_start..cursor];
+
+        let line_before = text[..start].rsplit(['\n', '\r']).next().unwrap_or("");
+        let has_prior_word = !line_before.trim().is_empty();
+        let is_path = looks_like_shell_path(query);
+
+        if explicit_tab {
+            if !has_prior_word && path_start == start && !is_path {
+                return None;
+            }
+        } else {
+            let continuing_tab = previous.is_some_and(|prev| {
+                prev.trigger == '\0'
+                    && prev.token_start == path_start
+                    && !looks_like_shell_path(&prev.query)
+                    && !query.is_empty()
+            });
+            if !is_path && !continuing_tab {
+                return None;
+            }
+        }
+
+        if let Some(previous) = previous
+            && previous.trigger == '\0'
+            && previous.matches(path_start, end, query)
+        {
+            return Some(previous.clone());
+        }
+
+        let unescaped = unescape_path_spaces(query);
+        let mut items = self.path_items(query);
+        if unescaped.ends_with('/') {
+            items.retain(|item| item.value() != unescaped);
+        }
+        if items.is_empty() {
+            return None;
+        }
+        if !explicit_tab
+            && items.len() == 1
+            && items[0].append_space
+            && items[0].value() == unescaped
+        {
+            return None;
+        }
+
+        Some(CompletionMenu {
+            trigger: '\0',
+            token_start: path_start,
+            token_end: end,
+            query: query.to_owned(),
+            items,
+            selected: 0,
         })
     }
 
@@ -545,7 +614,17 @@ fn is_escaped_space(text: &str, space_byte_index: usize) -> bool {
     backslash_count % 2 == 1
 }
 
-fn active_completion_token(text: &str, cursor: usize) -> Option<CompletionToken<'_>> {
+fn looks_like_shell_path(query: &str) -> bool {
+    query.contains('/')
+        || query.starts_with(".\\")
+        || query.starts_with("..\\")
+        || (query.len() >= 3
+            && query.as_bytes()[0].is_ascii_alphabetic()
+            && query.as_bytes()[1] == b':'
+            && query.as_bytes()[2] == b'\\')
+}
+
+fn token_bounds(text: &str, cursor: usize) -> Option<(usize, usize)> {
     if cursor > text.len() || !text.is_char_boundary(cursor) {
         return None;
     }
@@ -566,6 +645,11 @@ fn active_completion_token(text: &str, cursor: usize) -> Option<CompletionToken<
             break;
         }
     }
+    Some((start, end))
+}
+
+fn active_completion_token(text: &str, cursor: usize) -> Option<CompletionToken<'_>> {
+    let (start, end) = token_bounds(text, cursor)?;
     let token = &text[start..end];
     let mut chars = token.char_indices();
     let (_, trigger) = chars.next()?;

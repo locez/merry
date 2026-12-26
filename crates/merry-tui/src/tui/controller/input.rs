@@ -379,6 +379,11 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
         }
     }
 
+    if state.is_shell_mode() && key.code == KeyCode::Tab && key.modifiers.is_empty() {
+        state.trigger_shell_path_completion();
+        return ControllerEffect::None;
+    }
+
     if !state.is_editing_pending()
         && key.code == KeyCode::BackTab
         && !key.modifiers.contains(KeyModifiers::CONTROL)

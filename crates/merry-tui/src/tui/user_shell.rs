@@ -233,12 +233,16 @@ fn local_session(
 
 #[cfg(not(windows))]
 mod shell_argv {
-    use std::{ffi::OsStr, os::unix::fs::PermissionsExt, path::Path};
+    use std::{
+        ffi::OsStr,
+        os::unix::fs::PermissionsExt,
+        path::{Component, Path},
+    };
 
     pub(super) fn local(cmd: &str) -> Vec<String> {
-        let (sh, path) = (std::env::var_os("SHELL"), std::env::var_os("PATH"));
+        let (override_sh, path) = (std::env::var_os("MERRY_SHELL"), std::env::var_os("PATH"));
         vec![
-            resolve_unix(sh.as_deref(), path.as_deref()),
+            resolve_unix(override_sh.as_deref(), path.as_deref()),
             "-c".into(),
             cmd.into(),
         ]
@@ -248,17 +252,24 @@ mod shell_argv {
         vec!["bash".into(), "-lc".into(), cmd.into()]
     }
 
-    pub(super) fn resolve_unix(shell: Option<&OsStr>, path: Option<&OsStr>) -> String {
-        if let Some(raw) = shell
-            && Path::new(raw).is_absolute()
-            && is_exec(Path::new(raw))
-            && let Some(utf8) = raw.to_str()
+    pub(super) fn resolve_unix(merry_shell: Option<&OsStr>, path: Option<&OsStr>) -> String {
+        if let Some(raw) = merry_shell.and_then(OsStr::to_str).map(str::trim)
+            && !raw.is_empty()
         {
-            return utf8.to_owned();
+            let p = Path::new(raw);
+            if p.is_absolute() && is_exec(p) {
+                return raw.to_owned();
+            }
+            let mut comps = p.components();
+            if matches!(
+                (comps.next(), comps.next()),
+                (Some(Component::Normal(_)), None)
+            ) && on_path(path, raw)
+            {
+                return raw.to_owned();
+            }
         }
-        let on_path =
-            path.is_some_and(|p| std::env::split_paths(p).any(|d| is_exec(&d.join("bash"))));
-        if on_path {
+        if on_path(path, "bash") {
             "bash"
         } else if is_exec(Path::new("/bin/bash")) {
             "/bin/bash"
@@ -266,6 +277,10 @@ mod shell_argv {
             "/bin/sh"
         }
         .into()
+    }
+
+    fn on_path(path: Option<&OsStr>, name: &str) -> bool {
+        path.is_some_and(|p| std::env::split_paths(p).any(|d| is_exec(&d.join(name))))
     }
 
     fn is_exec(p: &Path) -> bool {
@@ -495,27 +510,53 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn unix_local_shell_uses_dash_c_not_login_and_validates_shell_env() {
+    fn unix_local_shell_prefers_merry_shell_then_bash_with_dash_c() {
         use std::{ffi::OsStr, os::unix::fs::PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
-        let (fake, no_x) = (dir.path().join("mysh"), dir.path().join("no_x"));
-        for (p, mode) in [(&fake, 0o755), (&no_x, 0o644)] {
+        let (fake_fish, fake_bash, no_x) = (
+            dir.path().join("fish"),
+            dir.path().join("bash"),
+            dir.path().join("no_x"),
+        );
+        for (p, mode) in [(&fake_fish, 0o755), (&fake_bash, 0o755), (&no_x, 0o644)] {
             std::fs::write(p, "#!/bin/sh\n").unwrap();
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
         }
+        let path_with_both = dir.path().as_os_str();
+
+        // Explicit `MERRY_SHELL` wins over `bash` (both absolute path and executable on PATH).
         assert_eq!(
-            shell_argv::resolve_unix(Some(fake.as_os_str()), None),
-            fake.to_string_lossy()
+            shell_argv::resolve_unix(Some(fake_fish.as_os_str()), Some(path_with_both)),
+            fake_fish.to_string_lossy()
         );
-        for bad in [no_x.as_os_str(), OsStr::new("zsh")] {
+        assert_eq!(
+            shell_argv::resolve_unix(Some(OsStr::new("fish")), Some(path_with_both)),
+            "fish"
+        );
+        // Without `MERRY_SHELL`, Unix defaults to `bash` (ignoring login `$SHELL`, e.g. fish).
+        assert_eq!(shell_argv::resolve_unix(None, Some(path_with_both)), "bash");
+        // Non-executable, relative-path, or missing overrides fall back to `/bin/bash` or `/bin/sh`.
+        for bad in [
+            no_x.as_os_str(),
+            OsStr::new("missing-sh"),
+            OsStr::new("./fish"),
+            OsStr::new("   "),
+        ] {
             let fb = shell_argv::resolve_unix(Some(bad), Some(OsStr::new("")));
-            assert!(fb == "/bin/bash" || fb == "/bin/sh");
+            assert!(fb == "/bin/bash" || fb == "/bin/sh", "unexpected {fb:?}");
         }
         let argv = shell_argv::local("echo hi");
         assert_eq!(
             (argv.len(), argv[1].as_str(), argv[2].as_str()),
             (3, "-c", "echo hi")
         );
+        if std::env::var_os("MERRY_SHELL").is_none() {
+            assert!(
+                matches!(argv[0].as_str(), "bash" | "/bin/bash" | "/bin/sh"),
+                "default unix shell should be bash-first, got {:?}",
+                argv[0]
+            );
+        }
     }
 
     #[tokio::test]

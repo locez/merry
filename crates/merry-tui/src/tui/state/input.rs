@@ -397,9 +397,34 @@ impl TuiState {
         true
     }
 
+    pub(crate) fn trigger_shell_path_completion(&mut self) -> bool {
+        if !self.shell_mode {
+            return false;
+        }
+        let Some(menu) = self.completion_sources.menu_for_shell_input(
+            self.input.text(),
+            self.input.cursor_byte_index(),
+            self.completion_menu.as_ref(),
+            true,
+        ) else {
+            return false;
+        };
+        let single = menu.items().len() == 1;
+        self.completion_menu = Some(menu);
+        if single {
+            self.accept_completion();
+        }
+        true
+    }
+
     pub(super) fn refresh_completion_menu(&mut self) {
         if self.shell_mode {
-            self.completion_menu = None;
+            self.completion_menu = self.completion_sources.menu_for_shell_input(
+                self.input.text(),
+                self.input.cursor_byte_index(),
+                self.completion_menu.as_ref(),
+                false,
+            );
             return;
         }
         let menu = self.completion_sources.menu_for_input(
