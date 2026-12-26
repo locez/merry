@@ -18,6 +18,21 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 pub(super) const TIMELINE_SCROLL_STEP: usize = 5;
 
 pub(crate) fn handle_key_action(action: KeyAction, state: &mut TuiState) -> ControllerEffect {
+    if state.is_editing_pending() {
+        match action {
+            KeyAction::Submit => return commit_pending_edit_effect(state),
+            KeyAction::Interrupt | KeyAction::CancelInputOrQuit => {
+                return cancel_pending_edit_effect(state);
+            }
+            KeyAction::PasteImage
+            | KeyAction::HistoryPrevious
+            | KeyAction::HistoryNext
+            | KeyAction::HistorySearch
+            | KeyAction::ToggleComment
+            | KeyAction::SendComments => return ControllerEffect::None,
+            _ => {}
+        }
+    }
     match action {
         KeyAction::Submit => dispatch_submit(state, ControllerEffect::Submit),
         KeyAction::CancelInputOrQuit => {
@@ -105,6 +120,10 @@ pub(crate) fn handle_key_action(action: KeyAction, state: &mut TuiState) -> Cont
         }
         KeyAction::HistorySearch => {
             state.begin_or_older_history_search();
+            ControllerEffect::None
+        }
+        KeyAction::FocusPendingDock => {
+            state.toggle_pending_dock_focus();
             ControllerEffect::None
         }
         KeyAction::ToggleComment => {
@@ -285,8 +304,8 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
     if state.history_search_active() {
         return history_search_key(key, state);
     }
-    if state.is_editing_pending() {
-        return pending_edit_key(key, state);
+    if state.is_pending_dock_focused() {
+        return pending_dock_key(key, state);
     }
 
     if state.completion_menu().is_some() {
@@ -296,7 +315,7 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
         match key.code {
             KeyCode::Enter if slash_completion => {
                 state.accept_completion();
-                if input_is_auto_submittable_slash(state) {
+                if !state.is_editing_pending() && input_is_auto_submittable_slash(state) {
                     return handle_key_action(KeyAction::Submit, state);
                 }
                 return ControllerEffect::None;
@@ -305,11 +324,11 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
                 state.accept_completion();
                 return ControllerEffect::None;
             }
-            KeyCode::Down => {
+            KeyCode::Down if key.modifiers.is_empty() => {
                 state.select_next_completion();
                 return ControllerEffect::None;
             }
-            KeyCode::Up => {
+            KeyCode::Up if key.modifiers.is_empty() => {
                 state.select_previous_completion();
                 return ControllerEffect::None;
             }
@@ -329,7 +348,8 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
         }
     }
 
-    if key.code == KeyCode::BackTab
+    if !state.is_editing_pending()
+        && key.code == KeyCode::BackTab
         && !key.modifiers.contains(KeyModifiers::CONTROL)
         && !key.modifiers.contains(KeyModifiers::ALT)
         && !key.modifiers.contains(KeyModifiers::SUPER)
@@ -340,7 +360,11 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
         });
     }
 
-    if key.code == KeyCode::Backspace && key.modifiers.is_empty() && state.restore_last_comment() {
+    if !state.is_editing_pending()
+        && key.code == KeyCode::Backspace
+        && key.modifiers.is_empty()
+        && state.restore_last_comment()
+    {
         return ControllerEffect::None;
     }
 
@@ -379,7 +403,11 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
     }
 
     if matches!(key.code, KeyCode::Char('v' | 'V')) && super_key && !ctrl && !alt {
-        return ControllerEffect::PasteImage;
+        return if state.is_editing_pending() {
+            ControllerEffect::None
+        } else {
+            ControllerEffect::PasteImage
+        };
     }
 
     if key.code == KeyCode::Enter && shift && !ctrl && !alt && !super_key {
@@ -528,8 +556,8 @@ pub(crate) fn handle_paste_event(text: &str, state: &mut TuiState) -> Controller
         dock.insert_paste(text);
         ControllerEffect::None
     } else {
-        let handled = state.history_search_paste(text) || state.paste_into_pending_edit(text);
-        if !handled {
+        if !state.history_search_paste(text) {
+            state.unfocus_pending_dock();
             state.insert_input_paste(text);
         }
         ControllerEffect::None
@@ -538,59 +566,98 @@ pub(crate) fn handle_paste_event(text: &str, state: &mut TuiState) -> Controller
     effect
 }
 
-pub(super) fn commit_pending_edit_effect(state: &mut TuiState, resume: bool) -> ControllerEffect {
-    match state.commit_pending_edit() {
-        Some(PendingEditCommit::Update { id, text }) => {
+pub(super) fn pending_edit_commit_to_effect(commit: PendingEditCommit) -> ControllerEffect {
+    match commit {
+        PendingEditCommit::Update { id, text, resume } => {
             ControllerEffect::UpdatePendingInput { id, text, resume }
         }
-        Some(PendingEditCommit::Remove { id }) => ControllerEffect::RemovePendingInput {
+        PendingEditCommit::Remove { id, resume } => ControllerEffect::RemovePendingInput {
             id,
-            resume: Some(resume),
+            resume: resume.then_some(true),
         },
-        None => ControllerEffect::None,
     }
 }
 
-fn pending_edit_key(key: KeyEvent, state: &mut TuiState) -> ControllerEffect {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+pub(super) fn commit_pending_edit_effect(state: &mut TuiState) -> ControllerEffect {
+    state
+        .commit_pending_edit()
+        .map_or(ControllerEffect::None, pending_edit_commit_to_effect)
+}
+
+fn cancel_pending_edit_effect(state: &mut TuiState) -> ControllerEffect {
+    match state.cancel_pending_edit() {
+        Some(false) => ControllerEffect::SetPendingPaused(false),
+        _ => ControllerEffect::None,
+    }
+}
+
+fn pending_dock_key(key: KeyEvent, state: &mut TuiState) -> ControllerEffect {
+    let ctrl_only = key.modifiers == KeyModifiers::CONTROL;
+    let plain = key.modifiers.is_empty();
+
+    if resolve_command_action(state, key) == Some(KeyAction::FocusPendingDock) {
+        state.unfocus_pending_dock();
+        return ControllerEffect::None;
+    }
     match key.code {
-        KeyCode::Enter if !ctrl && !alt && !shift && !super_key => {
-            commit_pending_edit_effect(state, true)
-        }
-        KeyCode::Esc if key.modifiers.is_empty() => {
-            if state.clear_pending_edit_selection() {
-                ControllerEffect::None
-            } else if let Some(paused_before_edit) = state.cancel_pending_edit() {
-                ControllerEffect::SetPendingPaused(paused_before_edit)
-            } else {
-                ControllerEffect::None
-            }
-        }
-        KeyCode::Char('c' | 'C') if (ctrl || super_key) && !alt => {
-            if let Some(selected) = state.selected_pending_edit_text() {
-                ControllerEffect::CopyText(selected)
-            } else if super_key {
-                ControllerEffect::None
-            } else if let Some(paused_before_edit) = state.cancel_pending_edit() {
-                ControllerEffect::SetPendingPaused(paused_before_edit)
-            } else {
-                ControllerEffect::None
-            }
-        }
-        KeyCode::Char('x' | 'X') if (ctrl || super_key) && !alt => {
-            if let Some(cut) = state.cut_pending_edit_selection() {
-                ControllerEffect::CopyText(cut)
-            } else {
-                ControllerEffect::None
-            }
-        }
-        _ => {
-            state.handle_pending_edit_key(key);
+        KeyCode::Esc if plain => {
+            state.unfocus_pending_dock();
             ControllerEffect::None
         }
+        KeyCode::Char('c' | 'C') if ctrl_only => {
+            state.unfocus_pending_dock();
+            ControllerEffect::None
+        }
+        KeyCode::Up if plain => {
+            state.move_pending_dock_selection(-1);
+            ControllerEffect::None
+        }
+        KeyCode::Down if plain => {
+            state.move_pending_dock_selection(1);
+            ControllerEffect::None
+        }
+        KeyCode::Char('p' | 'P') if ctrl_only => {
+            state.move_pending_dock_selection(-1);
+            ControllerEffect::None
+        }
+        KeyCode::Char('n' | 'N') if ctrl_only => {
+            state.move_pending_dock_selection(1);
+            ControllerEffect::None
+        }
+        KeyCode::Enter | KeyCode::Char('e' | 'E') if plain => state
+            .selected_pending_item_id()
+            .and_then(|id| state.begin_pending_edit(id))
+            .filter(|&needs_pause| needs_pause)
+            .map_or(ControllerEffect::None, |_| {
+                ControllerEffect::SetPendingPaused(true)
+            }),
+        KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('x' | 'X') if plain => state
+            .remove_selected_pending_item()
+            .map_or(ControllerEffect::None, |id| {
+                ControllerEffect::RemovePendingInput { id, resume: None }
+            }),
+        KeyCode::Char('s' | 'S') if plain => {
+            if state.queue_preview().paused
+                && state.has_queue_preview_items()
+                && !state.is_distilling_handoff()
+            {
+                state.unfocus_pending_dock();
+                state.follow_latest_if_detached();
+                ControllerEffect::FlushPendingInputs
+            } else {
+                ControllerEffect::None
+            }
+        }
+        _ => match resolve_command_action(state, key) {
+            Some(
+                allowed @ (KeyAction::Quit
+                | KeyAction::ScrollUp
+                | KeyAction::ScrollDown
+                | KeyAction::OpenCommandPanel
+                | KeyAction::OpenCommandDetails),
+            ) => handle_key_action(allowed, state),
+            _ => ControllerEffect::None,
+        },
     }
 }
 

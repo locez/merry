@@ -97,11 +97,12 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
     let surface_bg = state.theme().bg_color(SemanticColor::SurfaceSubtle);
     let surface_style = surface_bg.map_or_else(Style::default, |bg| Style::default().bg(bg));
     let border_style = semantic_style(state, SemanticColor::Border);
-    let prompt_color = if state.is_commenting() || state.plan().is_plan_mode_on() {
-        SemanticColor::Warning
-    } else {
-        SemanticColor::Focus
-    };
+    let prompt_color =
+        if state.is_commenting() || state.plan().is_plan_mode_on() || state.is_editing_pending() {
+            SemanticColor::Warning
+        } else {
+            SemanticColor::Focus
+        };
     let prompt_style = semantic_style(state, prompt_color)
         .add_modifier(Modifier::BOLD)
         .patch(surface_style);
@@ -164,7 +165,7 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
                     );
                     if state.overlay().is_none()
                         && state.permission_dock().is_none()
-                        && !state.is_editing_pending()
+                        && !state.is_pending_dock_focused()
                     {
                         set_input_cursor(
                             frame,
@@ -175,7 +176,9 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
                     }
                 }
             } else if state.plain_input_text() == Some("") {
-                let hint = if state.is_commenting() {
+                let hint = if state.is_editing_pending() {
+                    "Empty removes pending message · Enter confirms · Esc cancels"
+                } else if state.is_commenting() {
                     "Add comment…"
                 } else if state.plan().is_plan_mode_on() {
                     "Plan Mode — describe what to plan…"
@@ -201,7 +204,7 @@ pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect
                 );
                 if state.overlay().is_none()
                     && state.permission_dock().is_none()
-                    && !state.is_editing_pending()
+                    && !state.is_pending_dock_focused()
                 {
                     set_input_cursor(
                         frame,
@@ -246,7 +249,9 @@ fn render_composer_placeholder(
         .style(surface_style),
         text_rect,
     );
-    if state.overlay().is_none() && state.permission_dock().is_none() && !state.is_editing_pending()
+    if state.overlay().is_none()
+        && state.permission_dock().is_none()
+        && !state.is_pending_dock_focused()
     {
         set_input_cursor(frame, text_rect, 0, 0);
     }
@@ -364,7 +369,7 @@ pub(crate) fn styled_input_lines(
         .collect()
 }
 
-pub(super) fn styled_input_line(
+fn styled_input_line(
     state: &TuiState,
     line: &str,
     image_placeholders: &[String],
@@ -466,12 +471,7 @@ fn push_selection_aware_spans(
     }
 }
 
-pub(super) fn set_input_cursor(
-    frame: &mut Frame<'_>,
-    region: Rect,
-    cursor_column: usize,
-    cursor_row: usize,
-) {
+fn set_input_cursor(frame: &mut Frame<'_>, region: Rect, cursor_column: usize, cursor_row: usize) {
     if region.width == 0 || region.height == 0 {
         return;
     }
@@ -556,20 +556,27 @@ pub(super) fn pane_heights(
     let reserved = HEADER_HEIGHT
         .saturating_add(STATUS_HEIGHT)
         .saturating_add(MIN_TIMELINE_HEIGHT);
-    let mut remaining = total_height.saturating_sub(reserved);
-    let compact_desired = desired_input_region_height(state, max_input_rows, inner_width);
-    let input = compact_desired
-        .min(remaining)
-        .max(MIN_INPUT_HEIGHT.min(remaining));
-    remaining = remaining.saturating_sub(input);
+    let remaining = total_height.saturating_sub(reserved);
+    let min_input = MIN_INPUT_HEIGHT.min(remaining);
+    let min_queue = if state.is_pending_dock_protected() && desired_queue > 0 {
+        desired_queue
+            .min(2)
+            .min(remaining.saturating_sub(min_input))
+    } else {
+        0
+    };
+    let mut avail = remaining.saturating_sub(min_queue);
+    let input = desired_input.min(avail).max(min_input);
+    avail = avail.saturating_sub(input);
 
-    let completion = desired_completion.min(remaining);
-    remaining = remaining.saturating_sub(completion);
+    let completion = desired_completion.min(avail);
+    avail = avail.saturating_sub(completion);
 
-    let plan_banner = desired_plan_banner.min(remaining);
-    remaining = remaining.saturating_sub(plan_banner);
+    let plan_banner = desired_plan_banner.min(avail);
+    avail = avail.saturating_sub(plan_banner);
 
-    let queue = desired_queue.min(remaining);
+    let extra_queue = desired_queue.saturating_sub(min_queue).min(avail);
+    let queue = min_queue.saturating_add(extra_queue);
     PaneHeights {
         queue,
         completion,

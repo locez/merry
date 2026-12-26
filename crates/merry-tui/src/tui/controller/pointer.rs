@@ -1,7 +1,10 @@
 //! Pointer, click, and mouse-wheel translation for the TUI controller.
 
 use super::{
-    input::{commit_pending_edit_effect, handle_key_action, input_is_auto_submittable_slash},
+    input::{
+        commit_pending_edit_effect, handle_key_action, input_is_auto_submittable_slash,
+        pending_edit_commit_to_effect,
+    },
     pointer_overlay::{overlay_pointer_effect, permission_dock_pointer_effect},
 };
 use crate::tui::{
@@ -97,22 +100,9 @@ fn apply_pending_queue_pointer(
                 return ControllerEffect::None;
             }
             if state.is_editing_pending() {
-                return match state.switch_pending_edit(id) {
-                    Some(crate::tui::state::PendingEditCommit::Update { id, text }) => {
-                        ControllerEffect::UpdatePendingInput {
-                            id,
-                            text,
-                            resume: false,
-                        }
-                    }
-                    Some(crate::tui::state::PendingEditCommit::Remove { id }) => {
-                        ControllerEffect::RemovePendingInput {
-                            id,
-                            resume: Some(false),
-                        }
-                    }
-                    None => ControllerEffect::None,
-                };
+                return state
+                    .switch_pending_edit(id)
+                    .map_or(ControllerEffect::None, pending_edit_commit_to_effect);
             }
             match state.begin_pending_edit(id) {
                 Some(true) => ControllerEffect::SetPendingPaused(true),
@@ -123,17 +113,19 @@ fn apply_pending_queue_pointer(
             let resume = if state.editing_pending_id() == Some(id) {
                 state
                     .cancel_pending_edit()
-                    .map(|paused_before_edit| !paused_before_edit)
+                    .and_then(|paused_before_edit| (!paused_before_edit).then_some(true))
             } else {
                 None
             };
+            state.remove_pending_item_preview(id);
             ControllerEffect::RemovePendingInput { id, resume }
         }
-        PendingQueuePointer::SaveEdit => commit_pending_edit_effect(state, true),
+        PendingQueuePointer::SaveEdit => commit_pending_edit_effect(state),
         PendingQueuePointer::SendAll => {
             if state.is_distilling_handoff() {
                 return ControllerEffect::None;
             }
+            state.unfocus_pending_dock();
             state.follow_latest_if_detached();
             ControllerEffect::FlushPendingInputs
         }
@@ -156,7 +148,7 @@ fn accept_completion_at(
         return ControllerEffect::None;
     }
     state.accept_completion();
-    if slash && input_is_auto_submittable_slash(state) {
+    if slash && !state.is_editing_pending() && input_is_auto_submittable_slash(state) {
         handle_key_action(KeyAction::Submit, state)
     } else {
         ControllerEffect::None
@@ -390,15 +382,11 @@ fn handle_mouse_input_inner(
                     return handle_key_action(KeyAction::TogglePlan, state);
                 }
                 PointerTarget::Composer => {
-                    let effect = if state.is_editing_pending() {
-                        commit_pending_edit_effect(state, true)
-                    } else {
-                        ControllerEffect::None
-                    };
+                    state.unfocus_pending_dock();
                     if position_composer_cursor(state, rects.input, position, false) {
                         state.set_composer_mouse_selecting(true);
                     }
-                    return effect;
+                    return ControllerEffect::None;
                 }
                 PointerTarget::PendingQueue(pointer) => {
                     return apply_pending_queue_pointer(state, pointer);

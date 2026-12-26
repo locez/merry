@@ -335,6 +335,7 @@ impl SettingItem {
             Self::Shortcut(KeyAction::HistorySearch) => "History search",
             Self::Shortcut(KeyAction::ToggleComment) => "Toggle comment",
             Self::Shortcut(KeyAction::OpenCommandPanel) => "Command palette",
+            Self::Shortcut(KeyAction::FocusPendingDock) => "Focus pending dock",
             Self::Shortcut(KeyAction::SendComments) => "Send comments",
         }
     }

@@ -1,4 +1,3 @@
-use crate::tui::input::TextInput;
 use merry::events::{QueuedInputsView, ToolCallId};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -154,14 +153,6 @@ impl QueuePreviewState {
     pub(crate) fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
-}
-
-/// Active inline editor for one pending queue item.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingQueueEditor {
-    pub(crate) id: u64,
-    pub(crate) input: TextInput,
-    pub(crate) paused_before_edit: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

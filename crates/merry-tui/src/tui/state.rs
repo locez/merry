@@ -14,7 +14,9 @@ use clipboard::ClipboardFeedback;
 use lifecycle::StopFeedbackState;
 use merry::events::{AgentRunState, SessionUsage};
 use overlays::OverlayState;
-pub(crate) use pending_queue::PendingEditCommit;
+pub(crate) use pending_queue::{
+    MAX_PENDING_VISIBLE_ITEMS, PendingDockFocus, PendingEditCommit, PendingEditSession,
+};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -25,9 +27,9 @@ pub(crate) use timeline::TIMELINE_REVIEW_IDLE_TIMEOUT;
 pub(crate) use timeline::TimelineAnchor;
 pub(crate) use views::{
     CommandFailure, CommandView, LiveCommandOutput, MAX_EXPANDED_PATCH_LINES, PatchChangeView,
-    PatchLineKind, PatchLineView, PatchOperationView, PendingQueueEditor, QueuePreviewState,
-    SubagentCrewNotice, SubagentCrewNoticeKind, SubagentCrewView, TimelineItem, ToolBatchChild,
-    ToolBatchChildKind, ToolBatchChildStatus, ToolBatchView, ToolOutputPreview,
+    PatchLineKind, PatchLineView, PatchOperationView, QueuePreviewState, SubagentCrewNotice,
+    SubagentCrewNoticeKind, SubagentCrewView, TimelineItem, ToolBatchChild, ToolBatchChildKind,
+    ToolBatchChildStatus, ToolBatchView, ToolOutputPreview,
 };
 
 mod archive_paging;
@@ -95,7 +97,8 @@ pub(crate) struct TuiState {
     input_history: InputHistory,
     history_search: Option<crate::tui::input::HistorySearch>,
     queue_preview: QueuePreviewState,
-    pending_editor: Option<PendingQueueEditor>,
+    pending_edit: Option<PendingEditSession>,
+    pending_dock_focus: PendingDockFocus,
     timeline: Vec<TimelineItem>,
     timeline_versions: Vec<u64>,
     next_timeline_version: u64,
@@ -216,7 +219,8 @@ impl TuiState {
             input_history: InputHistory::default(),
             history_search: None,
             queue_preview: QueuePreviewState::default(),
-            pending_editor: None,
+            pending_edit: None,
+            pending_dock_focus: PendingDockFocus::default(),
             timeline: Vec::new(),
             timeline_versions: Vec::new(),
             next_timeline_version: 1,

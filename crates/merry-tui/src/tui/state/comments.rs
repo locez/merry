@@ -251,6 +251,9 @@ impl TuiState {
         if let Some(title) = self.history_search_title(width) {
             return title;
         }
+        if let Some(title) = self.pending_edit_title() {
+            return title;
+        }
         if !self.comments.is_active() {
             return self.primary_brand_badge().to_owned();
         }

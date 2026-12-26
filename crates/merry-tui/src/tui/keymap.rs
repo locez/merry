@@ -20,6 +20,7 @@ pub(crate) enum KeyAction {
     HistoryPrevious,
     HistoryNext,
     HistorySearch,
+    FocusPendingDock,
     ToggleComment,
     SendComments,
 }
@@ -45,7 +46,7 @@ impl KeyAction {
             Self::HistoryNext => Some("history_next"),
             Self::HistorySearch => Some("history_search"),
             Self::ToggleComment => Some("toggle_comment"),
-            Self::OpenCommandPanel | Self::SendComments => None,
+            Self::OpenCommandPanel | Self::SendComments | Self::FocusPendingDock => None,
         }
     }
 
@@ -184,6 +185,10 @@ impl Default for Keymap {
                 (
                     KeyBinding::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
                     KeyAction::HistorySearch,
+                ),
+                (
+                    KeyBinding::new(KeyCode::Up, KeyModifiers::ALT),
+                    KeyAction::FocusPendingDock,
                 ),
             ],
         }

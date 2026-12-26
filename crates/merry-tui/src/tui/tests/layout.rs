@@ -560,10 +560,14 @@ fn pending_queue_click_to_edit_pauses_auto_send_and_enter_saves_and_resumes() {
     assert_eq!(effect, ControllerEffect::SetPendingPaused(true));
     assert_eq!(state.editing_pending_id(), Some(11));
 
-    // Terminal cursor moves directly onto the edited pending row.
+    // Terminal cursor moves into the main composer with the edit-pending title.
     let (editing_buf, cursor) = render_to_buffer_and_cursor(&state, size.width, size.height);
-    assert_eq!(cursor.y, item_y);
-    assert!(rendered_buffer_text(&editing_buf).contains("editing #1 (paused)"));
+    let rects = crate::tui::render::cockpit_rects(size, &state);
+    let composer_text_rect = crate::tui::render::composer_text_rect(rects.input);
+    assert_eq!(cursor.y, composer_text_rect.y);
+    let editing_text = rendered_buffer_text(&editing_buf);
+    assert!(editing_text.contains("editing #1 (paused)"));
+    assert!(editing_text.contains("Edit pending #1 · Enter saves · Esc cancels"));
 
     // Switching directly from editing item #1 to item #2 saves #1 while staying
     // paused, and pressing Esc on #2 restores the original unpaused state.
