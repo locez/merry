@@ -11,19 +11,19 @@ categories = ["development-tools", "asynchronous"]
 description = "Coding prompts, project rules, tool catalog, permission policy, and subagent orchestration for Merry."
 
 [dependencies]
-merry-core = { path = "../merry-core", version = "0.2.0" }
-merry-llm = { path = "../merry-llm", version = "0.2.0" }
-merry-process = { path = "../merry-process", version = "0.2.0", default-features = false }
-merry-runtime = { path = "../merry-runtime", version = "0.2.0", default-features = false }
-merry-tools = { path = "../merry-tools", version = "0.2.0", default-features = false }
+merry-core = { path = "../merry-core", version = "0.2.1" }
+merry-llm = { path = "../merry-llm", version = "0.2.1" }
+merry-process = { path = "../merry-process", version = "0.2.1", default-features = false }
+merry-runtime = { path = "../merry-runtime", version = "0.2.1", default-features = false }
+merry-tools = { path = "../merry-tools", version = "0.2.1", default-features = false }
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
-merry-llm = { path = "../merry-llm", version = "0.2.0", features = ["test-utils"] }
-merry-runtime = { path = "../merry-runtime", version = "0.2.0", default-features = false, features = ["bash-ast"] }
+merry-llm = { path = "../merry-llm", version = "0.2.1", features = ["test-utils"] }
+merry-runtime = { path = "../merry-runtime", version = "0.2.1", default-features = false, features = ["bash-ast"] }
 schemars.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
