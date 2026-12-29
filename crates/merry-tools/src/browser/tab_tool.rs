@@ -15,7 +15,7 @@ use merry_core::PendingToolCall;
 use merry_runtime::{
     MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PNG_BYTES, RegisteredTool, ToolActionKind,
     ToolBuildError, ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
-    ToolExecutorFuture, UntrustedFence, UserImageInput, fence_untrusted_text,
+    ToolExecutorFuture, UntrustedFence, UserMediaInput, fence_untrusted_text,
     normalize_network_domain,
 };
 use schemars::JsonSchema;
@@ -542,8 +542,8 @@ async fn execute_tab_action(
                                     screenshot_note = format!(
                                         "screenshot: attached {} ({}x{} PNG)",
                                         img.label(),
-                                        img.width(),
-                                        img.height()
+                                        img.width.unwrap_or_default(),
+                                        img.height.unwrap_or_default()
                                     );
                                     attached_image = Some(img);
                                 }
@@ -597,7 +597,7 @@ async fn execute_tab_action(
             let mut outcome = ToolExecutionOutcome::succeeded_json(artifact.to_string())
                 .with_model_text(model_text);
             if let Some(img) = attached_image {
-                outcome = outcome.with_image(img);
+                outcome = outcome.with_media_item(img);
             }
             Ok(outcome)
         }
@@ -905,7 +905,7 @@ async fn eval_value(
         .unwrap_or(Value::Null))
 }
 
-fn decode_png_screenshot(label: &str, raw_b64: &str) -> Result<UserImageInput, String> {
+fn decode_png_screenshot(label: &str, raw_b64: &str) -> Result<UserMediaInput, String> {
     let bytes = STANDARD
         .decode(raw_b64.trim())
         .map_err(|e| format!("invalid screenshot base64: {e}"))?;
@@ -928,5 +928,5 @@ fn decode_png_screenshot(label: &str, raw_b64: &str) -> Result<UserImageInput, S
                 .map_err(|e| format!("failed normalizing screenshot PNG: {e}"))?;
             out.into_inner()
         };
-    UserImageInput::png(label, png_bytes, w, h).map_err(|e| e.to_string())
+    UserMediaInput::png(label, png_bytes, w, h).map_err(|e| e.to_string())
 }

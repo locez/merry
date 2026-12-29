@@ -7,6 +7,8 @@
 //! second coding policy.
 
 mod child_runtime;
+#[cfg(feature = "pdf")]
+mod media_processor;
 mod policy_prompt;
 mod profile_hash;
 mod project_capabilities;
@@ -20,6 +22,8 @@ mod workspace;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "pdf")]
+pub use media_processor::PdfRasterizingMediaProcessor;
 pub use policy_prompt::{
     CODING_AGENT_POLICY_PROMPT, builtin_subagent_role_instructions, coding_subagent_policy_prompt,
 };
@@ -179,6 +183,8 @@ impl CodingAgentProfile {
 
     /// Applies this profile to a runtime builder.
     pub fn apply_to(&self, builder: RuntimeBuilder) -> Result<RuntimeBuilder, RuntimeError> {
+        #[cfg(feature = "pdf")]
+        let builder = builder.media_processor(Arc::new(PdfRasterizingMediaProcessor));
         builder.with_profile(self.runtime_profile.clone())
     }
 

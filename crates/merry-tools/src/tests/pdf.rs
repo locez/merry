@@ -74,33 +74,45 @@ fn make_test_pdf(page_texts: &[&str]) -> Vec<u8> {
 #[test]
 fn read_file_reads_pdf_as_rendered_page_images_and_text_with_page_ranges() {
     let temp = TempWorkspace::new("read-file-pdf");
-    temp.write_bytes(
-        "doc.pdf",
-        &make_test_pdf(&["Page One Alpha", "Page Two Beta", "Page Three Gamma"]),
-    );
+    let doc_bytes = make_test_pdf(&["Page One Alpha", "Page Two Beta", "Page Three Gamma"]);
+    temp.write_bytes("doc.pdf", &doc_bytes);
     let many_pages: Vec<&str> = (0..12).map(|_| "Page").collect();
     temp.write_bytes("long.pdf", &make_test_pdf(&many_pages));
     temp.write_bytes("broken.pdf", b"%PDF-1.4\nnot valid pdf");
+    temp.write_bytes("fake.pdf", b"not a pdf");
     let tools = tools_for(temp.path());
+    let read_pdf = |path: &str, pages: Option<&str>, format| {
+        read_file_blocking(
+            &tools.state,
+            ReadFileInput {
+                path: path.to_owned(),
+                start_line: None,
+                max_lines: None,
+                pages: pages.map(str::to_owned),
+                format,
+            },
+        )
+    };
 
-    // Default format is rendered page images.
-    let rendered = read_file_blocking(
-        &tools.state,
-        ReadFileInput {
-            path: "doc.pdf".to_owned(),
-            start_line: None,
-            max_lines: None,
-            pages: Some("1,3".to_owned()),
-            format: None,
-        },
-    );
+    // Default read without `pages` attaches raw application/pdf directly.
+    let raw = read_outcome(&tools, "doc.pdf");
+    assert_eq!(raw.status(), ToolCallResultStatus::Succeeded);
+    assert_eq!(raw.media()[0].mime_type().as_str(), "application/pdf");
+    assert!(matches!(
+        raw.media()[0].source,
+        merry_runtime::UserMediaSource::FilePath(_)
+    ));
+
+    // Explicit `pages` renders requested pages as PNGs via hayro.
+    let rendered = read_pdf("doc.pdf", Some("1,3"), None);
     assert_eq!(rendered.status(), ToolCallResultStatus::Succeeded);
-    assert_eq!(rendered.images().len(), 2);
-    assert_eq!(rendered.images()[0].label(), "doc.pdf#page=1");
-    assert_eq!(rendered.images()[1].label(), "doc.pdf#page=3");
-    for img in rendered.images() {
-        assert!(img.png_bytes().starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(img.width() > 0 && img.height() > 0);
+    assert_eq!(rendered.media().len(), 2);
+    assert_eq!(rendered.media()[0].label(), "doc.pdf#page=1");
+    assert_eq!(rendered.media()[1].label(), "doc.pdf#page=3");
+    for img in rendered.media() {
+        let bytes = img.inline_bytes().expect("png");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(img.width.unwrap_or(0) > 0 && img.height.unwrap_or(0) > 0);
     }
     let payload = json_content(&rendered);
     assert_eq!(payload["kind"], "pdf_pages");
@@ -108,38 +120,41 @@ fn read_file_reads_pdf_as_rendered_page_images_and_text_with_page_ranges() {
     assert_eq!(payload["rendered_pages"], json!([1, 3]));
 
     // Explicit format="text" extracts text with page headers.
-    let text_mode = read_file_blocking(
-        &tools.state,
-        ReadFileInput {
-            path: "doc.pdf".to_owned(),
-            start_line: None,
-            max_lines: None,
-            pages: Some("2".to_owned()),
-            format: Some(PdfReadFormat::Text),
-        },
-    );
+    let text_mode = read_pdf("doc.pdf", Some("2"), Some(PdfReadFormat::Text));
     assert_eq!(text_mode.status(), ToolCallResultStatus::Succeeded);
-    assert!(text_mode.images().is_empty());
-    let text_content = json_content(&text_mode)["content"]
-        .as_str()
-        .expect("pdf text content")
-        .to_owned();
+    assert!(text_mode.media().is_empty());
+    let text_json = json_content(&text_mode);
+    let text_content = text_json["content"].as_str().expect("pdf text");
     assert!(text_content.contains("--- Page 2 ---"), "{text_content}");
     assert!(text_content.contains("Page Two Beta"), "{text_content}");
     assert!(!text_content.contains("Page One Alpha"), "{text_content}");
 
-    // PDFs over 10 pages require explicit `pages`.
+    // Default >10 page PDF attaches raw; text mode still requires `pages`.
+    assert_eq!(
+        read_outcome(&tools, "long.pdf").status(),
+        ToolCallResultStatus::Succeeded
+    );
+    let long_txt = read_pdf("long.pdf", None, Some(PdfReadFormat::Text));
     assert_failed_json(
-        &read_outcome(&tools, "long.pdf"),
+        &long_txt,
         ERROR_INVALID_ARGUMENTS,
         Some("long.pdf"),
         temp.path(),
     );
+    let fake = read_outcome(&tools, "fake.pdf");
+    assert_failed_json(&fake, ERROR_INVALID_DOCUMENT, Some("fake.pdf"), temp.path());
+    let broken = read_pdf("broken.pdf", Some("1"), None);
     assert_failed_json(
-        &read_outcome(&tools, "broken.pdf"),
+        &broken,
         ERROR_INVALID_DOCUMENT,
         Some("broken.pdf"),
         temp.path(),
+    );
+    assert_eq!(
+        crate::render_pdf_bytes_to_png_pages(&doc_bytes, 2)
+            .unwrap()
+            .len(),
+        2
     );
     assert_eq!(parse_page_range("1-2,4", 5).expect("range"), vec![0, 1, 3]);
     assert!(parse_page_range("5-2", 5).is_err());

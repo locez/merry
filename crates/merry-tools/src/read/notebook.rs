@@ -4,7 +4,7 @@ use std::{fmt::Write as _, fs};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use merry_runtime::{
-    MAX_USER_IMAGE_TOTAL_PNG_BYTES, MAX_USER_IMAGES, ToolExecutionOutcome, UserImageInput,
+    MAX_USER_IMAGE_TOTAL_PNG_BYTES, MAX_USER_IMAGES, ToolExecutionOutcome, UserMediaInput,
 };
 use serde::{Deserialize, de::IgnoredAny};
 
@@ -219,7 +219,7 @@ pub(super) fn read_resolved_notebook(
 
     let mut outcome = slice_text_outcome(relative, &state.rendered, start_line, max_lines, limits);
     if !state.images.is_empty() {
-        outcome = outcome.with_images(state.images);
+        outcome = outcome.with_media(state.images);
     }
     Ok(outcome)
 }
@@ -227,7 +227,7 @@ pub(super) fn read_resolved_notebook(
 struct NotebookRenderState<'a> {
     relative: &'a ValidatedToolPath,
     rendered: String,
-    images: Vec<UserImageInput>,
+    images: Vec<UserMediaInput>,
     total_png_bytes: usize,
 }
 
@@ -321,14 +321,12 @@ impl NotebookRenderState<'_> {
             is_cancelled,
         ) {
             Ok(normalized) => {
-                if self
-                    .total_png_bytes
-                    .saturating_add(normalized.png_bytes.len())
+                if self.total_png_bytes.saturating_add(normalized.bytes.len())
                     > MAX_USER_IMAGE_TOTAL_PNG_BYTES
                 {
                     let _ = writeln!(
                         self.rendered,
-                        "[output:image omitted: combined PNG attachment limit exceeded]"
+                        "[output:image omitted: combined image attachment limit exceeded]"
                     );
                     return Ok(());
                 }
@@ -337,19 +335,18 @@ impl NotebookRenderState<'_> {
                     "{}#cell={cell_num}-img={cell_img_idx}",
                     self.relative.display
                 );
-                if let Ok(input) = UserImageInput::png(
-                    &label,
-                    normalized.png_bytes,
-                    normalized.width,
-                    normalized.height,
-                ) {
-                    self.total_png_bytes =
-                        self.total_png_bytes.saturating_add(input.png_bytes().len());
+                if let Ok(mut input) =
+                    UserMediaInput::from_bytes(&label, normalized.mime_type, normalized.bytes)
+                {
+                    input.width = Some(normalized.width);
+                    input.height = Some(normalized.height);
+                    self.total_png_bytes = self
+                        .total_png_bytes
+                        .saturating_add(input.inline_bytes().map_or(0, <[u8]>::len));
                     let _ = writeln!(
                         self.rendered,
                         "[output:image attached: {label} ({}x{})]",
-                        input.width(),
-                        input.height()
+                        normalized.width, normalized.height
                     );
                     self.images.push(input);
                 }

@@ -208,3 +208,43 @@ fn parent_builder_rejects_ambiguous_model_roles() {
         CodingModelRoleConfigError::PrimaryRole
     ));
 }
+
+#[cfg(feature = "pdf")]
+#[tokio::test(flavor = "current_thread")]
+async fn coding_runtime_wires_pdf_rasterizing_media_processor() {
+    use merry_llm::{testing::FakeModelProvider, *};
+    use merry_runtime::{UserMediaInput, UserMessageInput};
+    let tmp = tempfile::tempdir().unwrap();
+    let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 20 20]>>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000052 00000 n \n0000000101 00000 n \ntrailer<</Size 4/Root 1 0 R>>\nstartxref\n162\n%%EOF\n";
+    let base = ModelCapabilities::new(true, true, true, true, None, None).unwrap();
+    let (sid, mdl) = (SessionId::new("pdf").unwrap(), ModelName::new("m").unwrap());
+    let mime = merry_core::MimeType::new("application/pdf").unwrap();
+    for (mods, expect) in [
+        (&["text", "image"][..], "image/png"),
+        (&["text", "image", "pdf"], "application/pdf"),
+    ] {
+        let mc = MediaCapabilities {
+            input_modalities: ModelModalities::from_labels(mods.iter().copied()).unwrap(),
+            ..Default::default()
+        };
+        let resp = ModelResponse::new(vec![ModelOutput::text("ok")], FinishReason::Stop, None);
+        let caps = base.clone().with_media(mc);
+        let p = Arc::new(FakeModelProvider::with_capabilities(
+            vec![Ok(ModelEvent::Completed { response: resp })],
+            caps,
+        ));
+        let inp = CodingRuntimeInput::read_only(sid.clone(), tmp.path(), p.clone(), mdl.clone());
+        let rt = CodingRuntimeBuilder::for_command_generation(inp)
+            .build()
+            .unwrap();
+        let m = UserMediaInput::from_bytes("a.pdf", mime.clone(), pdf.to_vec()).unwrap();
+        let msg = UserMessageInput::new("hi", vec![m]).unwrap();
+        let step = StepInput::from_user_messages([msg]).unwrap();
+        super::run_turn(rt.runtime(), step, StepContext::default(), rt.loop_config())
+            .await
+            .unwrap();
+        let reqs = p.recorded_requests();
+        let mut media = reqs[0].messages().iter().flat_map(|x| x.content().media());
+        assert_eq!(media.next().unwrap().mime_type.as_str(), expect);
+    }
+}

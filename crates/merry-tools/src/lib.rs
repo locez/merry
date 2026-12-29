@@ -50,6 +50,8 @@ pub use patch::envelope::{
     WorkspacePatchOperationKind, WorkspacePatchSuccess, WorkspacePatchSuccessChange,
     WorkspacePatchSuccessLine, WorkspacePatchSuccessLineKind,
 };
+#[cfg(feature = "pdf")]
+pub use read::render_pdf_bytes_to_png_pages;
 pub use read::{WorkspaceReadImageSuccess, WorkspaceReadPdfPagesSuccess};
 pub use registry::WorkspaceTools;
 pub use web_fetch::{WEB_FETCH_TOOL, WebFetchConfig, WebFetchTool};

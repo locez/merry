@@ -13,7 +13,7 @@ use hayro::{
     vello_cpu::color::palette::css::WHITE,
 };
 use merry_runtime::{
-    MAX_USER_IMAGE_TOTAL_PNG_BYTES, MAX_USER_IMAGES, ToolExecutionOutcome, UserImageInput,
+    MAX_USER_IMAGE_TOTAL_PNG_BYTES, MAX_USER_IMAGES, ToolExecutionOutcome, UserMediaInput,
 };
 
 use crate::{
@@ -32,13 +32,11 @@ use crate::{
         },
         input::PdfReadFormat,
         ooxml::MAX_EXTRACTED_TEXT_BYTES,
-        pdf::{PdfReadRequest, WorkspaceReadPdfPagesSuccess},
+        pdf::{MAX_PDF_BYTES, PdfReadRequest, WorkspaceReadPdfPagesSuccess},
         slice_text_outcome,
     },
 };
 
-/// Maximum PDF file size accepted by `read_file` (50 MiB).
-const MAX_PDF_BYTES: usize = 50 * 1024 * 1024;
 /// Maximum page count automatically read when `pages` is omitted.
 const PDF_AUTO_READ_THRESHOLD: usize = 10;
 /// Maximum number of PDF pages returned by one `read_file` call.
@@ -102,14 +100,28 @@ pub(super) fn read_resolved_pdf(
     let page_indices = resolve_page_indices(request.pages, total_pages)?;
 
     match request.format {
-        PdfReadFormat::Image => render_pdf_pages_outcome(
-            relative,
-            pages,
-            total_pages,
-            &page_indices,
-            source_bytes,
-            is_cancelled,
-        ),
+        PdfReadFormat::Image => {
+            let attached = render_pages(&relative.display, pages, &page_indices, is_cancelled)?;
+            let total_png_bytes = attached
+                .iter()
+                .filter_map(|m| m.inline_bytes().map(<[u8]>::len))
+                .sum();
+            let payload = WorkspaceReadPdfPagesSuccess {
+                ok: true,
+                tool: READ_FILE_TOOL.to_owned(),
+                kind: "pdf_pages".to_owned(),
+                path: relative.display.clone(),
+                total_pages,
+                rendered_pages: page_indices.iter().map(|i| i + 1).collect(),
+                source_bytes,
+                total_png_bytes,
+            };
+            Ok(ToolExecutionOutcome::succeeded_json(
+                serde_json::to_string(&payload).expect("read_file pdf envelope serializes"),
+            )
+            .with_model_text(pdf_pages_model_text(&payload))
+            .with_media(attached))
+        }
         PdfReadFormat::Text => {
             let text = extract_pdf_pages_text(pages, &page_indices, is_cancelled)?;
             Ok(slice_text_outcome(
@@ -221,14 +233,33 @@ pub(crate) fn parse_page_range(spec: &str, page_count: usize) -> Result<Vec<usiz
     Ok(pages)
 }
 
-fn render_pdf_pages_outcome<'a>(
-    relative: &ValidatedToolPath,
+/// Renders up to `max_pages` (capped at [`MAX_USER_IMAGES`]) of raw PDF bytes into PNG page inputs.
+pub fn render_pdf_bytes_to_png_pages(
+    pdf_bytes: &[u8],
+    max_pages: usize,
+) -> Result<Vec<UserMediaInput>, String> {
+    if pdf_bytes.len() > MAX_PDF_BYTES {
+        return Err("PDF file exceeds the 50 MiB limit".to_owned());
+    }
+    let pdf = Pdf::new(Arc::new(pdf_bytes.to_vec()))
+        .map_err(|e| format!("could not open PDF document: {e:?}"))?;
+    if pdf.pages().is_empty() {
+        return Err("PDF document has no pages".to_owned());
+    }
+    let indices: Vec<usize> =
+        (0..max_pages.min(PDF_MAX_PAGES_PER_READ).min(pdf.pages().len())).collect();
+    render_pages("document.pdf", pdf.pages(), &indices, &|| false).map_err(|e| match e {
+        BlockingToolError::Cancelled => "PDF rendering cancelled".to_owned(),
+        BlockingToolError::Domain(d) => d.message,
+    })
+}
+
+fn render_pages<'a>(
+    label_prefix: &str,
     pages: &'a [hayro::hayro_syntax::page::Page<'a>],
-    total_pages: usize,
     page_indices: &[usize],
-    source_bytes: usize,
     is_cancelled: &dyn Fn() -> bool,
-) -> Result<ToolExecutionOutcome, BlockingToolError> {
+) -> Result<Vec<UserMediaInput>, BlockingToolError> {
     let cache = RenderCache::new();
     let interpreter_settings = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
@@ -236,8 +267,6 @@ fn render_pdf_pages_outcome<'a>(
         (MAX_USER_IMAGE_TOTAL_PNG_BYTES / page_indices.len().max(1)).min(MAX_PDF_PAGE_PNG_BYTES);
 
     let mut attached_images = Vec::with_capacity(page_indices.len());
-    let mut rendered_pages = Vec::with_capacity(page_indices.len());
-    let mut total_png_bytes = 0usize;
 
     for &page_idx in page_indices {
         if is_cancelled() {
@@ -300,34 +329,17 @@ fn render_pdf_pages_outcome<'a>(
         };
 
         let page_number = page_idx + 1;
-        total_png_bytes = total_png_bytes.saturating_add(png_bytes.len());
-        let label = format!("{}#page={page_number}", relative.display);
-        let image = UserImageInput::png(&label, png_bytes, final_w, final_h).map_err(|error| {
+        let label = format!("{label_prefix}#page={page_number}");
+        let image = UserMediaInput::png(&label, png_bytes, final_w, final_h).map_err(|error| {
             DomainError::new(
                 ERROR_INVALID_DOCUMENT,
                 format!("rendered PDF page {page_number} failed image validation: {error}"),
             )
         })?;
         attached_images.push(image);
-        rendered_pages.push(page_number);
     }
 
-    let payload = WorkspaceReadPdfPagesSuccess {
-        ok: true,
-        tool: READ_FILE_TOOL.to_owned(),
-        kind: "pdf_pages".to_owned(),
-        path: relative.display.clone(),
-        total_pages,
-        rendered_pages,
-        source_bytes,
-        total_png_bytes,
-    };
-
-    Ok(ToolExecutionOutcome::succeeded_json(
-        serde_json::to_string(&payload).expect("read_file pdf envelope serializes"),
-    )
-    .with_model_text(pdf_pages_model_text(&payload))
-    .with_images(attached_images))
+    Ok(attached_images)
 }
 
 /// Computes a safe uniform scale factor from PDF points (72 DPI) that targets

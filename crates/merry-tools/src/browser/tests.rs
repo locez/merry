@@ -317,10 +317,10 @@ async fn browser_tab_and_network_work_with_cdp_events_screenshots_and_ssrf() {
         .await
         .expect("snapshot succeeds");
     assert_eq!(snapshot.status(), ToolCallResultStatus::Succeeded);
-    assert_eq!(snapshot.images().len(), 1);
-    assert_eq!(snapshot.images()[0].label(), "browser-snapshot.png");
-    assert_eq!(snapshot.images()[0].width(), 3);
-    assert_eq!(snapshot.images()[0].height(), 2);
+    assert_eq!(snapshot.media().len(), 1);
+    assert_eq!(snapshot.media()[0].label(), "browser-snapshot.png");
+    assert_eq!(snapshot.media()[0].width, Some(3));
+    assert_eq!(snapshot.media()[0].height, Some(2));
 
     // 5. Network list & details handle lenient CDP requestId seamlessly!
     let listed = net_tool

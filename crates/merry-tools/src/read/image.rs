@@ -7,9 +7,10 @@ use image::{
     AnimationDecoder, DynamicImage, GenericImageView, ImageFormat, ImageReader,
     imageops::FilterType,
 };
+use merry_core::MimeType;
 use merry_runtime::{
     MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PIXELS, MAX_USER_IMAGE_PNG_BYTES,
-    ToolExecutionOutcome, UserImageInput,
+    ToolExecutionOutcome, UserMediaInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -130,7 +131,7 @@ impl WorkspaceReadImageSuccess {
             )
         } else {
             format!(
-                "{}: {} image ({}x{}, {} bytes source, {} bytes PNG attached)",
+                "{}: {} image ({}x{}, {} bytes source, {} bytes attached)",
                 self.path,
                 self.source_format,
                 self.width,
@@ -233,14 +234,12 @@ pub(super) fn read_resolved_image(
         is_cancelled,
     )?;
 
-    let png_byte_len = normalized.png_bytes.len();
-    let image_input = UserImageInput::png(
-        &relative.display,
-        normalized.png_bytes,
-        normalized.width,
-        normalized.height,
-    )
-    .map_err(|error| DomainError::new(ERROR_INVALID_IMAGE, error.to_string()))?;
+    let attached_byte_len = normalized.bytes.len();
+    let mut media_input =
+        UserMediaInput::from_bytes(&relative.display, normalized.mime_type, normalized.bytes)
+            .map_err(|error| DomainError::new(ERROR_INVALID_IMAGE, error.to_string()))?;
+    media_input.width = Some(normalized.width);
+    media_input.height = Some(normalized.height);
 
     if is_cancelled() {
         return Err(BlockingToolError::Cancelled);
@@ -260,23 +259,24 @@ pub(super) fn read_resolved_image(
         height: normalized.height,
         resized,
         source_bytes,
-        png_bytes: png_byte_len,
+        png_bytes: attached_byte_len,
     };
 
     Ok(ToolExecutionOutcome::succeeded_json(
         serde_json::to_string(&payload).expect("read_file image envelope serializes"),
     )
     .with_model_text(payload.model_text())
-    .with_image(image_input))
+    .with_media_item(media_input))
 }
 
 pub(super) struct NormalizedImage {
     pub(super) source_format: &'static str,
+    pub(super) mime_type: MimeType,
     pub(super) source_width: u32,
     pub(super) source_height: u32,
     pub(super) width: u32,
     pub(super) height: u32,
-    pub(super) png_bytes: Vec<u8>,
+    pub(super) bytes: Vec<u8>,
 }
 
 /// Validates, decodes, and normalizes encoded PNG/JPEG/GIF/WebP bytes into a
@@ -325,13 +325,13 @@ pub(super) fn normalize_encoded_image(
         return Err(BlockingToolError::Cancelled);
     }
 
-    let decoded = decode_image(&bytes, format)?;
+    let (decoded, is_animated) = decode_image(&bytes, format)?;
     let (source_width, source_height) = decoded.dimensions();
     validate_decode_dimensions(source_width, source_height)?;
 
-    let (png_bytes, width, height) = encode_under_budget(
+    let (bytes, mime_type, width, height) = encode_under_budget(
         &decoded,
-        Some((bytes, format)),
+        Some((bytes, format, is_animated)),
         max_bytes,
         max_side_px,
         max_pixels,
@@ -340,11 +340,12 @@ pub(super) fn normalize_encoded_image(
 
     Ok(NormalizedImage {
         source_format,
+        mime_type,
         source_width,
         source_height,
         width,
         height,
-        png_bytes,
+        bytes,
     })
 }
 
@@ -358,14 +359,15 @@ pub(super) fn encode_dynamic_image_under_budget(
     max_pixels: u64,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(Vec<u8>, u32, u32), BlockingToolError> {
-    encode_under_budget(
+    let (bytes, _, w, h) = encode_under_budget(
         decoded,
         None,
         max_bytes,
         max_side_px,
         max_pixels,
         is_cancelled,
-    )
+    )?;
+    Ok((bytes, w, h))
 }
 
 fn validate_decode_dimensions(width: u32, height: u32) -> Result<(), DomainError> {
@@ -389,7 +391,10 @@ fn validate_decode_dimensions(width: u32, height: u32) -> Result<(), DomainError
     Ok(())
 }
 
-fn decode_image(bytes: &[u8], format: SupportedRasterFormat) -> Result<DynamicImage, DomainError> {
+fn decode_image(
+    bytes: &[u8],
+    format: SupportedRasterFormat,
+) -> Result<(DynamicImage, bool), DomainError> {
     if format == SupportedRasterFormat::Gif {
         let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(|error| {
             DomainError::new(
@@ -397,8 +402,8 @@ fn decode_image(bytes: &[u8], format: SupportedRasterFormat) -> Result<DynamicIm
                 format!("could not decode gif image: {error}"),
             )
         })?;
-        let frame = decoder
-            .into_frames()
+        let mut frames = decoder.into_frames();
+        let frame = frames
             .next()
             .transpose()
             .map_err(|error| {
@@ -408,37 +413,42 @@ fn decode_image(bytes: &[u8], format: SupportedRasterFormat) -> Result<DynamicIm
                 )
             })?
             .ok_or_else(|| DomainError::new(ERROR_INVALID_IMAGE, "gif image contains no frames"))?;
-        Ok(DynamicImage::ImageRgba8(frame.into_buffer()))
+        let is_animated = frames.next().is_some();
+        Ok((DynamicImage::ImageRgba8(frame.into_buffer()), is_animated))
     } else {
         let label = format.as_str();
-        image::load_from_memory_with_format(bytes, format.image_format()).map_err(|error| {
-            DomainError::new(
-                ERROR_INVALID_IMAGE,
-                format!("could not decode {label} image: {error}"),
-            )
-        })
+        let img =
+            image::load_from_memory_with_format(bytes, format.image_format()).map_err(|error| {
+                DomainError::new(
+                    ERROR_INVALID_IMAGE,
+                    format!("could not decode {label} image: {error}"),
+                )
+            })?;
+        Ok((img, false))
     }
 }
 
 fn encode_under_budget(
     decoded: &DynamicImage,
-    original: Option<(Vec<u8>, SupportedRasterFormat)>,
+    original: Option<(Vec<u8>, SupportedRasterFormat, bool)>,
     max_bytes: usize,
     max_side_px: u32,
     max_pixels: u64,
     is_cancelled: &dyn Fn() -> bool,
-) -> Result<(Vec<u8>, u32, u32), BlockingToolError> {
+) -> Result<(Vec<u8>, MimeType, u32, u32), BlockingToolError> {
     let (orig_w, orig_h) = decoded.dimensions();
     let exceeds_caps = orig_w > max_side_px
         || orig_h > max_side_px
         || u64::from(orig_w) * u64::from(orig_h) > max_pixels;
 
-    if let Some((original_bytes, SupportedRasterFormat::Png)) = original
+    if let Some((original_bytes, format, is_animated)) = original
+        && !is_animated
         && !exceeds_caps
         && original_bytes.len() <= max_bytes
-        && png_has_complete_chunks(&original_bytes)
+        && (format != SupportedRasterFormat::Png || png_has_complete_chunks(&original_bytes))
     {
-        return Ok((original_bytes, orig_w, orig_h));
+        let mime = MimeType::from_extension(format.as_str()).expect("static image mime");
+        return Ok((original_bytes, mime, orig_w, orig_h));
     }
 
     let original_max_side = orig_w.max(orig_h);
@@ -474,7 +484,12 @@ fn encode_under_budget(
             })?;
 
         if buf.len() <= max_bytes {
-            return Ok((buf, w, h));
+            return Ok((
+                buf,
+                MimeType::new("image/png").expect("static png mime"),
+                w,
+                h,
+            ));
         }
 
         if max_side <= MIN_EMBEDDED_IMAGE_DIMENSION {

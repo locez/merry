@@ -201,9 +201,13 @@ async fn read_file_image_attaches_normalized_png_to_model_continuation_and_persi
             .expect("model text")
             .contains("assets/mockup.webp: webp image (4x3,")
     );
-    assert_eq!(model_result.images().len(), 1);
-    let attached = &model_result.images()[0];
-    assert_eq!(attached.label(), "assets/mockup.webp");
-    assert_eq!((attached.width(), attached.height()), (4, 3));
-    assert!(attached.png_bytes().starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(model_result.media().len(), 1);
+    let attached = &model_result.media()[0];
+    assert_eq!(attached.label, "assets/mockup.webp");
+    assert_eq!(attached.mime_type.as_str(), "image/webp");
+    assert_eq!((attached.width, attached.height), (Some(4), Some(3)));
+    assert!(matches!(
+        &attached.source,
+        merry_llm::ModelMediaSource::InlineBytes { bytes } if bytes.as_ref() == webp_bytes.as_slice()
+    ));
 }

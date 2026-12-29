@@ -3,13 +3,15 @@ use crate::{
     registry::{DEFAULT_SEARCH_LIMIT, McpRegistry},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::{DynamicImage, GenericImageView, ImageReader, imageops::FilterType};
-use merry_core::{ErrorInfo, PendingToolCall, ToolInputSchema, ToolName, ToolSpec};
+use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, imageops::FilterType};
+use merry_core::{
+    ErrorInfo, MediaKind, MimeType, PendingToolCall, ToolInputSchema, ToolName, ToolSpec,
+};
 use merry_runtime::{
     MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PIXELS, MAX_USER_IMAGE_PNG_BYTES,
     MAX_USER_IMAGE_TOTAL_PNG_BYTES, MAX_USER_IMAGES, RegisteredTool, ToolActionKind,
     ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
-    ToolExecutorFuture, UserImageInput, user_image_label,
+    ToolExecutorFuture, UserMediaInput, user_image_label,
 };
 use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
 use schemars::{JsonSchema, schema_for};
@@ -206,10 +208,10 @@ pub(crate) fn mcp_call_result_to_outcome(
     raw_tool_name: &str,
     result: CallToolResult,
 ) -> ToolExecutionOutcome {
-    let images = extract_mcp_images(&result.content);
+    let media = extract_mcp_media(&result.content);
     let is_error = result.is_error.unwrap_or(false);
     if is_error {
-        return failed_outcome(server_id, raw_tool_name, result).with_images(images);
+        return failed_outcome(server_id, raw_tool_name, result).with_media(media);
     }
 
     let source = format!("mcp_call:{server_id}/{raw_tool_name}");
@@ -222,13 +224,13 @@ pub(crate) fn mcp_call_result_to_outcome(
         .to_string();
         return ToolExecutionOutcome::succeeded_json(raw.clone())
             .with_untrusted_model_text(&source, &raw)
-            .with_images(images);
+            .with_media(media);
     }
 
     let text = joined_mcp_text(&result.content);
-    if text.trim().is_empty() && !images.is_empty() {
-        let placeholder = format!("[MCP tool returned {} image(s)]", images.len());
-        return ToolExecutionOutcome::succeeded_text(placeholder).with_images(images);
+    if text.trim().is_empty() && !media.is_empty() {
+        let placeholder = format!("[MCP tool returned {} media item(s)]", media.len());
+        return ToolExecutionOutcome::succeeded_text(placeholder).with_media(media);
     }
     let body = if text.trim().is_empty() {
         json!({
@@ -242,7 +244,7 @@ pub(crate) fn mcp_call_result_to_outcome(
     };
     ToolExecutionOutcome::succeeded_text(body.clone())
         .with_untrusted_model_text(&source, &body)
-        .with_images(images)
+        .with_media(media)
 }
 
 fn failed_outcome(
@@ -358,56 +360,76 @@ fn strip_inline_data_image_uris(input: &str) -> String {
     output
 }
 
-fn extract_mcp_images(content: &[ContentBlock]) -> Vec<UserImageInput> {
-    let mut images = Vec::new();
-    let mut total_png_bytes = 0usize;
+fn extract_mcp_media(content: &[ContentBlock]) -> Vec<UserMediaInput> {
+    let mut media = Vec::new();
+    let mut total_bytes = 0usize;
     for item in content {
-        if images.len() >= MAX_USER_IMAGES || total_png_bytes >= MAX_USER_IMAGE_TOTAL_PNG_BYTES {
+        if media.len() >= MAX_USER_IMAGES || total_bytes >= MAX_USER_IMAGE_TOTAL_PNG_BYTES {
             break;
         }
-        let raw_b64 = match item {
-            ContentBlock::Image(image) => Some(image.data.as_str()),
-            ContentBlock::Resource(embedded) => match &embedded.resource {
+        let max_bytes = MAX_USER_IMAGE_PNG_BYTES
+            .min(MAX_USER_IMAGE_TOTAL_PNG_BYTES.saturating_sub(total_bytes));
+        let (is_img, mime, b64) = match item {
+            ContentBlock::Image(i) => (true, "", i.data.as_str()),
+            ContentBlock::Audio(a) => (false, a.mime_type.as_str(), a.data.as_str()),
+            ContentBlock::Resource(r) => match &r.resource {
                 ResourceContents::BlobResourceContents {
                     blob,
-                    mime_type: Some(mime),
+                    mime_type: Some(m),
                     ..
-                } if mime.starts_with("image/") => Some(blob.as_str()),
-                _ => None,
+                } if m.starts_with("image/") || m.starts_with("audio/") => {
+                    (m.starts_with("image/"), m.as_str(), blob.as_str())
+                }
+                _ => continue,
             },
-            _ => None,
+            _ => continue,
         };
-        let Some(raw_b64) = raw_b64 else {
-            continue;
+        let idx = media.len() + 1;
+        let extracted = if is_img {
+            let lbl = user_image_label(idx).expect("bounded 1-based image index");
+            decode_and_normalize_mcp_image(&lbl, b64, max_bytes)
+        } else {
+            decode_mcp_audio(&format!("[Audio #{idx}]"), mime, b64, max_bytes)
         };
-        let max_png_bytes = MAX_USER_IMAGE_PNG_BYTES
-            .min(MAX_USER_IMAGE_TOTAL_PNG_BYTES.saturating_sub(total_png_bytes));
-        let label = user_image_label(images.len() + 1).expect("bounded 1-based image index");
-        if let Some(image) = decode_and_normalize_mcp_image(&label, raw_b64, max_png_bytes) {
-            total_png_bytes = total_png_bytes.saturating_add(image.png_bytes().len());
-            images.push(image);
+        if let Some(item) = extracted {
+            total_bytes = total_bytes.saturating_add(item.inline_bytes().map_or(0, <[u8]>::len));
+            media.push(item);
         }
     }
-    images
+    media
+}
+
+fn decode_bounded_base64(raw_b64: &str, max_decoded: usize) -> Option<Vec<u8>> {
+    let t = raw_b64.trim();
+    let p = t
+        .strip_prefix("data:")
+        .and_then(|r| r.split_once(";base64,"))
+        .map_or(t, |(_, d)| d);
+    let cleaned: String = p.chars().filter(|ch| !ch.is_whitespace()).collect();
+    (cleaned.len() <= max_decoded.div_ceil(3).saturating_mul(4))
+        .then(|| STANDARD.decode(cleaned).ok())
+        .flatten()
+        .filter(|b| b.len() <= max_decoded)
+}
+
+fn decode_mcp_audio(lbl: &str, mime: &str, b64: &str, max: usize) -> Option<UserMediaInput> {
+    let mime = MimeType::new(mime.split(';').next()?.trim()).ok()?;
+    (mime.media_kind() == MediaKind::Audio)
+        .then(|| decode_bounded_base64(b64, max))?
+        .and_then(|bytes| UserMediaInput::from_bytes(lbl, mime, bytes).ok())
 }
 
 fn decode_and_normalize_mcp_image(
     label: &str,
     raw_b64: &str,
-    max_png_bytes: usize,
-) -> Option<UserImageInput> {
-    let trimmed = raw_b64.trim();
-    let payload = trimmed
-        .strip_prefix("data:")
-        .and_then(|rest| rest.split_once(";base64,"))
-        .map_or(trimmed, |(_, data)| data);
-    let cleaned: String = payload.chars().filter(|ch| !ch.is_whitespace()).collect();
-    let decoded = STANDARD.decode(cleaned).ok()?;
-    let (header_w, header_h) = ImageReader::new(Cursor::new(&decoded))
+    max_bytes: usize,
+) -> Option<UserMediaInput> {
+    let decoded = decode_bounded_base64(raw_b64, MAX_USER_IMAGE_TOTAL_PNG_BYTES)?;
+    let reader = ImageReader::new(Cursor::new(&decoded))
         .with_guessed_format()
-        .ok()?
-        .into_dimensions()
         .ok()?;
+    let guessed_format = reader.format();
+    let (header_w, header_h) = reader.into_dimensions().ok()?;
     let header_pixels = u64::from(header_w).checked_mul(u64::from(header_h))?;
     if header_w == 0 || header_h == 0 || header_pixels > MAX_MCP_IMAGE_DECODE_PIXELS {
         return None;
@@ -423,11 +445,20 @@ fn decode_and_normalize_mcp_image(
         && orig_h <= MAX_USER_IMAGE_DIMENSION
         && u64::from(orig_w) * u64::from(orig_h) <= MAX_USER_IMAGE_PIXELS;
 
+    let native_mime = guessed_format
+        .filter(|f| {
+            matches!(
+                f,
+                ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
+            )
+        })
+        .and_then(|f| MimeType::new(f.to_mime_type()).ok());
     if fits_caps
-        && decoded.starts_with(b"\x89PNG\r\n\x1a\n")
-        && decoded.len() <= max_png_bytes
-        && let Ok(input) = UserImageInput::png(label, decoded, orig_w, orig_h)
+        && decoded.len() <= max_bytes
+        && let Some(mime) = native_mime
+        && let Ok(mut input) = UserMediaInput::from_bytes(label, mime, decoded)
     {
+        (input.width, input.height) = (Some(orig_w), Some(orig_h));
         return Some(input);
     }
 
@@ -447,14 +478,14 @@ fn decode_and_normalize_mcp_image(
         };
         let (width, height) = scaled.dimensions();
         let mut cursor = Cursor::new(Vec::new());
-        scaled.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
+        scaled.write_to(&mut cursor, ImageFormat::Png).ok()?;
         let png_bytes = cursor.into_inner();
-        if png_bytes.len() <= max_png_bytes
+        if png_bytes.len() <= max_bytes
             && width <= MAX_USER_IMAGE_DIMENSION
             && height <= MAX_USER_IMAGE_DIMENSION
             && u64::from(width) * u64::from(height) <= MAX_USER_IMAGE_PIXELS
         {
-            return UserImageInput::png(label, png_bytes, width, height).ok();
+            return UserMediaInput::png(label, png_bytes, width, height).ok();
         }
         if max_side <= MIN_MCP_IMAGE_DIMENSION {
             return None;
@@ -507,10 +538,36 @@ mod tests {
             outcome.content(),
             &ToolOutput::text("captured <data-image-omitted> done")
         );
-        assert_eq!(outcome.images().len(), 1);
-        assert_eq!(outcome.images()[0].label(), "[Image #1]");
-        assert_eq!(outcome.images()[0].width(), 2);
-        assert_eq!(outcome.images()[0].height(), 2);
+        assert_eq!(outcome.media().len(), 1);
+        assert_eq!(outcome.media()[0].label(), "[Image #1]");
+        assert_eq!(outcome.media()[0].mime_type().as_str(), "image/png");
+        assert_eq!(
+            (outcome.media()[0].width, outcome.media()[0].height),
+            (Some(2), Some(2))
+        );
+    }
+
+    #[test]
+    fn preserves_native_jpeg_and_extracts_audio_blocks() {
+        let mut jpg = Vec::new();
+        DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3])))
+            .write_to(&mut Cursor::new(&mut jpg), image::ImageFormat::Jpeg)
+            .expect("jpeg");
+        let wav = b"RIFF\x24\x00\x00\x00WAVEfmt ";
+        let out = mcp_call_result_to_outcome(
+            "media",
+            "capture",
+            CallToolResult::success(vec![
+                ContentBlock::image(STANDARD.encode(&jpg), "image/jpeg"),
+                ContentBlock::audio(STANDARD.encode(wav), "audio/wav"),
+                ContentBlock::audio(STANDARD.encode(b"not wav"), "audio/wav"),
+            ]),
+        );
+        assert_eq!(out.media().len(), 2);
+        assert_eq!(out.media()[0].mime_type().as_str(), "image/jpeg");
+        assert_eq!(out.media()[0].inline_bytes(), Some(jpg.as_slice()));
+        assert_eq!(out.media()[1].mime_type().as_str(), "audio/wav");
+        assert_eq!(out.media()[1].inline_bytes(), Some(wav.as_slice()));
     }
 
     #[test]
@@ -524,7 +581,7 @@ mod tests {
         );
 
         assert_eq!(outcome.status(), ToolCallResultStatus::Failed);
-        assert_eq!(outcome.images().len(), 1);
+        assert_eq!(outcome.media().len(), 1);
     }
 
     #[test]
@@ -538,17 +595,15 @@ mod tests {
         );
 
         assert_eq!(outcome.status(), ToolCallResultStatus::Succeeded);
-        assert_eq!(outcome.images().len(), 1);
+        assert_eq!(outcome.media().len(), 1);
         assert!(
             outcome.model_content().is_none(),
             "image-only synthetic placeholder must not be fenced"
         );
-        let attached = &outcome.images()[0];
-        assert!(attached.width() <= MAX_USER_IMAGE_DIMENSION);
-        assert!(attached.height() <= MAX_USER_IMAGE_DIMENSION);
-        assert!(
-            u64::from(attached.width()) * u64::from(attached.height()) <= MAX_USER_IMAGE_PIXELS
-        );
+        let attached = &outcome.media()[0];
+        let (w, h) = (attached.width.expect("w"), attached.height.expect("h"));
+        assert!(w <= MAX_USER_IMAGE_DIMENSION && h <= MAX_USER_IMAGE_DIMENSION);
+        assert!(u64::from(w) * u64::from(h) <= MAX_USER_IMAGE_PIXELS);
     }
 
     #[test]

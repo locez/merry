@@ -291,22 +291,28 @@ fn read_file_reads_png_jpeg_gif_webp_and_animated_gif_first_frame() {
     let temp = TempWorkspace::new("read-file-images");
     let tools = tools_for(temp.path());
 
-    for (name, format, expected_format) in [
-        ("assets/sample.png", ImageFormat::Png, "png"),
-        ("assets/sample.jpg", ImageFormat::Jpeg, "jpeg"),
-        ("assets/sample.gif", ImageFormat::Gif, "gif"),
-        ("assets/sample.webp", ImageFormat::WebP, "webp"),
+    for (name, format, expected_format, expected_mime) in [
+        ("assets/sample.png", ImageFormat::Png, "png", "image/png"),
+        ("assets/sample.jpg", ImageFormat::Jpeg, "jpeg", "image/jpeg"),
+        ("assets/sample.gif", ImageFormat::Gif, "gif", "image/gif"),
+        (
+            "assets/sample.webp",
+            ImageFormat::WebP,
+            "webp",
+            "image/webp",
+        ),
     ] {
         let source = encoded_image(format, 3, 2, Rgba([10, 20, 30, 255]));
         temp.write_bytes(name, &source);
 
         let outcome = read_outcome(&tools, name);
         assert_eq!(outcome.status(), ToolCallResultStatus::Succeeded);
-        assert_eq!(outcome.images().len(), 1);
-        let attached = &outcome.images()[0];
+        assert_eq!(outcome.media().len(), 1);
+        let attached = &outcome.media()[0];
         assert_eq!(attached.label(), name);
-        assert_eq!((attached.width(), attached.height()), (3, 2));
-        assert!(attached.png_bytes().starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(attached.mime_type().as_str(), expected_mime);
+        assert_eq!((attached.width, attached.height), (Some(3), Some(2)));
+        assert_eq!(attached.inline_bytes(), Some(source.as_slice()));
 
         let payload = json_content(&outcome);
         assert_eq!(payload["ok"], true);
@@ -319,7 +325,8 @@ fn read_file_reads_png_jpeg_gif_webp_and_animated_gif_first_frame() {
     temp.write_bytes("assets/anim.gif", &animated_gif_fixture());
     let anim = read_outcome(&tools, "assets/anim.gif");
     assert_eq!(anim.status(), ToolCallResultStatus::Succeeded);
-    let decoded = image::load_from_memory(anim.images()[0].png_bytes())
+    assert_eq!(anim.media()[0].mime_type().as_str(), "image/png");
+    let decoded = image::load_from_memory(anim.media()[0].inline_bytes().expect("inline png"))
         .expect("normalized PNG should decode")
         .to_rgba8();
     assert_eq!(decoded.get_pixel(0, 0), &Rgba([255, 0, 0, 255]));
@@ -334,23 +341,21 @@ fn read_file_auto_downscales_oversized_screenshots_preserving_aspect_ratio() {
 
     let outcome = read_outcome(&tools, "wide.png");
     assert_eq!(outcome.status(), ToolCallResultStatus::Succeeded);
-    assert_eq!(outcome.images().len(), 1);
-    let attached = &outcome.images()[0];
-    assert!(attached.width() <= MAX_EMBEDDED_IMAGE_DIMENSION);
-    assert!(attached.height() <= MAX_EMBEDDED_IMAGE_DIMENSION);
-    assert!(
-        u64::from(attached.width()) * u64::from(attached.height()) <= MAX_EMBEDDED_IMAGE_PIXELS
-    );
+    assert_eq!(outcome.media().len(), 1);
+    let attached = &outcome.media()[0];
+    let (w, h) = (attached.width.expect("w"), attached.height.expect("h"));
+    assert!(w <= MAX_EMBEDDED_IMAGE_DIMENSION && h <= MAX_EMBEDDED_IMAGE_DIMENSION);
+    assert!(u64::from(w) * u64::from(h) <= MAX_EMBEDDED_IMAGE_PIXELS);
     let ratio_in = 3_000.0 / 1_500.0;
-    let ratio_out = f64::from(attached.width()) / f64::from(attached.height());
+    let ratio_out = f64::from(w) / f64::from(h);
     assert!((ratio_in - ratio_out).abs() < 0.05);
 
     let payload = json_content(&outcome);
     assert_eq!(payload["resized"], true);
     assert_eq!(payload["source_width"], 3_000);
     assert_eq!(payload["source_height"], 1_500);
-    assert_eq!(payload["width"], attached.width());
-    assert_eq!(payload["height"], attached.height());
+    assert_eq!(payload["width"], w);
+    assert_eq!(payload["height"], h);
     assert!(
         outcome
             .model_content()
@@ -379,7 +384,7 @@ fn read_file_keeps_svg_and_png_prefixed_svg_on_text_path_and_rejects_corrupt_or_
 
     let svg = read_outcome(&tools, "icon.svg");
     assert_eq!(svg.status(), ToolCallResultStatus::Succeeded);
-    assert!(svg.images().is_empty());
+    assert!(svg.media().is_empty());
     assert!(
         json_content(&svg)["content"]
             .as_str()
@@ -389,7 +394,7 @@ fn read_file_keeps_svg_and_png_prefixed_svg_on_text_path_and_rejects_corrupt_or_
 
     let adobe = read_outcome(&tools, "adobe.svg");
     assert_eq!(adobe.status(), ToolCallResultStatus::Succeeded);
-    assert!(adobe.images().is_empty());
+    assert!(adobe.media().is_empty());
     assert!(
         json_content(&adobe)["content"]
             .as_str()
@@ -417,26 +422,54 @@ fn read_file_keeps_svg_and_png_prefixed_svg_on_text_path_and_rejects_corrupt_or_
     );
 }
 
+#[test]
+fn read_file_attaches_audio_and_video_media_and_rejects_corrupt_magic_bytes() {
+    let temp = TempWorkspace::new("read-file-audio-video");
+    temp.write_bytes("clip.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ");
+    temp.write_bytes("clip.mp4", b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00");
+    temp.write_bytes("bad.mp3", b"plain text pretending to be mp3");
+    let tools = tools_for(temp.path());
+    for (name, mime) in [("clip.wav", "audio/wav"), ("clip.mp4", "video/mp4")] {
+        let out = read_outcome(&tools, name);
+        assert_eq!(out.status(), ToolCallResultStatus::Succeeded);
+        let item = &out.media()[0];
+        assert_eq!(item.mime_type().as_str(), mime);
+        assert!(matches!(
+            item.source,
+            merry_runtime::UserMediaSource::FilePath(_)
+        ));
+    }
+    let bad = read_outcome(&tools, "bad.mp3");
+    assert_failed_json(&bad, ERROR_INVALID_DOCUMENT, Some("bad.mp3"), temp.path());
+}
+
 #[cfg(not(feature = "pdf"))]
 #[test]
 fn read_file_rejects_pdf_cleanly_when_pdf_feature_disabled() {
     let temp = TempWorkspace::new("read-file-pdf-disabled");
     temp.write_bytes("doc.pdf", b"%PDF-1.4\nminimal");
     let tools = tools_for(temp.path());
-
-    let outcome = read_outcome(&tools, "doc.pdf");
-    assert_failed_json(
-        &outcome,
-        ERROR_INVALID_DOCUMENT,
-        Some("doc.pdf"),
-        temp.path(),
-    );
-    let payload = json_content(&outcome);
-    let message = payload["error"]["message"].as_str().unwrap_or("");
-    assert!(
-        message.contains("`pdf` feature"),
-        "unexpected message: {message}"
-    );
+    let raw = read_outcome(&tools, "doc.pdf");
+    assert_eq!(raw.media()[0].mime_type().as_str(), "application/pdf");
+    for (pages, format) in [
+        (Some("1".into()), None),
+        (None, Some(crate::read::PdfReadFormat::Text)),
+    ] {
+        let args = ReadFileInput {
+            path: "doc.pdf".into(),
+            start_line: None,
+            max_lines: None,
+            pages,
+            format,
+        };
+        let out = read_file_blocking(&tools.state, args);
+        assert_failed_json(&out, ERROR_INVALID_DOCUMENT, Some("doc.pdf"), temp.path());
+        assert!(
+            json_content(&out)["error"]["message"]
+                .to_string()
+                .contains("`pdf` feature")
+        );
+    }
 }
 
 #[test]
@@ -493,11 +526,11 @@ fn read_file_formats_jupyter_notebook_cells_outputs_and_embedded_images() {
         content.contains("analysis.ipynb#cell=2-img=1 (4x3)"),
         "{content}"
     );
-    assert_eq!(outcome.images().len(), 1);
-    assert_eq!(outcome.images()[0].label(), "analysis.ipynb#cell=2-img=1");
+    assert_eq!(outcome.media().len(), 1);
+    assert_eq!(outcome.media()[0].label(), "analysis.ipynb#cell=2-img=1");
     assert_eq!(
-        (outcome.images()[0].width(), outcome.images()[0].height()),
-        (4, 3)
+        (outcome.media()[0].width, outcome.media()[0].height),
+        (Some(4), Some(3))
     );
 
     assert_failed_json(

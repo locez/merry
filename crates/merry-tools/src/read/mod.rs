@@ -9,10 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use merry_core::PendingToolCall;
+use merry_core::{MediaKind, MimeType, PendingToolCall, media::validate_media_magic_bytes};
 use merry_runtime::{
     PathAccessRule, ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
-    ToolExecutorFuture,
+    ToolExecutorFuture, UserMediaInput,
 };
 use serde::Serialize;
 
@@ -21,7 +21,8 @@ use crate::{
     config::WorkspaceToolLimits,
     errors::{
         BlockingToolError, DomainError, ERROR_FILE_NOT_FOUND, ERROR_FILE_TOO_LARGE,
-        ERROR_INVALID_ARGUMENTS, ERROR_NOT_FILE, ERROR_READ_FAILED, failed_outcome,
+        ERROR_INVALID_ARGUMENTS, ERROR_INVALID_DOCUMENT, ERROR_NOT_FILE, ERROR_READ_FAILED,
+        failed_outcome,
     },
     file::read_bounded,
     path::{
@@ -57,6 +58,8 @@ pub(crate) use input::{PdfReadFormat, ReadFileInput, spec};
 pub use pdf::WorkspaceReadPdfPagesSuccess;
 #[cfg(all(test, feature = "pdf"))]
 pub(crate) use pdf::parse_page_range;
+#[cfg(feature = "pdf")]
+pub use pdf_hayro::render_pdf_bytes_to_png_pages;
 
 const IMAGE_SNIFF_BYTES: usize = 512;
 const READ_FILE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -425,6 +428,9 @@ fn read_resolved_file(
             relative,
             &mut file,
             pdf::PdfReadRequest {
+                path,
+                sniff: &sniff,
+                file_bytes: metadata.len(),
                 pages: options.pages,
                 format: options.pdf_format,
                 start_line: options.start_line,
@@ -434,6 +440,18 @@ fn read_resolved_file(
             is_cancelled,
         )?;
         return Ok((outcome, false));
+    }
+
+    if let Some(mime) = detect_audio_video_mime(path) {
+        let cap = if mime.media_kind() == MediaKind::Video {
+            200
+        } else {
+            100
+        };
+        return Ok((
+            read_media_file(relative, path, mime, &sniff, metadata.len(), cap)?,
+            false,
+        ));
     }
 
     if has_extension(path, "pptx") {
@@ -512,6 +530,40 @@ pub(super) fn has_extension(path: &Path, expected: &str) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+}
+
+fn detect_audio_video_mime(path: &Path) -> Option<MimeType> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "opus" => MimeType::new("audio/ogg").ok()?,
+        "avi" => MimeType::new("video/x-msvideo").ok()?,
+        _ => MimeType::from_extension(&ext)?,
+    };
+    matches!(mime.media_kind(), MediaKind::Audio | MediaKind::Video).then_some(mime)
+}
+
+pub(super) fn read_media_file(
+    rel: &ValidatedToolPath,
+    path: &Path,
+    mime: MimeType,
+    sniff: &[u8],
+    bytes: u64,
+    max_mib: u64,
+) -> Result<ToolExecutionOutcome, BlockingToolError> {
+    let (kind, p, m) = (mime.media_kind().as_str(), &rel.display, mime.as_str());
+    if bytes > max_mib * 1024 * 1024 {
+        let msg = format!("{kind} file exceeds the {max_mib} MiB limit");
+        return Err(DomainError::new(ERROR_FILE_TOO_LARGE, msg).into());
+    }
+    validate_media_magic_bytes(&mime, sniff)
+        .map_err(|e| DomainError::new(ERROR_INVALID_DOCUMENT, format!("invalid {m}: {e}")))?;
+    let media = UserMediaInput::from_file_path(p, path, Some(mime.clone()))
+        .map_err(|e| DomainError::new(ERROR_INVALID_DOCUMENT, e.to_string()))?;
+    let body = serde_json::json!({"ok":true,"tool":READ_FILE_TOOL,"kind":kind,"path":p,"mime_type":m,"bytes":bytes});
+    let text = format!("{p}: {kind} ({m}, {bytes} bytes attached)");
+    Ok(ToolExecutionOutcome::succeeded_json(body.to_string())
+        .with_model_text(text)
+        .with_media_item(media))
 }
 
 fn sniff_leading_bytes(file: &mut fs::File) -> Result<Vec<u8>, DomainError> {
