@@ -38,6 +38,7 @@ pub(super) fn render_form_detail_pane(
     let surface = modal_surface_style(state);
     let input_bg = surface;
     let label_col_width: usize = if area.width >= 48 { 16 } else { 14 };
+    let radio_max_width = usize::from(area.width).saturating_sub(2 + label_col_width);
     let value_width = usize::from(area.width)
         .saturating_sub(label_col_width + 3)
         .max(1);
@@ -140,7 +141,7 @@ pub(super) fn render_form_detail_pane(
             ProviderFormField::Kind => {
                 let mut pills = vec![
                     (
-                        "OpenAI-compatible",
+                        "OpenAI",
                         form.kind() == ConfiguredProviderKind::OpenAiCompatible,
                     ),
                     (
@@ -151,7 +152,7 @@ pub(super) fn render_form_detail_pane(
                 if cfg!(feature = "gemini") {
                     pills.push(("Gemini", form.kind() == ConfiguredProviderKind::Gemini));
                 }
-                spans.extend(radio_pills(state, &pills, base));
+                spans.extend(radio_pills(state, &pills, radio_max_width, base));
             }
             ProviderFormField::Protocol => match form.protocol() {
                 Some(protocol) => {
@@ -164,6 +165,7 @@ pub(super) fn render_form_detail_pane(
                                 protocol == OpenAiProtocol::ChatCompletions,
                             ),
                         ],
+                        radio_max_width,
                         base,
                     ));
                 }
@@ -432,8 +434,13 @@ pub(super) fn render_action_detail_pane(
                     .patch(surface),
             )));
             lines.push(Line::styled("", surface));
+            let add_description = if cfg!(feature = "gemini") {
+                "Configure an OpenAI-compatible, Anthropic, or Gemini provider using an API key."
+            } else {
+                "Configure an OpenAI-compatible or Anthropic provider using an API key."
+            };
             lines.push(Line::from(Span::styled(
-                "Configure an OpenAI-compatible or Anthropic provider using an API key.",
+                add_description,
                 semantic_style(state, SemanticColor::Assistant).patch(surface),
             )));
             lines.push(Line::styled("", surface));
@@ -469,31 +476,72 @@ pub(super) fn render_action_detail_pane(
     );
 }
 
-fn radio_pills(state: &TuiState, options: &[(&str, bool)], base: Style) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    for (index, (label, active)) in options.iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::styled("   ", base));
+fn radio_pills(
+    state: &TuiState,
+    options: &[(&str, bool)],
+    max_width: usize,
+    base: Style,
+) -> Vec<Span<'static>> {
+    if options.is_empty() || max_width == 0 {
+        return Vec::new();
+    }
+    let focus = semantic_style(state, SemanticColor::Focus)
+        .add_modifier(Modifier::BOLD)
+        .patch(base);
+    let active_style = semantic_style(state, SemanticColor::ToolKeyword)
+        .add_modifier(Modifier::BOLD)
+        .patch(base);
+    let muted = semantic_style(state, SemanticColor::Muted).patch(base);
+
+    let tier = [("(●) ", "( ) ", "  "), ("● ", "○ ", " ")]
+        .into_iter()
+        .find(|&(on, off, sep)| {
+            let width: usize = options
+                .iter()
+                .map(|(label, active)| (if *active { on } else { off }).width() + label.width())
+                .sum::<usize>()
+                + sep.width() * options.len().saturating_sub(1);
+            width <= max_width
+        });
+
+    if let Some((on, off, sep)) = tier {
+        let mut spans = Vec::with_capacity(options.len() * 3);
+        for (index, (label, active)) in options.iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled(sep, base));
+            }
+            if *active {
+                spans.push(Span::styled(on, focus));
+                spans.push(Span::styled((*label).to_owned(), active_style));
+            } else {
+                spans.push(Span::styled(format!("{off}{label}"), muted));
+            }
         }
-        if *active {
-            spans.push(Span::styled(
-                "(●) ",
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(base),
-            ));
-            spans.push(Span::styled(
-                (*label).to_owned(),
-                semantic_style(state, SemanticColor::ToolKeyword)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(base),
-            ));
-        } else {
-            spans.push(Span::styled(
-                format!("( ) {label}"),
-                semantic_style(state, SemanticColor::Muted).patch(base),
-            ));
-        }
+        return spans;
+    }
+
+    let Some((active_idx, (active_label, _))) = options
+        .iter()
+        .enumerate()
+        .find(|(_, (_, active))| *active)
+        .or_else(|| options.first().map(|option| (0, option)))
+    else {
+        return Vec::new();
+    };
+    let arrows_width = "◂ ".width() + active_label.width() + " ▸".width();
+    if arrows_width > max_width {
+        let truncated =
+            crate::tui::click_target::truncate_columns(&format!("◂ {active_label} ▸"), max_width);
+        return vec![Span::styled(truncated, active_style)];
+    }
+    let mut spans = vec![
+        Span::styled("◂ ", focus),
+        Span::styled((*active_label).to_owned(), active_style),
+        Span::styled(" ▸", focus),
+    ];
+    let count = format!(" ({}/{})", active_idx + 1, options.len());
+    if arrows_width + count.width() <= max_width {
+        spans.push(Span::styled(count, muted));
     }
     spans
 }

@@ -343,3 +343,161 @@ fn command_details_compact_list_wheel_subagent_sync_and_skills_tiny_height() {
         );
     }
 }
+
+fn render_add_provider_radio_rows(size: Size) -> (String, String) {
+    let mut state = base_state();
+    prepare_viewport(&mut state, size);
+    state.open_provider_manager_adding(vec![sample_provider("alpha", true)]);
+    let buf = draw(&mut state, size);
+
+    let (left_x, right_x) = (0..size.height)
+        .find_map(|y| {
+            let left = (0..size.width).find(|&x| buf[(x, y)].symbol() == "╭")?;
+            let right = (left + 1..size.width)
+                .rev()
+                .find(|&x| buf[(x, y)].symbol() == "╮")?;
+            Some((left, right))
+        })
+        .expect("provider workbench rounded modal border");
+    let modal_width = right_x - left_x + 1;
+
+    let row_inside_modal = |label: &str| -> String {
+        let (_, y) = find_text_position(&buf, label).unwrap_or_else(|| {
+            panic!(
+                "missing {label:?} at {size:?}:\n{}",
+                rendered_buffer_text(&buf)
+            )
+        });
+        assert_eq!(
+            buf[(left_x, y)].symbol(),
+            "│",
+            "left modal border intact on {label} row at {size:?}"
+        );
+        assert_eq!(
+            buf[(right_x, y)].symbol(),
+            "│",
+            "right modal border intact on {label} row at {size:?}"
+        );
+        if modal_width >= 32 {
+            assert_eq!(
+                buf[(right_x - 1, y)].symbol(),
+                " ",
+                "content must not bleed into right inner padding on {label} row at {size:?}"
+            );
+        }
+        (left_x + 1..right_x)
+            .map(|x| buf[(x, y)].symbol())
+            .collect()
+    };
+
+    (
+        row_inside_modal("API type"),
+        row_inside_modal("API protocol"),
+    )
+}
+
+#[test]
+fn provider_workbench_radio_pills_fit_modal_across_standard_compact_and_narrow_widths() {
+    let wide_kinds = if cfg!(feature = "gemini") {
+        "(●) OpenAI  ( ) Anthropic  ( ) Gemini"
+    } else {
+        "(●) OpenAI  ( ) Anthropic"
+    };
+    let wide_protocols = "(●) Responses  ( ) Chat Completions";
+
+    // Standard two-column widths (104x28 and 96x26) render full wide pills cleanly inside borders.
+    for size in [Size::new(104, 28), Size::new(96, 26), Size::new(72, 24)] {
+        let (kind_row, proto_row) = render_add_provider_radio_rows(size);
+        assert!(
+            kind_row.contains(wide_kinds),
+            "wide kind pills must render unclipped at {size:?}: {kind_row:?}"
+        );
+        assert!(
+            !kind_row.contains("OpenAI-compatible"),
+            "radio row must use concise OpenAI label at {size:?}: {kind_row:?}"
+        );
+        assert!(
+            proto_row.contains(wide_protocols),
+            "wide protocol pills must render unclipped at {size:?}: {proto_row:?}"
+        );
+    }
+
+    // Compact tier widths (88x24 two-column, 54x24 single-column) switch to compact ● / ○ pills.
+    for size in [Size::new(88, 24), Size::new(54, 24)] {
+        let (kind_row, proto_row) = render_add_provider_radio_rows(size);
+        let expected_kinds = if cfg!(feature = "gemini") {
+            "● OpenAI ○ Anthropic ○ Gemini"
+        } else {
+            wide_kinds
+        };
+        assert!(
+            kind_row.contains(expected_kinds),
+            "expected {expected_kinds:?} at {size:?}: {kind_row:?}"
+        );
+        assert!(
+            proto_row.contains("● Responses ○ Chat Completions"),
+            "protocol pills must use compact tier at {size:?}: {proto_row:?}"
+        );
+    }
+
+    // Ultra-narrow width (44x24) uses ◂ active ▸ (idx/len) fallback without overflowing borders.
+    let (kind_44, proto_44) = render_add_provider_radio_rows(Size::new(44, 24));
+    let expected_44_kind = if cfg!(feature = "gemini") {
+        "◂ OpenAI ▸ (1/3)"
+    } else {
+        "● OpenAI ○ Anthropic"
+    };
+    assert!(
+        kind_44.contains(expected_44_kind),
+        "expected {expected_44_kind:?} at 44x24: {kind_44:?}"
+    );
+    assert!(
+        proto_44.contains("◂ Responses ▸ (1/2)"),
+        "protocol row must use ultra-narrow fallback at 44x24: {proto_44:?}"
+    );
+
+    // Extreme narrow width (32x24) drops the counter / truncates cleanly without breaching borders.
+    let (kind_32, proto_32) = render_add_provider_radio_rows(Size::new(32, 24));
+    assert!(
+        kind_32.contains("◂ OpenAI ▸"),
+        "kind row must drop counter when needed at 32x24: {kind_32:?}"
+    );
+    assert!(
+        proto_32.contains("◂ Respons…"),
+        "protocol row must truncate cleanly at 32x24: {proto_32:?}"
+    );
+
+    // Add-provider action description reflects enabled provider kinds.
+    let mut state = base_state();
+    let standard = Size::new(104, 28);
+    prepare_viewport(&mut state, standard);
+    state.open_provider_manager(vec![sample_provider("alpha", true)]);
+    key(&mut state, KeyCode::Down);
+    let desc_buf = draw(&mut state, standard);
+    let (detail_x, heading_y) =
+        find_text_position(&desc_buf, "Add provider").expect("Add provider heading");
+    let right_x = (detail_x..standard.width)
+        .rev()
+        .find(|&x| desc_buf[(x, heading_y)].symbol() == "│")
+        .expect("right modal border");
+    let detail_text = (heading_y..standard.height)
+        .map(|y| {
+            (detail_x..right_x)
+                .map(|x| desc_buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let expected_desc = if cfg!(feature = "gemini") {
+        "Configure an OpenAI-compatible, Anthropic, or Gemini provider using an API key."
+    } else {
+        "Configure an OpenAI-compatible or Anthropic provider using an API key."
+    };
+    assert!(
+        detail_text.contains(expected_desc),
+        "Add-provider description mismatch: {detail_text}"
+    );
+}
