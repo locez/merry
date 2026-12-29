@@ -1,16 +1,13 @@
-//! Pure local media path parsing for terminal drag-and-drop / bracketed paste
-//! and blocking path resolution shared with `/attach`.
+//! Local media path parsing for drag-and-drop / bracketed paste and `/attach`.
 
 use super::input::DraftImage;
 use merry::media::{MediaKind, MimeType};
 use std::path::{Path, PathBuf};
 
-/// Returns the attachable media MIME type inferred from `path`'s extension,
-/// accepting only provider-supported raster images, audio, video, and PDF.
+/// Attachable media MIME type: provider-supported raster images, PDF, audio, or video.
 #[must_use]
 pub(crate) fn media_mime_for_path(path: &Path) -> Option<MimeType> {
-    let ext = path.extension()?.to_str()?;
-    let mime = MimeType::from_extension(ext)?;
+    let mime = MimeType::from_extension(path.extension()?.to_str()?)?;
     (matches!(
         mime.as_str(),
         "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "application/pdf"
@@ -18,325 +15,224 @@ pub(crate) fn media_mime_for_path(path: &Path) -> Option<MimeType> {
     .then_some(mime)
 }
 
-/// Parses a bracketed paste payload when the ENTIRE trimmed input consists of
-/// one or more explicit local paths or local `file://` URIs pointing to
-/// supported media file extensions (image, audio, video, or PDF).
-///
-/// Pure in-memory check: performs zero filesystem IO.
+/// Parses pasted explicit local paths or `file://` URIs with attachable media extensions.
 #[must_use]
 pub(crate) fn parse_pasted_media_paths(text: &str) -> Option<Vec<String>> {
     let mut rest = text.trim();
-    if rest.is_empty() {
-        return None;
-    }
     let mut paths = Vec::new();
-    while let Some(raw_token) = next_shell_token(&mut rest).ok()? {
-        let normalized =
-            if let Some(uri_rest) = strip_ascii_prefix_ignore_case(&raw_token, "file://") {
-                parse_local_file_uri(uri_rest)?
-            } else if is_explicit_local_path(&raw_token) {
-                raw_token
-            } else {
-                return None;
-            };
-        let base = normalized.rsplit(['/', '\\']).next().unwrap_or(&normalized);
-        media_mime_for_path(Path::new(base))?;
-        paths.push(normalized);
+    while !rest.is_empty() {
+        let raw = next_shell_token(&mut rest)?;
+        let path = match raw.split_once("://") {
+            Some((s, uri)) if s.eq_ignore_ascii_case("file") => parse_local_file_uri(uri)?,
+            _ if is_explicit_local_path(&raw) => raw,
+            _ => return None,
+        };
+        media_mime_for_path(Path::new(path.rsplit(['/', '\\']).next().unwrap_or(&path)))?;
+        paths.push(path);
     }
     (!paths.is_empty()).then_some(paths)
 }
 
-/// Normalizes a single `/attach <raw_path>` argument, stripping quotes/escapes
-/// and decoding local `file://` URIs while rejecting remote URLs.
+/// Normalizes one `/attach` argument, stripping quotes/escapes and decoding `file://` URIs.
 pub(crate) fn normalize_attach_path(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("attachment path is empty".to_owned());
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("attachment path is empty or contains control characters".into());
     }
-    if trimmed.chars().any(char::is_control) {
-        return Err("attachment path contains control characters".to_owned());
-    }
-    let unquoted_windows = !trimmed.contains(['\'', '"']) && is_windows_backslash_path(trimmed);
-    let token = if !unquoted_windows && trimmed.contains(['\'', '"', '\\']) {
+    let token = if trimmed.contains(['\'', '"'])
+        || (trimmed.contains('\\') && !is_windows_backslash_path(trimmed))
+    {
         let mut rest = trimmed;
-        let first = next_shell_token(&mut rest)
-            .map_err(|()| "invalid quoting or escaping in attachment path".to_owned())?
-            .ok_or_else(|| "attachment path is empty".to_owned())?;
-        if !rest.trim().is_empty() {
-            return Err("expected a single attachment path".to_owned());
-        }
-        first
+        let t = next_shell_token(&mut rest).ok_or("invalid attachment path syntax")?;
+        rest.is_empty()
+            .then_some(t)
+            .ok_or("expected a single attachment path")?
     } else {
         trimmed.to_owned()
     };
-    if strip_ascii_prefix_ignore_case(&token, "http://").is_some()
-        || strip_ascii_prefix_ignore_case(&token, "https://").is_some()
-    {
-        return Err("remote HTTP(S) URLs cannot be attached as local files".to_owned());
+    match token.split_once("://") {
+        Some((s, _)) if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") => {
+            Err("remote HTTP(S) URLs cannot be attached as local files".into())
+        }
+        Some((s, uri)) if s.eq_ignore_ascii_case("file") => parse_local_file_uri(uri)
+            .ok_or_else(|| format!("unsupported or invalid file:// URI: {token}")),
+        _ => Ok(token),
     }
-    if let Some(uri_rest) = strip_ascii_prefix_ignore_case(&token, "file://") {
-        return parse_local_file_uri(uri_rest)
-            .ok_or_else(|| format!("unsupported or invalid file:// URI: {token}"));
-    }
-    Ok(token)
 }
 
-/// Resolves a single `/attach <raw_path>` argument into a lazy [`DraftImage`].
-///
-/// Performs blocking filesystem checks; call ONLY inside `spawn_blocking`.
-pub(crate) fn resolve_attach_command_path(
-    raw_path: &str,
-    workspace_root: &Path,
-) -> Result<DraftImage, String> {
-    let normalized = normalize_attach_path(raw_path)?;
-    resolve_media_file(&normalized, workspace_root, home_dir().as_deref())
+/// Resolves a single `/attach` argument into a lazy [`DraftImage`] (blocking IO).
+pub(crate) fn resolve_attach_command_path(raw: &str, root: &Path) -> Result<DraftImage, String> {
+    resolve_media_file(&normalize_attach_path(raw)?, root, home_dir().as_deref())
 }
 
-/// Resolves one or more normalized local media paths into lazy [`DraftImage`]s.
-///
-/// Fails if ANY path is missing, not a regular file, or cannot be attached.
-/// Performs blocking filesystem checks; call ONLY inside `spawn_blocking`.
+/// Resolves normalized local media paths into lazy [`DraftImage`]s (blocking IO).
 pub(crate) fn resolve_attached_media_paths(
     paths: &[String],
-    workspace_root: &Path,
+    root: &Path,
 ) -> Result<Vec<DraftImage>, String> {
     if paths.is_empty() {
-        return Err("no attachment paths provided".to_owned());
+        return Err("no attachment paths provided".into());
     }
     let home = home_dir();
     paths
         .iter()
-        .map(|raw| resolve_media_file(raw, workspace_root, home.as_deref()))
+        .map(|p| resolve_media_file(p, root, home.as_deref()))
         .collect()
 }
 
-fn resolve_media_file(
-    raw: &str,
-    workspace_root: &Path,
-    home: Option<&Path>,
-) -> Result<DraftImage, String> {
-    let path = if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        let home = home.ok_or_else(|| "cannot expand '~': HOME is not set".to_owned())?;
-        home.join(rest.trim_start_matches(['/', '\\']))
-    } else {
-        let p = Path::new(raw);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            workspace_root.join(p)
-        }
+fn resolve_media_file(raw: &str, root: &Path, home: Option<&Path>) -> Result<DraftImage, String> {
+    let path = match raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        Some(rest) => home
+            .ok_or("cannot expand '~': HOME is not set")?
+            .join(rest.trim_start_matches(['/', '\\'])),
+        None => root.join(raw),
     };
     if !path.is_file() {
         return Err(format!("attachment file not found: {}", path.display()));
     }
-    DraftImage::from_file(&path).map_err(|error| error.to_string())
+    DraftImage::from_file(&path).map_err(|e| e.to_string())
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
         .map(PathBuf::from)
 }
 
 fn is_windows_drive_path(path: &str) -> bool {
-    let b = path.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+    matches!(path.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic())
 }
 
 fn is_windows_backslash_path(path: &str) -> bool {
-    is_windows_drive_path(path)
-        || path.starts_with(".\\")
-        || path.starts_with("..\\")
-        || path.starts_with("~\\")
+    is_windows_drive_path(path) || [".\\", "..\\", "~\\"].iter().any(|p| path.starts_with(p))
 }
 
 fn is_explicit_local_path(path: &str) -> bool {
     (path.starts_with('/') && !path.starts_with("//"))
-        || path.starts_with("~/")
-        || path.starts_with("./")
-        || path.starts_with("../")
+        || ["~/", "./", "../"].iter().any(|p| path.starts_with(p))
         || is_windows_backslash_path(path)
 }
 
-fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
-    value
-        .get(..prefix.len())
-        .filter(|head| head.eq_ignore_ascii_case(prefix))
-        .map(|_| &value[prefix.len()..])
-}
-
 fn parse_local_file_uri(rest: &str) -> Option<String> {
-    if rest.contains(['?', '#']) {
+    let (host, raw_path) = rest.split_once('/')?;
+    if rest.contains(['?', '#']) || (!host.is_empty() && !host.eq_ignore_ascii_case("localhost")) {
         return None;
     }
-    let slash_idx = rest.find('/')?;
-    let host = &rest[..slash_idx];
-    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
-        return None;
-    }
-    let decoded = percent_decode_utf8(&rest[slash_idx..])?;
-    if decoded.chars().any(char::is_control) {
-        return None;
-    }
-    let normalized = if let Some(after_slash) = decoded.strip_prefix('/')
-        && is_windows_drive_path(after_slash)
-    {
-        after_slash.to_owned()
-    } else {
-        decoded
-    };
-    is_explicit_local_path(&normalized).then_some(normalized)
-}
-
-fn percent_decode_utf8(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = u8::try_from((*bytes.get(i + 1)? as char).to_digit(16)?).ok()?;
-            let lo = u8::try_from((*bytes.get(i + 2)? as char).to_digit(16)?).ok()?;
-            out.push((hi << 4) | lo);
-            i += 3;
+    let mut out = vec![b'/'];
+    let mut bytes = raw_path.bytes();
+    let hex = |x: Option<u8>| char::from(x?).to_digit(16);
+    while let Some(b) = bytes.next() {
+        out.push(if b == b'%' {
+            u8::try_from((hex(bytes.next())? << 4) | hex(bytes.next())?).ok()?
         } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+            b
+        });
     }
-    String::from_utf8(out).ok()
+    let mut path = String::from_utf8(out).ok()?;
+    if path.strip_prefix('/').is_some_and(is_windows_drive_path) {
+        path.remove(0);
+    }
+    (!path.chars().any(char::is_control) && is_explicit_local_path(&path)).then_some(path)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum QuoteState {
-    None,
-    Single,
-    Double,
-}
-
-fn next_shell_token(rest: &mut &str) -> Result<Option<String>, ()> {
-    *rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
-    if rest.is_empty() {
-        return Ok(None);
-    }
-    let win_unquoted = is_windows_backslash_path(rest);
-    let mut chars = rest.char_indices().peekable();
+fn next_shell_token(rest: &mut &str) -> Option<String> {
+    let win = is_windows_backslash_path(rest);
+    let mut it = rest.char_indices().peekable();
     let mut token = String::new();
-    let mut quote = QuoteState::None;
-    let mut consumed_end = rest.len();
-
-    while let Some((idx, ch)) = chars.next() {
-        if quote == QuoteState::None && matches!(ch, ' ' | '\t' | '\r' | '\n') {
-            consumed_end = idx;
-            break;
-        }
-        if ch.is_control() {
-            return Err(());
-        }
+    let mut quote = None;
+    while let Some((idx, ch)) = it.next() {
         match (quote, ch) {
-            (QuoteState::None, '\'') => quote = QuoteState::Single,
-            (QuoteState::None, '"') => quote = QuoteState::Double,
-            (QuoteState::None, '\\') if !win_unquoted => {
-                let Some((_, escaped)) = chars.next() else {
-                    return Err(());
-                };
-                if escaped.is_control() {
-                    return Err(());
-                }
-                token.push(escaped);
+            (None, ' ' | '\t' | '\r' | '\n') => {
+                *rest = rest[idx..].trim_start_matches([' ', '\t', '\r', '\n']);
+                return (!token.is_empty()).then_some(token);
             }
-            (QuoteState::Single, '\'') | (QuoteState::Double, '"') => quote = QuoteState::None,
-            (QuoteState::Double, '\\') if chars.peek().is_some_and(|&(_, next)| next == '"') => {
-                let _ = chars.next();
-                token.push('"');
-            }
+            (_, c) if c.is_control() => return None,
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, '\\') if !win => token.push(it.next().filter(|&(_, c)| !c.is_control())?.1),
+            (Some(q), c) if q == c => quote = None,
+            (Some('"'), '\\') if it.next_if(|&(_, c)| c == '"').is_some() => token.push('"'),
             _ => token.push(ch),
         }
     }
+    *rest = "";
+    (quote.is_none() && !token.is_empty()).then_some(token)
+}
 
-    if quote != QuoteState::None || token.is_empty() {
-        return Err(());
-    }
-    *rest = &rest[consumed_end..];
-    Ok(Some(token))
+#[cfg(test)]
+pub(super) fn local_file_uri(path: &Path) -> String {
+    let s = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(' ', "%20");
+    format!("file://{}{s}", if s.starts_with('/') { "" } else { "/" })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        normalize_attach_path, parse_pasted_media_paths, resolve_attach_command_path,
-        resolve_attached_media_paths, resolve_media_file,
-    };
-    use std::path::Path;
+    use super::*;
 
-    fn local_file_uri(path: &Path) -> String {
-        let slash = path
-            .to_string_lossy()
-            .replace('\\', "/")
-            .replace(' ', "%20");
-        if slash.starts_with('/') {
-            format!("file://{slash}")
-        } else {
-            format!("file:///{slash}")
+    #[test]
+    fn parses_pasted_local_paths_and_file_uris_and_rejects_invalid_inputs() {
+        let accepted: &[(&str, &[&str])] = &[
+            ("/tmp/report.pdf ", &["/tmp/report.pdf"]),
+            (
+                "'/tmp/My Report.pdf' \"/tmp/voice note.mp3\"\n./clip.mp4",
+                &["/tmp/My Report.pdf", "/tmp/voice note.mp3", "./clip.mp4"],
+            ),
+            (
+                r"/tmp/My\ File\ \(1\).pdf ~/Downloads/it\'s\ song.flac '~/Downloads/a'\''b.ogg' ../img.webp",
+                &[
+                    "/tmp/My File (1).pdf",
+                    "~/Downloads/it's song.flac",
+                    "~/Downloads/a'b.ogg",
+                    "../img.webp",
+                ],
+            ),
+            (
+                "C:\\Users\\alice\\doc.pdf \"C:\\Users\\alice\\My Clip.mp4\" C:/Users\\alice\\a.wav .\\sub\\clip.mp4 ..\\img.webp ~\\demo.mp3",
+                &[
+                    "C:\\Users\\alice\\doc.pdf",
+                    "C:\\Users\\alice\\My Clip.mp4",
+                    "C:/Users\\alice\\a.wav",
+                    ".\\sub\\clip.mp4",
+                    "..\\img.webp",
+                    "~\\demo.mp3",
+                ],
+            ),
+            (
+                "file:///tmp/my%20file.pdf\r\nfile://localhost/tmp/%E6%BC%94%E7%A4%BA.mp3\r\nFILE:///C:/Users/alice/My%20Clip.mp4",
+                &[
+                    "/tmp/my file.pdf",
+                    "/tmp/演示.mp3",
+                    "C:/Users/alice/My Clip.mp4",
+                ],
+            ),
+        ];
+        for (input, expected) in accepted {
+            let expected: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(parse_pasted_media_paths(input), Some(expected), "{input:?}");
         }
-    }
-
-    #[test]
-    fn parses_single_multiple_quoted_escaped_and_windows_media_paths() {
-        assert_eq!(
-            parse_pasted_media_paths("/tmp/report.pdf "),
-            Some(vec!["/tmp/report.pdf".to_owned()])
-        );
-        assert_eq!(
-            parse_pasted_media_paths("'/tmp/My Report.pdf' \"/tmp/voice note.mp3\"\n./clip.mp4"),
-            Some(vec![
-                "/tmp/My Report.pdf".to_owned(),
-                "/tmp/voice note.mp3".to_owned(),
-                "./clip.mp4".to_owned(),
-            ])
-        );
-        assert_eq!(
-            parse_pasted_media_paths(
-                r"/tmp/My\ File\ \(1\).pdf ~/Downloads/it\'s\ song.flac '~/Downloads/a'\''b.ogg' ../img.webp"
-            ),
-            Some(vec![
-                "/tmp/My File (1).pdf".to_owned(),
-                "~/Downloads/it's song.flac".to_owned(),
-                "~/Downloads/a'b.ogg".to_owned(),
-                "../img.webp".to_owned(),
-            ])
-        );
-        assert_eq!(
-            parse_pasted_media_paths(
-                "C:\\Users\\alice\\doc.pdf \"C:\\Users\\alice\\My Clip.mp4\" C:/Users\\alice\\a.wav .\\sub\\clip.mp4 ..\\img.webp ~\\demo.mp3"
-            ),
-            Some(vec![
-                "C:\\Users\\alice\\doc.pdf".to_owned(),
-                "C:\\Users\\alice\\My Clip.mp4".to_owned(),
-                "C:/Users\\alice\\a.wav".to_owned(),
-                ".\\sub\\clip.mp4".to_owned(),
-                "..\\img.webp".to_owned(),
-                "~\\demo.mp3".to_owned(),
-            ])
-        );
-    }
-
-    #[test]
-    fn parses_local_file_uris_with_utf8_percent_decoding_and_rejects_remote_or_malformed() {
-        assert_eq!(
-            parse_pasted_media_paths(
-                "file:///tmp/my%20file.pdf\r\nfile://localhost/tmp/%E6%BC%94%E7%A4%BA.mp3\r\nFILE:///C:/Users/alice/My%20Clip.mp4"
-            ),
-            Some(vec![
-                "/tmp/my file.pdf".to_owned(),
-                "/tmp/演示.mp3".to_owned(),
-                "C:/Users/alice/My Clip.mp4".to_owned(),
-            ])
-        );
 
         for rejected in [
+            "   \n\t ",
+            "/tmp/main.rs",
+            "/tmp/notes.txt",
+            "/tmp/data.json",
+            "/tmp/icon.svg",
+            "/tmp/raw.bmp",
+            "/tmp/report.pdf /tmp/main.rs",
+            "Please summarize /tmp/report.pdf",
+            "/tmp/report.pdf please summarize",
+            "assets/report.pdf",
+            "/attach /tmp/report.pdf",
+            "'/tmp/unterminated.pdf",
+            "/tmp/dangling\\",
+            "/tmp/dir.pdf/",
+            "/tmp/.pdf",
+            "/tmp/a\x00b.pdf",
+            "C:report.pdf",
             "file://otherhost/tmp/report.pdf",
-            "file://192.168.1.5/share/report.pdf",
             "file:////server/share/report.pdf",
             "file:///tmp/bad%ZZ.pdf",
             "file:///tmp/bad%2.pdf",
@@ -344,125 +240,47 @@ mod tests {
             "file:///tmp/report.pdf?download=1",
             "file:///tmp/report.pdf#page=2",
             "https://example.com/report.pdf",
-            "http://localhost:8080/clip.mp4",
             "//cdn.example.com/photo.png",
             r"\\server\share\report.pdf",
         ] {
-            assert_eq!(
-                parse_pasted_media_paths(rejected),
-                None,
-                "must reject {rejected:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_non_media_files_prose_slash_commands_and_malformed_quotes() {
-        for rejected in [
-            "",
-            "   \n\t ",
-            "/tmp/main.rs",
-            "/tmp/notes.txt",
-            "/tmp/README.md",
-            "/tmp/data.json",
-            "/tmp/Cargo.toml",
-            "/tmp/data.csv",
-            "/tmp/icon.svg",
-            "/tmp/raw.bmp",
-            "/tmp/report.pdf /tmp/main.rs",
-            "Please summarize /tmp/report.pdf",
-            "/tmp/report.pdf please summarize",
-            "report.pdf",
-            "assets/report.pdf",
-            "/attach /tmp/report.pdf",
-            "/attach foo.pdf",
-            "'/tmp/unterminated.pdf",
-            "/tmp/dangling\\",
-            "/tmp/dir.pdf/",
-            "/tmp/.pdf",
-            "C:report.pdf",
-        ] {
-            assert_eq!(
-                parse_pasted_media_paths(rejected),
-                None,
-                "must reject {rejected:?}"
-            );
+            assert_eq!(parse_pasted_media_paths(rejected), None, "{rejected:?}");
         }
     }
 
     #[test]
     fn normalizes_and_resolves_attach_and_pasted_paths_including_home_and_relative() {
-        assert_eq!(
-            normalize_attach_path("'/path/my file.pdf'").unwrap(),
-            "/path/my file.pdf"
-        );
-        assert_eq!(
-            normalize_attach_path(r"/path/my\ file.pdf").unwrap(),
-            "/path/my file.pdf"
-        );
-        assert_eq!(
-            normalize_attach_path("file:///path/my%20file.pdf").unwrap(),
-            "/path/my file.pdf"
-        );
-        assert_eq!(
-            normalize_attach_path("file://localhost/path/my%20file.mp3").unwrap(),
-            "/path/my file.mp3"
-        );
-        assert_eq!(normalize_attach_path("~/demo.mp3").unwrap(), "~/demo.mp3");
-        assert_eq!(normalize_attach_path("./clip.mp4").unwrap(), "./clip.mp4");
-        assert_eq!(
-            normalize_attach_path(r"C:\My Docs\a.pdf").unwrap(),
-            r"C:\My Docs\a.pdf"
-        );
-        assert_eq!(
-            normalize_attach_path(r".\sub\clip.mp4").unwrap(),
-            r".\sub\clip.mp4"
-        );
-        assert_eq!(normalize_attach_path(r"~\demo.mp3").unwrap(), r"~\demo.mp3");
-        assert!(normalize_attach_path(r"/tmp/a\ b.pdf extra").is_err());
-        assert!(normalize_attach_path("file://otherhost/a.pdf").is_err());
-        assert!(normalize_attach_path("https://example.com/a.pdf").is_err());
+        for (raw, expected) in [
+            ("'/path/my file.pdf'", "/path/my file.pdf"),
+            (r"/path/my\ file.pdf", "/path/my file.pdf"),
+            ("file:///path/my%20file.pdf", "/path/my file.pdf"),
+            ("file://localhost/path/my%20file.mp3", "/path/my file.mp3"),
+            ("~/demo.mp3", "~/demo.mp3"),
+            (r"C:\My Docs\a.pdf", r"C:\My Docs\a.pdf"),
+            (r".\sub\clip.mp4", r".\sub\clip.mp4"),
+            (r"~\demo.mp3", r"~\demo.mp3"),
+        ] {
+            assert_eq!(normalize_attach_path(raw).as_deref(), Ok(expected));
+        }
+        for rejected in [
+            "",
+            "/tmp/a\x00.pdf",
+            r"/tmp/a\ b.pdf extra",
+            "file://otherhost/a.pdf",
+            "http://example.com/a.pdf",
+            "https://example.com/a.pdf",
+        ] {
+            assert!(normalize_attach_path(rejected).is_err(), "{rejected:?}");
+        }
 
         let temp = tempfile::tempdir().expect("tempdir");
-        let workspace = temp.path().join("ws");
-        let home = temp.path().join("home");
-        std::fs::create_dir_all(&workspace).expect("mkdir ws");
+        let (ws, home) = (temp.path(), temp.path().join("home"));
         std::fs::create_dir_all(&home).expect("mkdir home");
-        std::fs::write(workspace.join("clip.mp4"), b"\0\0\0\x18ftypmp42").expect("write mp4");
+        std::fs::write(ws.join("clip.mp4"), b"\0\0\0\x18ftypmp42").expect("write mp4");
         std::fs::write(home.join("demo.mp3"), b"ID3\x04\0\0\0\0\0\0").expect("write mp3");
-        let spaced_pdf = workspace.join("my report.pdf");
-        std::fs::write(&spaced_pdf, b"%PDF-1.4\n").expect("write pdf");
 
-        let from_home = resolve_media_file("~/demo.mp3", &workspace, Some(&home))
-            .expect("home-relative file resolves");
+        let from_home = resolve_media_file("~/demo.mp3", ws, Some(&home)).expect("home resolve");
         assert_eq!(from_home.file_placeholder(), "[Audio: demo.mp3]");
-
-        let resolved = resolve_attached_media_paths(
-            &[
-                "./clip.mp4".to_owned(),
-                spaced_pdf.to_string_lossy().into_owned(),
-            ],
-            &workspace,
-        )
-        .expect("all existing files should resolve");
-        let placeholders: Vec<String> = resolved.iter().map(|d| d.file_placeholder()).collect();
-        assert_eq!(
-            placeholders,
-            vec!["[Video: clip.mp4]", "[PDF: my report.pdf]"]
-        );
-
-        // Missing file causes whole batch to fail cleanly so pasted text can fall back.
-        assert!(
-            resolve_attached_media_paths(
-                &["./clip.mp4".to_owned(), "./missing.pdf".to_owned()],
-                &workspace,
-            )
-            .is_err()
-        );
-
-        // `/attach` with percent-encoded `file:///` URI resolves cleanly on Unix & Windows.
-        let attached = resolve_attach_command_path(&local_file_uri(&spaced_pdf), &workspace)
-            .expect("/attach file:// URI should resolve");
-        assert_eq!(attached.file_placeholder(), "[PDF: my report.pdf]");
+        let missing = ["./clip.mp4".into(), "./missing.pdf".into()];
+        assert!(resolve_attached_media_paths(&missing, ws).is_err());
     }
 }

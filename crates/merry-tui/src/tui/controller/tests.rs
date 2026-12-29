@@ -17,6 +17,15 @@ use tokio::{sync::oneshot, task::JoinSet, time};
 
 mod selection_scroll;
 
+fn test_state(root: impl Into<PathBuf>) -> TuiState {
+    TuiState::new(
+        root.into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    )
+}
+
 #[test]
 fn coalesces_wheel_bursts_into_single_notch_without_amplification() {
     let pos = Position::new(10, 5);
@@ -143,12 +152,7 @@ async fn background_shutdown_reports_failure_after_awaiting_remaining_tasks() {
 
 #[test]
 fn derives_osc7501_program_status_across_run_lifecycle_and_acknowledgement() {
-    let mut state = TuiState::new(
-        PathBuf::from("/repo"),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
+    let mut state = test_state("/repo");
     assert_eq!(
         derive_tui_program_status(&state),
         ProgramStatusReport::idle()
@@ -263,12 +267,7 @@ fn derives_osc7501_program_status_across_run_lifecycle_and_acknowledgement() {
 
 #[test]
 fn handoff_distillation_drives_working_status_and_animation_refresh() {
-    let mut state = TuiState::new(
-        PathBuf::from("/repo"),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
+    let mut state = test_state("/repo");
     assert!(!needs_refresh(&state));
     assert!(!needs_high_fps_refresh(&state));
     assert_eq!(
@@ -296,13 +295,7 @@ fn handoff_distillation_drives_working_status_and_animation_refresh() {
 #[test]
 fn stream_dirty_flushes_deltas_without_animations_and_fullscreen_modals_never_freeze_subagent_inspect()
  {
-    let mut state = TuiState::new(
-        PathBuf::from("/repo"),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    )
-    .with_animations(false);
+    let mut state = test_state("/repo").with_animations(false);
     state.set_run_state(merry::events::AgentRunState::RunningModel);
 
     // Without animations, high-fps is false, yet stream_dirty forces ~15-20Hz tick redraws.
@@ -508,12 +501,7 @@ async fn background_task_inspect_dedups_ticks_bumps_on_explicit_and_drops_stale_
             .expect("runtime builds");
     let handle = merry::coding::CodingSessionHandle::from_runtime(runtime);
 
-    let mut state = TuiState::new(
-        PathBuf::from("/repo"),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
+    let mut state = test_state("/repo");
     let mut projector = TuiProjector::default();
     let mut handoff_cancel = None;
     let (completion_tx, mut completion_rx) = mpsc::channel::<ControllerCompletion>(8);
@@ -672,148 +660,93 @@ async fn pasted_media_paths_attach_existing_files_fallback_on_missing_and_slash_
         ControllerCompletion, ControllerEffect, apply_controller_completion, handle_key_action,
         handle_paste_event, spawn_attach_file, spawn_attach_pasted_paths,
     };
-    use crate::tui::{keymap::KeyAction, projector::TuiProjector};
+    use crate::tui::{keymap::KeyAction, media_paste::local_file_uri, projector::TuiProjector};
     use tokio::sync::mpsc;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let pdf = temp.path().join("my report.pdf");
-    let mp3 = temp.path().join("voice.mp3");
-    let mp4 = temp.path().join("clip.mp4");
     std::fs::write(&pdf, b"%PDF-1.4\n").expect("write pdf");
-    std::fs::write(&mp3, b"ID3\x04\0\0\0\0\0\0").expect("write mp3");
-    std::fs::write(&mp4, b"\0\0\0\x18ftypmp42").expect("write mp4");
+    std::fs::write(temp.path().join("voice.mp3"), b"ID3\x04\0\0\0\0\0\0").expect("write mp3");
+    std::fs::write(temp.path().join("clip.mp4"), b"\0\0\0\x18ftypmp42").expect("write mp4");
 
-    let mut state = TuiState::new(
-        temp.path().to_path_buf(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
-    let mut projector = TuiProjector::default();
-    let mut handoff_cancel = None;
+    let mut state = test_state(temp.path());
+    let (mut projector, mut cancel) = (TuiProjector::default(), None);
     let (tx, mut rx) = mpsc::channel::<ControllerCompletion>(8);
     let mut tasks = JoinSet::new();
-
-    let spawn_paste = |paste: &str, state: &mut TuiState, tasks: &mut JoinSet<()>| {
-        let effect = handle_paste_event(paste, state);
+    let spawn_paste = |s: &mut TuiState, tasks: &mut JoinSet<()>, text: &str| {
         let ControllerEffect::AttachPastedPaths {
             raw_text,
             paths,
             draft_generation,
-        } = effect
+        } = handle_paste_event(text, s)
         else {
-            panic!("expected AttachPastedPaths for {paste:?}, got {effect:?}");
+            panic!("expected AttachPastedPaths for {text:?}");
         };
-        spawn_attach_pasted_paths(
-            raw_text,
-            paths,
-            draft_generation,
-            state.workspace_root().to_path_buf(),
-            tx.clone(),
-            tasks,
-        );
+        let root = s.workspace_root().to_path_buf();
+        spawn_attach_pasted_paths(raw_text, paths, draft_generation, root, tx.clone(), tasks);
     };
+    let mut apply =
+        |c, s: &mut TuiState| apply_controller_completion(c, s, &mut projector, &mut cancel);
 
     // Drag-and-drop / paste of existing PDF, Audio, Video attaches all three chips.
-    let paste = format!("'{}' ./voice.mp3 ./clip.mp4", pdf.display());
-    spawn_paste(&paste, &mut state, &mut tasks);
-    let completion = rx.recv().await.expect("paste completion");
-    assert!(apply_controller_completion(
-        completion,
-        &mut state,
-        &mut projector,
-        &mut handoff_cancel,
-    ));
+    let multi = format!("'{}' ./voice.mp3 ./clip.mp4", pdf.display());
+    spawn_paste(&mut state, &mut tasks, &multi);
+    let c = rx.recv().await.expect("paste completion");
+    assert!(apply(c, &mut state));
     assert_eq!(
         state.input_text(),
         "[PDF: my report.pdf] [Audio: voice.mp3] [Video: clip.mp4]"
     );
     assert!(state.timeline().is_empty());
-    let submission = state
-        .take_input_for_submit()
-        .expect("media-only draft submits");
-    assert_eq!(submission.images.len(), 3);
-    assert_eq!(submission.images[0].mime_type().as_str(), "application/pdf");
-    assert_eq!(submission.images[1].mime_type().as_str(), "audio/mpeg");
-    assert_eq!(submission.images[2].mime_type().as_str(), "video/mp4");
+    let sub = state.take_input_for_submit().expect("media draft submits");
+    let mimes: Vec<_> = sub.images.iter().map(|m| m.mime_type().as_str()).collect();
+    assert_eq!(mimes, ["application/pdf", "audio/mpeg", "video/mp4"]);
 
-    // Pasting a non-existent `.pdf` path falls back to inserting raw text with zero diagnostic.
-    let missing_paste = "/nonexistent/merry-missing-file.pdf";
-    spawn_paste(missing_paste, &mut state, &mut tasks);
-    let fallback = rx.recv().await.expect("fallback completion");
-    assert!(apply_controller_completion(
-        fallback,
-        &mut state,
-        &mut projector,
-        &mut handoff_cancel,
-    ));
-    assert_eq!(state.input_text(), missing_paste);
+    // Missing `.pdf` path falls back to inserting raw text with zero diagnostic.
+    let missing = "/nonexistent/merry-missing-file.pdf";
+    spawn_paste(&mut state, &mut tasks, missing);
+    let c = rx.recv().await.expect("fallback completion");
+    assert!(apply(c, &mut state));
+    assert_eq!(state.input_text(), missing);
     assert!(state.timeline().is_empty());
 
-    // Stale async paste completions are dropped when draft is submitted, an overlay opens,
-    // or shell mode starts while `spawn_blocking` is in flight.
+    // Stale async paste completions are dropped after submit, overlay open, or shell mode.
     state.clear_input();
     state.insert_input_str("send now");
-    spawn_paste("./voice.mp3", &mut state, &mut tasks);
-    let stale_after_submit = rx.recv().await.expect("stale submit completion");
+    spawn_paste(&mut state, &mut tasks, "./voice.mp3");
+    let c = rx.recv().await.expect("stale submit");
     assert!(state.take_input_for_submit().is_some());
-    assert!(!apply_controller_completion(
-        stale_after_submit,
-        &mut state,
-        &mut projector,
-        &mut handoff_cancel,
-    ));
+    assert!(!apply(c, &mut state));
     assert_eq!(state.input_text(), "");
 
-    spawn_paste("./voice.mp3", &mut state, &mut tasks);
-    let stale_while_overlay = rx.recv().await.expect("stale overlay completion");
+    spawn_paste(&mut state, &mut tasks, "./voice.mp3");
+    let c = rx.recv().await.expect("stale overlay");
     state.open_command_palette();
-    assert!(!apply_controller_completion(
-        stale_while_overlay,
-        &mut state,
-        &mut projector,
-        &mut handoff_cancel,
-    ));
+    assert!(!apply(c, &mut state));
     assert_eq!(state.input_text(), "");
     state.close_overlay();
 
-    spawn_paste("./voice.mp3", &mut state, &mut tasks);
-    let stale_while_shell = rx.recv().await.expect("stale shell completion");
+    spawn_paste(&mut state, &mut tasks, "./voice.mp3");
+    let c = rx.recv().await.expect("stale shell");
     state.enter_shell_mode();
-    assert!(!apply_controller_completion(
-        stale_while_shell,
-        &mut state,
-        &mut projector,
-        &mut handoff_cancel,
-    ));
+    assert!(!apply(c, &mut state));
     assert!(state.is_shell_mode());
     assert_eq!(state.input_text(), "");
     state.exit_shell_mode();
 
     // `/attach file:///...` with percent-encoded space resolves cleanly end-to-end.
     state.clear_input();
-    let slash_path = pdf.to_string_lossy().replace('\\', "/").replace(' ', "%20");
-    let pdf_uri = if slash_path.starts_with('/') {
-        format!("file://{slash_path}")
-    } else {
-        format!("file:///{slash_path}")
-    };
-    state.insert_input_str(&format!("/attach {pdf_uri}"));
+    state.insert_input_str(&format!("/attach {}", local_file_uri(&pdf)));
     let ControllerEffect::AttachFile(arg) = handle_key_action(KeyAction::Submit, &mut state) else {
         panic!("expected AttachFile effect from /attach");
     };
     spawn_attach_file(arg, state.workspace_root().to_path_buf(), tx, &mut tasks);
-    let attached = rx.recv().await.expect("attach completion");
-    assert!(apply_controller_completion(
-        attached,
-        &mut state,
-        &mut projector,
-        &mut handoff_cancel,
-    ));
+    let c = rx.recv().await.expect("attach completion");
+    assert!(apply(c, &mut state));
     assert_eq!(state.input_text(), "[PDF: my report.pdf]");
     assert!(state.timeline().is_empty());
 
     drain_background_tasks(&mut tasks)
         .await
-        .expect("tasks drain cleanly");
+        .expect("tasks drain");
 }

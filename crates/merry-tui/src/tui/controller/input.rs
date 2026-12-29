@@ -4,6 +4,7 @@ use super::overlay_input::{
     handle_plan_view_key, overlay_key_effect, session_picker_command_effect,
 };
 use crate::tui::{
+    command::{PaletteCommand, SlashCommandMatch, match_slash_input},
     command_details::CommandNavigation,
     controller::ControllerEffect,
     input::{DraftImage, TuiSubmission},
@@ -652,17 +653,12 @@ pub(super) fn can_auto_attach_pasted_media(state: &TuiState) -> bool {
         && !state.is_editing_pending()
         && !state.is_shell_mode()
         && !state.is_commenting()
-        && !is_attach_command_draft(state)
-}
-
-fn is_attach_command_draft(state: &TuiState) -> bool {
-    state.plain_input_text().is_some_and(|draft| {
-        matches!(
-            crate::tui::command::match_slash_input(draft),
-            crate::tui::command::SlashCommandMatch::Known(spec, _)
-                if spec.command == crate::tui::command::PaletteCommand::Attach
-        )
-    })
+        && !state.plain_input_text().is_some_and(|draft| {
+            matches!(
+                match_slash_input(draft),
+                SlashCommandMatch::Known(spec, _) if spec.command == PaletteCommand::Attach
+            )
+        })
 }
 
 pub(super) fn pending_edit_commit_to_effect(commit: PendingEditCommit) -> ControllerEffect {

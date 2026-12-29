@@ -3,7 +3,6 @@ use super::media_paste::media_mime_for_path;
 use image::{
     AnimationDecoder, DynamicImage, GenericImageView, ImageFormat, ImageReader, RgbaImage,
 };
-use merry::coding::RuntimeError;
 use merry::events::{MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PIXELS, MAX_USER_IMAGES};
 use merry::media::{MediaKind, MimeType};
 use std::{
@@ -49,10 +48,7 @@ impl ClipboardImage {
         self.height
     }
 
-    pub(crate) fn into_draft_image(
-        self,
-        filename: Option<String>,
-    ) -> Result<DraftImage, RuntimeError> {
+    fn into_draft_image(self, filename: Option<String>) -> Result<DraftImage, ClipboardImageError> {
         DraftImage::from_encoded(
             self.mime_type,
             self.bytes,
@@ -60,6 +56,7 @@ impl ClipboardImage {
             self.height,
             filename,
         )
+        .map_err(|error| ClipboardImageError::InvalidSource(error.to_string()))
     }
 }
 
@@ -118,89 +115,56 @@ where
     F: FnOnce() -> Result<ClipboardRgba, ClipboardImageError>,
     G: FnOnce() -> Option<Result<ClipboardImage, ClipboardImageError>>,
 {
-    let (attachments, file_error) = collect_clipboard_media_files(paths);
+    use ClipboardImageError as E;
+
+    let mut attachments = Vec::new();
+    let mut file_error = None;
+    for path in paths {
+        if attachments.len() >= MAX_USER_IMAGES {
+            break;
+        }
+        match (
+            media_mime_for_path(path).map(|mime| mime.media_kind()),
+            path.extension(),
+        ) {
+            (Some(MediaKind::Document | MediaKind::Audio | MediaKind::Video), _) => {
+                if path.is_file()
+                    && let Ok(draft) = DraftImage::from_file(path)
+                {
+                    attachments.push(draft);
+                }
+            }
+            (Some(MediaKind::Image), _) | (None, None) => {
+                let name = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+                match normalize_file_candidate(path).and_then(|img| img.into_draft_image(name)) {
+                    Ok(draft) => attachments.push(draft),
+                    Err(err @ (E::Limit(_) | E::Encode(_))) => {
+                        file_error.get_or_insert(err);
+                    }
+                    Err(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
     if !attachments.is_empty() {
         return Ok(attachments);
     }
     if let Some(error) = file_error {
         return Err(error);
     }
-    read_clipboard_image_with_fallback(rgba_reader, encoded_fallback)?
-        .into_draft_image(None)
-        .map(|draft| vec![draft])
-        .map_err(|error| ClipboardImageError::InvalidSource(error.to_string()))
-}
-
-fn collect_clipboard_media_files<'a, I>(paths: I) -> (Vec<DraftImage>, Option<ClipboardImageError>)
-where
-    I: IntoIterator<Item = &'a Path>,
-{
-    let mut attachments = Vec::new();
-    let mut first_limit_error = None;
-    for path in paths {
-        if attachments.len() >= MAX_USER_IMAGES {
-            break;
-        }
-        let mime = media_mime_for_path(path);
-        if let Some(ref mime) = mime
-            && (mime.as_str() == "application/pdf"
-                || matches!(mime.media_kind(), MediaKind::Audio | MediaKind::Video))
-        {
-            if path.is_file()
-                && let Ok(draft) = DraftImage::from_file(path)
-            {
-                attachments.push(draft);
+    let image = match rgba_reader().and_then(|r| normalize_rgba(r.width, r.height, &r.bytes)) {
+        Ok(image) => image,
+        Err(err @ (E::Limit(_) | E::Encode(_))) => return Err(err),
+        Err(primary_err) => match encoded_fallback() {
+            Some(Ok(image)) => image,
+            Some(Err(err @ (E::Limit(_) | E::Encode(_) | E::Decode(_) | E::UnsupportedFormat))) => {
+                return Err(err);
             }
-            continue;
-        }
-        if mime.is_some() || path.extension().is_none() {
-            match normalize_image_file_to_draft(path) {
-                Ok(draft) => attachments.push(draft),
-                Err(error @ (ClipboardImageError::Limit(_) | ClipboardImageError::Encode(_))) => {
-                    first_limit_error.get_or_insert(error);
-                }
-                Err(_) => {}
-            }
-        }
-    }
-    (attachments, first_limit_error)
-}
-
-fn normalize_image_file_to_draft(path: &Path) -> Result<DraftImage, ClipboardImageError> {
-    let image = normalize_file_candidate(path)?;
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_owned);
-    image
-        .into_draft_image(filename)
-        .map_err(|error| ClipboardImageError::InvalidSource(error.to_string()))
-}
-
-fn read_clipboard_image_with_fallback<F, G>(
-    rgba_reader: F,
-    encoded_fallback: G,
-) -> Result<ClipboardImage, ClipboardImageError>
-where
-    F: FnOnce() -> Result<ClipboardRgba, ClipboardImageError>,
-    G: FnOnce() -> Option<Result<ClipboardImage, ClipboardImageError>>,
-{
-    let primary =
-        rgba_reader().and_then(|rgba| normalize_rgba(rgba.width, rgba.height, &rgba.bytes));
-    match primary {
-        Ok(image) => Ok(image),
-        Err(error @ (ClipboardImageError::Limit(_) | ClipboardImageError::Encode(_))) => Err(error),
-        Err(primary_error) => match encoded_fallback() {
-            Some(Ok(image)) => Ok(image),
-            Some(Err(
-                fallback_error @ (ClipboardImageError::Limit(_)
-                | ClipboardImageError::Encode(_)
-                | ClipboardImageError::Decode(_)
-                | ClipboardImageError::UnsupportedFormat),
-            )) => Err(fallback_error),
-            Some(Err(_)) | None => Err(primary_error),
+            Some(Err(_)) | None => return Err(primary_err),
         },
-    }
+    };
+    image.into_draft_image(None).map(|draft| vec![draft])
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -610,10 +574,7 @@ mod tests {
         validate_dimensions, validate_encoded_png_size,
     };
     use image::{Delay, DynamicImage, Frame, GenericImageView, ImageFormat, Rgba, RgbaImage};
-    use std::{
-        io::Cursor,
-        sync::atomic::{AtomicBool, Ordering},
-    };
+    use std::io::Cursor;
 
     fn encoded_fixture(format: ImageFormat, color: Rgba<u8>) -> Vec<u8> {
         let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(2, 3, color));
@@ -716,6 +677,24 @@ mod tests {
         );
     }
 
+    fn read_files_without_fallback<'a>(
+        paths: impl IntoIterator<Item = &'a std::path::Path>,
+    ) -> Result<Vec<super::DraftImage>, super::ClipboardImageError> {
+        read_clipboard_media_with_fallback(
+            paths,
+            || panic!("RGBA fallback must not run"),
+            || panic!("encoded fallback must not run"),
+        )
+    }
+
+    fn rgba_1x1() -> ClipboardRgba {
+        ClipboardRgba {
+            width: 1,
+            height: 1,
+            bytes: vec![9, 8, 7, 255],
+        }
+    }
+
     #[test]
     fn file_candidates_are_preferred_and_invalid_files_fall_back_to_rgba() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -725,40 +704,21 @@ mod tests {
             encoded_fixture(ImageFormat::WebP, Rgba([1, 2, 3, 255])),
         )
         .expect("valid fixture should write");
-        let fallback_called = AtomicBool::new(false);
-        let normalized = read_clipboard_media_with_fallback(
-            [valid_path.as_path()],
-            || {
-                fallback_called.store(true, Ordering::SeqCst);
-                Err(super::ClipboardImageError::NoImage(
-                    "fallback must not run".to_owned(),
-                ))
-            },
-            || None,
-        )
-        .expect("valid file candidate should win");
-        assert_eq!(normalized.len(), 1);
-        let media = normalized[0].to_labeled_media("[Image #1]");
-        assert_eq!((media.width, media.height), (Some(2), Some(3)));
-        assert!(!fallback_called.load(Ordering::SeqCst));
+        let normalized = read_files_without_fallback([valid_path.as_path()])
+            .expect("valid file candidate should win");
+        let m = normalized[0].to_labeled_media("[Image #1]");
+        assert_eq!((normalized.len(), m.width, m.height), (1, Some(2), Some(3)));
 
         let invalid_path = temp.path().join("not-an-image.bin");
         std::fs::write(&invalid_path, b"not an image").expect("invalid fixture should write");
         let normalized = read_clipboard_media_with_fallback(
             [invalid_path.as_path()],
-            || {
-                Ok(ClipboardRgba {
-                    width: 1,
-                    height: 1,
-                    bytes: vec![9, 8, 7, 255],
-                })
-            },
+            || Ok(rgba_1x1()),
             || None,
         )
         .expect("RGBA should be used after invalid file");
-        assert_eq!(normalized.len(), 1);
-        let media = normalized[0].to_labeled_media("[Image #1]");
-        assert_eq!((media.width, media.height), (Some(1), Some(1)));
+        let m = normalized[0].to_labeled_media("[Image #1]");
+        assert_eq!((normalized.len(), m.width, m.height), (1, Some(1), Some(1)));
     }
 
     #[test]
@@ -775,21 +735,9 @@ mod tests {
         assert!(validate_encoded_png_size(10 * 1024 * 1024 + 1).is_err());
 
         // Oversized image in file_list() fails fast with Limit without invoking RGBA or JXA fallback.
-        let fallback_called = AtomicBool::new(false);
-        let err = read_clipboard_media_with_fallback(
-            [oversized.as_path()],
-            || {
-                fallback_called.store(true, Ordering::SeqCst);
-                Err(super::ClipboardImageError::NoImage("unused".to_owned()))
-            },
-            || {
-                fallback_called.store(true, Ordering::SeqCst);
-                None
-            },
-        )
-        .expect_err("oversized file_list image must fail with Limit");
+        let err = read_files_without_fallback([oversized.as_path()])
+            .expect_err("oversized file_list image must fail with Limit");
         assert!(matches!(err, super::ClipboardImageError::Limit(_)));
-        assert!(!fallback_called.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -813,121 +761,62 @@ mod tests {
         .expect("encoded fallback should recover PNG-only pasteboard");
         assert_eq!(recovered, vec![expected]);
 
-        let fallback_called = AtomicBool::new(false);
         let limit_error = read_clipboard_media_with_fallback(
             std::iter::empty::<&std::path::Path>(),
             || Err(super::ClipboardImageError::Limit("too big")),
-            || {
-                fallback_called.store(true, Ordering::SeqCst);
-                None
-            },
+            || panic!("limit errors must not invoke fallback"),
         )
         .expect_err("limit errors must not invoke fallback");
         assert!(matches!(limit_error, super::ClipboardImageError::Limit(_)));
-        assert!(!fallback_called.load(Ordering::SeqCst));
     }
 
     #[test]
     fn file_list_attaches_pdf_audio_video_and_mixed_media_and_falls_back_on_non_media() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let pdf_path = temp.path().join("brief.pdf");
-        let mp3_path = temp.path().join("voice.mp3");
-        let mp4_path = temp.path().join("clip.mp4");
-        let png_path = temp.path().join("shot.png");
-        let txt_path = temp.path().join("notes.txt");
-        std::fs::write(&pdf_path, b"%PDF-1.4\n").expect("write pdf");
-        std::fs::write(&mp3_path, b"ID3\x04\0\0\0\0\0\0").expect("write mp3");
-        std::fs::write(&mp4_path, b"\0\0\0\x18ftypmp42").expect("write mp4");
-        std::fs::write(
-            &png_path,
-            encoded_fixture(ImageFormat::Png, Rgba([7, 8, 9, 255])),
-        )
-        .expect("write png");
-        std::fs::write(&txt_path, b"plain text").expect("write txt");
+        let png = encoded_fixture(ImageFormat::Png, Rgba([7, 8, 9, 255]));
+        let files = [
+            ("notes.txt", b"plain text".as_slice()),
+            ("brief.pdf", b"%PDF-1.4\n"),
+            ("voice.mp3", b"ID3\x04\0\0\0\0\0\0"),
+            ("clip.mp4", b"\0\0\0\x18ftypmp42"),
+            ("shot.png", &png),
+        ]
+        .map(|(name, bytes)| {
+            let path = temp.path().join(name);
+            std::fs::write(&path, bytes).expect("write fixture");
+            path
+        });
 
-        let fallback_called = AtomicBool::new(false);
-        let mixed = super::read_clipboard_media_with_fallback(
-            [
-                txt_path.as_path(),
-                pdf_path.as_path(),
-                mp3_path.as_path(),
-                mp4_path.as_path(),
-                png_path.as_path(),
-            ],
-            || {
-                fallback_called.store(true, Ordering::SeqCst);
-                Err(super::ClipboardImageError::NoImage(
-                    "rgba fallback must not run".to_owned(),
-                ))
-            },
-            || None,
-        )
-        .expect("mixed media file_list should attach all supported media files");
-        let placeholders: Vec<String> = mixed.iter().map(|d| d.file_placeholder()).collect();
+        let mixed = read_files_without_fallback(files.iter().map(std::path::PathBuf::as_path))
+            .expect("mixed media file_list should attach all supported media files");
+        let summary: Vec<_> = mixed
+            .iter()
+            .map(|d| {
+                (
+                    d.file_placeholder(),
+                    d.is_image(),
+                    d.to_labeled_media("x").inline_bytes().is_some(),
+                )
+            })
+            .collect();
         assert_eq!(
-            placeholders,
-            vec![
-                "[PDF: brief.pdf]",
-                "[Audio: voice.mp3]",
-                "[Video: clip.mp4]",
-                "[Image: shot.png]",
+            summary,
+            [
+                ("[PDF: brief.pdf]".into(), false, false),
+                ("[Audio: voice.mp3]".into(), false, false),
+                ("[Video: clip.mp4]".into(), false, false),
+                ("[Image: shot.png]".into(), true, true),
             ]
         );
-        assert!(!mixed[0].is_image() && !mixed[1].is_image() && !mixed[2].is_image());
-        assert!(mixed[3].is_image());
-        // PDF/Audio/Video remain lazy FilePath attachments; image goes through normalizer.
-        assert!(
-            mixed[0]
-                .to_labeled_media("[PDF: brief.pdf]")
-                .inline_bytes()
-                .is_none()
-        );
-        assert!(
-            mixed[1]
-                .to_labeled_media("[Audio: voice.mp3]")
-                .inline_bytes()
-                .is_none()
-        );
-        assert!(
-            mixed[2]
-                .to_labeled_media("[Video: clip.mp4]")
-                .inline_bytes()
-                .is_none()
-        );
-        assert!(
-            mixed[3]
-                .to_labeled_media("[Image #1]")
-                .inline_bytes()
-                .is_some()
-        );
-        assert!(!fallback_called.load(Ordering::SeqCst));
 
-        // Non-media file_list falls back cleanly to RGBA clipboard image.
-        let fallback_rgba = super::read_clipboard_media_with_fallback(
-            [txt_path.as_path()],
-            || {
-                Ok(ClipboardRgba {
-                    width: 1,
-                    height: 1,
-                    bytes: vec![1, 2, 3, 255],
-                })
-            },
-            || None,
-        )
-        .expect("non-media file_list should fall back to RGBA");
+        let fallback_rgba =
+            read_clipboard_media_with_fallback([files[0].as_path()], || Ok(rgba_1x1()), || None)
+                .expect("non-media file_list should fall back to RGBA");
         assert_eq!(fallback_rgba.len(), 1);
         assert!(fallback_rgba[0].is_image());
 
-        // Caps batch at MAX_USER_IMAGES to avoid unbounded IO.
-        let many: Vec<_> = (0..merry::events::MAX_USER_IMAGES + 5)
-            .map(|_| pdf_path.as_path())
-            .collect();
-        let capped = super::read_clipboard_media_with_fallback(
-            many,
-            || Err(super::ClipboardImageError::NoImage("unused".to_owned())),
-            || None,
-        )
-        .expect("capped batch should succeed");
+        let many = std::iter::repeat_n(files[1].as_path(), merry::events::MAX_USER_IMAGES + 5);
+        let capped = read_files_without_fallback(many).expect("capped batch");
         assert_eq!(capped.len(), merry::events::MAX_USER_IMAGES);
     }
 }
