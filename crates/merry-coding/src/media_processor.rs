@@ -32,13 +32,16 @@ fn page_budgets(caps: &MediaCapabilities) -> (usize, usize) {
     (limit, per_page.max(1024))
 }
 
-fn finish_adapted(item: &StoredMediaRef, pages: Vec<ModelMedia>, total: usize) -> AdaptedMedia {
-    let id = item
-        .summary
+fn artifact_id_suffix(item: &StoredMediaRef) -> String {
+    item.summary
         .artifact_id
         .as_ref()
         .map(|a| format!(" artifact_id={a}"))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn finish_adapted(item: &StoredMediaRef, pages: Vec<ModelMedia>, total: usize) -> AdaptedMedia {
+    let id = artifact_id_suffix(item);
     let label = &item.summary.label;
     if pages.is_empty() {
         AdaptedMedia::DemoteToArtifact {
@@ -65,6 +68,9 @@ async fn load_cached(
     let raw = loader.get_cache_bytes(&format!("{pfx}.txt")).await.ok()??;
     let (n, total) = std::str::from_utf8(&raw).ok()?.trim().split_once('/')?;
     let (n, total): (usize, usize) = (n.parse().ok()?, total.parse().ok()?);
+    if n == 0 || n > MAX_PAGES || n > total {
+        return None;
+    }
     let png_mime = MimeType::new("image/png").ok()?;
     let mut out = Vec::with_capacity(n);
     for p in 1..=n {
@@ -113,11 +119,13 @@ impl MediaProcessor for PdfRasterizingMediaProcessor {
                 render_pdf_bytes_to_png_pages(&bytes, limit, Some(per_page))
             });
             let Ok((pages, total)) = task.await.map_err(|e| invalid(e.to_string()))? else {
+                let id = artifact_id_suffix(item);
                 return Ok(AdaptedMedia::DemoteToArtifact {
-                    note: format!("[PDF {} failed to rasterize]", s.label),
+                    note: format!("[PDF {}{id}: failed to rasterize]", s.label),
                 });
             };
-            let (mut out, mut used_b64) = (Vec::with_capacity(pages.len()), 0_u64);
+            let (mut out, mut used_b64, mut cache_ok) =
+                (Vec::with_capacity(pages.len()), 0_u64, true);
             let part_cap = caps.inline_part_limit(MediaKind::Image);
             for (idx, page) in pages.into_iter().enumerate() {
                 let UserMediaSource::Bytes(png) = page.source else {
@@ -129,14 +137,15 @@ impl MediaProcessor for PdfRasterizingMediaProcessor {
                     break;
                 }
                 used_b64 += b64;
-                let _ = loader
+                cache_ok &= loader
                     .put_cache_bytes(&format!("{pfx}_p{}.png", idx + 1), &png)
-                    .await;
+                    .await
+                    .is_ok();
                 let label = format!("{}#page={}", s.label, idx + 1);
                 let (w, h) = (page.width.unwrap_or(1), page.height.unwrap_or(1));
                 out.push(ModelMedia::png(&label, png, w, h).map_err(|e| invalid(e.to_string()))?);
             }
-            if !out.is_empty() {
+            if cache_ok && !out.is_empty() {
                 let _ = loader
                     .put_cache_bytes(
                         &format!("{pfx}.txt"),

@@ -147,7 +147,13 @@ async fn generate(
     let Some(inner) = weak_inner.upgrade() else {
         return;
     };
-    inner.session.lock().await.set_generated_topic(topic);
+    {
+        let mut session = inner.session.lock().await;
+        if session.user_message_count() == 0 {
+            return;
+        }
+        session.set_generated_topic(topic);
+    }
     super::journal_persistence::write_resume_safe_savepoint(&inner).await;
 }
 

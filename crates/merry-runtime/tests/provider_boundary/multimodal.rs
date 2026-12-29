@@ -50,6 +50,34 @@ fn first_file_id(r: &ModelRequest) -> Option<&str> {
     })
 }
 
+#[derive(Debug)]
+struct ScopedFiles(&'static str);
+impl ModelFileStore for ScopedFiles {
+    fn provider_scope(&self) -> String {
+        build_provider_scope("test", "https://api.example.test/", None, Some(self.0))
+    }
+    fn supports_media(&self, _: MediaKind, _: &MimeType) -> bool {
+        true
+    }
+    fn upload_file<'a>(
+        &'a self,
+        req: ProviderFileUploadRequest,
+        _: CancellationToken,
+    ) -> ModelProviderFuture<'a, Result<ProviderFileHandle, ModelError>> {
+        let scope = self.provider_scope();
+        Box::pin(async move {
+            Ok(ProviderFileHandle {
+                provider_scope: scope,
+                file_id: "file-other".into(),
+                file_uri: None,
+                mime_type: req.mime_type,
+                byte_len: req.byte_len,
+                expires_at_epoch_ms: None,
+            })
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 struct CountingFiles(AtomicUsize);
 impl ModelFileStore for CountingFiles {
@@ -770,8 +798,8 @@ async fn auto_compaction_filepath_artifact_media_and_payload_fallbacks() {
             "Fallback payload compaction summary with artifact references.",
         ))],
     ];
-    let s_prov =
-        FakeModelProvider::with_turns_and_capabilities(s_turns, pcaps).with_file_store(files);
+    let s_prov = FakeModelProvider::with_turns_and_capabilities(s_turns, pcaps.clone())
+        .with_file_store(files);
     let s_rt = rt_for("mm-413-compact", &s_prov);
     run_step(
         &s_rt,
@@ -791,6 +819,52 @@ async fn auto_compaction_filepath_artifact_media_and_payload_fallbacks() {
     let reqs = s_prov.recorded_requests();
     assert!(
         req_media(&reqs[2]) == 1 && req_media(&reqs[3]) == 0 && req_has(&reqs[3], "artifact_id=")
+    );
+
+    // Same ProviderName compactor with a different file_store scope must route to Payload mode.
+    let sc_p = FakeModelProvider::with_turns_and_capabilities(
+        vec![
+            vec![Ok(completed_text_event("p1"))],
+            vec![Ok(completed_text_event("p2"))],
+        ],
+        pcaps.clone(),
+    )
+    .with_file_store(Arc::new(CountingFiles::default()));
+    let sc_c = FakeModelProvider::with_turns_and_capabilities(
+        vec![vec![Ok(completed_text_event(
+            "Different scope summary referencing artifact_id.",
+        ))]],
+        pcaps,
+    )
+    .with_file_store(Arc::new(ScopedFiles("other-account")));
+    let sc_rt = Runtime::builder(session_id("mm-scope-mismatch"))
+        .model_provider(named_prov("same-prov", sc_p), model_name())
+        .model_provider_for_role(
+            RuntimeModelRole::ContextCompaction,
+            named_prov("same-prov", sc_c.clone()),
+            model_name(),
+        )
+        .build()
+        .unwrap();
+    run_step(
+        &sc_rt,
+        msg_in(
+            "s1",
+            vec![UserMediaInput::png("a.png", png_32x16(), 32, 16).unwrap()],
+        ),
+    )
+    .await;
+    run_step(&sc_rt, txt("s2")).await;
+    assert!(
+        sc_rt
+            .compact_context_once(pol, StepContext::default())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let sc_reqs = sc_c.recorded_requests();
+    assert!(
+        sc_reqs.len() == 1 && req_media(&sc_reqs[0]) == 0 && req_has(&sc_reqs[0], "artifact_id=")
     );
 }
 

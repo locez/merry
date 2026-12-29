@@ -47,22 +47,32 @@ pub(super) async fn cancel_model_turn(
 }
 
 async fn close_in_progress_turn(inner: &RuntimeInner, turn_id: ModelTurnId, rollback: bool) {
-    let mut session = inner.session.lock().await;
-    if session.model_turn_status(turn_id) != Some(ModelTurnStatus::InProgress) {
-        return;
-    }
-    let result = if rollback {
-        session.rollback_in_progress_model_turn(turn_id)
-    } else {
-        session.abort_model_turn(turn_id)
+    let cancel_topic = {
+        let mut session = inner.session.lock().await;
+        if session.model_turn_status(turn_id) != Some(ModelTurnStatus::InProgress) {
+            return;
+        }
+        let result = if rollback {
+            session.rollback_in_progress_model_turn(turn_id)
+        } else {
+            session.abort_model_turn(turn_id)
+        };
+        if let Err(error) = result {
+            tracing::error!(
+                category = "model_turn_abort",
+                model_turn_id = turn_id.as_u64(),
+                error = %error,
+                "failed to close model turn before terminal event"
+            );
+        }
+        let clear_topic = rollback && session.user_message_count() == 0;
+        if clear_topic {
+            session.clear_topic();
+        }
+        clear_topic
     };
-    if let Err(error) = result {
-        tracing::error!(
-            category = "model_turn_abort",
-            model_turn_id = turn_id.as_u64(),
-            error = %error,
-            "failed to close model turn before terminal event"
-        );
+    if cancel_topic {
+        super::session_topic::cancel(inner).await;
     }
 }
 

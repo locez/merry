@@ -42,7 +42,7 @@ pub(crate) use self::{
 };
 
 #[cfg(test)]
-pub(crate) use self::journal::last_commit_json;
+pub(crate) use self::journal::{collect_journal_media_keys, last_commit_json};
 
 /// Explicit turn-boundary phase owned by [`SessionState`].
 ///
@@ -133,7 +133,7 @@ pub(crate) struct SessionState {
     topic_task: Option<crate::runtime::TopicTask>,
     /// Durable subagent summaries persisted alongside the parent journal.
     persisted_subagents: Vec<crate::subagent::PersistedSubagentRecord>,
-    /// Session-scoped media artifact registry (`MediaHandle::ingest` + transcript refs).
+    /// Session-scoped detached media artifact registry (`MediaHandle::ingest`).
     media_artifacts: BTreeMap<ArtifactId, StoredMediaRef>,
     /// Backing store that `journal_cursor` is currently tracking incrementally.
     tracked_store: Option<TrackedStoreKey>,
@@ -230,6 +230,10 @@ impl SessionState {
         if self.topic.is_none() {
             self.topic = Some(topic);
         }
+    }
+
+    pub(crate) fn clear_topic(&mut self) {
+        self.topic = None;
     }
 
     pub(crate) fn set_topic_task(&mut self, task: crate::runtime::TopicTask) {

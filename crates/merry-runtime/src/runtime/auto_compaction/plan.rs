@@ -89,6 +89,7 @@ pub(super) async fn fit_compaction_plan(
         .model_config(RuntimeModelRole::Primary)
         .await
         .map(|cfg| cfg.provider().name().clone());
+    let compactor_file_scope = provider.file_store().map(|fs| fs.provider_scope());
     let start_payload = initial_mode == Some(CompactionRequestMode::Payload)
         || budget.force_payload_mode
         || !append_mode_compatible_with_compactor(
@@ -96,6 +97,7 @@ pub(super) async fn fit_compaction_plan(
             primary_name.as_ref(),
             provider.name(),
             provider.capabilities(),
+            compactor_file_scope.as_deref(),
         );
     let mut mode = if start_payload {
         CompactionRequestMode::Payload

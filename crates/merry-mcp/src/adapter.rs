@@ -378,6 +378,11 @@ const MAX_MCP_IMAGE_BYTES: usize = 3 * 1024 * 1024;
 const MAX_MCP_IMAGE_DIMENSION: u32 = 2_000;
 const MAX_MCP_IMAGE_PIXELS: u64 = 2_073_600;
 
+enum McpMediaSkip {
+    Invalid,
+    OverBudget,
+}
+
 fn extract_mcp_media(content: &[ContentBlock]) -> (Vec<UserMediaInput>, usize) {
     let mut media = Vec::new();
     let mut total_bytes = 0usize;
@@ -417,54 +422,80 @@ fn extract_mcp_media(content: &[ContentBlock]) -> (Vec<UserMediaInput>, usize) {
         } else {
             decode_mcp_audio(&format!("[Audio #{idx}]"), mime, b64, max_bytes)
         };
-        if let Some(item) = extracted {
-            total_bytes = total_bytes.saturating_add(item.inline_bytes().map_or(0, <[u8]>::len));
-            media.push(item);
+        match extracted {
+            Ok(item) => {
+                total_bytes =
+                    total_bytes.saturating_add(item.inline_bytes().map_or(0, <[u8]>::len));
+                media.push(item);
+            }
+            Err(McpMediaSkip::OverBudget) => omitted += 1,
+            Err(McpMediaSkip::Invalid) => {}
         }
     }
     (media, omitted)
 }
 
-fn decode_bounded_base64(raw_b64: &str, max_decoded: usize) -> Option<Vec<u8>> {
+fn decode_bounded_base64(raw_b64: &str, max_decoded: usize) -> Result<Vec<u8>, McpMediaSkip> {
     let t = raw_b64.trim();
     let p = t
         .strip_prefix("data:")
         .and_then(|r| r.split_once(";base64,"))
         .map_or(t, |(_, d)| d);
     let cleaned: String = p.chars().filter(|ch| !ch.is_whitespace()).collect();
-    (cleaned.len() <= max_decoded.div_ceil(3).saturating_mul(4))
-        .then(|| STANDARD.decode(cleaned).ok())
-        .flatten()
-        .filter(|b| b.len() <= max_decoded)
+    if cleaned.len() > max_decoded.div_ceil(3).saturating_mul(4) {
+        return Err(McpMediaSkip::OverBudget);
+    }
+    let bytes = STANDARD
+        .decode(cleaned)
+        .map_err(|_| McpMediaSkip::Invalid)?;
+    if bytes.len() > max_decoded {
+        return Err(McpMediaSkip::OverBudget);
+    }
+    Ok(bytes)
 }
 
-fn decode_mcp_audio(lbl: &str, mime: &str, b64: &str, max: usize) -> Option<UserMediaInput> {
-    let mime = MimeType::new(mime.split(';').next()?.trim()).ok()?;
-    (mime.media_kind() == MediaKind::Audio)
-        .then(|| decode_bounded_base64(b64, max))?
-        .and_then(|bytes| UserMediaInput::from_bytes(lbl, mime, bytes).ok())
+fn decode_mcp_audio(
+    lbl: &str,
+    mime: &str,
+    b64: &str,
+    max: usize,
+) -> Result<UserMediaInput, McpMediaSkip> {
+    let mime = MimeType::new(mime.split(';').next().ok_or(McpMediaSkip::Invalid)?.trim())
+        .map_err(|_| McpMediaSkip::Invalid)?;
+    if mime.media_kind() != MediaKind::Audio {
+        return Err(McpMediaSkip::Invalid);
+    }
+    let bytes = decode_bounded_base64(b64, max)?;
+    UserMediaInput::from_bytes(lbl, mime, bytes).map_err(|_| McpMediaSkip::Invalid)
 }
 
 fn decode_and_normalize_mcp_image(
     label: &str,
     raw_b64: &str,
     max_bytes: usize,
-) -> Option<UserMediaInput> {
+) -> Result<UserMediaInput, McpMediaSkip> {
     let decoded = decode_bounded_base64(raw_b64, MAX_USER_IMAGE_TOTAL_PNG_BYTES)?;
     let reader = ImageReader::new(Cursor::new(&decoded))
         .with_guessed_format()
-        .ok()?;
+        .map_err(|_| McpMediaSkip::Invalid)?;
     let guessed_format = reader.format();
-    let (header_w, header_h) = reader.into_dimensions().ok()?;
-    let header_pixels = u64::from(header_w).checked_mul(u64::from(header_h))?;
-    if header_w == 0 || header_h == 0 || header_pixels > MAX_MCP_IMAGE_DECODE_PIXELS {
-        return None;
+    let (header_w, header_h) = reader
+        .into_dimensions()
+        .map_err(|_| McpMediaSkip::Invalid)?;
+    let header_pixels = u64::from(header_w)
+        .checked_mul(u64::from(header_h))
+        .ok_or(McpMediaSkip::Invalid)?;
+    if header_w == 0 || header_h == 0 {
+        return Err(McpMediaSkip::Invalid);
+    }
+    if header_pixels > MAX_MCP_IMAGE_DECODE_PIXELS {
+        return Err(McpMediaSkip::OverBudget);
     }
 
-    let decoded_image = image::load_from_memory(&decoded).ok()?;
+    let decoded_image = image::load_from_memory(&decoded).map_err(|_| McpMediaSkip::Invalid)?;
     let (orig_w, orig_h) = decoded_image.dimensions();
     if orig_w == 0 || orig_h == 0 {
-        return None;
+        return Err(McpMediaSkip::Invalid);
     }
 
     let fits_caps = orig_w <= MAX_MCP_IMAGE_DIMENSION
@@ -485,7 +516,7 @@ fn decode_and_normalize_mcp_image(
         && let Ok(mut input) = UserMediaInput::from_bytes(label, mime, decoded)
     {
         (input.width, input.height) = (Some(orig_w), Some(orig_h));
-        return Some(input);
+        return Ok(input);
     }
 
     let original_max_side = orig_w.max(orig_h);
@@ -504,17 +535,20 @@ fn decode_and_normalize_mcp_image(
         };
         let (width, height) = scaled.dimensions();
         let mut cursor = Cursor::new(Vec::new());
-        scaled.write_to(&mut cursor, ImageFormat::Png).ok()?;
+        scaled
+            .write_to(&mut cursor, ImageFormat::Png)
+            .map_err(|_| McpMediaSkip::Invalid)?;
         let png_bytes = cursor.into_inner();
         if png_bytes.len() <= max_bytes
             && width <= MAX_MCP_IMAGE_DIMENSION
             && height <= MAX_MCP_IMAGE_DIMENSION
             && u64::from(width) * u64::from(height) <= MAX_MCP_IMAGE_PIXELS
         {
-            return UserMediaInput::png(label, png_bytes, width, height).ok();
+            return UserMediaInput::png(label, png_bytes, width, height)
+                .map_err(|_| McpMediaSkip::Invalid);
         }
         if max_side <= MIN_MCP_IMAGE_DIMENSION {
-            return None;
+            return Err(McpMediaSkip::OverBudget);
         }
         max_side = (max_side * 3 / 4).max(MIN_MCP_IMAGE_DIMENSION);
     }
@@ -594,6 +628,13 @@ mod tests {
         assert_eq!(out.media()[0].inline_bytes(), Some(jpg.as_slice()));
         assert_eq!(out.media()[1].mime_type().as_str(), "audio/wav");
         assert_eq!(out.media()[1].inline_bytes(), Some(wav.as_slice()));
+        assert!(
+            !out.content().as_str().contains("omitted due to limit")
+                && out
+                    .model_content()
+                    .is_none_or(|c| !c.as_str().contains("omitted due to limit")),
+            "invalid magic audio must not report a budget omission"
+        );
     }
 
     #[test]
@@ -645,6 +686,20 @@ mod tests {
                 .unwrap()
                 .as_str()
                 .contains("[2 media item(s) omitted due to limit]")
+        );
+
+        let big_audio_b64 = "A".repeat((MAX_USER_IMAGE_PNG_BYTES + 1).div_ceil(3) * 4 + 4);
+        let over_audio = mcp_call_result_to_outcome(
+            "media",
+            "big_audio",
+            CallToolResult::success(vec![ContentBlock::audio(big_audio_b64, "audio/wav")]),
+        );
+        assert!(over_audio.media().is_empty());
+        assert!(
+            over_audio
+                .model_content()
+                .map_or(over_audio.content().as_str(), |c| c.as_str())
+                .contains("[1 media item(s) omitted due to limit]")
         );
     }
 

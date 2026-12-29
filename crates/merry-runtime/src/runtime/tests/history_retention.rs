@@ -528,13 +528,17 @@ async fn production_step_media_gc_archive_markdown_journal_delta_and_file_cache(
         .unwrap()
         .collect()
         .await;
-    let d1 = rt
+    let d1_sum = rt.media().ingest(test_png(0x41)).await.unwrap();
+    let d1 = d1_sum.artifact_id.clone().unwrap();
+    let t1_sha = rt
         .media()
-        .ingest(test_png(0x41))
+        .list()
         .await
-        .unwrap()
-        .artifact_id
-        .unwrap();
+        .into_iter()
+        .find(|m| m.sha256 != d1_sum.sha256)
+        .expect("turn 1 media")
+        .sha256;
+    let d1_sha = d1_sum.sha256;
     rt.save_session().await.unwrap();
     let d2 = rt
         .media()
@@ -566,6 +570,23 @@ async fn production_step_media_gc_archive_markdown_journal_delta_and_file_cache(
         .unwrap();
     assert!(seg1.contains("artifact_id=") && seg1.contains("kind=image"));
     assert_eq!(count_png_files(&sdir.join("media")).await, 3);
+    let evicted_pdf_png =
+        crate::SessionBlobKey::new(format!("cache/pdf_pages/{t1_sha}_20_1048576_0_p1.png"))
+            .unwrap();
+    let evicted_pdf_txt =
+        crate::SessionBlobKey::new(format!("cache/pdf_pages/{t1_sha}_20_1048576_0.txt")).unwrap();
+    let live_pdf_png =
+        crate::SessionBlobKey::new(format!("cache/pdf_pages/{d1_sha}_20_1048576_0_p1.png"))
+            .unwrap();
+    store
+        .put_blob(&id, &evicted_pdf_png, b"stale-page")
+        .await
+        .unwrap();
+    store.put_blob(&id, &evicted_pdf_txt, b"1/1").await.unwrap();
+    store
+        .put_blob(&id, &live_pdf_png, b"live-page")
+        .await
+        .unwrap();
     let _: Vec<_> = rt
         .step(
             StepInput::user_text("turn 3").unwrap(),
@@ -579,6 +600,21 @@ async fn production_step_media_gc_archive_markdown_journal_delta_and_file_cache(
         .unwrap()
         .unwrap();
     assert_eq!(count_png_files(&sdir.join("media")).await, 2);
+    assert!(
+        store
+            .get_blob(&id, &evicted_pdf_png)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_blob(&id, &evicted_pdf_txt)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.get_blob(&id, &live_pdf_png).await.unwrap().is_some());
 
     #[derive(Debug)]
     struct PutCount(Arc<dyn MediaBlobStore>, Arc<AtomicUsize>);
@@ -631,4 +667,108 @@ async fn production_step_media_gc_archive_markdown_journal_delta_and_file_cache(
         .unwrap();
     assert_eq!(puts.load(Ordering::SeqCst), 1);
     assert!(cache.get("s", "exp", 2).await.is_none() && cache.get("s", "l1", 2).await.is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_and_incremental_media_artifacts_replay_and_gc_preserve_both() {
+    use crate::{SessionBlobKey, SessionStore, StepInput};
+    use futures_util::StreamExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = FileSessionStore::new(temp.path());
+    let id = session_id("legacy-delta-media-gc");
+    let cfg = ArchiveConfig::new().with_max_segments(NonZeroUsize::new(1));
+    let mk_rt = |p_out: Vec<&str>, c_out: Vec<&str>| {
+        Runtime::builder(id.clone())
+            .session_store(store.clone())
+            .history_retention(HistoryRetention::archive_with(cfg))
+            .model_provider(Arc::new(compactor_provider(p_out)), model_name())
+            .model_provider_for_role(
+                RuntimeModelRole::ContextCompaction,
+                Arc::new(compactor_provider(c_out)),
+                named_model("fake/c"),
+            )
+    };
+
+    let rt1 = mk_rt(vec![], vec![]).open().await.unwrap();
+    let legacy_sum = rt1.media().ingest(test_png(0x51)).await.unwrap();
+    rt1.save_session().await.unwrap();
+    drop(rt1);
+
+    // Rewrite commit 1 into legacy full-snapshot `media_artifacts` format before commit 2 appends.
+    let jpath = store.session_dir(&id).join("journal.jsonl");
+    let raw1 = tokio::fs::read_to_string(&jpath).await.unwrap();
+    assert!(raw1.contains("\"added_media_artifacts\""));
+    tokio::fs::write(
+        &jpath,
+        raw1.replacen("\"added_media_artifacts\"", "\"media_artifacts\"", 1),
+    )
+    .await
+    .unwrap();
+
+    let rt2 = mk_rt(vec!["t1", "t2"], vec!["Summary preserving both."])
+        .resume_from_store(store.clone())
+        .await
+        .unwrap();
+    let delta_sum = rt2.media().ingest(test_png(0x52)).await.unwrap();
+    rt2.save_session().await.unwrap();
+
+    let mixed_bytes = tokio::fs::read(&jpath).await.unwrap();
+    let mixed_str = std::str::from_utf8(&mixed_bytes).unwrap();
+    assert!(
+        mixed_str.contains("\"media_artifacts\"")
+            && mixed_str.contains("\"added_media_artifacts\"")
+    );
+    let legacy_key = format!("media/{}.png", legacy_sum.sha256);
+    let delta_key = format!("media/{}.png", delta_sum.sha256);
+    let keys = crate::session::collect_journal_media_keys(&mixed_bytes);
+    assert!(keys.contains(&legacy_key) && keys.contains(&delta_key));
+
+    let orphan_key = SessionBlobKey::new("media/orphan_unreferenced.png").unwrap();
+    store
+        .put_blob(&id, &orphan_key, b"orphan-png")
+        .await
+        .unwrap();
+    drop(rt2);
+
+    let rt3 = mk_rt(vec!["t1", "t2"], vec!["Summary preserving both."])
+        .resume_from_store(store.clone())
+        .await
+        .unwrap();
+    let listed: Vec<_> = rt3
+        .media()
+        .list()
+        .await
+        .into_iter()
+        .filter_map(|m| m.artifact_id)
+        .collect();
+    assert!(listed.contains(legacy_sum.artifact_id.as_ref().unwrap()));
+    assert!(listed.contains(delta_sum.artifact_id.as_ref().unwrap()));
+
+    for msg in ["turn 1", "turn 2"] {
+        let _: Vec<_> = rt3
+            .step(StepInput::user_text(msg).unwrap(), StepContext::default())
+            .unwrap()
+            .collect()
+            .await;
+    }
+    rt3.compact_context_once(compaction_policy(), StepContext::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store.get_blob(&id, &orphan_key).await.unwrap().is_none());
+    assert!(
+        store
+            .get_blob(&id, &SessionBlobKey::new(legacy_key).unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_blob(&id, &SessionBlobKey::new(delta_key).unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

@@ -929,3 +929,27 @@ async fn browser_tab_once_active_host_enforces_navigate_reset_and_deny() {
 
     server_task.abort();
 }
+
+#[test]
+fn decode_png_screenshot_downscales_oversized_and_rejects_corrupt_or_cancelled() {
+    let mut raw_png = Vec::new();
+    let img = image::RgbaImage::from_pixel(3_000, 1_500, image::Rgba([20, 40, 60, 255]));
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut raw_png), image::ImageFormat::Png)
+        .expect("encode oversized rgba png");
+    let b64 = STANDARD.encode(&raw_png);
+
+    let scaled = tab_tool::decode_png_screenshot("shot.png", &b64, &|| false)
+        .expect("oversized rgba screenshot downscales");
+    let (w, h) = (scaled.width.expect("width"), scaled.height.expect("height"));
+    assert_eq!(scaled.mime_type().as_str(), "image/png");
+    assert!(w <= 2_000 && h <= 2_000 && u64::from(w) * u64::from(h) <= 2_073_600);
+    assert!(scaled.inline_bytes().expect("inline bytes").len() <= 3 * 1024 * 1024);
+
+    assert!(tab_tool::decode_png_screenshot("shot.png", "!!!not-base64!!!", &|| false).is_err());
+    let bad_png = STANDARD.encode(b"not a png payload");
+    assert!(tab_tool::decode_png_screenshot("shot.png", &bad_png, &|| false).is_err());
+    let cancelled = tab_tool::decode_png_screenshot("shot.png", &b64, &|| true)
+        .expect_err("cancelled predicate rejects");
+    assert!(cancelled.contains("cancelled"));
+}

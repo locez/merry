@@ -260,11 +260,19 @@ async fn pdf_rasterizing_processor_caches_pages_and_surfaces_truncation_note() {
     };
     use std::collections::HashMap;
     use std::path::PathBuf;
-    use std::sync::{Mutex, atomic::AtomicUsize, atomic::Ordering};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
     use tokio_util::sync::CancellationToken;
 
     type Res<'a, T> = MediaStoreFuture<'a, Result<T, RuntimeError>>;
-    struct MemLoader(Arc<[u8]>, AtomicUsize, Mutex<HashMap<String, Vec<u8>>>);
+    struct MemLoader(
+        Arc<[u8]>,
+        AtomicUsize,
+        Mutex<HashMap<String, Vec<u8>>>,
+        AtomicBool,
+    );
     impl MediaBytesLoader for MemLoader {
         fn load_bytes<'a>(&'a self, _: &'a StoredMediaRef) -> Res<'a, Arc<[u8]>> {
             self.1.fetch_add(1, Ordering::SeqCst);
@@ -278,6 +286,13 @@ async fn pdf_rasterizing_processor_caches_pages_and_surfaces_truncation_note() {
             Box::pin(async move { Ok(v) })
         }
         fn put_cache_bytes<'a>(&'a self, k: &'a str, b: &'a [u8]) -> Res<'a, ()> {
+            if self.3.load(Ordering::SeqCst) && k.ends_with(".png") {
+                return Box::pin(async {
+                    Err(RuntimeError::InvalidUserImageInput {
+                        reason: "cache write failed".into(),
+                    })
+                });
+            }
             self.2.lock().unwrap().insert(k.to_owned(), b.to_vec());
             Box::pin(async { Ok(()) })
         }
@@ -327,7 +342,12 @@ async fn pdf_rasterizing_processor_caches_pages_and_surfaces_truncation_note() {
         remote_url: None,
         inline_bytes: None,
     };
-    let loader = MemLoader(pdf.into(), AtomicUsize::new(0), Mutex::default());
+    let loader = MemLoader(
+        pdf.into(),
+        AtomicUsize::new(0),
+        Mutex::default(),
+        AtomicBool::new(false),
+    );
     let caps = MediaCapabilities {
         input_modalities: ModelModalities {
             text: true,
@@ -353,12 +373,55 @@ async fn pdf_rasterizing_processor_caches_pages_and_surfaces_truncation_note() {
         1,
         "second call must hit page cache"
     );
-    assert!(
+    let txt_key = loader
+        .2
+        .lock()
+        .unwrap()
+        .keys()
+        .find(|k| k.starts_with("cache/pdf_pages/") && k.ends_with(".txt"))
+        .cloned()
+        .expect("cache index written");
+
+    // Corrupt cache index values must not panic/OOM and must fall back to re-rendering.
+    for bad in [b"999999999999/999999999999".as_slice(), b"0/22".as_slice()] {
         loader
             .2
             .lock()
             .unwrap()
-            .keys()
-            .any(|k| k.starts_with("cache/pdf_pages/"))
+            .insert(txt_key.clone(), bad.to_vec());
+        let AdaptedMedia::DeliverWithNote { media, .. } = proc
+            .adapt_for_model(&stored, &loader, &caps, CancellationToken::new())
+            .await
+            .unwrap()
+        else {
+            panic!("expected re-rendered pages");
+        };
+        assert_eq!(media.len(), 20);
+    }
+    assert_eq!(loader.1.load(Ordering::SeqCst), 3);
+
+    // Partial page cache write failure must not publish `{pfx}.txt`.
+    loader.2.lock().unwrap().clear();
+    loader.3.store(true, Ordering::SeqCst);
+    let _ = proc
+        .adapt_for_model(&stored, &loader, &caps, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!loader.2.lock().unwrap().contains_key(&txt_key));
+
+    // Corrupt PDF bytes demote with artifact_id and rasterize failure reason.
+    let bad_loader = MemLoader(
+        Arc::from(b"not a pdf".as_slice()),
+        AtomicUsize::new(0),
+        Mutex::default(),
+        AtomicBool::new(false),
     );
+    let AdaptedMedia::DemoteToArtifact { note } = proc
+        .adapt_for_model(&stored, &bad_loader, &caps, CancellationToken::new())
+        .await
+        .unwrap()
+    else {
+        panic!("corrupt PDF must demote");
+    };
+    assert!(note.contains("artifact_id=") && note.contains("failed to rasterize"));
 }

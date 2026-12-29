@@ -83,6 +83,7 @@ pub(crate) fn append_mode_compatible_with_compactor(
     primary: Option<&ProviderName>,
     compactor: &ProviderName,
     compactor_caps: &ModelCapabilities,
+    compactor_file_scope: Option<&str>,
 ) -> bool {
     let caps = compactor_caps.media();
     let has_mods = !caps.input_modalities.is_empty();
@@ -95,8 +96,12 @@ pub(crate) fn append_mode_compatible_with_compactor(
             Some(ModelMessageRole::Assistant) => !has_mods || caps.supports_assistant_media,
             Some(_) => true,
         };
+        let mod_ok = caps.input_modalities.supports_mime_type(&m.mime_type)
+            || (!has_mods && m.kind == merry_core::MediaKind::Image);
         let src_ok = match &m.source {
-            ModelMediaSource::ProviderFile { .. } => caps.supports_files_api,
+            ModelMediaSource::ProviderFile { provider_scope, .. } => {
+                caps.supports_files_api && compactor_file_scope == Some(provider_scope.as_str())
+            }
             ModelMediaSource::RemoteUrl { .. } => caps.supports_remote_urls,
             ModelMediaSource::InlineBytes { bytes } => {
                 let b64 = (bytes.len() as u64).div_ceil(3).saturating_mul(4);
@@ -109,8 +114,8 @@ pub(crate) fn append_mode_compatible_with_compactor(
         };
         same_provider
             && slot_ok
+            && mod_ok
             && caps.max_media_items_per_request.is_none_or(|n| count <= n)
-            && (!has_mods || caps.input_modalities.supports_mime_type(&m.mime_type))
             && src_ok
     })
 }
@@ -209,4 +214,108 @@ pub(crate) fn compile_citation_compaction_model_request(
         original.stable_prefix_item_count(),
     )?
     .with_segment_boundaries(leading_system_item_count, turn_volatile_start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_mode_compatible_with_compactor;
+    use merry_core::{MimeType, ProviderName};
+    use merry_llm::{
+        GenerationConfig, MediaCapabilities, ModelCapabilities, ModelContent, ModelMedia,
+        ModelMessage, ModelMessageRole, ModelModalities, ModelName, ModelRequest,
+    };
+
+    fn req_with(media: ModelMedia) -> ModelRequest {
+        let msg = ModelMessage::new(
+            ModelMessageRole::User,
+            ModelContent::user_with_media("hi", vec![media]).unwrap(),
+        )
+        .unwrap();
+        ModelRequest::new(
+            ModelName::new("fake/m").unwrap(),
+            vec![msg],
+            Vec::new(),
+            GenerationConfig::new(Some(64), false).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn compactor_append_checks_empty_modalities_and_provider_file_scope() {
+        let prov = ProviderName::new("openai").unwrap();
+        let empty_caps = ModelCapabilities::new(true, true, false, true, None, None).unwrap();
+        let pdf = ModelMedia::inline_bytes(
+            MimeType::new("application/pdf").unwrap(),
+            "doc.pdf",
+            b"%PDF-1.4\n".to_vec(),
+        )
+        .unwrap();
+        let png = ModelMedia::png("a.png", b"\x89PNG\r\n\x1a\n".to_vec(), 1, 1).unwrap();
+        assert!(append_mode_compatible_with_compactor(
+            &req_with(png),
+            Some(&prov),
+            &prov,
+            &empty_caps,
+            None,
+        ));
+        assert!(!append_mode_compatible_with_compactor(
+            &req_with(pdf.clone()),
+            Some(&prov),
+            &prov,
+            &empty_caps,
+            None,
+        ));
+
+        let doc_caps = empty_caps.clone().with_media(MediaCapabilities {
+            input_modalities: ModelModalities {
+                text: true,
+                pdf: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(append_mode_compatible_with_compactor(
+            &req_with(pdf),
+            Some(&prov),
+            &prov,
+            &doc_caps,
+            None,
+        ));
+
+        let file_media = ModelMedia::provider_file(
+            MimeType::new("image/png").unwrap(),
+            "a.png",
+            "a".repeat(64),
+            8,
+            "file-1".into(),
+            None,
+            "scope-a".into(),
+        )
+        .unwrap();
+        let file_caps = empty_caps.with_media(MediaCapabilities {
+            supports_files_api: true,
+            ..Default::default()
+        });
+        assert!(append_mode_compatible_with_compactor(
+            &req_with(file_media.clone()),
+            Some(&prov),
+            &prov,
+            &file_caps,
+            Some("scope-a"),
+        ));
+        assert!(!append_mode_compatible_with_compactor(
+            &req_with(file_media.clone()),
+            Some(&prov),
+            &prov,
+            &file_caps,
+            Some("scope-b"),
+        ));
+        assert!(!append_mode_compatible_with_compactor(
+            &req_with(file_media),
+            Some(&prov),
+            &prov,
+            &file_caps,
+            None,
+        ));
+    }
 }

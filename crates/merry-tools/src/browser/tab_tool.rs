@@ -165,10 +165,11 @@ impl ToolExecutor for BrowserTabTool {
                     ));
                 }
             };
+            let cancel = context.cancellation_token();
             tokio::select! {
                 biased;
-                () = context.cancellation_token().cancelled() => Err(ToolExecutionError::Cancelled),
-                result = execute_tab_action(&self.manager, input, context.approved_network_domains()) => result,
+                () = cancel.cancelled() => Err(ToolExecutionError::Cancelled),
+                result = execute_tab_action(&self.manager, input, context.approved_network_domains(), cancel) => result,
             }
         })
     }
@@ -178,6 +179,7 @@ async fn execute_tab_action(
     manager: &BrowserSessionManager,
     input: BrowserTabInput,
     approved_once_domains: &[String],
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<ToolExecutionOutcome, ToolExecutionError> {
     let timeout = manager.config().default_timeout;
     match input.action {
@@ -540,8 +542,16 @@ async fn execute_tab_action(
                 {
                     Ok(shot) => {
                         if let Some(b64) = shot.get("data").and_then(Value::as_str) {
-                            match decode_png_screenshot("browser-snapshot.png", b64) {
-                                Ok(img) => {
+                            let owned_b64 = b64.to_owned();
+                            let tok = cancel.clone();
+                            let decoded = tokio::task::spawn_blocking(move || {
+                                decode_png_screenshot("browser-snapshot.png", &owned_b64, &|| {
+                                    tok.is_cancelled()
+                                })
+                            })
+                            .await;
+                            match decoded {
+                                Ok(Ok(img)) => {
                                     screenshot_note = format!(
                                         "screenshot: attached {} ({}x{} PNG)",
                                         img.label(),
@@ -549,6 +559,9 @@ async fn execute_tab_action(
                                         img.height.unwrap_or_default()
                                     );
                                     attached_image = Some(img);
+                                }
+                                Ok(Err(err)) => {
+                                    screenshot_note = format!("screenshot error: {err}");
                                 }
                                 Err(err) => {
                                     screenshot_note = format!("screenshot error: {err}");
@@ -908,7 +921,14 @@ async fn eval_value(
         .unwrap_or(Value::Null))
 }
 
-fn decode_png_screenshot(label: &str, raw_b64: &str) -> Result<UserMediaInput, String> {
+pub(super) fn decode_png_screenshot(
+    label: &str,
+    raw_b64: &str,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<UserMediaInput, String> {
+    if is_cancelled() {
+        return Err("screenshot normalization cancelled".into());
+    }
     let bytes = STANDARD
         .decode(raw_b64.trim())
         .map_err(|e| format!("invalid screenshot base64: {e}"))?;
@@ -917,7 +937,7 @@ fn decode_png_screenshot(label: &str, raw_b64: &str) -> Result<UserMediaInput, S
         MAX_EMBEDDED_IMAGE_PNG_BYTES,
         MAX_EMBEDDED_IMAGE_DIMENSION,
         MAX_EMBEDDED_IMAGE_PIXELS,
-        &|| false,
+        is_cancelled,
     )
     .map_err(|e| match e {
         crate::errors::BlockingToolError::Cancelled => "screenshot normalization cancelled".into(),

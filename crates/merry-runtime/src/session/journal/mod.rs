@@ -32,6 +32,9 @@ pub(crate) use self::replay::{
 pub use self::replay::{SessionPreview, SessionPreviewMessage, SessionPreviewRole};
 
 #[cfg(test)]
+pub(crate) use self::wire::collect_journal_media_keys;
+
+#[cfg(test)]
 pub(crate) fn last_commit_json(bytes: &[u8]) -> serde_json::Value {
     let mut chosen = None;
     for line in self::wire::complete_journal_lines(bytes) {

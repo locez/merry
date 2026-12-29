@@ -285,7 +285,7 @@ pub(super) fn complete_journal_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]
 }
 
 /// Collects all content-addressed media blob keys (`media/...` and legacy `images/...`) referenced in `bytes`.
-pub(super) fn collect_journal_media_keys(bytes: &[u8]) -> std::collections::BTreeSet<String> {
+pub(crate) fn collect_journal_media_keys(bytes: &[u8]) -> std::collections::BTreeSet<String> {
     let mut keys = std::collections::BTreeSet::new();
     for line in complete_journal_lines(bytes) {
         if line.is_empty() {
