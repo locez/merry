@@ -93,6 +93,7 @@ async fn preferences_store_round_trips_tui_roles_and_permissions() {
         header_items: Some(vec![HeaderItemKind::Model, HeaderItemKind::Tokens]),
         mouse_scroll_lines: Some(6),
         show_successful_command_output: Some(false),
+        show_tips: Some(false),
         copy_button_position: Some(CopyButtonPosition::BottomLeft),
         keymap: BTreeMap::from([("toggle_plan".to_owned(), "ctrl+k".to_owned())]),
         provider: Some("anthropic".to_owned()),
@@ -407,4 +408,64 @@ async fn rejects_legacy_boolean_permission_preferences() {
             "boolean {field} preference must be rejected"
         );
     }
+}
+
+#[tokio::test]
+async fn show_tips_preserves_v4_compat_and_config_precedence() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    let path = temp.path().join("merry/tui-preferences.toml");
+    tokio::fs::create_dir_all(path.parent().expect("preferences parent"))
+        .await
+        .expect("preferences parent");
+    let store = TuiPreferencesStore::new(path.clone());
+
+    // Existing v4 file without `show_tips` loads cleanly with `None`.
+    tokio::fs::write(&path, "version = 4\ncode_theme = \"dracula\"\n")
+        .await
+        .expect("write legacy v4 preferences");
+    let legacy = store.load().await.expect("v4 file without show_tips loads");
+    assert_eq!(legacy.show_tips, None);
+
+    // Default preferences omit `show_tips` when serialized.
+    store
+        .save(&TuiPreferences::default())
+        .await
+        .expect("default save");
+    let raw_default = tokio::fs::read_to_string(&path).await.unwrap();
+    assert!(!raw_default.contains("show_tips"));
+
+    // Explicit `show_tips` values round-trip cleanly.
+    let disabled = TuiPreferences {
+        show_tips: Some(false),
+        ..TuiPreferences::default()
+    };
+    store.save(&disabled).await.expect("disabled save");
+    let loaded_disabled = store.load().await.expect("reload disabled");
+    assert_eq!(loaded_disabled.show_tips, Some(false));
+
+    let enabled = TuiPreferences {
+        show_tips: Some(true),
+        ..TuiPreferences::default()
+    };
+    store.save(&enabled).await.expect("enabled save");
+    let loaded_enabled = store.load().await.expect("reload enabled");
+    assert_eq!(loaded_enabled.show_tips, Some(true));
+
+    // Precedence: default (true) < config.toml < tui-preferences.toml.
+    let no_config = TuiSettingsDefaults::from_config(None).expect("no-config defaults");
+    assert!(no_config.show_tips);
+
+    let paths = crate::config::XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
+    let cfg_false = crate::config::MerryConfig::load_optional_from_text(
+        Some("[tui]\nshow_tips = false"),
+        &paths,
+    )
+    .expect("config parse")
+    .expect("config present");
+    let from_cfg_false =
+        TuiSettingsDefaults::from_config(Some(&cfg_false)).expect("config defaults");
+    assert!(!from_cfg_false.show_tips);
+    assert!(!legacy.show_tips.unwrap_or(from_cfg_false.show_tips));
+    assert!(loaded_enabled.show_tips.unwrap_or(from_cfg_false.show_tips));
+    assert!(!loaded_disabled.show_tips.unwrap_or(no_config.show_tips));
 }

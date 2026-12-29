@@ -302,6 +302,8 @@ pub struct TuiPreferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_successful_command_output: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_tips: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_button_position: Option<CopyButtonPosition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
@@ -351,6 +353,7 @@ impl Default for TuiPreferences {
             header_items: None,
             mouse_scroll_lines: None,
             show_successful_command_output: None,
+            show_tips: None,
             copy_button_position: None,
             provider: None,
             provider_states: BTreeMap::new(),

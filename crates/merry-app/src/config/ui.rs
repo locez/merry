@@ -460,6 +460,8 @@ impl TuiKeymapToml {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuiUiConfig {
     pub show_successful_command_output: bool,
+    /// Whether periodic feature and shortcut tips are shown in the interactive TUI.
+    pub show_tips: bool,
     pub mouse_scroll_lines: usize,
     pub animations: bool,
     pub max_reading_width: u16,
@@ -475,6 +477,7 @@ impl Default for TuiUiConfig {
     fn default() -> Self {
         Self {
             show_successful_command_output: true,
+            show_tips: true,
             mouse_scroll_lines: DEFAULT_MOUSE_SCROLL_LINES,
             animations: true,
             max_reading_width: DEFAULT_MAX_READING_WIDTH,

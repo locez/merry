@@ -175,6 +175,7 @@ history_next = "down"
 
     let tui = config.tui_config().expect("tui config should validate");
     assert!(tui.show_successful_command_output);
+    assert!(tui.show_tips);
     assert_eq!(tui.theme.status.as_deref(), Some("cyan"));
     assert_eq!(tui.theme.assistant.as_deref(), Some("white"));
     assert_eq!(tui.theme.tool_keyword.as_deref(), Some("light_cyan"));
@@ -229,6 +230,25 @@ fn successful_command_output_defaults_to_visible() {
             &paths,
         )
         .is_err()
+    );
+}
+
+#[test]
+fn show_tips_defaults_to_enabled_and_validates_boolean() {
+    let paths = XdgPaths::from_parts(home(), None, None);
+    for (text, expected) in [
+        ("[global]\nprofile = 'default'", true),
+        ("[tui]", true),
+        ("[tui]\nshow_tips = false", false),
+        ("[tui]\nshow_tips = true", true),
+    ] {
+        let config = MerryConfig::load_optional_from_text(Some(text), &paths)
+            .expect("config should parse")
+            .expect("config should be present");
+        assert_eq!(config.tui_config().unwrap().show_tips, expected);
+    }
+    assert!(
+        MerryConfig::load_optional_from_text(Some("[tui]\nshow_tips = 'false'"), &paths).is_err()
     );
 }
 
@@ -318,6 +338,7 @@ fn example_config_toml_matches_current_schema_and_resolves_user_defaults() {
         .tui_config()
         .expect("example TUI config should validate");
     assert!(tui.show_successful_command_output);
+    assert!(tui.show_tips);
     assert_eq!(tui.brand_mark, BrandMarkMode::Emoji);
     assert_eq!(tui.copy_button_position, CopyButtonPosition::TopRight);
     assert_eq!(tui.theme.preset, Some(crate::config::ThemePreset::Sakura));

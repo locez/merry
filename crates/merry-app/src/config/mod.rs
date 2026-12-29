@@ -612,6 +612,7 @@ struct RuntimeModelToml {
 #[serde(deny_unknown_fields)]
 struct TuiToml {
     show_successful_command_output: Option<bool>,
+    show_tips: Option<bool>,
     mouse_scroll_lines: Option<usize>,
     animations: Option<bool>,
     max_reading_width: Option<u16>,
@@ -635,6 +636,7 @@ impl MerryConfig {
             .unwrap_or_else(|| HeaderItemKind::DEFAULT_ITEMS.to_vec());
         let config = TuiUiConfig {
             show_successful_command_output: tui.show_successful_command_output.unwrap_or(true),
+            show_tips: tui.show_tips.unwrap_or(true),
             mouse_scroll_lines: tui.mouse_scroll_lines.unwrap_or(DEFAULT_MOUSE_SCROLL_LINES),
             animations: tui.animations.unwrap_or(true),
             max_reading_width: tui.max_reading_width.unwrap_or(DEFAULT_MAX_READING_WIDTH),
