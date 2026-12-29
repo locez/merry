@@ -579,9 +579,15 @@ public final class Agent: Sendable {
         ffi.isClosed()
     }
 
+    /// Scoped handle for ingesting, listing, reading, and exporting session media.
+    public var media: MediaHandle {
+        MediaHandle(ffi: ffi)
+    }
+
     /// Starts a single-task run with automatic Swift tool and hook execution.
     public func stream(
         _ task: String,
+        attachments: [MediaAttachment] = [],
         finalOutputSchema: JSONSchema? = nil,
         structuredOutputOptions: StructuredOutputOptions? = nil,
         ephemeralContext: EphemeralContext? = nil
@@ -590,6 +596,7 @@ public final class Agent: Sendable {
         let run = try withMappedError {
             try ffi.stream(
                 task: task,
+                attachments: attachments.map { $0.toFFI() },
                 finalOutputSchemaJson: schemaJSON,
                 finalOutputOptions: structuredOutputOptions?.toFFI(),
                 ephemeralContext: ephemeralContext?.toFFI()
@@ -602,12 +609,14 @@ public final class Agent: Sendable {
     /// automatically, and returns the durable [`RunResult`].
     public func run(
         _ task: String,
+        attachments: [MediaAttachment] = [],
         finalOutputSchema: JSONSchema? = nil,
         structuredOutputOptions: StructuredOutputOptions? = nil,
         ephemeralContext: EphemeralContext? = nil
     ) async throws -> RunResult {
         let run = try stream(
             task,
+            attachments: attachments,
             finalOutputSchema: finalOutputSchema,
             structuredOutputOptions: structuredOutputOptions,
             ephemeralContext: ephemeralContext
@@ -619,12 +628,14 @@ public final class Agent: Sendable {
     /// Executes a single task and decodes its structured final output directly into `Output`.
     public func run<Output: Schemable>(
         _ task: String,
+        attachments: [MediaAttachment] = [],
         returning outputType: Output.Type = Output.self,
         structuredOutputOptions: StructuredOutputOptions? = nil,
         ephemeralContext: EphemeralContext? = nil
     ) async throws -> Output {
         let result = try await run(
             task,
+            attachments: attachments,
             finalOutputSchema: Output.jsonSchema,
             structuredOutputOptions: structuredOutputOptions,
             ephemeralContext: ephemeralContext
@@ -641,6 +652,7 @@ public final class Agent: Sendable {
     /// submits tool results and hook decisions manually.
     public func streamManual(
         _ task: String,
+        attachments: [MediaAttachment] = [],
         finalOutputSchema: JSONSchema? = nil,
         structuredOutputOptions: StructuredOutputOptions? = nil,
         ephemeralContext: EphemeralContext? = nil
@@ -649,6 +661,7 @@ public final class Agent: Sendable {
         let run = try withMappedError {
             try ffi.stream(
                 task: task,
+                attachments: attachments.map { $0.toFFI() },
                 finalOutputSchemaJson: schemaJSON,
                 finalOutputOptions: structuredOutputOptions?.toFFI(),
                 ephemeralContext: ephemeralContext?.toFFI()

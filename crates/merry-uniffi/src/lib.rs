@@ -11,6 +11,7 @@ mod builder;
 mod config;
 mod error;
 mod logging;
+mod media;
 mod protocol;
 mod run;
 mod runtime;
@@ -33,6 +34,7 @@ pub use config::{
 };
 pub use error::{MerryErrorDomainKind, MerryFfiError, MerryRetryabilityKind};
 pub use logging::{HostLogSink, LogLevel, LogRecord, install_log_sink};
+pub use media::{MediaArtifactInfo, MediaAttachmentRecord, MediaKindRecord, MediaSourceRecord};
 pub use protocol::{
     AgentRunMessage, CompactionOutcomeInfo, InteractiveInputItemInfo, InteractiveInputSnapshotInfo,
     QueuedInputInfo, ToolInvocationContentRecord, ToolInvocationItem, ToolInvocationResultItem,

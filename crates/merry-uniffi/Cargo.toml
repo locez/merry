@@ -23,6 +23,7 @@ default = [
     "tui",
     "openai-compatible",
     "anthropic",
+    "gemini",
     "mcp",
     "syntax-highlight",
     "bundled-sqlite",
@@ -34,6 +35,7 @@ default = [
 tui = ["dep:merry-tui", "openai-compatible", "anthropic", "mcp"]
 openai-compatible = ["merry/openai-compatible"]
 anthropic = ["merry/anthropic"]
+gemini = ["merry/gemini", "merry-tui?/gemini"]
 mcp = ["merry/mcp"]
 # TextMate syntax highlighting for TUI code blocks and command output.
 syntax-highlight = ["merry-tui?/syntax-highlight"]

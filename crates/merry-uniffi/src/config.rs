@@ -82,6 +82,7 @@ pub enum ProviderConfig {
         proxy_policy: Option<ProxyPolicy>,
         headers: Option<HashMap<String, String>>,
         extra_body_json: Option<String>,
+        files_api_enabled: Option<bool>,
     },
     /// Anthropic Messages API endpoint.
     Anthropic {
@@ -93,6 +94,7 @@ pub enum ProviderConfig {
         proxy_policy: Option<ProxyPolicy>,
         headers: Option<HashMap<String, String>>,
         extra_body_json: Option<String>,
+        files_api_enabled: Option<bool>,
     },
     /// Sign in with ChatGPT (SIWC) plan-usage endpoint backed by a host bearer token provider.
     ChatGptPlan {
@@ -101,6 +103,19 @@ pub enum ProviderConfig {
         context_window_tokens: Option<u64>,
         service_tier: Option<String>,
         proxy_policy: Option<ProxyPolicy>,
+        files_api_enabled: Option<bool>,
+    },
+    /// Google Gemini GenerateContent and Files API endpoint.
+    Gemini {
+        api_key: String,
+        model: String,
+        base_url: Option<String>,
+        thinking_budget: Option<u32>,
+        context_window_tokens: Option<u64>,
+        proxy_policy: Option<ProxyPolicy>,
+        headers: Option<HashMap<String, String>>,
+        extra_body_json: Option<String>,
+        files_api_enabled: Option<bool>,
     },
 }
 
@@ -121,9 +136,94 @@ pub(crate) fn parse_provider_extensions(
     Ok((headers, extra_body))
 }
 
+pub(crate) struct ParsedProviderCommon<'a> {
+    pub base_url: Option<&'a str>,
+    pub tier: Option<&'a str>,
+    pub context_window_tokens: Option<u64>,
+    pub proxy: Option<HttpProxyPolicy>,
+    pub headers: Option<ProviderHeaders>,
+    pub extra_body: Option<ProviderExtraBody>,
+    pub files_api_enabled: Option<bool>,
+}
+
 impl ProviderConfig {
     pub(crate) const fn requires_bearer_token_provider(&self) -> bool {
         matches!(self, Self::ChatGptPlan { .. })
+    }
+
+    pub(crate) fn parse_common(&self) -> Result<ParsedProviderCommon<'_>, MerryFfiError> {
+        let tier = match self {
+            Self::OpenAiCompatible { service_tier, .. }
+            | Self::ChatGptPlan { service_tier, .. } => service_tier.as_deref(),
+            Self::Anthropic { speed, .. } => speed.as_deref(),
+            Self::Gemini { .. } => None,
+        };
+        let (base_url, ctx, proxy, headers, extra_body_json, files_api_enabled) = match self {
+            Self::OpenAiCompatible {
+                base_url,
+                context_window_tokens,
+                proxy_policy,
+                headers,
+                extra_body_json,
+                files_api_enabled,
+                ..
+            }
+            | Self::Anthropic {
+                base_url,
+                context_window_tokens,
+                proxy_policy,
+                headers,
+                extra_body_json,
+                files_api_enabled,
+                ..
+            }
+            | Self::Gemini {
+                base_url,
+                context_window_tokens,
+                proxy_policy,
+                headers,
+                extra_body_json,
+                files_api_enabled,
+                ..
+            } => (
+                base_url.as_deref(),
+                *context_window_tokens,
+                proxy_policy.as_ref(),
+                headers.as_ref(),
+                extra_body_json.as_deref(),
+                *files_api_enabled,
+            ),
+            Self::ChatGptPlan {
+                base_url,
+                context_window_tokens,
+                proxy_policy,
+                files_api_enabled,
+                ..
+            } => (
+                base_url.as_deref(),
+                *context_window_tokens,
+                proxy_policy.as_ref(),
+                None,
+                None,
+                *files_api_enabled,
+            ),
+        };
+        if ctx == Some(0) {
+            return Err(error::config_error(
+                "context_window_tokens must be greater than zero",
+            ));
+        }
+        let proxy = proxy.map(ProxyPolicy::to_merry).transpose()?;
+        let (headers, extra_body) = parse_provider_extensions(headers, extra_body_json)?;
+        Ok(ParsedProviderCommon {
+            base_url,
+            tier,
+            context_window_tokens: ctx,
+            proxy,
+            headers,
+            extra_body,
+            files_api_enabled,
+        })
     }
 
     pub(crate) fn validate_feature_enabled(&self) -> Result<(), MerryFfiError> {
@@ -158,46 +258,20 @@ impl ProviderConfig {
                 #[cfg(feature = "anthropic")]
                 Ok(())
             }
+            Self::Gemini { .. } => {
+                #[cfg(not(feature = "gemini"))]
+                {
+                    Err(error::feature_disabled("gemini", "Gemini provider"))
+                }
+                #[cfg(feature = "gemini")]
+                Ok(())
+            }
         }
     }
 
     pub(crate) fn validate_early(&self) -> Result<(), MerryFfiError> {
         self.validate_feature_enabled()?;
-        let (context_window_tokens, proxy_policy, headers, extra_body_json) = match self {
-            Self::OpenAiCompatible {
-                context_window_tokens,
-                proxy_policy,
-                headers,
-                extra_body_json,
-                ..
-            }
-            | Self::Anthropic {
-                context_window_tokens,
-                proxy_policy,
-                headers,
-                extra_body_json,
-                ..
-            } => (
-                *context_window_tokens,
-                proxy_policy.as_ref(),
-                headers.as_ref(),
-                extra_body_json.as_deref(),
-            ),
-            Self::ChatGptPlan {
-                context_window_tokens,
-                proxy_policy,
-                ..
-            } => (*context_window_tokens, proxy_policy.as_ref(), None, None),
-        };
-        if context_window_tokens == Some(0) {
-            return Err(error::config_error(
-                "context_window_tokens must be greater than zero",
-            ));
-        }
-        if let Some(proxy_policy) = proxy_policy {
-            let _ = proxy_policy.to_merry()?;
-        }
-        let _ = parse_provider_extensions(headers, extra_body_json)?;
+        let _ = self.parse_common()?;
         #[cfg(any(feature = "openai-compatible", feature = "anthropic"))]
         {
             let check = match self {
@@ -246,90 +320,68 @@ impl ProviderConfig {
         token_provider: Option<&Arc<dyn BearerTokenProvider>>,
     ) -> Result<ConfiguredModelProvider, MerryFfiError> {
         self.validate_feature_enabled()?;
-        match self {
+        let c = self.parse_common()?;
+        let built = match self {
             Self::OpenAiCompatible {
                 api_key,
                 model,
-                base_url,
                 protocol,
-                context_window_tokens,
-                service_tier,
-                proxy_policy,
-                headers,
-                extra_body_json,
-            } => {
-                let proxy_policy = proxy_policy
-                    .as_ref()
-                    .map(ProxyPolicy::to_merry)
-                    .transpose()?;
-                let (headers, extra_body) =
-                    parse_provider_extensions(headers.as_ref(), extra_body_json.as_deref())?;
-                wire::build_openai_compatible_provider(
-                    api_key,
-                    model,
-                    base_url.as_deref(),
-                    protocol.map(OpenAiProtocolKind::as_wire_str),
-                    service_tier.as_deref(),
-                    *context_window_tokens,
-                    proxy_policy.as_ref(),
-                    headers.as_ref(),
-                    extra_body.as_ref(),
-                )
-                .map_err(error::from_provider_build_error)
-            }
-            Self::Anthropic {
+                ..
+            } => wire::build_openai_compatible_provider(
                 api_key,
                 model,
-                base_url,
-                context_window_tokens,
-                speed,
-                proxy_policy,
-                headers,
-                extra_body_json,
-            } => {
-                let proxy_policy = proxy_policy
-                    .as_ref()
-                    .map(ProxyPolicy::to_merry)
-                    .transpose()?;
-                let (headers, extra_body) =
-                    parse_provider_extensions(headers.as_ref(), extra_body_json.as_deref())?;
-                wire::build_anthropic_provider(
-                    api_key,
-                    model,
-                    base_url.as_deref(),
-                    speed.as_deref(),
-                    *context_window_tokens,
-                    proxy_policy.as_ref(),
-                    headers.as_ref(),
-                    extra_body.as_ref(),
-                )
-                .map_err(error::from_provider_build_error)
-            }
-            Self::ChatGptPlan {
+                c.base_url,
+                protocol.map(OpenAiProtocolKind::as_wire_str),
+                c.tier,
+                c.context_window_tokens,
+                c.proxy.as_ref(),
+                c.headers.as_ref(),
+                c.extra_body.as_ref(),
+                c.files_api_enabled,
+            ),
+            Self::Anthropic { api_key, model, .. } => wire::build_anthropic_provider(
+                api_key,
                 model,
-                base_url,
-                context_window_tokens,
-                service_tier,
-                proxy_policy,
-            } => {
-                let token_provider = token_provider.ok_or_else(|| {
+                c.base_url,
+                c.tier,
+                c.context_window_tokens,
+                c.proxy.as_ref(),
+                c.headers.as_ref(),
+                c.extra_body.as_ref(),
+                c.files_api_enabled,
+            ),
+            Self::ChatGptPlan { model, .. } => {
+                let tp = token_provider.ok_or_else(|| {
                     error::config_error("ChatGptPlan provider requires a HostBearerTokenProvider")
                 })?;
-                let proxy_policy = proxy_policy
-                    .as_ref()
-                    .map(ProxyPolicy::to_merry)
-                    .transpose()?;
                 wire::build_chatgpt_plan_provider(
-                    Arc::clone(token_provider),
+                    Arc::clone(tp),
                     model,
-                    base_url.as_deref(),
-                    service_tier.as_deref(),
-                    *context_window_tokens,
-                    proxy_policy.as_ref(),
+                    c.base_url,
+                    c.tier,
+                    c.context_window_tokens,
+                    c.proxy.as_ref(),
+                    c.files_api_enabled,
                 )
-                .map_err(error::from_provider_build_error)
             }
-        }
+            Self::Gemini {
+                api_key,
+                model,
+                thinking_budget,
+                ..
+            } => wire::build_gemini_provider(wire::GeminiProviderInput {
+                api_key,
+                model,
+                base_url: c.base_url,
+                thinking_budget: *thinking_budget,
+                context_window_tokens: c.context_window_tokens,
+                proxy_policy: c.proxy.as_ref(),
+                headers: c.headers.as_ref(),
+                extra_body: c.extra_body.as_ref(),
+                files_api_enabled: c.files_api_enabled,
+            }),
+        };
+        built.map_err(error::from_provider_build_error)
     }
 }
 

@@ -215,11 +215,13 @@ public final class AgentRun: Sendable {
     @discardableResult
     public func send(
         _ text: String,
+        attachments: [MediaAttachment] = [],
         ephemeralContext: EphemeralContext? = nil
     ) async throws -> InteractiveInputItem {
         let item = try await withMappedErrorAsync {
             try await ffi.submitInput(
                 text: text,
+                attachments: attachments.map { $0.toFFI() },
                 ephemeralContext: ephemeralContext?.toFFI()
             )
         }
@@ -228,18 +230,30 @@ public final class AgentRun: Sendable {
 
     /// Submits a steering message injected at the next safe step boundary.
     @discardableResult
-    public func steer(_ text: String) async throws -> InteractiveInputItem {
+    public func steer(
+        _ text: String,
+        attachments: [MediaAttachment] = []
+    ) async throws -> InteractiveInputItem {
         let item = try await withMappedErrorAsync {
-            try await ffi.steerInput(text: text)
+            try await ffi.steerInput(
+                text: text,
+                attachments: attachments.map { $0.toFFI() }
+            )
         }
         return InteractiveInputItem(ffi: item)
     }
 
     /// Queues a follow-up message to run after the active turn completes.
     @discardableResult
-    public func queue(_ text: String) async throws -> InteractiveInputItem {
+    public func queue(
+        _ text: String,
+        attachments: [MediaAttachment] = []
+    ) async throws -> InteractiveInputItem {
         let item = try await withMappedErrorAsync {
-            try await ffi.queueInput(text: text)
+            try await ffi.queueInput(
+                text: text,
+                attachments: attachments.map { $0.toFFI() }
+            )
         }
         return InteractiveInputItem(ffi: item)
     }

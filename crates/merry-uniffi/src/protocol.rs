@@ -3,6 +3,7 @@
 use crate::{
     config::HookPointKind,
     error::{self, MerryFfiError},
+    media::{self, MediaAttachmentRecord},
 };
 use merry::{
     AgentInputItem, AgentInputSnapshot, CompactionOutcome,
@@ -43,46 +44,56 @@ pub enum ToolInvocationResultItem {
     Succeeded {
         call_id: String,
         content: ToolInvocationContentRecord,
+        media: Vec<MediaAttachmentRecord>,
+        artifacts: Vec<String>,
     },
     Failed {
         call_id: String,
         content: ToolInvocationContentRecord,
         error_code: String,
         error_message: String,
+        media: Vec<MediaAttachmentRecord>,
+        artifacts: Vec<String>,
     },
 }
 
 impl ToolInvocationResultItem {
     pub(crate) fn into_merry(self) -> Result<ToolInvocationResult, MerryFfiError> {
-        match self {
-            Self::Succeeded { call_id, content } => {
-                let call_id = ToolCallId::new(&call_id).map_err(|err| {
-                    error::protocol_error(format!("tool call id is invalid: {err}"))
-                })?;
-                Ok(ToolInvocationResult::succeeded(
-                    call_id,
-                    content.into_merry()?,
-                ))
-            }
+        let (call_id, content, diagnostic, media, artifacts) = match self {
+            Self::Succeeded {
+                call_id,
+                content,
+                media,
+                artifacts,
+            } => (call_id, content, None, media, artifacts),
             Self::Failed {
                 call_id,
                 content,
                 error_code,
                 error_message,
+                media,
+                artifacts,
             } => {
-                let call_id = ToolCallId::new(&call_id).map_err(|err| {
-                    error::protocol_error(format!("tool call id is invalid: {err}"))
-                })?;
-                let diagnostic = ErrorInfo::new(&error_code, &error_message).map_err(|err| {
+                let diag = ErrorInfo::new(&error_code, &error_message).map_err(|err| {
                     error::protocol_error(format!("tool failure diagnostic is invalid: {err}"))
                 })?;
-                Ok(ToolInvocationResult::failed(
-                    call_id,
-                    content.into_merry()?,
-                    diagnostic,
-                ))
+                (call_id, content, Some(diag), media, artifacts)
             }
-        }
+        };
+        let call_id = ToolCallId::new(&call_id)
+            .map_err(|err| error::protocol_error(format!("tool call id is invalid: {err}")))?;
+        let content = content.into_merry()?;
+        let base = match diagnostic {
+            None => ToolInvocationResult::succeeded(call_id, content),
+            Some(diag) => ToolInvocationResult::failed(call_id, content, diag),
+        };
+        let artifacts = artifacts
+            .iter()
+            .map(|id| media::parse_artifact_id(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(base
+            .with_media(media::attachments_to_merry(media)?)
+            .with_artifacts(artifacts))
     }
 }
 

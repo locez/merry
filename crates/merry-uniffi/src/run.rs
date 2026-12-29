@@ -4,6 +4,7 @@
 use crate::{
     config::EphemeralTurnContextRecord,
     error::{self, MerryFfiError},
+    media::{self, MediaAttachmentRecord},
     protocol::{
         AgentRunMessage, CompactionOutcomeInfo, InteractiveInputItemInfo,
         InteractiveInputSnapshotInfo, ToolInvocationResultItem, ToolSubmissionStatus,
@@ -121,14 +122,16 @@ impl MerryAgentRun {
     pub async fn submit_input(
         &self,
         text: String,
+        attachments: Vec<MediaAttachmentRecord>,
         ephemeral_context: Option<EphemeralTurnContextRecord>,
     ) -> Result<InteractiveInputItemInfo, MerryFfiError> {
+        let input = media::attachments_to_task_input(text, attachments)?;
         let ephemeral_context = ephemeral_context
             .map(EphemeralTurnContextRecord::into_merry)
             .transpose()?;
         let item = self
             .inner
-            .submit_input(&text, ephemeral_context)
+            .submit_input(input, ephemeral_context)
             .await
             .map_err(error::from_binding_run_error)?;
         Ok(InteractiveInputItemInfo::from(&item))
@@ -138,10 +141,12 @@ impl MerryAgentRun {
     pub async fn steer_input(
         &self,
         text: String,
+        attachments: Vec<MediaAttachmentRecord>,
     ) -> Result<InteractiveInputItemInfo, MerryFfiError> {
+        let input = media::attachments_to_task_input(text, attachments)?;
         let item = self
             .inner
-            .steer_input(&text)
+            .steer_input(input)
             .await
             .map_err(error::from_binding_run_error)?;
         Ok(InteractiveInputItemInfo::from(&item))
@@ -151,10 +156,12 @@ impl MerryAgentRun {
     pub async fn queue_input(
         &self,
         text: String,
+        attachments: Vec<MediaAttachmentRecord>,
     ) -> Result<InteractiveInputItemInfo, MerryFfiError> {
+        let input = media::attachments_to_task_input(text, attachments)?;
         let item = self
             .inner
-            .queue_input(&text)
+            .queue_input(input)
             .await
             .map_err(error::from_binding_run_error)?;
         Ok(InteractiveInputItemInfo::from(&item))

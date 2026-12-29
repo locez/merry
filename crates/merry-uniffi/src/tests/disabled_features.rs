@@ -17,6 +17,7 @@ mod without_openai_compatible {
                 context_window_tokens: None,
                 service_tier: None,
                 proxy_policy: None,
+                files_api_enabled: None,
             })
             .expect_err("chatgpt plan should fail closed when openai-compatible is disabled");
         assert!(matches!(
@@ -51,6 +52,7 @@ mod without_anthropic {
                 proxy_policy: None,
                 headers: None,
                 extra_body_json: None,
+                files_api_enabled: None,
             })
             .expect_err("anthropic should fail closed when disabled");
         assert!(matches!(
@@ -61,6 +63,37 @@ mod without_anthropic {
                 retryability: MerryRetryabilityKind::UserActionRequired,
                 ..
             } if code == "feature.disabled"
+        ));
+    }
+}
+
+#[cfg(not(feature = "gemini"))]
+mod without_gemini {
+    use crate::{
+        MerryAgentBuilder, MerryErrorDomainKind, MerryFfiError, MerryRetryabilityKind,
+        ProviderConfig,
+    };
+
+    #[test]
+    fn gemini_provider_fails_closed_when_feature_disabled() {
+        let b = MerryAgentBuilder::new("disabled-gemini".into()).unwrap();
+        let err = b
+            .set_provider(ProviderConfig::Gemini {
+                api_key: "AIza".into(),
+                model: "gemini-2.5-pro".into(),
+                base_url: None,
+                thinking_budget: Some(1024),
+                context_window_tokens: None,
+                proxy_policy: None,
+                headers: None,
+                extra_body_json: None,
+                files_api_enabled: Some(false),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MerryFfiError::Diagnostic { ref code, domain: MerryErrorDomainKind::Config, retryability: MerryRetryabilityKind::UserActionRequired, .. }
+                if code == "feature.disabled"
         ));
     }
 }
@@ -117,6 +150,7 @@ mod with_mcp {
                 proxy_policy: None,
                 headers: None,
                 extra_body_json: None,
+                files_api_enabled: None,
             })
             .expect("provider");
         builder
@@ -177,6 +211,7 @@ mod without_sandbox {
                 proxy_policy: None,
                 headers: None,
                 extra_body_json: None,
+                files_api_enabled: None,
             },
             provider_alias: None,
             generation: None,

@@ -85,7 +85,8 @@ public enum Provider: Sendable, Equatable, Hashable {
         serviceTier: OpenAIServiceTier? = nil,
         proxyPolicy: ProxyPolicy? = nil,
         headers: [String: String]? = nil,
-        extraBody: JSONObject? = nil
+        extraBody: JSONObject? = nil,
+        filesAPIEnabled: Bool? = nil
     )
 
     /// Anthropic Messages API endpoint.
@@ -97,7 +98,8 @@ public enum Provider: Sendable, Equatable, Hashable {
         speed: AnthropicSpeed? = nil,
         proxyPolicy: ProxyPolicy? = nil,
         headers: [String: String]? = nil,
-        extraBody: JSONObject? = nil
+        extraBody: JSONObject? = nil,
+        filesAPIEnabled: Bool? = nil
     )
 
     /// Sign in with ChatGPT (SIWC) plan-usage endpoint backed by a host
@@ -107,7 +109,21 @@ public enum Provider: Sendable, Equatable, Hashable {
         baseURL: String? = nil,
         contextWindowTokens: UInt64? = nil,
         serviceTier: OpenAIServiceTier? = nil,
-        proxyPolicy: ProxyPolicy? = nil
+        proxyPolicy: ProxyPolicy? = nil,
+        filesAPIEnabled: Bool? = nil
+    )
+
+    /// Google Gemini GenerateContent and Files API endpoint.
+    case gemini(
+        apiKey: String,
+        model: String,
+        baseURL: String? = nil,
+        thinkingBudget: UInt32? = nil,
+        contextWindowTokens: UInt64? = nil,
+        proxyPolicy: ProxyPolicy? = nil,
+        headers: [String: String]? = nil,
+        extraBody: JSONObject? = nil,
+        filesAPIEnabled: Bool? = nil
     )
 
     /// Shorthand for OpenAI's hosted API endpoint.
@@ -119,7 +135,8 @@ public enum Provider: Sendable, Equatable, Hashable {
         serviceTier: OpenAIServiceTier? = nil,
         proxyPolicy: ProxyPolicy? = nil,
         headers: [String: String]? = nil,
-        extraBody: JSONObject? = nil
+        extraBody: JSONObject? = nil,
+        filesAPIEnabled: Bool? = nil
     ) -> Provider {
         .openAICompatible(
             apiKey: apiKey,
@@ -130,114 +147,32 @@ public enum Provider: Sendable, Equatable, Hashable {
             serviceTier: serviceTier,
             proxyPolicy: proxyPolicy,
             headers: headers,
-            extraBody: extraBody
+            extraBody: extraBody,
+            filesAPIEnabled: filesAPIEnabled
         )
     }
 
     internal func toFFI() throws -> MerryFFI.ProviderConfig {
         switch self {
-        case let .openAICompatible(
-            apiKey,
-            model,
-            baseURL,
-            proto,
-            contextWindowTokens,
-            serviceTier,
-            proxyPolicy,
-            headers,
-            extraBody
-        ):
-            return .openAiCompatible(
-                apiKey: apiKey,
-                model: model,
-                baseUrl: baseURL,
-                protocol: proto?.toFFI(),
-                contextWindowTokens: contextWindowTokens,
-                serviceTier: serviceTier?.rawValue,
-                proxyPolicy: proxyPolicy?.toFFI(),
-                headers: headers,
-                extraBodyJson: try extraBody.map(encodeWireJSON)
-            )
-        case let .anthropic(
-            apiKey,
-            model,
-            baseURL,
-            contextWindowTokens,
-            speed,
-            proxyPolicy,
-            headers,
-            extraBody
-        ):
-            return .anthropic(
-                apiKey: apiKey,
-                model: model,
-                baseUrl: baseURL,
-                contextWindowTokens: contextWindowTokens,
-                speed: speed?.rawValue,
-                proxyPolicy: proxyPolicy?.toFFI(),
-                headers: headers,
-                extraBodyJson: try extraBody.map(encodeWireJSON)
-            )
-        case let .chatGPTPlan(model, baseURL, contextWindowTokens, serviceTier, proxyPolicy):
-            return .chatGptPlan(
-                model: model,
-                baseUrl: baseURL,
-                contextWindowTokens: contextWindowTokens,
-                serviceTier: serviceTier?.rawValue,
-                proxyPolicy: proxyPolicy?.toFFI()
-            )
+        case let .openAICompatible(k, m, u, p, cw, tier, proxy, hdrs, extra, files):
+            return .openAiCompatible(apiKey: k, model: m, baseUrl: u, protocol: p?.toFFI(), contextWindowTokens: cw, serviceTier: tier?.rawValue, proxyPolicy: proxy?.toFFI(), headers: hdrs, extraBodyJson: try extra.map(encodeWireJSON), filesApiEnabled: files)
+        case let .anthropic(k, m, u, cw, sp, proxy, hdrs, extra, files):
+            return .anthropic(apiKey: k, model: m, baseUrl: u, contextWindowTokens: cw, speed: sp?.rawValue, proxyPolicy: proxy?.toFFI(), headers: hdrs, extraBodyJson: try extra.map(encodeWireJSON), filesApiEnabled: files)
+        case let .chatGPTPlan(m, u, cw, tier, proxy, files):
+            return .chatGptPlan(model: m, baseUrl: u, contextWindowTokens: cw, serviceTier: tier?.rawValue, proxyPolicy: proxy?.toFFI(), filesApiEnabled: files)
+        case let .gemini(k, m, u, tb, cw, proxy, hdrs, extra, files):
+            return .gemini(apiKey: k, model: m, baseUrl: u, thinkingBudget: tb, contextWindowTokens: cw, proxyPolicy: proxy?.toFFI(), headers: hdrs, extraBodyJson: try extra.map(encodeWireJSON), filesApiEnabled: files)
         }
     }
 
     internal func toWire() throws -> ProviderWire {
         switch self {
-        case let .openAICompatible(
-            apiKey,
-            model,
-            baseURL,
-            proto,
-            contextWindowTokens,
-            serviceTier,
-            proxyPolicy,
-            headers,
-            extraBody
-        ):
-            return ProviderWire(
-                kind: "openai_compatible",
-                apiKey: apiKey,
-                model: model,
-                baseURL: baseURL,
-                protocol: proto?.rawValue,
-                contextWindowTokens: contextWindowTokens,
-                serviceTier: serviceTier?.rawValue,
-                speed: nil,
-                proxyPolicy: proxyPolicy?.toWire(),
-                headers: headers,
-                extraBody: extraBody
-            )
-        case let .anthropic(
-            apiKey,
-            model,
-            baseURL,
-            contextWindowTokens,
-            speed,
-            proxyPolicy,
-            headers,
-            extraBody
-        ):
-            return ProviderWire(
-                kind: "anthropic",
-                apiKey: apiKey,
-                model: model,
-                baseURL: baseURL,
-                protocol: nil,
-                contextWindowTokens: contextWindowTokens,
-                serviceTier: nil,
-                speed: speed?.rawValue,
-                proxyPolicy: proxyPolicy?.toWire(),
-                headers: headers,
-                extraBody: extraBody
-            )
+        case let .openAICompatible(k, m, u, p, cw, tier, proxy, hdrs, extra, files):
+            return ProviderWire(kind: "openai_compatible", apiKey: k, model: m, baseURL: u, protocol: p?.rawValue, thinkingBudget: nil, contextWindowTokens: cw, serviceTier: tier?.rawValue, speed: nil, proxyPolicy: proxy?.toWire(), headers: hdrs, extraBody: extra, filesAPIEnabled: files)
+        case let .anthropic(k, m, u, cw, sp, proxy, hdrs, extra, files):
+            return ProviderWire(kind: "anthropic", apiKey: k, model: m, baseURL: u, protocol: nil, thinkingBudget: nil, contextWindowTokens: cw, serviceTier: nil, speed: sp?.rawValue, proxyPolicy: proxy?.toWire(), headers: hdrs, extraBody: extra, filesAPIEnabled: files)
+        case let .gemini(k, m, u, tb, cw, proxy, hdrs, extra, files):
+            return ProviderWire(kind: "gemini", apiKey: k, model: m, baseURL: u, protocol: nil, thinkingBudget: tb, contextWindowTokens: cw, serviceTier: nil, speed: nil, proxyPolicy: proxy?.toWire(), headers: hdrs, extraBody: extra, filesAPIEnabled: files)
         case .chatGPTPlan:
             throw MerryError.diagnostic(
                 MerryErrorInfo(
@@ -257,12 +192,14 @@ internal struct ProviderWire: Encodable {
     let model: String
     let baseURL: String?
     let `protocol`: String?
+    let thinkingBudget: UInt32?
     let contextWindowTokens: UInt64?
     let serviceTier: String?
     let speed: String?
     let proxyPolicy: ProxyPolicyWire?
     let headers: [String: String]?
     let extraBody: JSONObject?
+    let filesAPIEnabled: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case kind
@@ -270,12 +207,14 @@ internal struct ProviderWire: Encodable {
         case model
         case baseURL = "base_url"
         case `protocol`
+        case thinkingBudget = "thinking_budget"
         case contextWindowTokens = "context_window_tokens"
         case serviceTier = "service_tier"
         case speed
         case proxyPolicy = "proxy_policy"
         case headers
         case extraBody = "extra_body"
+        case filesAPIEnabled = "files_api_enabled"
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -285,12 +224,14 @@ internal struct ProviderWire: Encodable {
         try container.encode(model, forKey: .model)
         try container.encodeIfPresent(baseURL, forKey: .baseURL)
         try container.encodeIfPresent(`protocol`, forKey: .`protocol`)
+        try container.encodeIfPresent(thinkingBudget, forKey: .thinkingBudget)
         try container.encodeIfPresent(contextWindowTokens, forKey: .contextWindowTokens)
         try container.encodeIfPresent(serviceTier, forKey: .serviceTier)
         try container.encodeIfPresent(speed, forKey: .speed)
         try container.encodeIfPresent(proxyPolicy, forKey: .proxyPolicy)
         try container.encodeIfPresent(headers, forKey: .headers)
         try container.encodeIfPresent(extraBody, forKey: .extraBody)
+        try container.encodeIfPresent(filesAPIEnabled, forKey: .filesAPIEnabled)
     }
 }
 

@@ -197,6 +197,7 @@ fn base_tui_config(
             proxy_policy: None,
             headers: None,
             extra_body_json: None,
+            files_api_enabled: None,
         },
         provider_alias: Some("mock".to_owned()),
         generation: None,
@@ -482,6 +483,7 @@ fn tui_session_rejects_invalid_provider_proxy_policy_before_spawning() {
         }),
         headers: None,
         extra_body_json: None,
+        files_api_enabled: None,
     };
 
     let capture = Arc::new(OutputCapture::default());
@@ -549,6 +551,7 @@ fn tui_session_validates_chatgpt_plan_token_provider_presence() {
         context_window_tokens: None,
         service_tier: None,
         proxy_policy: None,
+        files_api_enabled: None,
     };
 
     let missing_err = MerryTuiSession::spawn(
@@ -614,6 +617,7 @@ fn tui_session_config_to_merry_forwards_valid_and_rejects_invalid_provider_exten
             proxy_policy: None,
             headers,
             extra_body_json,
+            files_api_enabled: None,
         };
         config
     };
@@ -643,5 +647,65 @@ fn tui_session_config_to_merry_forwards_valid_and_rejects_invalid_provider_exten
                 ..
             }
         ));
+    }
+}
+
+#[test]
+fn tui_session_config_wires_files_api_enabled_and_gemini() {
+    let (ws, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let u = Some("http://127.0.0.1:9/v1".to_owned());
+    let check = |c: &TuiSessionConfig, on: bool| {
+        let p = c
+            .to_merry(None, None)
+            .unwrap()
+            .provider()
+            .primary_provider()
+            .unwrap();
+        assert_eq!(p.file_store().is_some(), on);
+    };
+    for on in [true, false] {
+        let mut c = base_tui_config(
+            &ws,
+            &state,
+            "http://127.0.0.1:9/v1".into(),
+            TuiProcessMode::Disabled,
+        );
+        if let ProviderConfig::OpenAiCompatible {
+            ref mut files_api_enabled,
+            ref mut protocol,
+            ..
+        } = c.provider
+        {
+            *protocol = Some(OpenAiProtocolKind::Responses);
+            *files_api_enabled = Some(on);
+        }
+        check(&c, on);
+        c.provider = ProviderConfig::Anthropic {
+            api_key: "sk".into(),
+            model: "claude-sonnet-4-5".into(),
+            base_url: u.clone(),
+            context_window_tokens: None,
+            speed: None,
+            proxy_policy: None,
+            headers: None,
+            extra_body_json: None,
+            files_api_enabled: Some(on),
+        };
+        check(&c, on);
+        #[cfg(feature = "gemini")]
+        {
+            c.provider = ProviderConfig::Gemini {
+                api_key: "AIza".into(),
+                model: "gemini-2.5-pro".into(),
+                base_url: u.clone(),
+                thinking_budget: Some(512),
+                context_window_tokens: None,
+                proxy_policy: None,
+                headers: None,
+                extra_body_json: None,
+                files_api_enabled: Some(on),
+            };
+            check(&c, on);
+        }
     }
 }

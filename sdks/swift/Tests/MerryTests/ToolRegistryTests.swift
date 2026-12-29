@@ -174,11 +174,29 @@ struct ToolRegistryTests {
                     errorMessage: "offline"
                 )
         )
-        if case let .failed(callID, _, errorCode, _) = results[3] {
+        if case let .failed(callID, _, errorCode, _, _, _) = results[3] {
             #expect(callID == "c4")
             #expect(errorCode == "tool.not_registered")
         } else {
             Issue.record("Expected missing_tool failure")
         }
+    }
+
+    @Test func multimodalToolResponseAndMediaSummaryCodablePreserveAttachments() async throws {
+        let ref = MediaArtifactRef("art_42")
+        let att: MediaAttachment = .data(Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]), mediaType: "image/png", filename: "shot.png")
+        let registry = try ToolRegistry {
+            AnyTool.multimodal(name: "snap", description: "Capture", inputSchemaJSON: #"{"type":"object"}"#) { _ in
+                .text("captured", media: [att], artifacts: [ref])
+            }
+        }
+        let batch = ToolCallBatch(batchID: "b-mm", invocations: [ToolCall(callID: "c-mm", toolName: "snap", argumentsJSON: "{}")])
+        #expect(await registry.execute(batch: batch) == [.succeeded(callID: "c-mm", content: .text("captured"), media: [att], artifacts: [ref])])
+
+        let summary = try JSONDecoder().decode(
+            MediaSummary.self,
+            from: Data(#"{"artifact_id":"art_42","kind":"image","mime_type":"image/png","label":"shot","byte_len":8,"sha256":"0000","width":1,"height":1}"#.utf8)
+        )
+        #expect(summary.artifactRef == ref && summary.kind == .image && summary.mediaType == "image/png" && summary.width == 1 && summary.height == 1)
     }
 }

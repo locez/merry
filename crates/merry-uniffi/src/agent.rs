@@ -3,12 +3,13 @@
 use crate::{
     config::{EphemeralTurnContextRecord, StructuredOutputOptionsRecord},
     error::{self, MerryFfiError},
+    media::{self, MediaArtifactInfo, MediaAttachmentRecord},
     protocol::CompactionOutcomeInfo,
     run::MerryAgentRun,
     runtime,
 };
 use merry::{Agent, SessionStore, binding::wire};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 /// Built Rust-owned agent handle exported over UniFFI.
 #[derive(uniffi::Object)]
@@ -37,10 +38,12 @@ impl MerryAgent {
     pub fn stream(
         &self,
         task: String,
+        attachments: Vec<MediaAttachmentRecord>,
         final_output_schema_json: Option<String>,
         final_output_options: Option<StructuredOutputOptionsRecord>,
         ephemeral_context: Option<EphemeralTurnContextRecord>,
     ) -> Result<Arc<MerryAgentRun>, MerryFfiError> {
+        let input = media::attachments_to_task_input(task, attachments)?;
         let schema = final_output_schema_json
             .as_deref()
             .map(wire::parse_input_schema)
@@ -72,7 +75,7 @@ impl MerryAgent {
         let _guard = runtime::enter();
         let run = self
             .inner
-            .stream_with_owned_tool_handoff(&task, final_output, ephemeral_context)
+            .stream_with_owned_tool_handoff(input, final_output, ephemeral_context)
             .map_err(error::from_agent_error)?;
         Ok(Arc::new(MerryAgentRun::new(
             run,
@@ -123,6 +126,56 @@ impl MerryAgent {
     /// Returns whether this agent session has been closed.
     pub fn is_closed(&self) -> bool {
         self.inner.is_closed()
+    }
+
+    /// Ingests one media attachment into this session's durable media store.
+    pub async fn media_ingest(
+        &self,
+        attachment: MediaAttachmentRecord,
+    ) -> Result<MediaArtifactInfo, MerryFfiError> {
+        let s = self.inner.media().ingest(attachment.into_merry(0)?).await;
+        s.map(MediaArtifactInfo::from)
+            .map_err(|e| error::from_agent_error(e.into()))
+    }
+
+    /// Lists all recorded media artifact summaries in this session.
+    pub async fn media_list(&self) -> Vec<MediaArtifactInfo> {
+        self.inner
+            .media()
+            .list()
+            .await
+            .into_iter()
+            .map(MediaArtifactInfo::from)
+            .collect()
+    }
+
+    /// Reads the raw bytes of a stored session media artifact.
+    pub async fn media_read_bytes(&self, artifact_id: String) -> Result<Vec<u8>, MerryFfiError> {
+        let id = media::parse_artifact_id(&artifact_id)?;
+        let bytes = self
+            .inner
+            .media()
+            .read_bytes(&id)
+            .await
+            .map_err(|e| error::from_agent_error(e.into()))?;
+        Ok(bytes.to_vec())
+    }
+
+    /// Exports a stored session media artifact to `dest_path`.
+    pub async fn media_export(
+        &self,
+        artifact_id: String,
+        dest_path: String,
+    ) -> Result<(), MerryFfiError> {
+        if dest_path.trim().is_empty() {
+            return Err(error::config_error("dest_path must not be empty"));
+        }
+        let id = media::parse_artifact_id(&artifact_id)?;
+        self.inner
+            .media()
+            .export(&id, Path::new(&dest_path))
+            .await
+            .map_err(|e| error::from_agent_error(e.into()))
     }
 
     /// Closes the agent session and releases its session lock.

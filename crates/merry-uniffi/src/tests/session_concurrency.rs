@@ -34,7 +34,7 @@ async fn session_run_supports_concurrent_steer_and_interrupt_while_next_message_
     ));
 
     session
-        .submit_input("start hanging turn".to_owned(), None)
+        .submit_input("start hanging turn".to_owned(), Vec::new(), None)
         .await
         .expect("submit initial turn");
 
@@ -84,7 +84,7 @@ async fn session_run_supports_concurrent_steer_and_interrupt_while_next_message_
     // Both `steer_input` (via `AgentInput`) and `interrupt` (via `AgentControl`) must succeed
     // concurrently without blocking on `stream_state`.
     let steered = session
-        .steer_input("redirect mid-flight".to_owned())
+        .steer_input("redirect mid-flight".to_owned(), Vec::new())
         .await
         .expect("steer_input must not contend with next_message");
     assert_eq!(steered.text, "redirect mid-flight");

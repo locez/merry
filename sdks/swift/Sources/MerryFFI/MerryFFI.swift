@@ -525,6 +525,22 @@ fileprivate struct FfiConverterUInt16: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
+    typealias FfiType = UInt32
+    typealias SwiftType = UInt32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterInt32: FfiConverterPrimitive {
     typealias FfiType = Int32
     typealias SwiftType = Int32
@@ -1643,6 +1659,26 @@ public protocol MerryAgentProtocol: AnyObject, Sendable {
     func isClosed()  -> Bool
     
     /**
+     * Exports a stored session media artifact to `dest_path`.
+     */
+    func mediaExport(artifactId: String, destPath: String) async throws 
+    
+    /**
+     * Ingests one media attachment into this session's durable media store.
+     */
+    func mediaIngest(attachment: MediaAttachmentRecord) async throws  -> MediaArtifactInfo
+    
+    /**
+     * Lists all recorded media artifact summaries in this session.
+     */
+    func mediaList() async  -> [MediaArtifactInfo]
+    
+    /**
+     * Reads the raw bytes of a stored session media artifact.
+     */
+    func mediaReadBytes(artifactId: String) async throws  -> Data
+    
+    /**
      * Persists the current session state to its configured store.
      */
     func saveSession() async throws 
@@ -1660,7 +1696,7 @@ public protocol MerryAgentProtocol: AnyObject, Sendable {
     /**
      * Starts a single-task run with host-tool and hook handoff.
      */
-    func stream(task: String, finalOutputSchemaJson: String?, finalOutputOptions: StructuredOutputOptionsRecord?, ephemeralContext: EphemeralTurnContextRecord?) throws  -> MerryAgentRun
+    func stream(task: String, attachments: [MediaAttachmentRecord], finalOutputSchemaJson: String?, finalOutputOptions: StructuredOutputOptionsRecord?, ephemeralContext: EphemeralTurnContextRecord?) throws  -> MerryAgentRun
     
 }
 /**
@@ -1770,6 +1806,83 @@ open func isClosed() -> Bool  {
 }
     
     /**
+     * Exports a stored session media artifact to `dest_path`.
+     */
+open func mediaExport(artifactId: String, destPath: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagent_media_export(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(artifactId),FfiConverterString.lower(destPath)
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
+            freeFunc: ffi_merry_uniffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
+     * Ingests one media attachment into this session's durable media store.
+     */
+open func mediaIngest(attachment: MediaAttachmentRecord)async throws  -> MediaArtifactInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagent_media_ingest(
+                        self.uniffiCloneHandle(),FfiConverterTypeMediaAttachmentRecord_lower(attachment)
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeMediaArtifactInfo_lift,
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
+     * Lists all recorded media artifact summaries in this session.
+     */
+open func mediaList()async  -> [MediaArtifactInfo]  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagent_media_list(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeMediaArtifactInfo.lift,
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Reads the raw bytes of a stored session media artifact.
+     */
+open func mediaReadBytes(artifactId: String)async throws  -> Data  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagent_media_read_bytes(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(artifactId)
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterData.lift,
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
      * Persists the current session state to its configured store.
      */
 open func saveSession()async throws   {
@@ -1815,12 +1928,13 @@ open func startSession()throws  -> MerryAgentRun  {
     /**
      * Starts a single-task run with host-tool and hook handoff.
      */
-open func stream(task: String, finalOutputSchemaJson: String?, finalOutputOptions: StructuredOutputOptionsRecord?, ephemeralContext: EphemeralTurnContextRecord?)throws  -> MerryAgentRun  {
+open func stream(task: String, attachments: [MediaAttachmentRecord], finalOutputSchemaJson: String?, finalOutputOptions: StructuredOutputOptionsRecord?, ephemeralContext: EphemeralTurnContextRecord?)throws  -> MerryAgentRun  {
     return try  FfiConverterTypeMerryAgentRun_lift(try rustCallWithError(FfiConverterTypeMerryFfiError_lift) {
         uniffiCallStatus in
     uniffi_merry_uniffi_fn_method_merryagent_stream(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(task),
+        FfiConverterSequenceTypeMediaAttachmentRecord.lower(attachments),
         FfiConverterOptionString.lower(finalOutputSchemaJson),
         FfiConverterOptionTypeStructuredOutputOptionsRecord.lower(finalOutputOptions),
         FfiConverterOptionTypeEphemeralTurnContextRecord.lower(ephemeralContext),uniffiCallStatus
@@ -2440,7 +2554,7 @@ public protocol MerryAgentRunProtocol: AnyObject, Sendable {
     /**
      * Queues a follow-up message to run after the active turn completes.
      */
-    func queueInput(text: String) async throws  -> InteractiveInputItemInfo
+    func queueInput(text: String, attachments: [MediaAttachmentRecord]) async throws  -> InteractiveInputItemInfo
     
     /**
      * Removes a queued input item before it is dispatched.
@@ -2473,7 +2587,7 @@ public protocol MerryAgentRunProtocol: AnyObject, Sendable {
     /**
      * Submits a steering message injected at the next safe step boundary.
      */
-    func steerInput(text: String) async throws  -> InteractiveInputItemInfo
+    func steerInput(text: String, attachments: [MediaAttachmentRecord]) async throws  -> InteractiveInputItemInfo
     
     /**
      * Submits a typed JSON `HookDecision` for the active hook invocation.
@@ -2483,7 +2597,7 @@ public protocol MerryAgentRunProtocol: AnyObject, Sendable {
     /**
      * Enqueues one user message into the run's input queue.
      */
-    func submitInput(text: String, ephemeralContext: EphemeralTurnContextRecord?) async throws  -> InteractiveInputItemInfo
+    func submitInput(text: String, attachments: [MediaAttachmentRecord], ephemeralContext: EphemeralTurnContextRecord?) async throws  -> InteractiveInputItemInfo
     
     /**
      * Submits the complete ordered result set for the active tool invocation batch.
@@ -2713,12 +2827,12 @@ open func nextMessage()async throws  -> AgentRunMessage?  {
     /**
      * Queues a follow-up message to run after the active turn completes.
      */
-open func queueInput(text: String)async throws  -> InteractiveInputItemInfo  {
+open func queueInput(text: String, attachments: [MediaAttachmentRecord])async throws  -> InteractiveInputItemInfo  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_merry_uniffi_fn_method_merryagentrun_queue_input(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(text)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(text),FfiConverterSequenceTypeMediaAttachmentRecord.lower(attachments)
                 )
             },
             pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
@@ -2822,12 +2936,12 @@ open func setPaused(paused: Bool)async throws   {
     /**
      * Submits a steering message injected at the next safe step boundary.
      */
-open func steerInput(text: String)async throws  -> InteractiveInputItemInfo  {
+open func steerInput(text: String, attachments: [MediaAttachmentRecord])async throws  -> InteractiveInputItemInfo  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_merry_uniffi_fn_method_merryagentrun_steer_input(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(text)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(text),FfiConverterSequenceTypeMediaAttachmentRecord.lower(attachments)
                 )
             },
             pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
@@ -2860,12 +2974,12 @@ open func submitHookDecision(invocationId: String, decisionJson: String)async th
     /**
      * Enqueues one user message into the run's input queue.
      */
-open func submitInput(text: String, ephemeralContext: EphemeralTurnContextRecord?)async throws  -> InteractiveInputItemInfo  {
+open func submitInput(text: String, attachments: [MediaAttachmentRecord], ephemeralContext: EphemeralTurnContextRecord?)async throws  -> InteractiveInputItemInfo  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_merry_uniffi_fn_method_merryagentrun_submit_input(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(text),FfiConverterOptionTypeEphemeralTurnContextRecord.lower(ephemeralContext)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(text),FfiConverterSequenceTypeMediaAttachmentRecord.lower(attachments),FfiConverterOptionTypeEphemeralTurnContextRecord.lower(ephemeralContext)
                 )
             },
             pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
@@ -4604,6 +4718,164 @@ public func FfiConverterTypeMcpServerConfigRecord_lift(_ buf: RustBuffer) throws
 
 
 /**
+ * Flat durable summary of one ingested session media artifact.
+ */
+public struct MediaArtifactInfo: Equatable, Hashable {
+    public var artifactId: String?
+    public var kind: MediaKindRecord
+    public var mimeType: String
+    public var label: String
+    public var byteLen: UInt64
+    public var sha256: String
+    public var filename: String?
+    public var width: UInt32?
+    public var height: UInt32?
+    public var durationMs: UInt64?
+    public var pageCount: UInt32?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(artifactId: String?, kind: MediaKindRecord, mimeType: String, label: String, byteLen: UInt64, sha256: String, filename: String?, width: UInt32?, height: UInt32?, durationMs: UInt64?, pageCount: UInt32?) {
+        self.artifactId = artifactId
+        self.kind = kind
+        self.mimeType = mimeType
+        self.label = label
+        self.byteLen = byteLen
+        self.sha256 = sha256
+        self.filename = filename
+        self.width = width
+        self.height = height
+        self.durationMs = durationMs
+        self.pageCount = pageCount
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MediaArtifactInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMediaArtifactInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MediaArtifactInfo {
+        return
+            try MediaArtifactInfo(
+                artifactId: FfiConverterOptionString.read(from: &buf), 
+                kind: FfiConverterTypeMediaKindRecord.read(from: &buf), 
+                mimeType: FfiConverterString.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                byteLen: FfiConverterUInt64.read(from: &buf), 
+                sha256: FfiConverterString.read(from: &buf), 
+                filename: FfiConverterOptionString.read(from: &buf), 
+                width: FfiConverterOptionUInt32.read(from: &buf), 
+                height: FfiConverterOptionUInt32.read(from: &buf), 
+                durationMs: FfiConverterOptionUInt64.read(from: &buf), 
+                pageCount: FfiConverterOptionUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MediaArtifactInfo, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.artifactId, into: &buf)
+        FfiConverterTypeMediaKindRecord.write(value.kind, into: &buf)
+        FfiConverterString.write(value.mimeType, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterUInt64.write(value.byteLen, into: &buf)
+        FfiConverterString.write(value.sha256, into: &buf)
+        FfiConverterOptionString.write(value.filename, into: &buf)
+        FfiConverterOptionUInt32.write(value.width, into: &buf)
+        FfiConverterOptionUInt32.write(value.height, into: &buf)
+        FfiConverterOptionUInt64.write(value.durationMs, into: &buf)
+        FfiConverterOptionUInt32.write(value.pageCount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMediaArtifactInfo_lift(_ buf: RustBuffer) throws -> MediaArtifactInfo {
+    return try FfiConverterTypeMediaArtifactInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMediaArtifactInfo_lower(_ value: MediaArtifactInfo) -> RustBuffer {
+    return FfiConverterTypeMediaArtifactInfo.lower(value)
+}
+
+
+/**
+ * One multimodal media attachment submitted across UniFFI.
+ */
+public struct MediaAttachmentRecord: Equatable, Hashable {
+    public var source: MediaSourceRecord
+    public var mediaType: String?
+    public var filename: String?
+    public var label: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(source: MediaSourceRecord, mediaType: String?, filename: String?, label: String?) {
+        self.source = source
+        self.mediaType = mediaType
+        self.filename = filename
+        self.label = label
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MediaAttachmentRecord: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMediaAttachmentRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MediaAttachmentRecord {
+        return
+            try MediaAttachmentRecord(
+                source: FfiConverterTypeMediaSourceRecord.read(from: &buf), 
+                mediaType: FfiConverterOptionString.read(from: &buf), 
+                filename: FfiConverterOptionString.read(from: &buf), 
+                label: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MediaAttachmentRecord, into buf: inout [UInt8]) {
+        FfiConverterTypeMediaSourceRecord.write(value.source, into: &buf)
+        FfiConverterOptionString.write(value.mediaType, into: &buf)
+        FfiConverterOptionString.write(value.filename, into: &buf)
+        FfiConverterOptionString.write(value.label, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMediaAttachmentRecord_lift(_ buf: RustBuffer) throws -> MediaAttachmentRecord {
+    return try FfiConverterTypeMediaAttachmentRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMediaAttachmentRecord_lower(_ value: MediaAttachmentRecord) -> RustBuffer {
+    return FfiConverterTypeMediaAttachmentRecord.lower(value)
+}
+
+
+/**
  * One tagged prompt block (used in stable session prefixes and ephemeral turn context).
  */
 public struct PromptBlockRecord: Equatable, Hashable {
@@ -5808,6 +6080,191 @@ public func FfiConverterTypeLogLevel_lift(_ buf: RustBuffer) throws -> LogLevel 
 
 
 /**
+ * Provider-neutral coarse media kind matching `merry::media::MediaKind`.
+ */
+
+public enum MediaKindRecord: Equatable, Hashable {
+    
+    case image
+    case audio
+    case video
+    case document
+    case binary
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MediaKindRecord: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMediaKindRecord: FfiConverterRustBuffer {
+    typealias SwiftType = MediaKindRecord
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MediaKindRecord {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .image
+        
+        case 2: return .audio
+        
+        case 3: return .video
+        
+        case 4: return .document
+        
+        case 5: return .binary
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MediaKindRecord, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .image:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .audio:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .video:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .document:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .binary:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMediaKindRecord_lift(_ buf: RustBuffer) throws -> MediaKindRecord {
+    return try FfiConverterTypeMediaKindRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMediaKindRecord_lower(_ value: MediaKindRecord) -> RustBuffer {
+    return FfiConverterTypeMediaKindRecord.lower(value)
+}
+
+
+
+/**
+ * Source payload for one user- or tool-supplied multimodal media attachment.
+ */
+
+public enum MediaSourceRecord: Equatable, Hashable {
+    
+    case filePath(path: String
+    )
+    case bytes(data: Data
+    )
+    case remoteUrl(url: String
+    )
+    case artifactRef(artifactId: String
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MediaSourceRecord: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMediaSourceRecord: FfiConverterRustBuffer {
+    typealias SwiftType = MediaSourceRecord
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MediaSourceRecord {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .filePath(path: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .bytes(data: try FfiConverterData.read(from: &buf)
+        )
+        
+        case 3: return .remoteUrl(url: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 4: return .artifactRef(artifactId: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MediaSourceRecord, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .filePath(path):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(path, into: &buf)
+            
+        
+        case let .bytes(data):
+            writeInt(&buf, Int32(2))
+            FfiConverterData.write(data, into: &buf)
+            
+        
+        case let .remoteUrl(url):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(url, into: &buf)
+            
+        
+        case let .artifactRef(artifactId):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(artifactId, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMediaSourceRecord_lift(_ buf: RustBuffer) throws -> MediaSourceRecord {
+    return try FfiConverterTypeMediaSourceRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMediaSourceRecord_lower(_ value: MediaSourceRecord) -> RustBuffer {
+    return FfiConverterTypeMediaSourceRecord.lower(value)
+}
+
+
+
+/**
  * Provider-neutral SDK error domain matching `merry_core::MerryErrorDomain`.
  */
 
@@ -6284,17 +6741,22 @@ public enum ProviderConfig: Equatable, Hashable {
     /**
      * OpenAI or OpenAI-compatible HTTP endpoint.
      */
-    case openAiCompatible(apiKey: String, model: String, baseUrl: String?, `protocol`: OpenAiProtocolKind?, contextWindowTokens: UInt64?, serviceTier: String?, proxyPolicy: ProxyPolicy?, headers: [String: String]?, extraBodyJson: String?
+    case openAiCompatible(apiKey: String, model: String, baseUrl: String?, `protocol`: OpenAiProtocolKind?, contextWindowTokens: UInt64?, serviceTier: String?, proxyPolicy: ProxyPolicy?, headers: [String: String]?, extraBodyJson: String?, filesApiEnabled: Bool?
     )
     /**
      * Anthropic Messages API endpoint.
      */
-    case anthropic(apiKey: String, model: String, baseUrl: String?, contextWindowTokens: UInt64?, speed: String?, proxyPolicy: ProxyPolicy?, headers: [String: String]?, extraBodyJson: String?
+    case anthropic(apiKey: String, model: String, baseUrl: String?, contextWindowTokens: UInt64?, speed: String?, proxyPolicy: ProxyPolicy?, headers: [String: String]?, extraBodyJson: String?, filesApiEnabled: Bool?
     )
     /**
      * Sign in with ChatGPT (SIWC) plan-usage endpoint backed by a host bearer token provider.
      */
-    case chatGptPlan(model: String, baseUrl: String?, contextWindowTokens: UInt64?, serviceTier: String?, proxyPolicy: ProxyPolicy?
+    case chatGptPlan(model: String, baseUrl: String?, contextWindowTokens: UInt64?, serviceTier: String?, proxyPolicy: ProxyPolicy?, filesApiEnabled: Bool?
+    )
+    /**
+     * Google Gemini GenerateContent and Files API endpoint.
+     */
+    case gemini(apiKey: String, model: String, baseUrl: String?, thinkingBudget: UInt32?, contextWindowTokens: UInt64?, proxyPolicy: ProxyPolicy?, headers: [String: String]?, extraBodyJson: String?, filesApiEnabled: Bool?
     )
 
 
@@ -6317,13 +6779,16 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .openAiCompatible(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), protocol: try FfiConverterOptionTypeOpenAiProtocolKind.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), serviceTier: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf), headers: try FfiConverterOptionDictionaryStringString.read(from: &buf), extraBodyJson: try FfiConverterOptionString.read(from: &buf)
+        case 1: return .openAiCompatible(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), protocol: try FfiConverterOptionTypeOpenAiProtocolKind.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), serviceTier: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf), headers: try FfiConverterOptionDictionaryStringString.read(from: &buf), extraBodyJson: try FfiConverterOptionString.read(from: &buf), filesApiEnabled: try FfiConverterOptionBool.read(from: &buf)
         )
         
-        case 2: return .anthropic(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), speed: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf), headers: try FfiConverterOptionDictionaryStringString.read(from: &buf), extraBodyJson: try FfiConverterOptionString.read(from: &buf)
+        case 2: return .anthropic(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), speed: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf), headers: try FfiConverterOptionDictionaryStringString.read(from: &buf), extraBodyJson: try FfiConverterOptionString.read(from: &buf), filesApiEnabled: try FfiConverterOptionBool.read(from: &buf)
         )
         
-        case 3: return .chatGptPlan(model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), serviceTier: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
+        case 3: return .chatGptPlan(model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), serviceTier: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf), filesApiEnabled: try FfiConverterOptionBool.read(from: &buf)
+        )
+        
+        case 4: return .gemini(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), thinkingBudget: try FfiConverterOptionUInt32.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf), headers: try FfiConverterOptionDictionaryStringString.read(from: &buf), extraBodyJson: try FfiConverterOptionString.read(from: &buf), filesApiEnabled: try FfiConverterOptionBool.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -6334,7 +6799,7 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
         switch value {
         
         
-        case let .openAiCompatible(apiKey,model,baseUrl,`protocol`,contextWindowTokens,serviceTier,proxyPolicy,headers,extraBodyJson):
+        case let .openAiCompatible(apiKey,model,baseUrl,`protocol`,contextWindowTokens,serviceTier,proxyPolicy,headers,extraBodyJson,filesApiEnabled):
             writeInt(&buf, Int32(1))
             FfiConverterString.write(apiKey, into: &buf)
             FfiConverterString.write(model, into: &buf)
@@ -6345,9 +6810,10 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
             FfiConverterOptionTypeProxyPolicy.write(proxyPolicy, into: &buf)
             FfiConverterOptionDictionaryStringString.write(headers, into: &buf)
             FfiConverterOptionString.write(extraBodyJson, into: &buf)
+            FfiConverterOptionBool.write(filesApiEnabled, into: &buf)
             
         
-        case let .anthropic(apiKey,model,baseUrl,contextWindowTokens,speed,proxyPolicy,headers,extraBodyJson):
+        case let .anthropic(apiKey,model,baseUrl,contextWindowTokens,speed,proxyPolicy,headers,extraBodyJson,filesApiEnabled):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(apiKey, into: &buf)
             FfiConverterString.write(model, into: &buf)
@@ -6357,15 +6823,30 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
             FfiConverterOptionTypeProxyPolicy.write(proxyPolicy, into: &buf)
             FfiConverterOptionDictionaryStringString.write(headers, into: &buf)
             FfiConverterOptionString.write(extraBodyJson, into: &buf)
+            FfiConverterOptionBool.write(filesApiEnabled, into: &buf)
             
         
-        case let .chatGptPlan(model,baseUrl,contextWindowTokens,serviceTier,proxyPolicy):
+        case let .chatGptPlan(model,baseUrl,contextWindowTokens,serviceTier,proxyPolicy,filesApiEnabled):
             writeInt(&buf, Int32(3))
             FfiConverterString.write(model, into: &buf)
             FfiConverterOptionString.write(baseUrl, into: &buf)
             FfiConverterOptionUInt64.write(contextWindowTokens, into: &buf)
             FfiConverterOptionString.write(serviceTier, into: &buf)
             FfiConverterOptionTypeProxyPolicy.write(proxyPolicy, into: &buf)
+            FfiConverterOptionBool.write(filesApiEnabled, into: &buf)
+            
+        
+        case let .gemini(apiKey,model,baseUrl,thinkingBudget,contextWindowTokens,proxyPolicy,headers,extraBodyJson,filesApiEnabled):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(apiKey, into: &buf)
+            FfiConverterString.write(model, into: &buf)
+            FfiConverterOptionString.write(baseUrl, into: &buf)
+            FfiConverterOptionUInt32.write(thinkingBudget, into: &buf)
+            FfiConverterOptionUInt64.write(contextWindowTokens, into: &buf)
+            FfiConverterOptionTypeProxyPolicy.write(proxyPolicy, into: &buf)
+            FfiConverterOptionDictionaryStringString.write(headers, into: &buf)
+            FfiConverterOptionString.write(extraBodyJson, into: &buf)
+            FfiConverterOptionBool.write(filesApiEnabled, into: &buf)
             
         }
     }
@@ -6859,9 +7340,9 @@ public func FfiConverterTypeToolInvocationContentRecord_lift(_ buf: RustBuffer) 
 
 public enum ToolInvocationResultItem: Equatable, Hashable {
     
-    case succeeded(callId: String, content: ToolInvocationContentRecord
+    case succeeded(callId: String, content: ToolInvocationContentRecord, media: [MediaAttachmentRecord], artifacts: [String]
     )
-    case failed(callId: String, content: ToolInvocationContentRecord, errorCode: String, errorMessage: String
+    case failed(callId: String, content: ToolInvocationContentRecord, errorCode: String, errorMessage: String, media: [MediaAttachmentRecord], artifacts: [String]
     )
 
 
@@ -6884,10 +7365,10 @@ public struct FfiConverterTypeToolInvocationResultItem: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .succeeded(callId: try FfiConverterString.read(from: &buf), content: try FfiConverterTypeToolInvocationContentRecord.read(from: &buf)
+        case 1: return .succeeded(callId: try FfiConverterString.read(from: &buf), content: try FfiConverterTypeToolInvocationContentRecord.read(from: &buf), media: try FfiConverterSequenceTypeMediaAttachmentRecord.read(from: &buf), artifacts: try FfiConverterSequenceString.read(from: &buf)
         )
         
-        case 2: return .failed(callId: try FfiConverterString.read(from: &buf), content: try FfiConverterTypeToolInvocationContentRecord.read(from: &buf), errorCode: try FfiConverterString.read(from: &buf), errorMessage: try FfiConverterString.read(from: &buf)
+        case 2: return .failed(callId: try FfiConverterString.read(from: &buf), content: try FfiConverterTypeToolInvocationContentRecord.read(from: &buf), errorCode: try FfiConverterString.read(from: &buf), errorMessage: try FfiConverterString.read(from: &buf), media: try FfiConverterSequenceTypeMediaAttachmentRecord.read(from: &buf), artifacts: try FfiConverterSequenceString.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -6898,18 +7379,22 @@ public struct FfiConverterTypeToolInvocationResultItem: FfiConverterRustBuffer {
         switch value {
         
         
-        case let .succeeded(callId,content):
+        case let .succeeded(callId,content,media,artifacts):
             writeInt(&buf, Int32(1))
             FfiConverterString.write(callId, into: &buf)
             FfiConverterTypeToolInvocationContentRecord.write(content, into: &buf)
+            FfiConverterSequenceTypeMediaAttachmentRecord.write(media, into: &buf)
+            FfiConverterSequenceString.write(artifacts, into: &buf)
             
         
-        case let .failed(callId,content,errorCode,errorMessage):
+        case let .failed(callId,content,errorCode,errorMessage,media,artifacts):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(callId, into: &buf)
             FfiConverterTypeToolInvocationContentRecord.write(content, into: &buf)
             FfiConverterString.write(errorCode, into: &buf)
             FfiConverterString.write(errorMessage, into: &buf)
+            FfiConverterSequenceTypeMediaAttachmentRecord.write(media, into: &buf)
+            FfiConverterSequenceString.write(artifacts, into: &buf)
             
         }
     }
@@ -7457,6 +7942,30 @@ fileprivate struct FfiConverterOptionUInt8: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterUInt8.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = UInt32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt32.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -8068,6 +8577,56 @@ fileprivate struct FfiConverterSequenceTypeMcpServerConfigRecord: FfiConverterRu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMediaArtifactInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [MediaArtifactInfo]
+
+    public static func write(_ value: [MediaArtifactInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMediaArtifactInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MediaArtifactInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MediaArtifactInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMediaArtifactInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMediaAttachmentRecord: FfiConverterRustBuffer {
+    typealias SwiftType = [MediaAttachmentRecord]
+
+    public static func write(_ value: [MediaAttachmentRecord], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMediaAttachmentRecord.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MediaAttachmentRecord] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MediaAttachmentRecord]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMediaAttachmentRecord.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypePromptBlockRecord: FfiConverterRustBuffer {
     typealias SwiftType = [PromptBlockRecord]
 
@@ -8293,6 +8852,18 @@ private let initializationResult: InitializationResult = {
     if (uniffi_merry_uniffi_checksum_method_merryagent_is_closed() != 20521) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_merry_uniffi_checksum_method_merryagent_media_export() != 23873) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagent_media_ingest() != 58218) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagent_media_list() != 9875) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagent_media_read_bytes() != 25795) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_merry_uniffi_checksum_method_merryagent_save_session() != 53301) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -8302,7 +8873,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_merry_uniffi_checksum_method_merryagent_start_session() != 65) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_merry_uniffi_checksum_method_merryagent_stream() != 13769) {
+    if (uniffi_merry_uniffi_checksum_method_merryagent_stream() != 52252) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_bearertokenresponder_cancel() != 11741) {
@@ -8413,7 +8984,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_merry_uniffi_checksum_method_merryagentrun_next_message() != 9856) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_merry_uniffi_checksum_method_merryagentrun_queue_input() != 32699) {
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_queue_input() != 61550) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_merryagentrun_remove_input() != 6327) {
@@ -8431,13 +9002,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_merry_uniffi_checksum_method_merryagentrun_set_paused() != 49249) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_merry_uniffi_checksum_method_merryagentrun_steer_input() != 34140) {
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_steer_input() != 35735) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_merryagentrun_submit_hook_decision() != 23812) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_merry_uniffi_checksum_method_merryagentrun_submit_input() != 20432) {
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_submit_input() != 63107) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_merryagentrun_submit_tool_results() != 45590) {

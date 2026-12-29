@@ -162,13 +162,29 @@ struct HookSerializationTests {
             _,
             _,
             ffiHeaders,
-            ffiExtraBodyJSON
+            ffiExtraBodyJSON,
+            ffiFilesAPIEnabled
         ) = ffiProvider else {
             Issue.record("expected openAiCompatible FFI provider")
             return
         }
         #expect(ffiHeaders == ["X-Session-Id": "${session_id}"])
         #expect(ffiExtraBodyJSON == #"{"metadata":{"tenant":"acme"}}"#)
+        #expect(ffiFilesAPIEnabled == nil)
+
+        let gemini = Provider.gemini(
+            apiKey: "AIza-test",
+            model: "gemini-2.5-pro",
+            thinkingBudget: 1024,
+            filesAPIEnabled: false
+        )
+        let geminiObj = try decodeJSONObject(
+            try InteractiveSettingsUpdate(compactionProvider: .set(gemini)).toWireJSON()
+        )
+        let geminiWire = try #require(geminiObj["compaction_provider"]?.objectValue)
+        #expect(geminiWire["kind"] == .string("gemini"))
+        #expect(geminiWire["thinking_budget"] == .int(1024))
+        #expect(geminiWire["files_api_enabled"] == .bool(false))
 
         let privateProfile = PromptProfile(reasoningVisibility: .private)
         #expect(privateProfile.toFFI().reasoningVisibility == .private)

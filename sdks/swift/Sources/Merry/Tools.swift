@@ -21,17 +21,47 @@ public enum ToolContent: Sendable, Equatable, Hashable {
     }
 }
 
+/// Multimodal response returned by a host-executed Swift tool, pairing
+/// [`ToolContent`] with optional model-visible media and session artifact references.
+public struct ToolResponse: Sendable, Equatable, Hashable {
+    public let content: ToolContent
+    public let media: [MediaAttachment]
+    public let artifacts: [MediaArtifactRef]
+
+    public init(_ content: ToolContent, media: [MediaAttachment] = [], artifacts: [MediaArtifactRef] = []) {
+        self.content = content; self.media = media; self.artifacts = artifacts
+    }
+
+    public static func text(_ text: String, media: [MediaAttachment] = [], artifacts: [MediaArtifactRef] = []) -> Self {
+        Self(.text(text), media: media, artifacts: artifacts)
+    }
+
+    public static func json(_ json: String, media: [MediaAttachment] = [], artifacts: [MediaArtifactRef] = []) -> Self {
+        Self(.json(json), media: media, artifacts: artifacts)
+    }
+
+    public static func encodable<T: Encodable>(
+        _ value: T, media: [MediaAttachment] = [], artifacts: [MediaArtifactRef] = []
+    ) throws -> Self {
+        Self(try .encodable(value), media: media, artifacts: artifacts)
+    }
+}
+
 /// Structured domain error that a host tool can throw to return a specific error code
 /// and optional payload back to the model.
 public struct ToolDomainError: Error, Sendable, Equatable, Hashable, LocalizedError {
     public let code: String
     public let message: String
     public let content: ToolContent?
+    public let media: [MediaAttachment]
+    public let artifacts: [MediaArtifactRef]
 
-    public init(code: String, message: String, content: ToolContent? = nil) {
-        self.code = code
-        self.message = message
-        self.content = content
+    public init(
+        code: String, message: String, content: ToolContent? = nil,
+        media: [MediaAttachment] = [], artifacts: [MediaArtifactRef] = []
+    ) {
+        self.code = code; self.message = message; self.content = content
+        self.media = media; self.artifacts = artifacts
     }
 
     public var errorDescription: String? {
@@ -81,20 +111,15 @@ public struct ToolCallBatch: Sendable, Equatable, Hashable {
 
 /// Result of one host-executed tool call submitted back to Rust.
 public enum ToolResult: Sendable, Equatable, Hashable {
-    case succeeded(callID: String, content: ToolContent)
-    case failed(callID: String, content: ToolContent, errorCode: String, errorMessage: String)
+    case succeeded(callID: String, content: ToolContent, media: [MediaAttachment] = [], artifacts: [MediaArtifactRef] = [])
+    case failed(callID: String, content: ToolContent, errorCode: String, errorMessage: String, media: [MediaAttachment] = [], artifacts: [MediaArtifactRef] = [])
 
     internal func toFFI() -> MerryFFI.ToolInvocationResultItem {
         switch self {
-        case let .succeeded(callID, content):
-            return .succeeded(callId: callID, content: content.toFFI())
-        case let .failed(callID, content, errorCode, errorMessage):
-            return .failed(
-                callId: callID,
-                content: content.toFFI(),
-                errorCode: errorCode,
-                errorMessage: errorMessage
-            )
+        case let .succeeded(callID, content, media, artifacts):
+            return .succeeded(callId: callID, content: content.toFFI(), media: media.map { $0.toFFI() }, artifacts: artifacts.map(\.artifactID))
+        case let .failed(callID, content, errorCode, errorMessage, media, artifacts):
+            return .failed(callId: callID, content: content.toFFI(), errorCode: errorCode, errorMessage: errorMessage, media: media.map { $0.toFFI() }, artifacts: artifacts.map(\.artifactID))
         }
     }
 }
@@ -135,8 +160,17 @@ public protocol MerryTool: Sendable {
     func call(_ input: Input) async throws -> Output
 
     /// Converts `Output` into a [`ToolContent`] payload (synthesized automatically
-    /// for `String`, [`ToolContent`], [`ToolOutput`], and any `Encodable` type).
+    /// for `String`, [`ToolContent`], [`ToolOutput`], [`ToolResponse`], and any `Encodable` type).
     func encodeOutput(_ output: Output) throws -> ToolContent
+
+    /// Converts `Output` into a [`ToolResponse`] carrying optional media and artifact refs.
+    func encodeResponse(_ output: Output) throws -> ToolResponse
+}
+
+extension MerryTool {
+    public func encodeResponse(_ output: Output) throws -> ToolResponse {
+        ToolResponse(try encodeOutput(output))
+    }
 }
 
 extension MerryTool where Output: Encodable {
@@ -166,13 +200,23 @@ extension MerryTool where Output == ToolOutput {
     }
 }
 
+extension MerryTool where Output == ToolResponse {
+    public func encodeOutput(_ output: ToolResponse) -> ToolContent {
+        output.content
+    }
+
+    public func encodeResponse(_ output: ToolResponse) -> ToolResponse {
+        output
+    }
+}
+
 /// Type-erased host-executed bridge tool definition and async handler.
 public struct AnyTool: Sendable {
     public let name: String
     public let description: String
     public let inputSchemaJSON: String
     private let schemaValidationError: MerryError?
-    private let handler: @Sendable (ToolCall) async throws -> ToolContent
+    private let handler: @Sendable (ToolCall) async throws -> ToolResponse
 
     /// Type-erases any [`MerryTool`] using its [`Schemable`] `Input.jsonSchema`.
     ///
@@ -208,36 +252,33 @@ public struct AnyTool: Sendable {
                 )
             }
             let output = try await tool.call(input)
-            return try tool.encodeOutput(output)
+            return try tool.encodeResponse(output)
         }
     }
 
+    private init(name: String, description: String, inputSchemaJSON: String, handler: @escaping @Sendable (ToolCall) async throws -> ToolResponse) {
+        self.name = name; self.description = description; self.inputSchemaJSON = inputSchemaJSON
+        self.schemaValidationError = nil; self.handler = handler
+    }
+
     /// Creates a host tool using a type-safe [`JSONSchema`].
-    public init(
-        name: String,
-        description: String,
-        schema: JSONSchema = .object([]),
-        execute: @escaping @Sendable (ToolCall) async throws -> ToolContent
-    ) throws {
-        self.name = name
-        self.description = description
-        self.inputSchemaJSON = try schema.toJSONString()
-        self.schemaValidationError = nil
-        self.handler = execute
+    public init(name: String, description: String, schema: JSONSchema = .object([]), execute: @escaping @Sendable (ToolCall) async throws -> ToolContent) throws {
+        self.init(name: name, description: description, inputSchemaJSON: try schema.toJSONString(), handler: { ToolResponse(try await execute($0)) })
     }
 
     /// Creates a host tool using a raw JSON Schema string.
-    public init(
-        name: String,
-        description: String,
-        inputSchemaJSON: String,
-        execute: @escaping @Sendable (ToolCall) async throws -> ToolContent
-    ) {
-        self.name = name
-        self.description = description
-        self.inputSchemaJSON = inputSchemaJSON
-        self.schemaValidationError = nil
-        self.handler = execute
+    public init(name: String, description: String, inputSchemaJSON: String, execute: @escaping @Sendable (ToolCall) async throws -> ToolContent) {
+        self.init(name: name, description: description, inputSchemaJSON: inputSchemaJSON, handler: { ToolResponse(try await execute($0)) })
+    }
+
+    /// Creates a multimodal host tool returning [`ToolResponse`] using a [`JSONSchema`].
+    public static func multimodal(name: String, description: String, schema: JSONSchema = .object([]), execute: @escaping @Sendable (ToolCall) async throws -> ToolResponse) throws -> AnyTool {
+        AnyTool(name: name, description: description, inputSchemaJSON: try schema.toJSONString(), handler: execute)
+    }
+
+    /// Creates a multimodal host tool returning [`ToolResponse`] using a raw JSON Schema string.
+    public static func multimodal(name: String, description: String, inputSchemaJSON: String, execute: @escaping @Sendable (ToolCall) async throws -> ToolResponse) -> AnyTool {
+        AnyTool(name: name, description: description, inputSchemaJSON: inputSchemaJSON, handler: execute)
     }
 
     internal func validatedSchemaJSON() throws -> String {
@@ -247,8 +288,13 @@ public struct AnyTool: Sendable {
         return inputSchemaJSON
     }
 
-    /// Executes this tool for a single pending [`ToolCall`].
+    /// Executes this tool for a single pending [`ToolCall`] and returns its text/JSON content.
     public func execute(_ call: ToolCall) async throws -> ToolContent {
+        try await handler(call).content
+    }
+
+    /// Executes this tool for a single pending [`ToolCall`] and returns its full [`ToolResponse`].
+    public func executeResponse(_ call: ToolCall) async throws -> ToolResponse {
         try await handler(call)
     }
 }
@@ -384,14 +430,21 @@ public struct ToolRegistry: Sendable {
             )
         }
         do {
-            let content = try await tool.execute(call)
-            return .succeeded(callID: call.callID, content: content)
+            let response = try await tool.executeResponse(call)
+            return .succeeded(
+                callID: call.callID,
+                content: response.content,
+                media: response.media,
+                artifacts: response.artifacts
+            )
         } catch let domainError as ToolDomainError {
             return .failed(
                 callID: call.callID,
                 content: domainError.content ?? .text(domainError.message),
                 errorCode: domainError.code,
-                errorMessage: domainError.message
+                errorMessage: domainError.message,
+                media: domainError.media,
+                artifacts: domainError.artifacts
             )
         } catch {
             let message = error.localizedDescription

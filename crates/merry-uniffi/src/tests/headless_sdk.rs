@@ -87,7 +87,7 @@ pub(super) fn sse_text_turn(text: &str) -> String {
     format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
 }
 
-fn sse_tool_call_turn(call_id: &str, name: &str, args_json: &str) -> String {
+pub(super) fn sse_tool_call_turn(call_id: &str, name: &str, args_json: &str) -> String {
     let chunk1 = json!({
         "id": "chatcmpl-tool",
         "choices": [{
@@ -127,6 +127,7 @@ pub(super) fn mock_provider(base_url: String) -> ProviderConfig {
         proxy_policy: None,
         headers: None,
         extra_body_json: None,
+        files_api_enabled: None,
     }
 }
 
@@ -175,7 +176,13 @@ async fn headless_stream_bridges_tools_hooks_and_returns_valid_wire_json() {
     ));
 
     let run = agent
-        .stream("What is the weather in Tokyo?".to_owned(), None, None, None)
+        .stream(
+            "What is the weather in Tokyo?".to_owned(),
+            Vec::new(),
+            None,
+            None,
+            None,
+        )
         .expect("start run");
 
     let mut saw_event = false;
@@ -230,6 +237,8 @@ async fn headless_stream_bridges_tools_hooks_and_returns_valid_wire_json() {
                             content: ToolInvocationContentRecord::Text {
                                 text: "22C sunny".to_owned(),
                             },
+                            media: Vec::new(),
+                            artifacts: Vec::new(),
                         }],
                     )
                     .await
@@ -261,7 +270,7 @@ async fn request_cancel_unblocks_pending_stream_and_produces_cancelled_result() 
         .expect("set provider");
     let agent = builder.build_sync().expect("build");
     let run = agent
-        .stream("Hang forever".to_owned(), None, None, None)
+        .stream("Hang forever".to_owned(), Vec::new(), None, None, None)
         .expect("stream");
 
     let run_for_reader = Arc::clone(&run);
@@ -309,7 +318,7 @@ async fn interactive_session_manages_queue_persists_and_resumes() {
     let session = agent.start_session().expect("start session");
 
     session
-        .submit_input("start turn one".to_owned(), None)
+        .submit_input("start turn one".to_owned(), Vec::new(), None)
         .await
         .expect("submit initial turn");
 
@@ -325,11 +334,11 @@ async fn interactive_session_manages_queue_persists_and_resumes() {
                 assert_eq!(invocations[0].call_id, "call_gate");
                 // Queue follow-ups while the first turn is held open at a tool boundary.
                 let first = session
-                    .submit_input("draft one".to_owned(), None)
+                    .submit_input("draft one".to_owned(), Vec::new(), None)
                     .await
                     .expect("submit draft one");
                 let second = session
-                    .queue_input("draft two".to_owned())
+                    .queue_input("draft two".to_owned(), Vec::new())
                     .await
                     .expect("queue draft two");
                 session.set_paused(true).await.expect("pause");
@@ -353,6 +362,8 @@ async fn interactive_session_manages_queue_persists_and_resumes() {
                             content: ToolInvocationContentRecord::Text {
                                 text: "passed".to_owned(),
                             },
+                            media: Vec::new(),
+                            artifacts: Vec::new(),
                         }],
                     )
                     .await
@@ -458,6 +469,7 @@ fn provider_and_mcp_proxy_policy_accepts_valid_policies_and_rejects_invalid_urls
         proxy_policy,
         headers: None,
         extra_body_json: None,
+        files_api_enabled: None,
     };
     let explicit = |url: &str| Some(crate::ProxyPolicy::Explicit { url: url.into() });
     let is_cfg_err = |e| {
@@ -500,6 +512,7 @@ fn provider_and_mcp_proxy_policy_accepts_valid_policies_and_rejects_invalid_urls
             proxy_policy: Some(crate::ProxyPolicy::Disabled),
             headers: None,
             extra_body_json: None,
+            files_api_enabled: None,
         };
         builder.set_provider(ant("fast")).unwrap();
         assert!(is_cfg_err(
@@ -512,6 +525,7 @@ fn provider_and_mcp_proxy_policy_accepts_valid_policies_and_rejects_invalid_urls
         context_window_tokens: None,
         service_tier: Some("flex".into()),
         proxy_policy: None,
+        files_api_enabled: None,
     };
     assert!(is_cfg_err(builder.set_provider(bad_cg).unwrap_err()));
     assert!(is_cfg_err(
@@ -617,6 +631,7 @@ async fn chatgpt_plan_builder_is_order_independent_and_refreshes_on_401() {
             context_window_tokens: None,
             service_tier: Some("ultrafast".to_owned()),
             proxy_policy: Some(crate::ProxyPolicy::Disabled),
+            files_api_enabled: None,
         })
         .expect("set ChatGptPlan provider first");
     builder
@@ -624,7 +639,7 @@ async fn chatgpt_plan_builder_is_order_independent_and_refreshes_on_401() {
         .expect("set bearer token provider second");
     let agent = builder.build_sync().expect("build order 1");
     let run = agent
-        .stream("hello".to_owned(), None, None, None)
+        .stream("hello".to_owned(), Vec::new(), None, None, None)
         .expect("start run");
     while run.next_message().await.expect("next").is_some() {}
     let result_json = run.result().await.expect("result");
@@ -648,6 +663,7 @@ async fn chatgpt_plan_builder_is_order_independent_and_refreshes_on_401() {
             context_window_tokens: None,
             service_tier: None,
             proxy_policy: Some(crate::ProxyPolicy::Disabled),
+            files_api_enabled: None,
         })
         .expect("set ChatGptPlan provider second");
     let agent2 = builder2.build_sync().expect("build order 2");
@@ -662,6 +678,7 @@ async fn chatgpt_plan_builder_is_order_independent_and_refreshes_on_401() {
             context_window_tokens: None,
             service_tier: None,
             proxy_policy: None,
+            files_api_enabled: None,
         })
         .expect("set provider");
     let err = builder3
@@ -745,6 +762,7 @@ async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request
                 proxy_policy: Some(crate::ProxyPolicy::Disabled),
                 headers,
                 extra_body_json,
+                files_api_enabled: None,
             })
             .expect_err("invalid extension must fail fast");
         assert!(matches!(
@@ -772,6 +790,7 @@ async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request
                 "${session_id}".to_owned(),
             )])),
             extra_body_json: Some(r#"{"metadata":{"tenant":"acme"}}"#.to_owned()),
+            files_api_enabled: None,
         })
         .expect("valid provider extensions");
     builder
@@ -788,6 +807,7 @@ async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request
     let duplicate_err = agent
         .stream(
             "hello".to_owned(),
+            Vec::new(),
             None,
             None,
             Some(crate::EphemeralTurnContextRecord {
@@ -817,6 +837,7 @@ async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request
     let run = agent
         .stream(
             "hello".to_owned(),
+            Vec::new(),
             None,
             None,
             Some(crate::EphemeralTurnContextRecord {
@@ -880,6 +901,7 @@ async fn structured_output_native_schema_and_tools_conflict_across_uniffi() {
             proxy_policy: Some(crate::ProxyPolicy::Disabled),
             headers: None,
             extra_body_json: None,
+            files_api_enabled: None,
         })
         .expect("provider");
     let agent = builder.build_sync().expect("agent");
@@ -887,6 +909,7 @@ async fn structured_output_native_schema_and_tools_conflict_across_uniffi() {
     let run = agent
         .stream(
             "Summarize.".to_owned(),
+            Vec::new(),
             Some(schema.to_owned()),
             Some(native_opts),
             None,
@@ -921,6 +944,7 @@ async fn structured_output_native_schema_and_tools_conflict_across_uniffi() {
             proxy_policy: Some(crate::ProxyPolicy::Disabled),
             headers: None,
             extra_body_json: None,
+            files_api_enabled: None,
         })
         .expect("provider");
     tool_builder
@@ -934,6 +958,7 @@ async fn structured_output_native_schema_and_tools_conflict_across_uniffi() {
     let err = tool_agent
         .stream(
             "Summarize.".to_owned(),
+            Vec::new(),
             Some(schema.to_owned()),
             Some(native_opts),
             None,
