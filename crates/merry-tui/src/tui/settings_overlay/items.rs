@@ -71,6 +71,7 @@ impl SettingsCategory {
                 SettingItem::MouseScrollLines,
                 SettingItem::ShowSuccessfulCommandOutput,
                 SettingItem::CopyButtonPosition,
+                SettingItem::ShowTips,
             ],
             Self::Models => &[
                 SettingItem::ActiveProvider,
@@ -167,6 +168,7 @@ pub(crate) enum SettingItem {
     MouseScrollLines,
     ShowSuccessfulCommandOutput,
     CopyButtonPosition,
+    ShowTips,
     ActiveProvider,
     ActiveModel,
     ReasoningEffort,
@@ -219,7 +221,8 @@ impl SettingItem {
             | Self::HeaderItem(_) => SettingsCategory::Appearance,
             Self::MouseScrollLines
             | Self::ShowSuccessfulCommandOutput
-            | Self::CopyButtonPosition => SettingsCategory::Interaction,
+            | Self::CopyButtonPosition
+            | Self::ShowTips => SettingsCategory::Interaction,
             Self::ActiveProvider
             | Self::ActiveModel
             | Self::ReasoningEffort
@@ -279,6 +282,7 @@ impl SettingItem {
             Self::MouseScrollLines => "Mouse scroll lines",
             Self::ShowSuccessfulCommandOutput => "Command output preview",
             Self::CopyButtonPosition => "Copy button",
+            Self::ShowTips => "Tips",
             Self::ActiveProvider => "Provider",
             Self::ActiveModel => "Model",
             Self::ReasoningEffort => "Reasoning effort",
@@ -361,6 +365,9 @@ impl SettingItem {
             }
             Self::CopyButtonPosition => {
                 "Corner placement for clickable copy buttons (top-left, top-right, bottom-left, bottom-right)."
+            }
+            Self::ShowTips => {
+                "Show occasional feature and shortcut tips on startup and idle waits."
             }
             Self::ActiveProvider => {
                 "Last-used provider remembered across sessions (Enter manages providers)."
@@ -488,6 +495,7 @@ impl SettingItem {
                 | Self::Animations
                 | Self::HeaderItem(_)
                 | Self::ShowSuccessfulCommandOutput
+                | Self::ShowTips
                 | Self::WaitOnQuotaExhausted
                 | Self::AutoCompaction
                 | Self::Subagents
@@ -518,6 +526,7 @@ impl SettingItem {
                     | Self::MouseScrollLines
                     | Self::ShowSuccessfulCommandOutput
                     | Self::CopyButtonPosition
+                    | Self::ShowTips
                     | Self::Shortcut(_)
             )
     }

@@ -261,6 +261,9 @@ pub(crate) async fn run_controller(
                     if had_feedback && state.clipboard_feedback().is_none() {
                         state_changed = true;
                     }
+                    if state.on_tip_active_tick() {
+                        state_changed = true;
+                    }
                     // Redraw at motion cadence when animations/autoscroll are active,
                     // flush dirty stream deltas at ~15-20Hz even with animations off,
                     // and redraw static clocks ~4Hz or on state change.

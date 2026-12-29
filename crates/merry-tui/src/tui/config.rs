@@ -96,6 +96,7 @@ pub(crate) fn settings_defaults_from_tui_config(
         header_items: ui.header_items.clone(),
         mouse_scroll_lines: ui.mouse_scroll_lines,
         show_successful_command_output: ui.show_successful_command_output,
+        show_tips: ui.show_tips,
         copy_button_position: ui.copy_button_position,
         provider_aliases: vec![provider_alias.clone()],
         providers,

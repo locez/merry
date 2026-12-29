@@ -744,6 +744,7 @@ fn pending_dock_key(key: KeyEvent, state: &mut TuiState) -> ControllerEffect {
 pub(in crate::tui) fn project_local_effect(effect: &ControllerEffect, state: &mut TuiState) {
     match effect {
         ControllerEffect::Submit(submission) => {
+            state.on_tip_user_submit();
             state.follow_latest_if_detached();
             if !state.is_active_run() && !state.queue_preview().paused {
                 state.push_local_user_echo(crate::tui::handoff_launch::display_user_message_text(
@@ -751,6 +752,9 @@ pub(in crate::tui) fn project_local_effect(effect: &ControllerEffect, state: &mu
                 ));
                 state.project_local_run_start();
             }
+        }
+        ControllerEffect::FlushPendingInputs => {
+            state.on_tip_user_submit();
         }
         ControllerEffect::Interrupt if state.can_interrupt_run() => {
             state.follow_latest();

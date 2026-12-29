@@ -11,6 +11,7 @@ pub(crate) enum PaletteCommand {
     RefreshModelCards,
     OpenProviders,
     ShowShortcuts,
+    ShowTips,
     ShowHelp,
     ShowStatus,
     ShowTasks,
@@ -215,6 +216,11 @@ const COMMANDS: &[CommandSpec] = &[
     )
     .with_slash("shortcuts", "Open keyboard shortcuts in Settings")
     .with_slash_aliases(&["keys"]),
+    CommandSpec::new(PaletteCommand::ShowTips, "Merry", "Tips", None).with_slash_args(
+        "tips",
+        "[next|on|off]",
+        "Browse tips, cycle next, or toggle auto tips",
+    ),
     CommandSpec::new(PaletteCommand::ShowHelp, "Merry", "Command help", None)
         .with_slash("help", "List slash commands and keys"),
     #[cfg(feature = "web")]
@@ -500,7 +506,7 @@ pub(crate) fn slash_help_body(keymap: &Keymap) -> String {
         "Config    /model · /providers · /permissions · /settings (/config) · /shortcuts · /help"
             .to_owned(),
     );
-    lines.push("Type / to search commands with descriptions.".to_owned());
+    lines.push("Type / to search commands · /tips for tips.".to_owned());
     lines.push(format!(
         "Submit {}  Commands {}  Stop {}",
         binding_label(keymap, KeyAction::Submit),

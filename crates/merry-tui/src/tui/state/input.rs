@@ -18,6 +18,7 @@ impl TuiState {
 
     pub(crate) fn set_completion_skills(&mut self, skills: Vec<SkillMetadata>) {
         self.completion_sources = CompletionSources::new(self.workspace_root.clone(), skills);
+        self.ensure_welcome_tip();
         self.refresh_completion_menu(false);
     }
 

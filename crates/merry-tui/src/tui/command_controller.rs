@@ -44,6 +44,7 @@ pub(crate) fn slash_input_effect(state: &mut TuiState) -> Option<ControllerEffec
                 PaletteCommand::SwitchServiceTier => {
                     Some(service_tier_command_effect(state, owned_args))
                 }
+                PaletteCommand::ShowTips => Some(tips_command_effect(state, owned_args)),
                 PaletteCommand::Expand => Some(workflow_submit_effect(
                     state,
                     CodingWorkflowCommand::Expand,
@@ -157,6 +158,7 @@ pub(crate) fn run_palette_command(
             state.open_settings_category(crate::tui::settings_overlay::SettingsCategory::Shortcuts);
             ControllerEffect::None
         }
+        PaletteCommand::ShowTips => tips_command_effect(state, None),
         PaletteCommand::ShowHelp => {
             prepare_timeline_feedback(state);
             let body = command::slash_help_body(state.keymap());
@@ -481,4 +483,62 @@ fn workflow_submit_effect(
 fn prepare_timeline_feedback(state: &mut TuiState) {
     state.close_overlay();
     state.follow_latest();
+}
+
+fn tips_command_effect(state: &mut TuiState, arg: Option<String>) -> ControllerEffect {
+    let raw = arg
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(raw) = raw else {
+        prepare_timeline_feedback(state);
+        let body = state.tips_reference_body();
+        state.push_timeline_item(TimelineItem::LocalCommand {
+            title: "Tips".to_owned(),
+            body,
+        });
+        return ControllerEffect::None;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "next" => {
+            if !state.show_tips() {
+                prepare_timeline_feedback(state);
+                state.push_timeline_item(TimelineItem::Muted {
+                    title: "Tips".to_owned(),
+                    detail: "Auto tips are off. Run /tips on (or Settings -> Interaction -> Tips) to enable them."
+                        .to_owned(),
+                });
+                return ControllerEffect::None;
+            }
+            state.close_overlay();
+            state.cycle_tip_now();
+            ControllerEffect::None
+        }
+        "on" => {
+            state.set_show_tips_preference(true);
+            prepare_timeline_feedback(state);
+            state.push_timeline_item(TimelineItem::Muted {
+                title: "Tips".to_owned(),
+                detail: "Auto tips enabled.".to_owned(),
+            });
+            ControllerEffect::PersistPreferences(state.preferences().clone())
+        }
+        "off" => {
+            state.set_show_tips_preference(false);
+            prepare_timeline_feedback(state);
+            state.push_timeline_item(TimelineItem::Muted {
+                title: "Tips".to_owned(),
+                detail: "Auto tips disabled. Run /tips on to re-enable.".to_owned(),
+            });
+            ControllerEffect::PersistPreferences(state.preferences().clone())
+        }
+        _ => {
+            prepare_timeline_feedback(state);
+            state.push_timeline_item(TimelineItem::Muted {
+                title: "Invalid /tips argument".to_owned(),
+                detail: format!("Unknown option \"{raw}\". Usage: /tips [next|on|off]"),
+            });
+            ControllerEffect::None
+        }
+    }
 }

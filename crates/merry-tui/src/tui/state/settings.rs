@@ -227,6 +227,7 @@ impl TuiState {
                 &mut prefs.show_successful_command_output,
                 defaults.show_successful_command_output,
             ),
+            SettingItem::ShowTips => flip(&mut prefs.show_tips, defaults.show_tips),
             SettingItem::WaitOnQuotaExhausted => flip(
                 &mut prefs.wait_on_quota_exhausted,
                 defaults.wait_on_quota_exhausted,
@@ -421,6 +422,11 @@ impl TuiState {
                 self.sync_active_ui_preferences();
                 true
             }
+            SettingItem::ShowTips => {
+                cycle_opt_bool(&mut self.preferences.show_tips, direction);
+                self.sync_active_ui_preferences();
+                true
+            }
             SettingItem::CopyButtonPosition => {
                 cycle_slice(
                     &mut self.preferences.copy_button_position,
@@ -585,6 +591,11 @@ impl TuiState {
                 self.sync_active_ui_preferences();
                 true
             }
+            SettingItem::ShowTips => {
+                self.preferences.show_tips = None;
+                self.sync_active_ui_preferences();
+                true
+            }
             SettingItem::CopyButtonPosition => {
                 self.preferences.copy_button_position = None;
                 self.sync_active_ui_preferences();
@@ -730,6 +741,7 @@ impl TuiState {
             SettingItem::ShowSuccessfulCommandOutput => {
                 self.preferences.show_successful_command_output.is_some()
             }
+            SettingItem::ShowTips => self.preferences.show_tips.is_some(),
             SettingItem::CopyButtonPosition => self.preferences.copy_button_position.is_some(),
             SettingItem::ActiveProvider => self.preferences.provider.is_some(),
             SettingItem::ActiveModel => {

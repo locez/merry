@@ -204,7 +204,7 @@ impl TuiState {
         }
     }
 
-    fn active_started_at(&self) -> Option<Instant> {
+    pub(super) fn active_started_at(&self) -> Option<Instant> {
         if self.is_active_run() {
             self.active_run_started_at
         } else {

@@ -57,6 +57,7 @@ pub(crate) use settings::tier_display_label;
 mod clipboard;
 mod text_interaction;
 mod timeline;
+mod tips;
 mod viewport;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +111,8 @@ pub(crate) struct TuiState {
     next_timeline_version: u64,
     timeline_cache: crate::tui::render::timeline_cache::TimelineRenderCache,
     show_successful_command_output: bool,
+    show_tips: bool,
+    tips: crate::tui::tips::TipSessionState,
     copy_button_position: crate::config::CopyButtonPosition,
     reply_chrome: bool,
     mouse_scroll_lines: usize,
@@ -204,7 +207,7 @@ impl TuiState {
         keymap: Keymap,
         theme: TuiTheme,
     ) -> Self {
-        Self {
+        let mut state = Self {
             workspace_root: workspace_root.clone(),
             home_dir: merry::paths::user_home_dir(),
             model_label,
@@ -235,6 +238,8 @@ impl TuiState {
             next_timeline_version: 1,
             timeline_cache: crate::tui::render::timeline_cache::TimelineRenderCache::default(),
             show_successful_command_output: true,
+            show_tips: true,
+            tips: crate::tui::tips::TipSessionState::from_entropy(),
             copy_button_position: crate::config::CopyButtonPosition::default(),
             reply_chrome: true,
             mouse_scroll_lines: crate::config::DEFAULT_MOUSE_SCROLL_LINES,
@@ -289,7 +294,9 @@ impl TuiState {
             comments: comments::CommentSession::default(),
             available_update: None,
             current_provider_is_managed_chatgpt: false,
-        }
+        };
+        state.ensure_welcome_tip();
+        state
     }
 
     pub(crate) fn with_subagent_scope_owner(mut self, owner: Option<String>) -> Self {
@@ -645,6 +652,15 @@ impl TuiState {
             .preferences
             .show_successful_command_output
             .unwrap_or(self.settings_defaults.show_successful_command_output);
+        self.show_tips = self
+            .preferences
+            .show_tips
+            .unwrap_or(self.settings_defaults.show_tips);
+        if self.show_tips {
+            self.ensure_welcome_tip();
+        } else {
+            self.tips.clear_active();
+        }
         self.copy_button_position = self
             .preferences
             .copy_button_position

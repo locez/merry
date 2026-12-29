@@ -301,6 +301,11 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
     }
 
     let chips = status_chips(state, region, &status_actions(state));
+    let right_pad = usize::from(region.width >= 40);
+    let chip_start_offset = chips.first().map_or(
+        usize::from(region.width).saturating_sub(right_pad),
+        |(_, chip)| usize::from(chip.x.saturating_sub(region.x)),
+    );
     let text_limit = chips
         .first()
         .map_or(usize::from(region.width), |(_, chip)| {
@@ -308,66 +313,21 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
         });
     let text_width = u16::try_from(text_limit).unwrap_or(0).min(region.width);
     if text_width > 0 {
+        let now = Instant::now();
         let clock = MotionClock::now();
-        let mut spans = Vec::new();
-        if !left_pad.is_empty() {
-            spans.push(Span::styled(left_pad, bg_style));
-        }
-        if let Some(dock) = state.permission_dock() {
-            spans.extend(motion::brand_idle_spans(state.theme()));
-            let (status_text, slot) = permission_status_line(state, dock);
-            spans.push(Span::styled(
-                status_text,
-                semantic_style(state, slot).patch(bg_style),
-            ));
-        } else if (state.is_active_run() || state.is_distilling_handoff())
-            && state.history_search_status().is_none()
+        let mut spans = build_status_left_spans(state, region.width, bg_style, now, clock);
+        let left_used: usize = spans.iter().map(Span::width).sum();
+        if left_used <= usize::from(text_width)
+            && let Some(tip) = crate::tui::tips::render::layout_status_tip(
+                state,
+                region,
+                left_used,
+                chip_start_offset,
+                bg_style,
+                now,
+            )
         {
-            let now = Instant::now();
-            let phase_label = state.active_phase_status_label_at(now);
-            spans.extend(motion::brand_status_spans(
-                &phase_label,
-                state.theme(),
-                clock,
-                state.animations_enabled(),
-            ));
-            if state.is_running_user_shell() {
-                spans.push(Span::styled(
-                    " · ! running (Ctrl+C stop shell · Esc stop agent)",
-                    semantic_style(state, SemanticColor::Warning)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(bg_style),
-                ));
-            }
-            if let Some(elapsed) = state.active_run_elapsed_label(now) {
-                spans.push(Span::styled(
-                    format!(" · {elapsed}"),
-                    semantic_style(state, SemanticColor::TextSecondary).patch(bg_style),
-                ));
-            }
-        } else {
-            spans.extend(motion::brand_idle_spans(state.theme()));
-            let text_style = if state.is_commenting() || state.is_running_user_shell() {
-                semantic_style(state, SemanticColor::Warning)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(bg_style)
-            } else {
-                semantic_style(state, SemanticColor::TextSecondary).patch(bg_style)
-            };
-            spans.push(Span::styled(state.interaction_status_text(), text_style));
-            if !state.is_commenting()
-                && state.history_search_status().is_none()
-                && let Some(version) = state.available_update()
-            {
-                spans.push(Span::styled(
-                    " · ",
-                    semantic_style(state, SemanticColor::Muted).patch(bg_style),
-                ));
-                spans.push(Span::styled(
-                    format!("update {version} (merry update)"),
-                    semantic_style(state, SemanticColor::Focus).patch(bg_style),
-                ));
-            }
+            spans.extend(tip.spans);
         }
         let fitted = truncate_styled_spans(spans, usize::from(text_width));
         frame.render_widget(
@@ -390,6 +350,106 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
             },
         );
     }
+}
+
+/// Returns the clickable screen rectangle of the rendered status-bar `✦ Tip: ...`, if visible.
+pub(crate) fn status_tip_rect(state: &TuiState, region: Rect) -> Option<Rect> {
+    if region.is_empty() || state.clipboard_feedback().is_some() {
+        return None;
+    }
+    let now = Instant::now();
+    if !state.can_render_status_tip_at(now) {
+        return None;
+    }
+    let bg_style = status_background_style(state);
+    let chips = status_chips(state, region, &status_actions(state));
+    let right_pad = usize::from(region.width >= 40);
+    let chip_start_offset = chips.first().map_or(
+        usize::from(region.width).saturating_sub(right_pad),
+        |(_, chip)| usize::from(chip.x.saturating_sub(region.x)),
+    );
+    let left_spans =
+        build_status_left_spans(state, region.width, bg_style, now, MotionClock::now());
+    let left_used: usize = left_spans.iter().map(Span::width).sum();
+    crate::tui::tips::render::layout_status_tip(
+        state,
+        region,
+        left_used,
+        chip_start_offset,
+        bg_style,
+        now,
+    )
+    .map(|layout| layout.hit_rect)
+}
+
+fn build_status_left_spans(
+    state: &TuiState,
+    region_width: u16,
+    bg_style: Style,
+    now: Instant,
+    clock: MotionClock,
+) -> Vec<Span<'static>> {
+    let left_pad = if region_width >= 40 { " " } else { "" };
+    let mut spans = Vec::new();
+    if !left_pad.is_empty() {
+        spans.push(Span::styled(left_pad, bg_style));
+    }
+    if let Some(dock) = state.permission_dock() {
+        spans.extend(motion::brand_idle_spans(state.theme()));
+        let (status_text, slot) = permission_status_line(state, dock);
+        spans.push(Span::styled(
+            status_text,
+            semantic_style(state, slot).patch(bg_style),
+        ));
+    } else if (state.is_active_run() || state.is_distilling_handoff())
+        && state.history_search_status().is_none()
+    {
+        let phase_label = state.active_phase_status_label_at(now);
+        spans.extend(motion::brand_status_spans(
+            &phase_label,
+            state.theme(),
+            clock,
+            state.animations_enabled(),
+        ));
+        if state.is_running_user_shell() {
+            spans.push(Span::styled(
+                " · ! running (Ctrl+C stop shell · Esc stop agent)",
+                semantic_style(state, SemanticColor::Warning)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(bg_style),
+            ));
+        }
+        if let Some(elapsed) = state.active_run_elapsed_label(now) {
+            spans.push(Span::styled(
+                format!(" · {elapsed}"),
+                semantic_style(state, SemanticColor::TextSecondary).patch(bg_style),
+            ));
+        }
+    } else {
+        spans.extend(motion::brand_idle_spans(state.theme()));
+        let text_style = if state.is_commenting() || state.is_running_user_shell() {
+            semantic_style(state, SemanticColor::Warning)
+                .add_modifier(Modifier::BOLD)
+                .patch(bg_style)
+        } else {
+            semantic_style(state, SemanticColor::TextSecondary).patch(bg_style)
+        };
+        spans.push(Span::styled(state.interaction_status_text(), text_style));
+        if !state.is_commenting()
+            && state.history_search_status().is_none()
+            && let Some(version) = state.available_update()
+        {
+            spans.push(Span::styled(
+                " · ",
+                semantic_style(state, SemanticColor::Muted).patch(bg_style),
+            ));
+            spans.push(Span::styled(
+                format!("update {version} (merry update)"),
+                semantic_style(state, SemanticColor::Focus).patch(bg_style),
+            ));
+        }
+    }
+    spans
 }
 
 fn permission_status_line(

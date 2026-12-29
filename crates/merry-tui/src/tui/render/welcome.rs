@@ -36,7 +36,7 @@ pub(super) fn render_welcome_banner(frame: &mut Frame<'_>, state: &TuiState, are
         "─".repeat(usize::from(area.width)),
         semantic_style(state, SemanticColor::Border),
     ));
-    let lines = if area.width >= 48 && area.height >= 9 {
+    let mut lines = if area.width >= 48 && area.height >= 9 {
         let mut out = full_banner_lines(state, area.width);
         out.push(Line::default());
         out.push(divider);
@@ -55,6 +55,12 @@ pub(super) fn render_welcome_banner(frame: &mut Frame<'_>, state: &TuiState, are
         }
         out
     };
+    lines.extend(crate::tui::tips::render::welcome_tip_lines(
+        state,
+        area.width,
+        area.height,
+        lines.len(),
+    ));
     frame.render_widget(Paragraph::new(lines), area);
 }
 

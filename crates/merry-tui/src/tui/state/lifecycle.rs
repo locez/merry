@@ -233,9 +233,13 @@ impl TuiState {
             }
         }
         self.run_state = state;
+        if was_active && state == AgentRunState::WaitingForInput {
+            self.on_tip_turn_settled_at(now);
+        }
     }
 
     pub(crate) fn record_run_failed(&mut self, code: &str, message: &str) {
+        self.tips.clear_active();
         self.unseen_turn_outcome = Some(if code == "model_authentication" {
             TurnOutcome::AuthBlocked(message.to_owned())
         } else {
@@ -244,6 +248,7 @@ impl TuiState {
     }
 
     pub(crate) fn record_run_cancelled(&mut self) {
+        self.tips.clear_active();
         self.unseen_turn_outcome = Some(TurnOutcome::Cancelled);
     }
 

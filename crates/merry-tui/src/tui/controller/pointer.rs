@@ -390,6 +390,10 @@ fn handle_mouse_input_inner(
                 PointerTarget::Model => return open_model_from_header(state),
                 PointerTarget::Reasoning => return open_reasoning_from_header(state),
                 PointerTarget::Status(action) => return status_click(action, state),
+                PointerTarget::StatusTip => {
+                    state.cycle_tip_now();
+                    return ControllerEffect::None;
+                }
                 PointerTarget::PlanBanner => {
                     return handle_key_action(KeyAction::TogglePlan, state);
                 }

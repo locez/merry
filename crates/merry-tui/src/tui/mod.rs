@@ -80,6 +80,7 @@ pub mod terminal;
 mod text_interaction;
 mod text_wrap;
 pub mod theme;
+mod tips;
 mod todo_dock;
 mod tool_error;
 mod transcript;
@@ -749,6 +750,7 @@ async fn hydrate_tui_state(
         ctx.configured_theme.clone(),
     )
     .with_successful_command_output(ui_config.show_successful_command_output)
+    .with_show_tips(ui_config.show_tips)
     .with_copy_button_position(ui_config.copy_button_position)
     .with_mouse_scroll_lines(ui_config.mouse_scroll_lines)
     .with_animations(ui_config.animations)

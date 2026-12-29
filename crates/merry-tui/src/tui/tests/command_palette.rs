@@ -74,14 +74,14 @@ fn command_palette_renders_categories_as_single_group_headers() {
     let palette = render_to_text(&state, 100, 30);
 
     assert_eq!(palette.matches("Navigation").count(), 1);
-    assert_eq!(palette.matches("Runtime").count(), 1);
 
-    // Scroll into the Session section when all features (e.g. `web`) expand
-    // the top groups past the palette's 24-row viewport cap.
-    for _ in 0..16 {
+    // Scroll into the Runtime & Session sections when all features (e.g. `web`)
+    // expand the top groups past the palette's 24-row viewport cap.
+    for _ in 0..17 {
         handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut state);
     }
     let scrolled = render_to_text(&state, 100, 30);
+    assert_eq!(scrolled.matches("Runtime").count(), 1);
     assert_eq!(scrolled.matches("Session").count(), 1);
 }
 

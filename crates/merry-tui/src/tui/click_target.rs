@@ -71,6 +71,7 @@ pub(crate) enum PointerTarget {
     Model,
     Reasoning,
     Status(StatusAction),
+    StatusTip,
     Composer,
     PlanBanner,
     PendingQueue(crate::tui::render::PendingQueuePointer),
@@ -114,6 +115,9 @@ pub(crate) fn pointer_target(state: &TuiState, size: Size, position: Position) -
 
     if let Some(action) = status_action_at(state, rects.status, position) {
         return PointerTarget::Status(action);
+    }
+    if render::status_tip_rect(state, rects.status).is_some_and(|tip| tip.contains(position)) {
+        return PointerTarget::StatusTip;
     }
     if header_reasoning_rect(rects.header, state)
         .is_some_and(|reasoning| reasoning.contains(position))

@@ -71,6 +71,9 @@ impl TuiState {
                 self.preferences.show_successful_command_output,
                 self.settings_defaults.show_successful_command_output,
             ),
+            SettingItem::ShowTips => {
+                opt_bool_value(self.preferences.show_tips, self.settings_defaults.show_tips)
+            }
             SettingItem::CopyButtonPosition => self.preferences.copy_button_position.map_or_else(
                 || {
                     format!(
