@@ -1,13 +1,12 @@
 use crate::tui::{
-    controller::{ControllerEffect, handle_key_action, handle_mouse_input},
+    controller::{ControllerEffect, handle_key_action},
     keymap::{KeyAction, Keymap},
     render::{prepare_viewport, render_to_buffer, render_to_text},
     state::{TimelineItem, TuiState},
-    tests::{find_text_position, rendered_buffer_text},
-    text_interaction::MouseInput,
+    tests::rendered_buffer_text,
     theme::TuiTheme,
 };
-use ratatui::layout::{Position, Size};
+use ratatui::layout::Size;
 
 #[test]
 fn controller_scroll_actions_move_timeline_viewport() {
@@ -121,7 +120,7 @@ fn cockpit_review_still_jumps_between_user_turns() {
 }
 
 #[test]
-fn reply_top_chip_and_shortcut_jump_to_long_final_output_start_beneath_sticky_header() {
+fn reply_top_shortcut_jumps_to_long_final_output_start_beneath_sticky_header() {
     let mut state = TuiState::new(
         "/repo".into(),
         "gpt-test".to_owned(),
@@ -136,10 +135,6 @@ fn reply_top_chip_and_shortcut_jump_to_long_final_output_start_beneath_sticky_he
         text: "Short reply.".to_owned(),
     });
     prepare_viewport(&mut state, size);
-    assert!(
-        !state.can_jump_to_latest_response_start(),
-        "short reply whose start is already visible should not show the jump chip"
-    );
     let short_text = render_to_text(&state, size.width, size.height);
     assert!(!short_text.contains("↑ reply"), "{short_text}");
 
@@ -156,42 +151,26 @@ fn reply_top_chip_and_shortcut_jump_to_long_final_output_start_beneath_sticky_he
         .join("\n");
     state.push_timeline_item(TimelineItem::Assistant { text: long_reply });
     prepare_viewport(&mut state, size);
-    assert!(
-        state.can_jump_to_latest_response_start(),
-        "overflowing final reply should enable the jump-to-reply-start chip"
-    );
 
     let at_bottom = render_to_buffer(&state, size.width, size.height);
     let at_bottom_text = rendered_buffer_text(&at_bottom);
-    assert!(at_bottom_text.contains("↑ reply"), "{at_bottom_text}");
+    assert!(
+        !at_bottom_text.contains("↑ reply"),
+        "reply-top chip is removed from status bar:\n{at_bottom_text}"
+    );
     assert!(at_bottom_text.contains("Final line 45"), "{at_bottom_text}");
     assert!(
         !at_bottom_text.contains("Final line 01"),
         "{at_bottom_text}"
     );
 
-    // Clicking the status bar chip jumps directly to the reply anchor right under the sticky user header.
-    let (chip_x, chip_y) =
-        find_text_position(&at_bottom, "↑ reply").expect("reply-top chip should render");
+    // Keyboard shortcut jumps directly to the reply anchor right under the sticky user header.
     assert_eq!(
-        handle_mouse_input(
-            MouseInput::Down(Position::new(chip_x, chip_y)),
-            size,
-            &mut state
-        ),
+        handle_key_action(KeyAction::JumpToLatestResponse, &mut state),
         ControllerEffect::None
-    );
-    let _ = handle_mouse_input(
-        MouseInput::Up(Position::new(chip_x, chip_y)),
-        size,
-        &mut state,
     );
     prepare_viewport(&mut state, size);
     assert!(state.is_timeline_detached());
-    assert!(
-        !state.can_jump_to_latest_response_start(),
-        "once landed on the reply anchor, the jump chip should hide"
-    );
 
     let at_reply_start = render_to_text(&state, size.width, size.height);
     assert!(
@@ -214,11 +193,9 @@ fn reply_top_chip_and_shortcut_jump_to_long_final_output_start_beneath_sticky_he
     );
     assert!(!at_reply_start.contains("↑ reply"), "{at_reply_start}");
 
-    // Returning to bottom restores the chip, and the keyboard shortcut jumps back cleanly.
+    // Returning to bottom and re-running the shortcut jumps back cleanly.
     state.follow_latest();
     prepare_viewport(&mut state, size);
-    assert!(state.can_jump_to_latest_response_start());
-
     assert_eq!(
         handle_key_action(KeyAction::JumpToLatestResponse, &mut state),
         ControllerEffect::None

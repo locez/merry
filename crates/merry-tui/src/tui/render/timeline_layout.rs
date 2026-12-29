@@ -585,39 +585,29 @@ fn scroll_start_to_reveal_row(
 pub(crate) fn prepare_timeline_viewport(state: &mut TuiState, region: Rect) {
     let content = timeline_content_region(region);
     if content.is_empty() {
-        state.set_latest_response_above_viewport(false);
         return;
     }
     let timeline = timeline_layout(state, content);
     let max_scroll = max_timeline_scroll(state, &timeline, usize::from(content.height));
-    let scroll = if !state.is_timeline_detached() {
+    if !state.is_timeline_detached() {
         state.sync_followed_timeline_scroll(max_scroll);
-        timeline_scroll_start(state, &timeline, content)
+        return;
+    }
+    let scroll = timeline_scroll_start(state, &timeline, content);
+    let jumping_to_response_at_bottom = matches!(
+        state.timeline_review_target(),
+        Some(TimelineReviewTarget::Response(_))
+    ) && state.timeline_anchor().is_none()
+        && scroll >= max_scroll;
+    if jumping_to_response_at_bottom {
+        state.follow_latest();
+        state.sync_followed_timeline_scroll(max_scroll);
     } else {
-        let scroll = timeline_scroll_start(state, &timeline, content);
-        let jumping_to_response_at_bottom = matches!(
-            state.timeline_review_target(),
-            Some(TimelineReviewTarget::Response(_))
-        ) && state.timeline_anchor().is_none()
-            && scroll >= max_scroll;
-        if jumping_to_response_at_bottom {
-            state.follow_latest();
-            state.sync_followed_timeline_scroll(max_scroll);
-            max_scroll
-        } else {
-            state.record_timeline_last_scroll(scroll);
-            if let Some(anchor) = timeline.anchor_at(scroll) {
-                state.record_timeline_viewport(anchor, max_scroll.saturating_sub(scroll));
-            }
-            scroll
+        state.record_timeline_last_scroll(scroll);
+        if let Some(anchor) = timeline.anchor_at(scroll) {
+            state.record_timeline_viewport(anchor, max_scroll.saturating_sub(scroll));
         }
-    };
-    let body_scroll = body_scroll_for(state, &timeline, content, scroll);
-    let latest_above = state
-        .latest_assistant_response_index()
-        .and_then(|index| timeline.item_visual_starts.get(index).copied())
-        .is_some_and(|start| start < body_scroll);
-    state.set_latest_response_above_viewport(latest_above);
+    }
 }
 
 pub(super) fn timeline_padding(region: Rect) -> Padding {

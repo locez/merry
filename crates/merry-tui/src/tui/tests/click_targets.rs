@@ -343,3 +343,70 @@ fn provider_and_model_and_reasoning_rows_activate_on_click() {
         other => panic!("unexpected effect: {other:?}"),
     }
 }
+
+#[test]
+fn streamlined_status_chips_show_only_active_controls_and_review_plan_when_awaiting() {
+    use crate::tui::click_target::{StatusAction, status_actions};
+    use merry::events::{PlanDocument, PlanDocumentStatus, PlanDocumentSummary, PlanId};
+
+    let mut state = state();
+    let size = Size::new(100, 24);
+
+    // Idle shows only [commands].
+    assert_eq!(status_actions(&state), vec![StatusAction::Commands]);
+
+    // Active run shows [commands] and [stop].
+    state.set_run_state(AgentRunState::RunningModel);
+    assert_eq!(
+        status_actions(&state),
+        vec![StatusAction::Commands, StatusAction::Stop]
+    );
+    state.set_run_state(AgentRunState::WaitingForInput);
+
+    // Historical approved plan must not clutter the status bar with `[1 plan]`.
+    let make_plan = |status: PlanDocumentStatus| PlanDocument {
+        summary: PlanDocumentSummary {
+            id: PlanId::new("plan-1").expect("plan id"),
+            title: "Refactor".to_owned(),
+            file_name: "001-refactor.md".to_owned(),
+            workspace_path: None,
+            status,
+            revision: 1,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        },
+        content: "# Refactor\n\nSteps.".to_owned(),
+    };
+    state
+        .plan_mut()
+        .upsert_plan(make_plan(PlanDocumentStatus::Approved));
+    assert_eq!(status_actions(&state), vec![StatusAction::Commands]);
+    let approved_text = render_to_text(&state, size.width, size.height);
+    assert!(!approved_text.contains("1 plan"), "{approved_text}");
+
+    // Awaiting-approval plan renders [Review Plan] and opens PlanView on click.
+    state
+        .plan_mut()
+        .upsert_plan(make_plan(PlanDocumentStatus::AwaitingApproval));
+    assert_eq!(
+        status_actions(&state),
+        vec![StatusAction::Commands, StatusAction::Plan]
+    );
+    let buffer = draw(&mut state, size);
+    assert_eq!(
+        click(&mut state, size, point(&buffer, "[Review Plan]")),
+        ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::RefreshPlans)
+    );
+    assert!(matches!(state.overlay(), Some(Overlay::PlanView(_))));
+    state.close_overlay();
+
+    // Commenting shows [commenting] and clicking it exits comment mode.
+    state.toggle_comment_mode();
+    assert!(status_actions(&state).contains(&StatusAction::Comment));
+    let commenting_buf = draw(&mut state, size);
+    assert_eq!(
+        click(&mut state, size, point(&commenting_buf, "[commenting]")),
+        ControllerEffect::None
+    );
+    assert!(!state.is_commenting());
+}

@@ -129,7 +129,7 @@ fn status_bar_chip_eviction_protects_left_status_and_essential_controls() {
     state.push_timeline_item(TimelineItem::Assistant {
         text: "reply".to_owned(),
     });
-    state.set_latest_response_above_viewport(true);
+    state.toggle_comment_mode();
     state.scroll_timeline_up_by(2);
 
     let actions = status_actions(&state);
@@ -145,8 +145,8 @@ fn status_bar_chip_eviction_protects_left_status_and_essential_controls() {
         "essential [commands] must survive secondary chips: {shown_actions:?}"
     );
     assert!(
-        !shown_actions.contains(&StatusAction::ReplyTop),
-        "secondary [reply] chip should evict first: {shown_actions:?}"
+        !shown_actions.contains(&StatusAction::Comment),
+        "secondary [commenting] chip should evict first: {shown_actions:?}"
     );
     let first_x = shown.first().map_or(narrow.width, |(_, rect)| rect.x);
     assert!(

@@ -54,10 +54,7 @@ fn comment_mode_collects_quotes_and_sends_them_together() {
 
     let buffer = draw(&mut state, size);
     let rendered = rendered_buffer_text(&buffer);
-    assert!(rendered.contains(&format!(
-        "[{} commenting]",
-        crate::tui::keymap::alt_chord("C")
-    )));
+    assert!(rendered.contains("[commenting]"));
     assert!(rendered.contains("Comment · select text"));
     let start = point(&buffer, "alpha");
     assert_eq!(
@@ -118,22 +115,29 @@ fn empty_comment_does_not_pin_or_send_a_captured_quote() {
 }
 
 #[test]
-fn status_comment_chip_enters_the_mode_and_send_submits() {
+fn status_commenting_chip_exits_mode_and_send_submits() {
     let mut state = state("alpha");
     let size = Size::new(100, 24);
+    let idle = rendered_buffer_text(&draw(&mut state, size));
+    assert!(
+        !idle.contains("comment]") && !idle.contains("[commenting]"),
+        "idle status bar should not show comment chip:\n{idle}"
+    );
+
+    handle_key_action(KeyAction::ToggleComment, &mut state);
+    assert!(state.is_commenting());
     let buffer = draw(&mut state, size);
     assert_eq!(
         handle_mouse_input(
-            MouseInput::Down(point(
-                &buffer,
-                &format!("[{} comment]", crate::tui::keymap::alt_chord("C")),
-            )),
+            MouseInput::Down(point(&buffer, "[commenting]")),
             size,
             &mut state
         ),
         ControllerEffect::None
     );
-    assert!(state.is_commenting());
+    assert!(!state.is_commenting());
+
+    handle_key_action(KeyAction::ToggleComment, &mut state);
     state.capture_comment_quote("alpha".into());
     state.insert_input_str("rename it");
     let buffer = draw(&mut state, size);

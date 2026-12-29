@@ -4,7 +4,6 @@
 //! click lands on the control the current state would draw.
 
 use crate::tui::{
-    keymap::KeyAction,
     overlay_render::overlay_pointer,
     render::{self, cockpit_rects},
     state::TuiState,
@@ -26,7 +25,6 @@ pub(crate) enum StatusAction {
     Agents,
     PlanMode,
     Plan,
-    ReplyTop,
     Follow,
     Stop,
     Comment,
@@ -169,7 +167,7 @@ pub(crate) fn pointer_target(state: &TuiState, size: Size, position: Position) -
 pub(crate) fn status_actions(state: &TuiState) -> Vec<StatusAction> {
     let permission_pending = state.permission_dock().is_some();
     let mut actions = vec![StatusAction::Commands];
-    if !permission_pending {
+    if !permission_pending && state.is_commenting() {
         actions.push(StatusAction::Comment);
     }
     if state.elevated_permission_badge_label().is_some() {
@@ -181,11 +179,8 @@ pub(crate) fn status_actions(state: &TuiState) -> Vec<StatusAction> {
     if !permission_pending && state.plan().mode() != merry::events::PlanModeState::Inactive {
         actions.push(StatusAction::PlanMode);
     }
-    if state.plan().has_plans() {
+    if state.plan().is_awaiting_approval() {
         actions.push(StatusAction::Plan);
-    }
-    if state.can_jump_to_latest_response_start() {
-        actions.push(StatusAction::ReplyTop);
     }
     if state.is_timeline_detached() {
         actions.push(StatusAction::Follow);
@@ -219,45 +214,11 @@ pub(crate) fn status_action_label(state: &TuiState, action: &StatusAction) -> St
             merry::events::PlanModeState::ExitPending => "PLAN (exiting)".to_owned(),
             merry::events::PlanModeState::Inactive => "plan mode".to_owned(),
         },
-        StatusAction::Plan => {
-            if state.plan().is_awaiting_approval() {
-                "Review Plan".to_owned()
-            } else {
-                let count = state.plan().plans().len();
-                if count == 1 {
-                    "1 plan".to_owned()
-                } else {
-                    format!("{count} plans")
-                }
-            }
-        }
-        StatusAction::ReplyTop => reply_top_chip_label(state),
+        StatusAction::Plan => "Review Plan".to_owned(),
         StatusAction::Follow => "follow".to_owned(),
         StatusAction::Stop => "stop".to_owned(),
-        StatusAction::Comment => comment_chip_label(state),
+        StatusAction::Comment => "commenting".to_owned(),
         StatusAction::SendComments => "send".to_owned(),
-    }
-}
-
-fn reply_top_chip_label(state: &TuiState) -> String {
-    match state
-        .keymap()
-        .binding_label_for(KeyAction::JumpToLatestResponse)
-    {
-        Some(key) => format!("{key} ↑ reply"),
-        None => "↑ reply".to_owned(),
-    }
-}
-
-fn comment_chip_label(state: &TuiState) -> String {
-    let verb = if state.is_commenting() {
-        "commenting"
-    } else {
-        "comment"
-    };
-    match state.keymap().binding_label_for(KeyAction::ToggleComment) {
-        Some(key) => format!("{key} {verb}"),
-        None => verb.to_owned(),
     }
 }
 
@@ -291,7 +252,7 @@ pub(crate) fn status_chips(
         let evict_index = shown
             .iter()
             .enumerate()
-            .min_by_key(|(idx, action)| (status_action_eviction_rank(state, **action), *idx))
+            .min_by_key(|(idx, action)| (status_action_eviction_rank(**action), *idx))
             .map_or(0, |(idx, _)| idx);
         shown.remove(evict_index);
     }
@@ -308,25 +269,18 @@ pub(crate) fn status_chips(
 }
 
 /// Lower rank is evicted first when the status bar narrows, keeping essential
-/// `[stop]` and `[commands]` controls visible ahead of secondary shortcuts.
-fn status_action_eviction_rank(state: &TuiState, action: StatusAction) -> u8 {
+/// `[stop]` and `[commands]` controls visible ahead of secondary chips.
+fn status_action_eviction_rank(action: StatusAction) -> u8 {
     match action {
-        StatusAction::ReplyTop => 0,
-        StatusAction::Comment => 1,
-        StatusAction::PlanMode => 2,
-        StatusAction::Agents => 3,
-        StatusAction::Plan => {
-            if state.plan().is_awaiting_approval() {
-                7
-            } else {
-                4
-            }
-        }
-        StatusAction::Follow => 5,
-        StatusAction::SendComments => 6,
-        StatusAction::Permissions => 8,
-        StatusAction::Commands => 9,
-        StatusAction::Stop => 10,
+        StatusAction::Comment => 0,
+        StatusAction::PlanMode => 1,
+        StatusAction::Agents => 2,
+        StatusAction::Follow => 3,
+        StatusAction::SendComments => 4,
+        StatusAction::Plan => 5,
+        StatusAction::Permissions => 6,
+        StatusAction::Commands => 7,
+        StatusAction::Stop => 8,
     }
 }
 

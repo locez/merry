@@ -84,16 +84,6 @@ impl TuiState {
         }
     }
 
-    /// Whether the opening row of the latest assistant response currently sits
-    /// above the visible timeline body.
-    pub(crate) fn can_jump_to_latest_response_start(&self) -> bool {
-        self.latest_response_above_viewport
-    }
-
-    pub(crate) fn set_latest_response_above_viewport(&mut self, above: bool) {
-        self.latest_response_above_viewport = above;
-    }
-
     pub(crate) fn follow_latest(&mut self) {
         self.timeline_scroll_offset = 0;
         self.timeline_review_target = None;

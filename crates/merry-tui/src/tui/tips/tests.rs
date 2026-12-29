@@ -505,7 +505,7 @@ fn status_bar_tips_respect_width_budgets_preserve_chips_and_never_truncate() {
     let full_plain = resolved.full.plain_text();
     let short_plain = resolved.short.plain_text();
 
-    // 140 & 120 cols (idle): full copy renders cleanly alongside all chips, clean composer bottom hairline.
+    // 140 & 120 cols (idle): full copy renders cleanly alongside `[commands]`, clean bottom hairline.
     for width in [140u16, 120u16] {
         let buf = render_to_buffer(&state, width, 24);
         let status = row_text(&buf, 23);
@@ -515,9 +515,8 @@ fn status_bar_tips_respect_width_budgets_preserve_chips_and_never_truncate() {
             "width {width} idle should show full tip:\n{status}"
         );
         assert!(
-            status.contains("[commands]") && status.contains("[Alt+C comment]")
-                || status.contains("[Option+C comment]"),
-            "width {width} must preserve right chips:\n{status}"
+            status.contains("[commands]") && !status.contains("comment]"),
+            "width {width} must show streamlined [commands] chip without idle comment chip:\n{status}"
         );
         assert!(
             !status.contains('…'),
@@ -529,8 +528,8 @@ fn status_bar_tips_respect_width_budgets_preserve_chips_and_never_truncate() {
         );
     }
 
-    // 100 cols active (`Merry Thinking… · 9s` + `[commands] [Alt+C comment] [stop]`):
-    // must show exact-fit full or short without ellipsis and keep all 3 chips intact.
+    // 96-col iPad & 80-col active (`Merry Thinking… · 9s` + `[commands]  [stop]`):
+    // streamlined chips leave room for full/short tip with zero chip eviction.
     let now = Instant::now();
     state.set_run_state_at(AgentRunState::RunningModel, now - Duration::from_secs(9));
     state.push_timeline_item(TimelineItem::Thinking {
@@ -539,44 +538,37 @@ fn status_bar_tips_respect_width_budgets_preserve_chips_and_never_truncate() {
         elapsed: None,
         expanded: false,
     });
-    let buf_100 = render_to_buffer(&state, 100, 24);
-    let status_100 = row_text(&buf_100, 23);
-    assert!(
-        status_100.contains("[commands]") && status_100.contains("[stop]"),
-        "100-col active must preserve chips:\n{status_100}"
-    );
-    assert!(
-        status_100.contains(&format!("✦ Tip: {short_plain}"))
-            || status_100.contains(&format!("✦ Tip: {full_plain}")),
-        "100-col active should fit short or full tip cleanly:\n{status_100}"
-    );
-
-    // 80 cols active & 60 cols active/idle: auto-hide cleanly, zero chip eviction, no hit rect.
-    for width in [80u16, 60u16] {
+    for width in [96u16, 80u16] {
         let buf = render_to_buffer(&state, width, 24);
         let status = row_text(&buf, 23);
-        let rects = cockpit_rects(Size::new(width, 24), &state);
-        assert!(
-            !status.contains("✦ Tip:"),
-            "width {width} active must auto-hide status tip:\n{status}"
-        );
-        assert!(
-            status_tip_rect(&state, rects.status).is_none(),
-            "width {width} active must have no clickable tip rect"
-        );
         assert!(
             status.contains("[commands]") && status.contains("[stop]"),
-            "width {width} active must keep chips intact:\n{status}"
+            "{width}-col active must preserve chips:\n{status}"
+        );
+        assert!(
+            status.contains(&format!("✦ Tip: {full_plain}"))
+                || status.contains(&format!("✦ Tip: {short_plain}")),
+            "{width}-col active should fit tip cleanly with streamlined chips:\n{status}"
         );
     }
 
-    // 60 cols idle: also auto-hides cleanly.
-    state.set_run_state_at(AgentRunState::WaitingForInput, now);
-    let buf_60_idle = render_to_buffer(&state, 60, 24);
-    let status_60_idle = row_text(&buf_60_idle, 23);
+    // 60 cols active: auto-hides cleanly (< 26 middle_free), zero chip eviction, no hit rect.
+    let buf_60 = render_to_buffer(&state, 60, 24);
+    let status_60 = row_text(&buf_60, 23);
+    let rects_60 = cockpit_rects(Size::new(60, 24), &state);
     assert!(
-        !status_60_idle.contains("✦ Tip:"),
-        "60-col idle must auto-hide:\n{status_60_idle}"
+        !status_60.contains("✦ "),
+        "60-col active must auto-hide status tip:\n{status_60}"
+    );
+    assert!(status_tip_rect(&state, rects_60.status).is_none());
+    assert!(status_60.contains("[commands]") && status_60.contains("[stop]"));
+
+    // 45 cols idle: also auto-hides cleanly.
+    state.set_run_state_at(AgentRunState::WaitingForInput, now);
+    let status_45_idle = row_text(&render_to_buffer(&state, 45, 24), 23);
+    assert!(
+        !status_45_idle.contains("✦ "),
+        "45-col idle must auto-hide:\n{status_45_idle}"
     );
 }
 
@@ -863,8 +855,8 @@ fn compact_ipad_tier_renders_without_tip_prefix_and_keeps_exact_hit_rect() {
     let now = Instant::now();
     state.set_run_state_at(AgentRunState::RunningTool, now - Duration::from_secs(9));
 
-    // Find the crowded active iPad width where middle_free == 30 (compact tier: 26..36, budget 24).
-    let compact_w = (80..=120u16)
+    // Find the crowded active width where middle_free == 30 (compact tier: 26..36, budget 24).
+    let compact_w = (60..=120u16)
         .find(|&w| status_middle_free_at(&state, w, now) == 30)
         .expect("crowded active bar should hit compact tier middle_free == 30");
     let _ = render_to_buffer(&state, compact_w, 24);
@@ -940,7 +932,7 @@ fn narrow_active_run_never_burns_cooldown_and_streaming_keeps_shown_tip_visible(
     state.set_run_state_at(AgentRunState::RunningTool, now - Duration::from_secs(9));
 
     // Crowded active bar with middle_free == 24 (< 26): must NOT trigger and must NOT burn cooldown.
-    let tight_w = (70..=115u16)
+    let tight_w = (60..=115u16)
         .find(|&w| status_middle_free_at(&state, w, now) == 24)
         .expect("crowded bar width with middle_free == 24");
     let _ = render_to_buffer(&state, tight_w, 24);
