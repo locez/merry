@@ -2,17 +2,18 @@
 
 use crate::{
     OpenAiProviderError,
+    image::finish_output_media,
     siwc_error::{format_stream_error_message, openai_error_kind_from_metadata},
     wire::{
         ResponsesIncompleteDetails, ResponsesResponse, ResponsesStreamEvent,
         ResponsesStreamOutputItem, ResponsesUsage,
     },
 };
-use merry_core::ToolName;
+use merry_core::{MediaKind, ToolName};
 use merry_llm::{
-    FinishDetail, FinishReason, ModelEvent, ModelOutput, ModelOutputProgress, ModelResponse,
-    ModelToolCall, ModelToolCallId, OutputProgressTracker, ProviderErrorKind, StreamOutputKind,
-    ToolArguments, Usage,
+    FinishDetail, FinishReason, ModelEvent, ModelMedia, ModelOutput, ModelOutputProgress,
+    ModelResponse, ModelToolCall, ModelToolCallId, OutputProgressTracker, ProviderErrorKind,
+    StreamOutputKind, ToolArguments, Usage,
     provider_support::{bounded_provider_metadata, extract_retry_after_from_json_value},
 };
 use serde::Deserialize;
@@ -30,12 +31,14 @@ fn reasoning_delta_event(delta: String) -> Vec<ModelEvent> {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct ResponsesStreamParser {
     aggregate_text: String,
     aggregate_reasoning: String,
     aggregate_reasoning_summary: String,
     tool_call_buffers: BTreeMap<u64, StreamToolCallBuffer>,
     tool_calls: Vec<ModelToolCall>,
+    media: Vec<ModelMedia>,
     completed: bool,
     output: OutputProgressTracker,
     saw_reasoning: bool,
@@ -43,16 +46,7 @@ pub(crate) struct ResponsesStreamParser {
 
 impl ResponsesStreamParser {
     pub(crate) fn new() -> Self {
-        Self {
-            aggregate_text: String::new(),
-            aggregate_reasoning: String::new(),
-            aggregate_reasoning_summary: String::new(),
-            tool_call_buffers: BTreeMap::new(),
-            tool_calls: Vec::new(),
-            completed: false,
-            output: OutputProgressTracker::default(),
-            saw_reasoning: false,
-        }
+        Self::default()
     }
 
     pub(crate) fn output_progress(&self) -> Option<ModelOutputProgress> {
@@ -224,7 +218,18 @@ impl ResponsesStreamParser {
                 Ok(Vec::new())
             }
             ResponsesStreamEvent::OutputItemDone { output_index, item } => match item {
-                ResponsesStreamOutputItem::Other => Ok(Vec::new()),
+                ResponsesStreamOutputItem::ImageGenerationCall {
+                    result: Some(encoded),
+                    output_format,
+                } if !encoded.is_empty() => {
+                    let fmt = output_format.as_deref();
+                    let idx = self.media.len() + 1;
+                    let media = finish_output_media(fmt, MediaKind::Image, idx, vec![], &encoded)?;
+                    self.media.push(media.clone());
+                    Ok(vec![ModelEvent::OutputMedia { media }])
+                }
+                ResponsesStreamOutputItem::Other
+                | ResponsesStreamOutputItem::ImageGenerationCall { .. } => Ok(Vec::new()),
                 item @ ResponsesStreamOutputItem::FunctionCall { .. } => {
                     self.merge_output_item(output_index, item, received_at)?;
                     let buffer = self
@@ -312,7 +317,8 @@ impl ResponsesStreamParser {
                 }
                 Ok(())
             }
-            ResponsesStreamOutputItem::Other => Ok(()),
+            ResponsesStreamOutputItem::ImageGenerationCall { .. }
+            | ResponsesStreamOutputItem::Other => Ok(()),
         }
     }
 
@@ -335,24 +341,30 @@ impl ResponsesStreamParser {
                     .then(|| self.aggregate_reasoning_summary.clone())
             });
         if !self.tool_calls.is_empty() {
-            return Ok(ModelResponse::new(
-                stream_outputs(&self.aggregate_text, &self.tool_calls),
-                FinishReason::ToolCalls,
-                usage,
-            )
-            .with_reasoning(reasoning));
+            return Ok(
+                ModelResponse::new(self.stream_outputs(), FinishReason::ToolCalls, usage)
+                    .with_reasoning(reasoning),
+            );
         }
         let (finish_reason, finish_detail) = parse_terminal_finish(
             response.status.as_deref().or(Some(fallback_status)),
             response.incomplete_details.as_ref(),
         )?;
-        Ok(ModelResponse::new(
-            stream_outputs(&self.aggregate_text, &self.tool_calls),
-            finish_reason,
-            usage,
+        Ok(
+            ModelResponse::new(self.stream_outputs(), finish_reason, usage)
+                .with_finish_detail(finish_detail)
+                .with_reasoning(reasoning),
         )
-        .with_finish_detail(finish_detail)
-        .with_reasoning(reasoning))
+    }
+
+    fn stream_outputs(&self) -> Vec<ModelOutput> {
+        let mut outputs = Vec::new();
+        if !self.aggregate_text.is_empty() {
+            outputs.push(ModelOutput::text(&self.aggregate_text));
+        }
+        outputs.extend(self.media.iter().cloned().map(ModelOutput::media));
+        outputs.extend(self.tool_calls.iter().cloned().map(ModelOutput::tool_call));
+        outputs
     }
 }
 
@@ -479,15 +491,6 @@ fn usage_from_wire(usage: ResponsesUsage) -> Result<Usage, OpenAiProviderError> 
             .and_then(|details| details.reasoning_tokens),
         total_tokens,
     ))
-}
-
-fn stream_outputs(aggregate_text: &str, tool_calls: &[ModelToolCall]) -> Vec<ModelOutput> {
-    let mut outputs = Vec::new();
-    if !aggregate_text.is_empty() {
-        outputs.push(ModelOutput::text(aggregate_text));
-    }
-    outputs.extend(tool_calls.iter().cloned().map(ModelOutput::tool_call));
-    outputs
 }
 
 fn parse_tool_call(
@@ -626,5 +629,34 @@ mod test_helpers {
         parser.finish()?;
 
         Ok(events)
+    }
+
+    #[test]
+    fn parses_image_generation_call_and_rejects_malformed_or_oversized_payloads() {
+        let done = |fields: &str| {
+            format!(
+                "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"image_generation_call\",{fields}}}}}"
+            )
+        };
+        let added = r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"image_generation_call","result":null}}"#;
+        let ok = done(r#""result":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1Pe""#);
+        let end = r#"data: {"type":"response.completed","response":{"status":"completed"}}"#;
+        let events = parse_responses_stream_events(&format!("{added}\n{ok}\n{end}")).unwrap();
+        assert!(matches!(&events[1], ModelEvent::OutputMedia { media }
+            if media.mime_type.as_str() == "image/png" && (media.width, media.height) == (Some(1), Some(1))));
+        assert!(
+            matches!(&events[2], ModelEvent::Completed { response } if response.output_media().count() == 1)
+        );
+        let pdf = done(r#""result":"AA==","output_format":"pdf""#);
+        let oversized = done(&format!("\"result\":\"{}\"", "A".repeat(28_000_000)));
+        for (line, expected_err) in [
+            (pdf, "unsupported"),
+            (done(r#""result":"AAAA""#), "magic"),
+            (done("\"result\":\"AAA\u{00e9}\""), "non-ASCII"),
+            (oversized, "20 MiB"),
+        ] {
+            let err = parse_responses_stream_events(&line).expect_err("invalid payload must fail");
+            assert!(err.to_string().contains(expected_err), "got {err}");
+        }
     }
 }

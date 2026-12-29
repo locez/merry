@@ -44,7 +44,8 @@ pub(crate) enum ResponsesInputItem<'a> {
 }
 
 impl<'a> ResponsesInputItem<'a> {
-    pub(crate) fn message(role: &'static str, text: &'a str) -> Self {
+    pub(crate) fn message(role: &'static str, text: impl Into<Cow<'a, str>>) -> Self {
+        let text = text.into();
         if role == "assistant" {
             return Self::AssistantMessage(ResponsesAssistantMessageInputItem {
                 kind: "message",
@@ -55,7 +56,7 @@ impl<'a> ResponsesInputItem<'a> {
 
         Self::Message(ResponsesMessageInputItem {
             role,
-            content: vec![ResponsesInputContent::input_text(text)],
+            content: vec![ResponsesInputContent::Text { text }],
         })
     }
 
@@ -150,12 +151,12 @@ impl<'a> ResponsesInputContent<'a> {
 pub(crate) struct ResponsesOutputMessageContent<'a> {
     #[serde(rename = "type")]
     pub(crate) kind: &'static str,
-    pub(crate) text: &'a str,
+    pub(crate) text: Cow<'a, str>,
     pub(crate) annotations: Vec<Value>,
 }
 
 impl<'a> ResponsesOutputMessageContent<'a> {
-    fn output_text(text: &'a str) -> Self {
+    fn output_text(text: Cow<'a, str>) -> Self {
         Self {
             kind: "output_text",
             text,
@@ -315,6 +316,11 @@ pub(crate) enum ResponsesStreamOutputItem {
         call_id: Option<String>,
         name: Option<String>,
         arguments: Option<String>,
+    },
+    #[serde(rename = "image_generation_call")]
+    ImageGenerationCall {
+        result: Option<String>,
+        output_format: Option<String>,
     },
     #[serde(other)]
     Other,

@@ -255,7 +255,7 @@ async fn archive_rotates_exports_markdown_with_time_range_pages_transcript_and_e
             ToolCallArguments::new(args),
         );
         session
-            .record_model_tool_call_response(t1, None, vec![call], None)
+            .record_model_tool_call_response(t1, None, Vec::new(), vec![call], None)
             .expect("tool call records and awaits tool results");
         let result =
             ToolCallResult::new(old_call_id.clone(), ToolCallResultStatus::Succeeded, None)
@@ -380,13 +380,21 @@ async fn archive_rotates_exports_markdown_with_time_range_pages_transcript_and_e
         large_output_text
     );
 
-    // Add turn 3 and trigger a second compaction; max_segments=1 must evict seg_0001 + its image.
+    // Add turn 3 with assistant media and trigger a second compaction;
+    // max_segments=1 must evict seg_0001 + turn 1's image while retaining turn 3's assistant media.
+    let assistant_media =
+        crate::media::ingest_media_into_runtime(&resumed.inner, test_png(0x22), false)
+            .await
+            .expect("assistant media ingests");
     {
         let mut session = resumed.inner.session.lock().await;
         let t3 = session.begin_model_turn().expect("turn 3 begins");
         session
             .record_user_message_body(t3, "Third turn stays active")
             .expect("turn 3 user records");
+        session
+            .record_assistant_output(t3, None, vec![assistant_media], None)
+            .expect("turn 3 assistant media records");
         session
             .close_model_response(t3, false)
             .expect("turn 3 completes");
@@ -415,8 +423,8 @@ async fn archive_rotates_exports_markdown_with_time_range_pages_transcript_and_e
     assert!(updated_index.contains("`seg_0002`"));
     assert_eq!(
         count_png_files(&images_dir).await,
-        0,
-        "orphan image from evicted seg_0001 must be garbage-collected"
+        1,
+        "evicted seg_0001 user image must be GC'd while active turn 3 assistant media is retained"
     );
     assert!(
         resumed
@@ -437,6 +445,7 @@ fn dream_condense_with_pruned_offset_keeps_monotonic_external_turn_numbers() {
         },
         TranscriptItemSnapshot::AssistantText {
             text: "turn three reply".to_owned(),
+            media: Vec::new(),
         },
         TranscriptItemSnapshot::UserMessage {
             text: "turn four prompt".to_owned(),
@@ -445,6 +454,7 @@ fn dream_condense_with_pruned_offset_keeps_monotonic_external_turn_numbers() {
         },
         TranscriptItemSnapshot::AssistantText {
             text: "turn four reply".to_owned(),
+            media: Vec::new(),
         },
     ];
     let pruned_external_turns = 2;

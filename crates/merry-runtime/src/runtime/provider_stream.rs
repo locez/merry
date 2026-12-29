@@ -65,7 +65,7 @@ pub(super) async fn stream_model_with_retry_policy(
 pub(super) enum ModelStreamPoll {
     Cancelled,
     RetryScheduled,
-    Item(Option<Result<ModelEvent, ModelError>>),
+    Item(Box<Option<Result<ModelEvent, ModelError>>>),
 }
 
 pub(super) async fn wait_for_model_stream_item(
@@ -90,7 +90,7 @@ pub(super) async fn wait_for_model_stream_item(
                     return ModelStreamPoll::RetryScheduled;
                 }
             }
-            item = stream.next() => return ModelStreamPoll::Item(item),
+            item = stream.next() => return ModelStreamPoll::Item(Box::new(item)),
         }
     }
 }

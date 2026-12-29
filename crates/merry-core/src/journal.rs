@@ -1,9 +1,9 @@
 //! Internal ordered runtime journal contract.
 
 use crate::{
-    ErrorInfo, PendingToolCall, PendingToolCallBatch, PlanDocument, PlanId, PlanModeState,
-    PlanReviewDecision, SessionId, SessionUsage, SubagentId, SubagentTaskId, TodoItem, ToolCallId,
-    ToolCallResult,
+    ErrorInfo, MediaSummary, PendingToolCall, PendingToolCallBatch, PlanDocument, PlanId,
+    PlanModeState, PlanReviewDecision, SessionId, SessionUsage, SubagentId, SubagentTaskId,
+    TodoItem, ToolCallId, ToolCallResult,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,8 @@ pub enum RuntimeJournalPayload {
     ReasoningOutputDelta { delta: String },
     /// Assistant text output was durably recorded.
     AssistantOutputRecorded { text: String },
+    /// Assistant media output was durably stored and registered (metadata only; no raw bytes).
+    AssistantMediaProduced { media: MediaSummary },
     /// A model requested a tool call that is waiting for runtime policy/execution.
     ToolCallPending { call: PendingToolCall },
     /// A model requested an ordered batch of tool calls in one turn.

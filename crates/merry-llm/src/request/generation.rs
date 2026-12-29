@@ -1,12 +1,12 @@
 //! Validated provider-neutral generation settings.
 
-use crate::{ModelCapabilities, ModelError, tool::validate_provider_identifier};
+use crate::{ModelCapabilities, ModelError, ModelModalities, tool::validate_provider_identifier};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{fmt, str::FromStr};
 
 /// Provider-neutral generation controls.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GenerationConfig {
     max_output_tokens: Option<u64>,
@@ -15,6 +15,8 @@ pub struct GenerationConfig {
     reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "ToolChoice::is_auto")]
     tool_choice: ToolChoice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_modalities: Option<ModelModalities>,
 }
 
 impl GenerationConfig {
@@ -38,6 +40,7 @@ impl GenerationConfig {
             },
             reasoning_effort: None,
             tool_choice: ToolChoice::Auto,
+            output_modalities: None,
         })
     }
 
@@ -58,6 +61,13 @@ impl GenerationConfig {
     #[must_use]
     pub const fn with_tool_choice(mut self, tool_choice: ToolChoice) -> Self {
         self.tool_choice = tool_choice;
+        self
+    }
+
+    /// Returns a copy requesting specific model output modalities.
+    #[must_use]
+    pub const fn with_output_modalities(mut self, modalities: ModelModalities) -> Self {
+        self.output_modalities = Some(modalities);
         self
     }
 
@@ -110,6 +120,12 @@ impl GenerationConfig {
     pub const fn tool_choice(&self) -> ToolChoice {
         self.tool_choice
     }
+
+    /// Optional requested model output modalities.
+    #[must_use]
+    pub const fn output_modalities(&self) -> Option<ModelModalities> {
+        self.output_modalities
+    }
 }
 
 #[derive(Deserialize)]
@@ -122,6 +138,8 @@ struct GenerationConfigWire {
     reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     tool_choice: ToolChoice,
+    #[serde(default)]
+    output_modalities: Option<ModelModalities>,
 }
 
 impl<'de> Deserialize<'de> for GenerationConfig {
@@ -130,22 +148,13 @@ impl<'de> Deserialize<'de> for GenerationConfig {
         D: Deserializer<'de>,
     {
         let wire = GenerationConfigWire::deserialize(deserializer)?;
-        Ok(Self::new(wire.max_output_tokens, false)
+        let mut cfg = Self::new(wire.max_output_tokens, false)
             .map_err(de::Error::custom)?
             .with_parallel_tool_calls(wire.parallel_tool_calls)
             .with_reasoning_effort(wire.reasoning_effort)
-            .with_tool_choice(wire.tool_choice))
-    }
-}
-
-impl Default for GenerationConfig {
-    fn default() -> Self {
-        Self {
-            max_output_tokens: None,
-            parallel_tool_calls: ParallelToolCalls::Auto,
-            reasoning_effort: None,
-            tool_choice: ToolChoice::Auto,
-        }
+            .with_tool_choice(wire.tool_choice);
+        cfg.output_modalities = wire.output_modalities;
+        Ok(cfg)
     }
 }
 

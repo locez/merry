@@ -13,9 +13,10 @@ use merry_core::MediaKind;
 use merry_llm::{
     ModelContentPart, ModelInputItem, ModelMedia, ModelMediaSource as S, ModelMessageRole,
     ModelRequest, ModelResponseFormat, ModelStructuredOutputFormat, ModelToolCall, ModelToolResult,
-    ProviderExtraBody,
+    ProviderExtraBody, provider_support::render_assistant_media_fallback_text,
 };
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResponsesWireMode {
@@ -190,7 +191,9 @@ fn render_input_items<'a>(
     let mut rendered = Vec::with_capacity(input.len());
     for item in input {
         match item {
-            ModelInputItem::Message(msg) if msg.content().has_media() => {
+            ModelInputItem::Message(msg)
+                if msg.content().has_media() && msg.role() != ModelMessageRole::Assistant =>
+            {
                 let content = msg
                     .content()
                     .parts()
@@ -205,10 +208,17 @@ fn render_input_items<'a>(
                     content,
                 ));
             }
-            ModelInputItem::Message(msg) => rendered.push(ResponsesInputItem::message(
-                render_role(msg.role(), wire_mode),
-                msg.content().as_text(),
-            )),
+            ModelInputItem::Message(msg) => {
+                let text = if msg.content().has_media() {
+                    Cow::Owned(render_assistant_media_fallback_text(msg.content()))
+                } else {
+                    Cow::Borrowed(msg.content().as_text())
+                };
+                rendered.push(ResponsesInputItem::message(
+                    render_role(msg.role(), wire_mode),
+                    text,
+                ));
+            }
             ModelInputItem::Reasoning(_) => {}
             ModelInputItem::ToolCall(call) => {
                 let c = render_tool_call(call)?;
@@ -578,22 +588,32 @@ mod tests {
 
     #[test]
     fn renders_user_png_as_ordered_responses_input_image_content() {
-        let content = ModelContent::user_with_media(
-            "inspect [Image #1]",
-            vec![
-                ModelMedia::png(
-                    "[Image #1]",
-                    Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 42]),
-                    1,
-                    1,
-                )
-                .expect("valid image"),
-            ],
+        let img = ModelMedia::png(
+            "[Image #1]",
+            Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 42]),
+            1,
+            1,
         )
-        .expect("valid image content");
+        .expect("valid image");
+        let content = ModelContent::user_with_media("inspect [Image #1]", vec![img.clone()])
+            .expect("valid image content");
+        let assistant_parts = vec![
+            super::ModelContentPart::Media { media: img },
+            super::ModelContentPart::Text {
+                text: "Drawn.".into(),
+            },
+        ];
+        let assistant = ModelMessage::new(
+            ModelMessageRole::Assistant,
+            ModelContent::from_parts(assistant_parts).expect("valid assistant media"),
+        )
+        .expect("valid assistant message");
         let request = ModelRequest::new(
             ModelName::new("gpt-image-test").expect("valid model"),
-            vec![ModelMessage::new(ModelMessageRole::User, content).expect("valid user message")],
+            vec![
+                ModelMessage::new(ModelMessageRole::User, content).expect("valid user message"),
+                assistant,
+            ],
             Vec::new(),
             GenerationConfig::default(),
         )
@@ -609,6 +629,11 @@ mod tests {
                 {"type": "input_text", "text": "</image>"},
                 {"type": "input_text", "text": "inspect [Image #1]"}
             ])
+        );
+        assert_eq!(rendered["input"][1]["role"], "assistant");
+        assert_eq!(
+            rendered["input"][1]["content"],
+            json!([{"type": "output_text", "text": "[Assistant media: [Image #1] (image/png, 9 bytes)]\nDrawn.", "annotations": []}])
         );
     }
 

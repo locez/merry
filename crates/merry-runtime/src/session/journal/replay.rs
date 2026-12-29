@@ -516,8 +516,8 @@ pub(crate) fn extract_session_preview(
                         });
                     }
                 }
-                JournalItem::AssistantText { text, .. } => {
-                    let excerpt = compact_preview_excerpt(&text, false);
+                JournalItem::AssistantText { text, media, .. } => {
+                    let excerpt = compact_preview_excerpt(&text, !media.is_empty());
                     if !excerpt.is_empty() {
                         if let Some(last) = messages.last_mut()
                             && last.role == SessionPreviewRole::Assistant
@@ -661,10 +661,12 @@ fn transcript_item_from_journal(item: JournalItem) -> Result<TranscriptItem, Ses
             id,
             model_turn_id,
             text,
+            media,
         } => TranscriptItem::AssistantText {
             id: TranscriptItemId::new(id),
             model_turn_id,
             text: text.into(),
+            media: replay_media_refs(Vec::new(), media)?,
         },
         JournalItem::AssistantReasoning {
             id,

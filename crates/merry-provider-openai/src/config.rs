@@ -24,6 +24,7 @@ const DEFAULT_MEDIA: MediaCapabilities = MediaCapabilities {
     supports_files_api: true,
     supports_remote_urls: true,
     supports_tool_result_media: true,
+    supports_assistant_media: false,
     max_inline_request_bytes: Some(50 * 1024 * 1024),
     max_inline_part_bytes: Some(20 * 1024 * 1024),
 };

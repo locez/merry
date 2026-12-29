@@ -12,6 +12,7 @@ use merry_core::MediaKind;
 use merry_llm::{
     ModelCapabilities, ModelContentPart, ModelInputItem, ModelMedia, ModelMediaSource as S,
     ModelMessageRole, ModelRequest, ModelResponseFormat, ModelToolResult, ProviderExtraBody,
+    provider_support::render_assistant_media_fallback_text,
 };
 #[cfg(test)]
 use serde_json::Value;
@@ -148,7 +149,7 @@ fn render_messages<'a>(
                     }
                     None
                 };
-                if message.content().has_media() {
+                if message.content().has_media() && message.role() != ModelMessageRole::Assistant {
                     let content = message
                         .content()
                         .parts()
@@ -161,25 +162,31 @@ fn render_messages<'a>(
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     messages.push(ChatMessage::Multimodal { role, content });
-                } else if message.role() == ModelMessageRole::Assistant
-                    && matches!(
-                        request.input().get(index + 1),
-                        Some(ModelInputItem::ToolCall(_))
-                    )
-                {
-                    index += 1;
-                    let tool_calls = render_tool_calls(request.input(), &mut index)?;
-                    messages.push(ChatMessage::AssistantToolCalls {
-                        role,
-                        content: Some(message.content().as_text()),
-                        reasoning_content,
-                        tool_calls,
-                    });
-                    continue;
                 } else {
+                    let text = if message.content().has_media() {
+                        Cow::Owned(render_assistant_media_fallback_text(message.content()))
+                    } else {
+                        Cow::Borrowed(message.content().as_text())
+                    };
+                    if message.role() == ModelMessageRole::Assistant
+                        && matches!(
+                            request.input().get(index + 1),
+                            Some(ModelInputItem::ToolCall(_))
+                        )
+                    {
+                        index += 1;
+                        let tool_calls = render_tool_calls(request.input(), &mut index)?;
+                        messages.push(ChatMessage::AssistantToolCalls {
+                            role,
+                            content: Some(text),
+                            reasoning_content,
+                            tool_calls,
+                        });
+                        continue;
+                    }
                     messages.push(ChatMessage::Text {
                         role,
-                        content: message.content().as_text(),
+                        content: text,
                         reasoning_content,
                     });
                 }
@@ -423,31 +430,30 @@ mod tests {
     #[test]
     fn renders_reasoning_on_the_assistant_tool_call_message() {
         let call = call("call-1", "alpha");
-        let request = ModelRequest::new_with_input_and_stable_prefix(
-            ModelName::new("deepseek-reasoner").expect("valid model"),
-            vec![
-                ModelInputItem::Reasoning(
-                    ModelReasoning::new("Inspect the notes first.").expect("valid reasoning"),
-                ),
-                ModelInputItem::Message(
-                    ModelMessage::new(
-                        ModelMessageRole::Assistant,
-                        ModelContent::text("Searching the notes").expect("valid content"),
-                    )
-                    .expect("valid message"),
-                ),
+        let build = |content: ModelContent| {
+            let msg = ModelMessage::new(ModelMessageRole::Assistant, content).unwrap();
+            let items = vec![
+                ModelInputItem::Reasoning(ModelReasoning::new("Inspect the notes first.").unwrap()),
+                ModelInputItem::Message(msg),
                 ModelInputItem::ToolCall(call.clone()),
                 ModelInputItem::ToolResult(result(&call, "one")),
-            ],
-            Vec::new(),
-            GenerationConfig::default(),
-            0,
+            ];
+            let name = ModelName::new("deepseek-reasoner").unwrap();
+            ModelRequest::new_with_input_and_stable_prefix(
+                name,
+                items,
+                vec![],
+                Default::default(),
+                0,
+            )
+            .unwrap()
+        };
+        let rendered = render_chat_request(
+            &build(ModelContent::text("Searching the notes").unwrap()),
+            ReasoningReplay::Enabled,
+            None,
         )
-        .expect("valid request");
-
-        let rendered = render_chat_request(&request, ReasoningReplay::Enabled, None)
-            .expect("request should render");
-
+        .expect("request should render");
         assert_eq!(rendered["messages"][0]["role"], "assistant");
         assert_eq!(rendered["messages"][0]["content"], "Searching the notes");
         assert_eq!(
@@ -456,6 +462,22 @@ mod tests {
         );
         assert_eq!(rendered["messages"][0]["tool_calls"][0]["id"], "call-1");
         assert_eq!(rendered["messages"][1]["role"], "tool");
+
+        // Assistant media (including audio/pcm) flattens to text without dropping reasoning/tools.
+        let mime = MimeType::new("audio/pcm").unwrap();
+        let media = ModelMedia::inline_bytes(mime, "clip.pcm", [1u8, 2, 3, 4]).unwrap();
+        let pcm_content =
+            ModelContent::from_parts(vec![ModelContentPart::Media { media }]).unwrap();
+        let pcm = render_chat_request(&build(pcm_content), ReasoningReplay::Enabled, None).unwrap();
+        assert_eq!(
+            pcm["messages"][0]["reasoning_content"],
+            "Inspect the notes first."
+        );
+        assert_eq!(pcm["messages"][0]["tool_calls"][0]["id"], "call-1");
+        assert_eq!(
+            pcm["messages"][0]["content"],
+            "[Assistant media: clip.pcm (audio/pcm, 4 bytes)]"
+        );
     }
 
     #[test]

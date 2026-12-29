@@ -97,7 +97,7 @@ async fn one_slot_commentary_observes_atomically_committed_tool_response() {
         let commentary_recorded = session.full_transcript_snapshot().iter().any(|item| {
             matches!(
                 item,
-                crate::session::TranscriptItemSnapshot::AssistantText { text }
+                crate::session::TranscriptItemSnapshot::AssistantText { text, .. }
                     if text == "Commentary delivered before drop."
             )
         });

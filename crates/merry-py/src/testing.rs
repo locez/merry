@@ -524,6 +524,7 @@ impl RecordingScriptedProvider {
             supports_files_api: false,
             supports_remote_urls: true,
             supports_tool_result_media: true,
+            supports_assistant_media: false,
             max_inline_request_bytes: None,
             max_inline_part_bytes: None,
         };

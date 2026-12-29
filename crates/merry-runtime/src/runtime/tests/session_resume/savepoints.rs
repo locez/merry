@@ -161,7 +161,7 @@ async fn dropping_text_stream_while_savepoint_is_blocked_keeps_terminal_batch_co
         let assistant_recorded = session.full_transcript_snapshot().iter().any(|item| {
             matches!(
                 item,
-                crate::session::TranscriptItemSnapshot::AssistantText { text }
+                crate::session::TranscriptItemSnapshot::AssistantText { text, .. }
                     if text == "atomic terminal response"
             )
         });

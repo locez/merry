@@ -12,6 +12,7 @@ use merry_core::{MediaKind, MimeType, ToolCallResultStatus};
 use merry_llm::{
     ModelContentPart, ModelInputItem, ModelMedia, ModelMediaSource as S, ModelMessageRole,
     ModelRequest, ModelResponseFormat, ModelToolResult, ToolChoice,
+    provider_support::render_assistant_media_fallback_text,
 };
 #[cfg(test)]
 use serde_json::Value;
@@ -179,7 +180,7 @@ fn render_messages<'a>(
                     ModelMessageRole::System | ModelMessageRole::User => AnthropicMessageRole::User,
                     ModelMessageRole::Assistant => AnthropicMessageRole::Assistant,
                 };
-                if message.content().has_media() {
+                if message.content().has_media() && role != AnthropicMessageRole::Assistant {
                     let blocks = message
                         .content()
                         .parts()
@@ -188,11 +189,16 @@ fn render_messages<'a>(
                         .collect::<Result<Vec<_>, _>>()?;
                     append_blocks(&mut messages, role, blocks);
                 } else {
+                    let text = if message.content().has_media() {
+                        Cow::Owned(render_assistant_media_fallback_text(message.content()))
+                    } else {
+                        Cow::Borrowed(message.content().as_text())
+                    };
                     append_blocks(
                         &mut messages,
                         role,
                         std::iter::once(B::Text {
-                            text: Cow::Borrowed(message.content().as_text()),
+                            text,
                             cache_control: None,
                         }),
                     );

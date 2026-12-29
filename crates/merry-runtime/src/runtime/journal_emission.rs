@@ -12,37 +12,59 @@ use tokio::sync::watch;
 use tokio::sync::{mpsc, mpsc::Permit};
 use tokio_util::sync::CancellationToken;
 
+async fn stage_turn_media(
+    inner: &RuntimeInner,
+    sender: &mpsc::Sender<RuntimeJournalEventBatch>,
+    token: &CancellationToken,
+    turn_id: ModelTurnId,
+    media: &[merry_llm::ModelMedia],
+) -> Result<Vec<crate::StoredMediaRef>, bool> {
+    if token.is_cancelled() {
+        return Err(false);
+    }
+    if media.is_empty() {
+        return Ok(Vec::new());
+    }
+    match crate::media::stage_model_output_media(inner, media).await {
+        Ok(staged) => Ok(staged),
+        Err(error) => {
+            abort_model_turn_before_terminal_event(inner, turn_id).await;
+            let diagnostic = diagnostic_from_text("assistant_media_persist", error.to_string());
+            Err(send_failed_event(inner, sender, token, diagnostic).await)
+        }
+    }
+}
+
 pub(super) async fn send_assistant_text_output_completed_events(
     inner: &RuntimeInner,
     sender: &mpsc::Sender<RuntimeJournalEventBatch>,
     token: &CancellationToken,
     turn_id: ModelTurnId,
-    text: String,
+    text: Option<String>,
+    media: Vec<merry_llm::ModelMedia>,
     reasoning: Option<String>,
 ) -> bool {
-    if token.is_cancelled() {
-        return false;
-    }
-
+    let staged_media = match stage_turn_media(inner, sender, token, turn_id, &media).await {
+        Ok(staged) => staged,
+        Err(failed_sent) => return failed_sent,
+    };
     let Some(permit) = reserve_normal_event_slot(sender, token).await else {
         return false;
     };
-
     let events = {
         let mut session = inner.session.lock().await;
         if token.is_cancelled() {
             return false;
         }
         session
-            .record_assistant_text_output(turn_id, text, reasoning)
-            .and_then(|event| {
+            .record_assistant_output(turn_id, text, staged_media, reasoning)
+            .and_then(|mut events| {
                 session.close_model_response(turn_id, false)?;
-                let completed = session.record_step_completed();
-                Ok((event, completed))
+                events.push(session.record_step_completed());
+                Ok(events)
             })
     };
-
-    let Ok((artifact_event, completed_event)) = events else {
+    let Some(batch) = events.ok().and_then(RuntimeJournalEventBatch::from_events) else {
         drop(permit);
         abort_model_turn_before_terminal_event(inner, turn_id).await;
         let diagnostic = diagnostic_from_text(
@@ -52,64 +74,16 @@ pub(super) async fn send_assistant_text_output_completed_events(
         return send_failed_event(inner, sender, token, diagnostic).await;
     };
     inner
-        .emit_journal_batch_after_savepoint(
-            permit,
-            RuntimeJournalEventBatch::pair(artifact_event, completed_event),
-        )
+        .emit_journal_batch_after_savepoint(permit, batch)
         .await;
     true
 }
 
-pub(super) async fn send_assistant_text_output_delta_event(
-    inner: &RuntimeInner,
-    sender: &mpsc::Sender<RuntimeJournalEventBatch>,
-    token: &CancellationToken,
-    delta: String,
-) -> bool {
-    if token.is_cancelled() {
-        return false;
-    }
-
-    let Some(permit) = reserve_normal_event_slot(sender, token).await else {
-        return false;
-    };
-
-    let event = {
-        let mut session = inner.session.lock().await;
-        if token.is_cancelled() {
-            return false;
-        }
-        session.record_transient_event(RuntimeJournalPayload::AssistantOutputDelta { delta })
-    };
-
-    inner.emit_journal_batch(permit, event.clone().into());
-    true
-}
-
-pub(super) async fn send_reasoning_output_delta_event(
-    inner: &RuntimeInner,
-    sender: &mpsc::Sender<RuntimeJournalEventBatch>,
-    token: &CancellationToken,
-    delta: String,
-) -> bool {
-    if token.is_cancelled() {
-        return false;
-    }
-
-    let Some(permit) = reserve_normal_event_slot(sender, token).await else {
-        return false;
-    };
-
-    let event = {
-        let mut session = inner.session.lock().await;
-        if token.is_cancelled() {
-            return false;
-        }
-        session.record_transient_event(RuntimeJournalPayload::ReasoningOutputDelta { delta })
-    };
-
-    inner.emit_journal_batch(permit, event.clone().into());
-    true
+pub(super) struct ToolCallResponseCommit {
+    pub(super) commentary: Option<String>,
+    pub(super) media: Vec<merry_llm::ModelMedia>,
+    pub(super) calls: Vec<PendingToolCall>,
+    pub(super) reasoning: Option<String>,
 }
 
 pub(super) async fn send_model_tool_call_response_events(
@@ -117,62 +91,56 @@ pub(super) async fn send_model_tool_call_response_events(
     sender: &mpsc::Sender<RuntimeJournalEventBatch>,
     token: &CancellationToken,
     turn_id: ModelTurnId,
-    commentary: Option<String>,
-    calls: Vec<PendingToolCall>,
-    reasoning: Option<String>,
+    response: ToolCallResponseCommit,
 ) -> bool {
-    if token.is_cancelled() {
-        return false;
-    }
-
+    let staged_media = match stage_turn_media(inner, sender, token, turn_id, &response.media).await
+    {
+        Ok(staged) => staged,
+        Err(failed_sent) => return failed_sent,
+    };
     let Some(permit) = reserve_normal_event_slot(sender, token).await else {
         return false;
     };
-
+    let has_media = !staged_media.is_empty();
     let events = {
         let mut session = inner.session.lock().await;
         if token.is_cancelled() {
             return false;
         }
-        session.record_model_tool_call_response(turn_id, commentary, calls, reasoning)
+        session.record_model_tool_call_response(
+            turn_id,
+            response.commentary,
+            staged_media,
+            response.calls,
+            response.reasoning,
+        )
     };
-
     match events {
-        Ok((commentary_event, tool_event)) => {
-            let bridge_calls = match &tool_event.payload {
-                RuntimeJournalPayload::ToolCallPending { call } => {
-                    if inner
-                        .tools
-                        .registry
-                        .registered_tool(call.name())
-                        .is_some_and(|tool| tool.runner() == crate::ToolRunner::Bridge)
-                    {
-                        vec![call.clone()]
-                    } else {
-                        Vec::new()
-                    }
+        Ok(events) => {
+            let bridge_calls: Vec<_> = match events.last().map(|event| &event.payload) {
+                Some(RuntimeJournalPayload::ToolCallPending { call }) => std::slice::from_ref(call),
+                Some(RuntimeJournalPayload::ToolCallBatchPending { batch }) => batch.calls(),
+                _ => &[],
+            }
+            .iter()
+            .filter(|call| {
+                inner
+                    .tools
+                    .registry
+                    .registered_tool(call.name())
+                    .is_some_and(|tool| tool.runner() == crate::ToolRunner::Bridge)
+            })
+            .cloned()
+            .collect();
+            if let Some(batch) = RuntimeJournalEventBatch::from_events(events) {
+                if has_media {
+                    inner
+                        .emit_journal_batch_after_savepoint(permit, batch)
+                        .await;
+                } else {
+                    inner.emit_journal_batch(permit, batch);
                 }
-                RuntimeJournalPayload::ToolCallBatchPending { batch } => batch
-                    .calls()
-                    .iter()
-                    .filter(|call| {
-                        inner
-                            .tools
-                            .registry
-                            .registered_tool(call.name())
-                            .is_some_and(|tool| tool.runner() == crate::ToolRunner::Bridge)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
-            };
-            let batch = match commentary_event {
-                Some(commentary_event) => {
-                    RuntimeJournalEventBatch::pair(commentary_event, tool_event)
-                }
-                None => tool_event.into(),
-            };
-            inner.emit_journal_batch(permit, batch);
+            }
 
             if token.is_cancelled() {
                 return false;

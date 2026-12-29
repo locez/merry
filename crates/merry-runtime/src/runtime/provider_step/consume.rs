@@ -3,10 +3,9 @@
 use super::super::{
     RuntimeInner, diagnostic_from_text,
     journal_emission::{
-        RateEventDelivery, send_assistant_text_output_completed_events,
-        send_assistant_text_output_delta_event, send_model_output_rate_event,
-        send_model_tool_call_response_events, send_model_usage_updated_event,
-        send_reasoning_output_delta_event,
+        RateEventDelivery, ToolCallResponseCommit, send_assistant_text_output_completed_events,
+        send_model_output_rate_event, send_model_tool_call_response_events,
+        send_model_usage_updated_event, send_normal_event,
     },
     model_output::{
         DIAGNOSTIC_MODEL_TOOL_CALL_MIXED_OUTPUT, diagnostic_from_model_error,
@@ -23,7 +22,7 @@ use crate::{
     session::ModelTurnId,
     token_estimate::RequestTokenObservation,
 };
-use merry_core::PendingToolCall;
+use merry_core::{PendingToolCall, RuntimeJournalPayload};
 use merry_llm::{FinishReason, ModelEvent, ModelEventStream, ModelOutput, ModelRetryEvent};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -57,6 +56,7 @@ pub(super) async fn consume_model_stream(
     let mut commentary_text = String::new();
     let mut output_rate = OutputRateTracker::default();
     let mut streamed_tool_calls: Vec<PendingToolCall> = Vec::new();
+    let mut streamed_media = Vec::new();
     let mut saw_reasoning = false;
     let mut retry_wait_guard = None;
 
@@ -72,10 +72,11 @@ pub(super) async fn consume_model_stream(
         .await;
 
         let item = match item {
-            ModelStreamPoll::Item(item) => item,
+            ModelStreamPoll::Item(item) => *item,
             ModelStreamPoll::RetryScheduled => {
                 commentary_text.clear();
                 streamed_tool_calls.clear();
+                streamed_media.clear();
                 output_rate = OutputRateTracker::default();
                 saw_reasoning = false;
                 continue;
@@ -102,29 +103,31 @@ pub(super) async fn consume_model_stream(
             Some(Ok(ModelEvent::Started)) => {
                 tracing::debug!(category = "started", "runtime model stream event received");
             }
-            Some(Ok(ModelEvent::ReasoningTextDelta { delta })) => {
-                if !delta.is_empty() {
-                    if !delta.trim().is_empty() {
-                        saw_reasoning = true;
+            Some(Ok(
+                event
+                @ (ModelEvent::ReasoningTextDelta { .. } | ModelEvent::OutputTextDelta { .. }),
+            )) => {
+                let payload = match event {
+                    ModelEvent::ReasoningTextDelta { delta } if !delta.is_empty() => {
+                        saw_reasoning |= !delta.trim().is_empty();
+                        RuntimeJournalPayload::ReasoningOutputDelta { delta }
                     }
-                    if !send_reasoning_output_delta_event(inner, sender, token, delta).await {
-                        cancel_model_turn(inner, sender, turn_id).await;
-                        return false;
+                    ModelEvent::OutputTextDelta { delta } if !delta.is_empty() => {
+                        commentary_text.push_str(&delta);
+                        RuntimeJournalPayload::AssistantOutputDelta { delta }
                     }
+                    _ => continue,
+                };
+                let sent = send_normal_event(inner, sender, token, |session| {
+                    Some(session.record_transient_event(payload))
+                });
+                if !sent.await {
+                    cancel_model_turn(inner, sender, turn_id).await;
+                    return false;
                 }
             }
-            Some(Ok(ModelEvent::OutputTextDelta { delta })) => {
-                if !delta.is_empty() {
-                    tracing::trace!(
-                        category = "output_text_delta_nonempty",
-                        "runtime model stream event received"
-                    );
-                    commentary_text.push_str(&delta);
-                    if !send_assistant_text_output_delta_event(inner, sender, token, delta).await {
-                        cancel_model_turn(inner, sender, turn_id).await;
-                        return false;
-                    }
-                }
+            Some(Ok(ModelEvent::OutputMedia { media })) => {
+                streamed_media.push(media);
             }
             Some(Ok(ModelEvent::Completed { response })) => {
                 if let Some(rate) = output_rate.rate(response.usage())
@@ -173,6 +176,8 @@ pub(super) async fn consume_model_stream(
                     .reasoning()
                     .filter(|text| !text.trim().is_empty())
                     .map(str::to_owned);
+                let has_media =
+                    !streamed_media.is_empty() || response.output_media().next().is_some();
                 match response.finish_reason() {
                     FinishReason::Stop => {
                         if !streamed_tool_calls.is_empty() {
@@ -184,17 +189,26 @@ pub(super) async fn consume_model_stream(
                             return false;
                         }
 
-                        let text = match response.outputs() {
-                            [ModelOutput::Text { text }] if !text.trim().is_empty() => text,
-                            outputs => {
-                                let message = match outputs {
-                                    [ModelOutput::Text { .. }] => {
+                        let mut non_media = response
+                            .outputs()
+                            .iter()
+                            .filter(|output| !matches!(output, ModelOutput::Media { .. }));
+                        let text = match (non_media.next(), non_media.next()) {
+                            (Some(ModelOutput::Text { text }), None) if !text.trim().is_empty() => {
+                                Some(text.clone())
+                            }
+                            (None | Some(ModelOutput::Text { .. }), None) if has_media => None,
+                            pair => {
+                                let message = match pair {
+                                    (Some(ModelOutput::Text { .. }), None) => {
                                         "model stop output text must not be blank"
                                     }
-                                    [] if reasoning.is_some() || saw_reasoning => {
+                                    (None, None) if reasoning.is_some() || saw_reasoning => {
                                         "model stopped after reasoning without returning any text output"
                                     }
-                                    [] => "model stopped without returning any text output",
+                                    (None, None) => {
+                                        "model stopped without returning any text output"
+                                    }
                                     _ => "model stop output must contain exactly one text item",
                                 };
                                 let diagnostic =
@@ -204,12 +218,15 @@ pub(super) async fn consume_model_stream(
                             }
                         };
 
+                        streamed_media
+                            .extend(response.output_media().skip(streamed_media.len()).cloned());
                         if !send_assistant_text_output_completed_events(
                             inner,
                             sender,
                             token,
                             turn_id,
-                            text.clone(),
+                            text,
+                            streamed_media,
                             reasoning,
                         )
                         .await
@@ -241,10 +258,22 @@ pub(super) async fn consume_model_stream(
                                         .await;
                                     return false;
                                 }
+                                streamed_media.extend(
+                                    response.output_media().skip(streamed_media.len()).cloned(),
+                                );
                                 let commentary =
                                     tool_call_commentary_text(response.outputs(), &commentary_text);
                                 let sent = send_model_tool_call_response_events(
-                                    inner, sender, token, turn_id, commentary, calls, reasoning,
+                                    inner,
+                                    sender,
+                                    token,
+                                    turn_id,
+                                    ToolCallResponseCommit {
+                                        commentary,
+                                        media: streamed_media,
+                                        calls,
+                                        reasoning,
+                                    },
                                 )
                                 .await;
                                 if !sent {
@@ -257,32 +286,27 @@ pub(super) async fn consume_model_stream(
                         }
                         return false;
                     }
-                    FinishReason::Length => {
-                        let diagnostic = diagnostic_from_text(
-                            "model_length",
-                            "model output stopped because it reached a length limit",
-                        );
-                        fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
-                        return false;
-                    }
-                    FinishReason::Blocked => {
-                        let diagnostic = diagnostic_from_text(
-                            "model_blocked",
-                            "model output was blocked by provider safety or content policy",
-                        );
+                    FinishReason::Length | FinishReason::Blocked | FinishReason::Error => {
+                        let (code, msg) = match response.finish_reason() {
+                            FinishReason::Length => (
+                                "model_length",
+                                "model output stopped because it reached a length limit",
+                            ),
+                            FinishReason::Blocked => (
+                                "model_blocked",
+                                "model output was blocked by provider safety or content policy",
+                            ),
+                            _ => (
+                                "model_finish_error",
+                                "model output stopped because the provider reported a finish error",
+                            ),
+                        };
+                        let diagnostic = diagnostic_from_text(code, msg);
                         fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
                         return false;
                     }
                     FinishReason::Cancelled => {
                         cancel_model_turn(inner, sender, turn_id).await;
-                        return false;
-                    }
-                    FinishReason::Error => {
-                        let diagnostic = diagnostic_from_text(
-                            "model_finish_error",
-                            "model output stopped because the provider reported a finish error",
-                        );
-                        fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
                         return false;
                     }
                 }
@@ -313,6 +337,7 @@ pub(super) async fn consume_model_stream(
                     && error_kind == merry_llm::ProviderErrorKind::FileNotFound
                     && commentary_text.is_empty()
                     && streamed_tool_calls.is_empty()
+                    && streamed_media.is_empty()
                     && !saw_reasoning
                 {
                     return true;

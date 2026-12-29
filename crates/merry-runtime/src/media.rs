@@ -381,7 +381,9 @@ pub struct MediaHandle {
 
 impl MediaHandle {
     pub async fn ingest(&self, input: UserMediaInput) -> MRes<MediaSummary> {
-        Ok(ingest_media_into_runtime(&self.inner, input).await?.summary)
+        Ok(ingest_media_into_runtime(&self.inner, input, true)
+            .await?
+            .summary)
     }
     pub async fn list(&self) -> Vec<MediaSummary> {
         self.inner.session.lock().await.list_media_summaries()
@@ -411,6 +413,7 @@ impl MediaHandle {
 pub(crate) async fn ingest_media_into_runtime(
     inner: &RuntimeInner,
     input: UserMediaInput,
+    register: bool,
 ) -> MRes<StoredMediaRef> {
     let mut stored = match &input.source {
         UserMediaSource::Artifact(id) => {
@@ -453,12 +456,39 @@ pub(crate) async fn ingest_media_into_runtime(
         }
     };
     stored.summary.artifact_id = Some(ArtifactId::random());
-    inner
-        .session
-        .lock()
-        .await
-        .register_media_artifact(stored.clone());
+    if register {
+        inner
+            .session
+            .lock()
+            .await
+            .register_media_artifact(stored.clone());
+    }
     Ok(stored)
+}
+
+/// Validates and writes model-produced media blobs without mutating session state.
+pub(crate) async fn stage_model_output_media(
+    inner: &RuntimeInner,
+    items: &[ModelMedia],
+) -> MRes<Vec<StoredMediaRef>> {
+    let mut staged = Vec::with_capacity(items.len());
+    for media in items {
+        let mime = media.mime_type.clone();
+        let mut input = match &media.source {
+            ModelMediaSource::InlineBytes { bytes } => {
+                UserMediaInput::from_bytes(&media.label, mime, Arc::clone(bytes))?
+            }
+            ModelMediaSource::RemoteUrl { url } => {
+                UserMediaInput::from_remote_url(&media.label, mime, url)?
+            }
+            ModelMediaSource::ProviderFile { .. } => return Err(merr("provider_file unsupported")),
+        };
+        input.filename.clone_from(&media.filename);
+        (input.width, input.height) = (input.width.or(media.width), input.height.or(media.height));
+        (input.duration_ms, input.page_count) = (media.duration_ms, media.page_count);
+        staged.push(ingest_media_into_runtime(inner, input, false).await?);
+    }
+    Ok(staged)
 }
 
 pub(crate) async fn ingest_user_messages(
@@ -469,7 +499,7 @@ pub(crate) async fn ingest_user_messages(
     for msg in msgs {
         let mut stored = Vec::with_capacity(msg.media().len());
         for m in msg.media() {
-            stored.push(ingest_media_into_runtime(inner, m.clone()).await?);
+            stored.push(ingest_media_into_runtime(inner, m.clone(), true).await?);
         }
         out.push((msg.text().to_owned(), stored));
     }
@@ -603,14 +633,11 @@ impl ResolveCtx<'_> {
     async fn resolve_slice(
         &mut self,
         items: &[StoredMediaRef],
-        from_tool: bool,
+        demote_slot: bool,
     ) -> MRes<ResolvedMediaItem> {
         let mut out = ResolvedMediaItem::default();
         for item in items {
-            if from_tool
-                && !self.caps.input_modalities.is_empty()
-                && !self.caps.supports_tool_result_media
-            {
+            if demote_slot {
                 if let AdaptedMedia::DemoteToArtifact { note } = demote_note(item) {
                     out.notes.push(note);
                 }
@@ -699,27 +726,32 @@ pub(crate) async fn resolve_step_media(
         used_files: Vec::new(),
     };
     let mut resolved = ResolvedStepMedia::default();
+    let has_mods = !caps.input_modalities.is_empty();
     for (idx, item) in transcript.iter().enumerate() {
-        let (slice, from_tool) = match item {
+        let (slice, demote) = match item {
             TranscriptItemSnapshot::UserMessage { media, .. } if !media.is_empty() => {
                 (media.as_slice(), false)
             }
-            TranscriptItemSnapshot::ToolResult { media, .. } if !media.is_empty() => {
-                (media.as_slice(), true)
+            TranscriptItemSnapshot::AssistantText { media, .. } if !media.is_empty() => {
+                (media.as_slice(), has_mods && !caps.supports_assistant_media)
             }
+            TranscriptItemSnapshot::ToolResult { media, .. } if !media.is_empty() => (
+                media.as_slice(),
+                has_mods && !caps.supports_tool_result_media,
+            ),
             _ => continue,
         };
         resolved
             .transcript
-            .insert(idx, ctx.resolve_slice(slice, from_tool).await?);
+            .insert(idx, ctx.resolve_slice(slice, demote).await?);
     }
     for (text, media) in current {
-        let r = if media.is_empty() {
+        let item = if media.is_empty() {
             ResolvedMediaItem::default()
         } else {
             ctx.resolve_slice(media, false).await?
         };
-        resolved.current_messages.push((text.clone(), r));
+        resolved.current_messages.push((text.clone(), item));
     }
     Ok((resolved, ctx.used_files))
 }

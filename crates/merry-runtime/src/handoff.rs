@@ -162,8 +162,10 @@ fn session_has_handoff_content(session: &crate::session::SessionState) -> bool {
     session.compacted_checkpoint().is_some()
         || !session.todo_list().items().is_empty()
         || session.transcript().items().iter().any(|item| match item {
-            TranscriptItem::UserMessage { text, .. }
-            | TranscriptItem::AssistantText { text, .. } => !text.trim().is_empty(),
+            TranscriptItem::UserMessage { text, media, .. }
+            | TranscriptItem::AssistantText { text, media, .. } => {
+                !text.trim().is_empty() || !media.is_empty()
+            }
             TranscriptItem::AssistantReasoning { .. } => false,
             TranscriptItem::ToolCall { .. } | TranscriptItem::ToolResult { .. } => true,
         })
@@ -352,8 +354,10 @@ fn format_todo_checklist(items: &[TodoItem]) -> Option<String> {
 
 fn format_transcript_entry(item: &TranscriptItem) -> Option<String> {
     match item {
-        TranscriptItem::UserMessage { text, .. } | TranscriptItem::AssistantText { text, .. } => {
-            let trimmed = text.trim();
+        TranscriptItem::UserMessage { text, media, .. }
+        | TranscriptItem::AssistantText { text, media, .. } => {
+            let body = crate::session::append_media_placeholders(text.trim(), media);
+            let trimmed = body.trim();
             let role = if matches!(item, TranscriptItem::UserMessage { .. }) {
                 "User"
             } else {

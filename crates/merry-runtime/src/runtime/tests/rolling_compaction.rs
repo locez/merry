@@ -573,7 +573,7 @@ async fn assert_provider_projection_has_complete_raw_tail(
         ));
         assert!(matches!(
             &pair[1],
-            TranscriptItemSnapshot::AssistantText { text }
+            TranscriptItemSnapshot::AssistantText { text, .. }
                 if text == &assistant_output(first_global_index + index)
         ));
     }

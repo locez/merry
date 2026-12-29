@@ -1,6 +1,6 @@
 use crate::{GeminiProviderConfig, GeminiProviderError as Err, e_api, e_proto, e_req, gemini_url};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use merry_core::{ToolCallResultStatus, ToolName, media::validate_remote_http_url};
+use merry_core::{MimeType, ToolCallResultStatus, ToolName, media::validate_remote_http_url};
 use merry_llm::{
     FinishDetail, FinishReason, ModelContentPart, ModelEvent, ModelInputItem as Item, ModelMedia,
     ModelMediaSource as Src, ModelMessageRole as Role, ModelOutput, ModelOutputProgress,
@@ -245,6 +245,16 @@ fn render_gen_cfg(cfg: &GeminiProviderConfig, req: &ModelRequest) -> Result<Opti
             m.insert("responseJsonSchema".into(), s);
         }
     }
+    if let Some(om) = req.generation().output_modalities() {
+        let ms = [(om.text, "TEXT"), (om.image, "IMAGE"), (om.audio, "AUDIO")];
+        let mods: Vec<_> = ms
+            .into_iter()
+            .filter_map(|(on, s)| on.then_some(s))
+            .collect();
+        if !mods.is_empty() {
+            m.insert("responseModalities".into(), json!(mods));
+        }
+    }
     let budget = cfg.thinking_budget().or_else(|| {
         let eff = req.generation().reasoning_effort()?.as_str().trim();
         match eff.to_ascii_lowercase().as_str() {
@@ -351,6 +361,7 @@ impl ThoughtSignatureCache {
 #[derive(Debug, Default)]
 pub(crate) struct GeminiStreamOutcome {
     text: String,
+    media: Vec<ModelMedia>,
     calls: Vec<ModelToolCall>,
     finish: Option<(FinishReason, Option<FinishDetail>)>,
     usage: Option<Usage>,
@@ -366,6 +377,7 @@ impl GeminiStreamOutcome {
         if !self.text.is_empty() {
             out.push(ModelOutput::text(&self.text));
         }
+        out.extend(self.media.drain(..).map(ModelOutput::media));
         out.extend(self.calls.drain(..).map(ModelOutput::tool_call));
         Ok(ModelResponse::new(out, reason, self.usage).with_finish_detail(detail))
     }
@@ -421,6 +433,25 @@ impl GeminiStreamParser {
                     out.text.push_str(t);
                     events.push(ModelEvent::OutputTextDelta { delta: t.into() });
                 }
+            }
+            if let Some(inline) = part.get("inlineData").filter(|v| !v.is_null()) {
+                let (Some(mime_str), Some(encoded)) =
+                    (inline["mimeType"].as_str(), inline["data"].as_str())
+                else {
+                    return Err(e_proto("inlineData missing mimeType or data"));
+                };
+                let max_bytes = crate::MAX_INLINE_BYTES as usize;
+                let bytes = (encoded.len() <= max_bytes.div_ceil(3) * 4)
+                    .then(|| STANDARD.decode(encoded).map_err(e_proto))
+                    .transpose()?
+                    .filter(|decoded| decoded.len() <= max_bytes)
+                    .ok_or_else(|| e_proto("Gemini inlineData exceeds 20 MiB"))?;
+                let mime = MimeType::new(mime_str).map_err(e_proto)?;
+                let idx = out.media.len() + 1;
+                let label = format!("generated-{idx}.{}", mime.file_extension());
+                let media = ModelMedia::inline_bytes(mime, &label, bytes).map_err(e_proto)?;
+                out.media.push(media.clone());
+                events.push(ModelEvent::OutputMedia { media });
             }
             let fc = &part["functionCall"];
             if fc.is_null() {

@@ -13,9 +13,9 @@ use crate::{
 };
 use merry_core::{PendingToolCall, ToolCallResult, ToolCallResultStatus, ToolOutput, ToolSpec};
 use merry_llm::{
-    GenerationConfig, ModelContent, ModelInputItem, ModelMedia, ModelMessage, ModelMessageRole,
-    ModelName, ModelReasoning, ModelRequest, ModelResponseFormat, ModelToolCall, ModelToolCallId,
-    ModelToolResult, ModelToolResultContent, ToolArguments,
+    GenerationConfig, ModelContent, ModelContentPart, ModelInputItem, ModelMedia, ModelMessage,
+    ModelMessageRole, ModelName, ModelReasoning, ModelRequest, ModelResponseFormat, ModelToolCall,
+    ModelToolCallId, ModelToolResult, ModelToolResultContent, ToolArguments,
 };
 use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
@@ -456,20 +456,33 @@ fn model_input_from_transcript_snapshot(
     resolved: Option<&ResolvedMediaItem>,
 ) -> Result<ModelInputItem, merry_llm::ModelError> {
     match snapshot {
-        TranscriptItemSnapshot::UserMessage { text, media, .. } => {
+        TranscriptItemSnapshot::UserMessage { text, media, .. }
+        | TranscriptItemSnapshot::AssistantText { text, media } => {
+            let role = if matches!(snapshot, TranscriptItemSnapshot::UserMessage { .. }) {
+                ModelMessageRole::User
+            } else {
+                ModelMessageRole::Assistant
+            };
             let (full_text, model_media) = match resolved {
-                Some(r) => (append_notes(text, &r.notes), r.media.clone()),
+                Some(item) => (append_notes(text, &item.notes), item.media.clone()),
                 None => (text.clone(), sync_model_media(media)?),
             };
-            let content = ModelContent::user_with_media(&full_text, model_media)?;
-            Ok(ModelInputItem::Message(ModelMessage::new(
-                ModelMessageRole::User,
-                content,
-            )?))
+            let content = if role == ModelMessageRole::User {
+                ModelContent::user_with_media(&full_text, model_media)?
+            } else if model_media.is_empty() {
+                ModelContent::text(&full_text)?
+            } else {
+                let tail = (!full_text.trim().is_empty())
+                    .then_some(ModelContentPart::Text { text: full_text });
+                let parts = model_media
+                    .into_iter()
+                    .map(|media| ModelContentPart::Media { media })
+                    .chain(tail)
+                    .collect();
+                ModelContent::from_parts(parts)?
+            };
+            Ok(ModelInputItem::Message(ModelMessage::new(role, content)?))
         }
-        TranscriptItemSnapshot::AssistantText { text } => Ok(ModelInputItem::Message(
-            ModelMessage::new(ModelMessageRole::Assistant, ModelContent::text(text)?)?,
-        )),
         TranscriptItemSnapshot::AssistantReasoning { text } => {
             Ok(ModelInputItem::Reasoning(ModelReasoning::new(text)?))
         }

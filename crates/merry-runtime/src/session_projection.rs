@@ -44,7 +44,7 @@ impl From<TranscriptItemSnapshot> for SessionTranscriptItem {
                     })
                     .collect(),
             },
-            TranscriptItemSnapshot::AssistantText { text } => Self::AssistantText { text },
+            TranscriptItemSnapshot::AssistantText { text, .. } => Self::AssistantText { text },
             TranscriptItemSnapshot::AssistantReasoning { text } => {
                 Self::AssistantReasoning { text }
             }

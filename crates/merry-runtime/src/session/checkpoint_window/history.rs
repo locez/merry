@@ -198,9 +198,11 @@ impl SessionState {
                         reference: history_checkpoint_ref(*id, CheckpointSourceKind::UserMessage)?,
                     });
                 }
-                TranscriptItem::AssistantText { id, text, .. } => {
+                TranscriptItem::AssistantText {
+                    id, text, media, ..
+                } => {
                     items.push(CompactionHistoryRecord {
-                        item: CompactionHistoryItem::assistant(id.as_u64(), text),
+                        item: CompactionHistoryItem::assistant(id.as_u64(), text, media),
                         reference: history_checkpoint_ref(
                             *id,
                             CheckpointSourceKind::AssistantMessage,

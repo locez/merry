@@ -1,10 +1,14 @@
 use super::wire::{ChatChunk, ChatStreamError, ChatUsage};
-use crate::{OpenAiProviderError, siwc_error::openai_error_kind_from_metadata};
-use merry_core::ToolName;
+use crate::{
+    OpenAiProviderError,
+    image::{finish_output_media, push_b64_chunk},
+    siwc_error::openai_error_kind_from_metadata,
+};
+use merry_core::{MediaKind, ToolName};
 use merry_llm::{
-    FinishReason, ModelEvent, ModelOutput, ModelOutputProgress, ModelResponse, ModelToolCall,
-    ModelToolCallId, OutputProgressTracker, ProviderErrorKind, StreamOutputKind, ToolArguments,
-    Usage,
+    FinishReason, ModelEvent, ModelMedia, ModelOutput, ModelOutputProgress, ModelResponse,
+    ModelToolCall, ModelToolCallId, OutputProgressTracker, ProviderErrorKind, StreamOutputKind,
+    ToolArguments, Usage,
     provider_support::{
         bounded_provider_error_message, bounded_provider_metadata, classify_http_status_code,
         extract_retry_after_from_json_value,
@@ -13,11 +17,16 @@ use merry_llm::{
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+#[derive(Default)]
 pub(crate) struct ChatStreamParser {
     aggregate_text: String,
     aggregate_reasoning: String,
     tool_buffers: BTreeMap<u64, ChatToolBuffer>,
     tool_calls: Vec<ModelToolCall>,
+    audio_b64: Vec<u8>,
+    audio_bytes: Vec<u8>,
+    audio_format: Option<String>,
+    media: Vec<ModelMedia>,
     finish_reason: Option<FinishReason>,
     usage: Option<Usage>,
     completed: bool,
@@ -26,16 +35,7 @@ pub(crate) struct ChatStreamParser {
 
 impl ChatStreamParser {
     pub(crate) fn new() -> Self {
-        Self {
-            aggregate_text: String::new(),
-            aggregate_reasoning: String::new(),
-            tool_buffers: BTreeMap::new(),
-            tool_calls: Vec::new(),
-            finish_reason: None,
-            usage: None,
-            completed: false,
-            output: OutputProgressTracker::default(),
-        }
+        Self::default()
     }
 
     #[cfg(test)]
@@ -144,13 +144,25 @@ impl ChatStreamParser {
             self.aggregate_reasoning.push_str(&reasoning);
             events.push(ModelEvent::ReasoningTextDelta { delta: reasoning });
         }
-        if let Some(content) = choice.delta.content
-            && !content.is_empty()
+        let audio = choice.delta.audio;
+        let transcript = audio.as_ref().and_then(|delta| delta.transcript.as_deref());
+        for text in [choice.delta.content.as_deref(), transcript]
+            .into_iter()
+            .flatten()
+            .filter(|text| !text.is_empty())
         {
             self.output
-                .observe(StreamOutputKind::Content, &content, received_at);
-            self.aggregate_text.push_str(&content);
-            events.push(ModelEvent::OutputTextDelta { delta: content });
+                .observe(StreamOutputKind::Content, text, received_at);
+            self.aggregate_text.push_str(text);
+            events.push(ModelEvent::OutputTextDelta { delta: text.into() });
+        }
+        if let Some(audio_delta) = audio {
+            if let Some(format) = audio_delta.format.filter(|s| !s.trim().is_empty()) {
+                self.audio_format = Some(format);
+            }
+            if let Some(chunk) = audio_delta.data {
+                push_b64_chunk(&mut self.audio_b64, &mut self.audio_bytes, &chunk)?;
+            }
         }
         for delta in choice.delta.tool_calls {
             if let Some(function) = delta.function.as_ref() {
@@ -191,6 +203,17 @@ impl ChatStreamParser {
                     "Chat Completions finished without tool_calls but left tool deltas pending",
                 ));
             }
+            if !self.audio_b64.is_empty() || !self.audio_bytes.is_empty() {
+                if !self.audio_b64.is_empty() {
+                    return Err(OpenAiProviderError::protocol("invalid base64 length"));
+                }
+                let fmt = self.audio_format.as_deref();
+                let bytes = std::mem::take(&mut self.audio_bytes);
+                let idx = self.media.len() + 1;
+                let media = finish_output_media(fmt, MediaKind::Audio, idx, bytes, "")?;
+                self.media.push(media.clone());
+                events.push(ModelEvent::OutputMedia { media });
+            }
             self.finish_reason = Some(reason);
         }
 
@@ -211,6 +234,7 @@ impl ChatStreamParser {
         if !self.aggregate_text.is_empty() {
             outputs.push(ModelOutput::text(&self.aggregate_text));
         }
+        outputs.extend(self.media.iter().cloned().map(ModelOutput::media));
         outputs.extend(self.tool_calls.iter().cloned().map(ModelOutput::tool_call));
         Ok(
             ModelResponse::new(outputs, finish_reason, self.usage).with_reasoning(
@@ -376,20 +400,24 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
+    fn parse_chat_events(lines: &[&str]) -> Result<Vec<ModelEvent>, OpenAiProviderError> {
+        let (mut parser, mut events) = (ChatStreamParser::new(), Vec::new());
+        for raw in lines {
+            events.extend(parser.parse_sse_line(raw)?);
+        }
+        parser.finish()?;
+        Ok(events)
+    }
+
     #[test]
     fn parses_interleaved_tool_calls_and_usage_in_call_order() {
-        let mut parser = ChatStreamParser::new();
         let lines = [
             r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call-2","function":{"name":"search","arguments":"{\"query\":\"b\"}"}},{"index":0,"id":"call-1","function":{"name":"search","arguments":"{\"query\":\"a\"}"}}]},"finish_reason":null}],"usage":null}"#,
             r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":null}"#,
             r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#,
             "data: [DONE]",
         ];
-        let mut events = Vec::new();
-        for line in lines {
-            events.extend(parser.parse_sse_line(line).expect("line should parse"));
-        }
-        parser.finish().expect("stream should finish");
+        let events = parse_chat_events(&lines).expect("stream should finish");
 
         let ids = events
             .iter()
@@ -412,7 +440,6 @@ mod tests {
 
     #[test]
     fn aggregates_reasoning_for_continuation_replay() {
-        let mut parser = ChatStreamParser::new();
         let lines = [
             r#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"Inspect "},"finish_reason":null}]}"#,
             r#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"the notes."},"finish_reason":null}]}"#,
@@ -420,11 +447,7 @@ mod tests {
             r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
             "data: [DONE]",
         ];
-        let mut events = Vec::new();
-        for line in lines {
-            events.extend(parser.parse_sse_line(line).expect("line should parse"));
-        }
-        parser.finish().expect("stream should finish");
+        let events = parse_chat_events(&lines).expect("stream should finish");
 
         let completed = events
             .iter()
@@ -445,23 +468,12 @@ mod tests {
 
     #[test]
     fn recovers_literal_controls_in_nested_tool_arguments() {
-        let mut parser = ChatStreamParser::new();
         let lines = [
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-control-chars\",\"function\":{\"name\":\"run_process\",\"arguments\":\"{\\\"command\\\":\\\"printf 'line one\\nline two\\tvalue'\\\"}\"}}]},\"finish_reason\":null}],\"usage\":null}",
             r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":null}"#,
             "data: [DONE]",
         ];
-
-        let mut events = Vec::new();
-        for line in lines {
-            events.extend(
-                parser
-                    .parse_sse_line(line)
-                    .expect("nested controls should recover"),
-            );
-        }
-        parser.finish().expect("stream should finish");
-
+        let events = parse_chat_events(&lines).expect("nested controls should recover");
         let call = events
             .iter()
             .find_map(|event| match event {
@@ -479,17 +491,12 @@ mod tests {
 
     #[test]
     fn parses_tool_call_without_argument_fragments_as_empty_object() {
-        let mut parser = ChatStreamParser::new();
         let lines = [
             r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-empty","function":{"name":"list_items"}}]},"finish_reason":null}]}"#,
             r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
             "data: [DONE]",
         ];
-        let mut events = Vec::new();
-        for line in lines {
-            events.extend(parser.parse_sse_line(line).expect("line should parse"));
-        }
-
+        let events = parse_chat_events(&lines).expect("stream should finish");
         let call = events.iter().find_map(|event| match event {
             ModelEvent::ToolCallRequested { call } => Some(call),
             _ => None,
@@ -500,24 +507,17 @@ mod tests {
                 .as_object()
                 .is_empty()
         );
-        parser.finish().expect("stream should finish");
     }
 
     #[test]
     fn treats_null_delta_and_arrays_as_empty() {
-        let mut parser = ChatStreamParser::new();
         let lines = [
             r#"data: {"choices":null,"usage":null}"#,
             r#"data: {"choices":[{"index":0,"delta":null,"finish_reason":null}],"usage":null}"#,
             r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"done","tool_calls":null},"finish_reason":"stop"}],"usage":null}"#,
             "data: [DONE]",
         ];
-        let mut events = Vec::new();
-        for line in lines {
-            events.extend(parser.parse_sse_line(line).expect("line should parse"));
-        }
-        parser.finish().expect("stream should finish");
-
+        let events = parse_chat_events(&lines).expect("stream should finish");
         let completed = events
             .iter()
             .find_map(|event| match event {
@@ -582,6 +582,43 @@ mod tests {
                 expected_retry_after,
                 "for line: {line}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_chunked_delta_audio_pcm16_fallback_and_rejects_malformed_or_oversized() {
+        let line = |body: &str| {
+            format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"audio\":{{{body}}}}},\"finish_reason\":null}}]}}"
+            )
+        };
+        let stop = r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+        let c1 = line(r#""data":"UklGRg==","transcript":"Hi ""#);
+        let c2 = line(r#""data":"BAAAAFdBVkU=","transcript":"there""#);
+        let wav = parse_chat_events(&[&c1, &c2, stop, "data: [DONE]"]).expect("WAV parses");
+        assert!(matches!(&wav[2], ModelEvent::OutputMedia { media }
+            if media.mime_type.as_str() == "audio/wav"
+            && matches!(&media.source, merry_llm::ModelMediaSource::InlineBytes { bytes }
+                if bytes.as_ref() == b"RIFF\x04\0\0\0WAVE")));
+        assert!(matches!(&wav[3], ModelEvent::Completed { response }
+            if response.output_media().count() == 1
+            && response.outputs().iter().any(|o| matches!(o, ModelOutput::Text { text } if text == "Hi there"))));
+        // OpenAI stream:true omits audio.format and emits raw PCM16 without a WAV header.
+        let pcm =
+            parse_chat_events(&[&line(r#""data":"AQIDBA==""#), stop, "data: [DONE]"]).unwrap();
+        assert!(
+            matches!(&pcm[0], ModelEvent::OutputMedia { media } if media.mime_type.as_str() == "audio/pcm")
+        );
+        let bad_utf8 = line("\"data\":\"AAA\u{00e9}\"");
+        let bad_wav = line(r#""data":"AQIDBA==","format":"wav""#);
+        let big = line(&format!("\"data\":\"{}\"", "A".repeat(15_000_000)));
+        for (seq, expected) in [
+            (vec![bad_utf8.as_str()], "non-ASCII"),
+            (vec![bad_wav.as_str(), stop], "magic"),
+            (vec![big.as_str(), big.as_str()], "20 MiB"),
+        ] {
+            let err = parse_chat_events(&seq).expect_err("invalid audio stream must fail");
+            assert!(err.to_string().contains(expected), "got {err}");
         }
     }
 }

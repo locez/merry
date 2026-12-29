@@ -109,9 +109,10 @@ impl SessionState {
         &mut self,
         turn_id: ModelTurnId,
         commentary: Option<String>,
+        media: Vec<crate::StoredMediaRef>,
         calls: Vec<PendingToolCall>,
         reasoning: Option<String>,
-    ) -> Result<(Option<RuntimeJournalEvent>, RuntimeJournalEvent), ErrorInfo> {
+    ) -> Result<Vec<RuntimeJournalEvent>, ErrorInfo> {
         let tool_payload = if calls.len() == 1 {
             RuntimeJournalPayload::ToolCallPending {
                 call: calls[0].clone(),
@@ -146,9 +147,10 @@ impl SessionState {
                 .push_assistant_reasoning(turn_id, reasoning.into())
                 .map_err(|error| tool_response_diagnostic("assistant_reasoning_record", error))?;
         }
-        if let Some(text) = commentary.as_deref() {
+        if commentary.is_some() || !media.is_empty() {
+            let text = commentary.as_deref().unwrap_or_default();
             transcript
-                .push_assistant_text(turn_id, text.into())
+                .push_assistant_text(turn_id, text.into(), media.clone())
                 .map_err(|error| tool_response_diagnostic("assistant_output_record", error))?;
         }
         for call in &calls {
@@ -162,10 +164,13 @@ impl SessionState {
 
         self.transcript = transcript;
         self.pending_tool_calls.extend(calls);
-        let commentary_event = commentary
-            .map(|text| self.record_event(RuntimeJournalPayload::AssistantOutputRecorded { text }));
-        let tool_event = self.record_event(tool_payload);
-        Ok((commentary_event, tool_event))
+        let mut events = Vec::with_capacity(media.len() + 2);
+        self.record_assistant_media_events(media, &mut events);
+        if let Some(text) = commentary {
+            events.push(self.record_event(RuntimeJournalPayload::AssistantOutputRecorded { text }));
+        }
+        events.push(self.record_event(tool_payload));
+        Ok(events)
     }
 
     pub(crate) fn record_bridge_tool_call_requested(

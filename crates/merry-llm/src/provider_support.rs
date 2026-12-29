@@ -392,11 +392,30 @@ pub const fn model_event_category(event: &ModelEvent) -> &'static str {
     match event {
         ModelEvent::Started => "started",
         ModelEvent::OutputTextDelta { .. } => "output_text_delta",
+        ModelEvent::OutputMedia { .. } => "output_media",
         ModelEvent::ReasoningTextDelta { .. } => "reasoning_text_delta",
         ModelEvent::OutputProgress { .. } => "output_progress",
         ModelEvent::ToolCallRequested { .. } => "tool_call_requested",
         ModelEvent::Completed { .. } => "completed",
     }
+}
+
+/// Flattens assistant media parts into compact text references for providers
+/// whose wire protocol forbids media blocks on assistant messages.
+#[must_use]
+pub fn render_assistant_media_fallback_text(content: &crate::ModelContent) -> String {
+    content
+        .parts()
+        .iter()
+        .map(|part| match part {
+            crate::ModelContentPart::Text { text } => text.clone(),
+            crate::ModelContentPart::Media { media } => format!(
+                "[Assistant media: {} ({}, {} bytes)]",
+                media.label, media.mime_type, media.byte_len
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Failure modes for [`read_bounded_exact`].

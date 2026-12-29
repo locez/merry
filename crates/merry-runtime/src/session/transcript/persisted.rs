@@ -36,6 +36,7 @@ pub(crate) enum PersistedTranscriptItem {
         id: u64,
         model_turn_id: ModelTurnId,
         text: String,
+        media: Vec<StoredMediaRef>,
     },
     AssistantReasoning {
         id: u64,
@@ -105,10 +106,12 @@ impl From<&TranscriptItem> for PersistedTranscriptItem {
                 id,
                 model_turn_id,
                 text,
+                media,
             } => Self::AssistantText {
                 id: id.as_u64(),
                 model_turn_id: *model_turn_id,
                 text: text.to_string(),
+                media: media.clone(),
             },
             TranscriptItem::AssistantReasoning {
                 id,
@@ -174,10 +177,12 @@ impl TryFrom<PersistedTranscriptItem> for TranscriptItem {
                 id,
                 model_turn_id,
                 text,
+                media,
             } => Self::AssistantText {
                 id: TranscriptItemId::new(id),
                 model_turn_id,
                 text: text.into(),
+                media,
             },
             PersistedTranscriptItem::AssistantReasoning {
                 id,

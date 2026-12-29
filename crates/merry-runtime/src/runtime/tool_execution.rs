@@ -508,7 +508,7 @@ pub(super) async fn execute_tool_call_with_active_permit(
     if !content.media().is_empty() {
         let mut ingested = Vec::with_capacity(content.media().len());
         for item in content.media().to_vec() {
-            let s = crate::media::ingest_media_into_runtime(inner, item)
+            let s = crate::media::ingest_media_into_runtime(inner, item, true)
                 .await?
                 .summary;
             let id = s.artifact_id.expect("ingested media has artifact_id");

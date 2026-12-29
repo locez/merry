@@ -53,7 +53,7 @@ pub(super) fn pending_tool_calls_from_outputs(
         .iter()
         .filter_map(|output| match output {
             ModelOutput::ToolCall { call } => Some(call),
-            ModelOutput::Text { .. } => None,
+            ModelOutput::Text { .. } | ModelOutput::Media { .. } => None,
         })
         .map(pending_tool_call_from_model)
         .collect::<Result<Vec<_>, _>>()?;

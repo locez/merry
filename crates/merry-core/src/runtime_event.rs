@@ -1,9 +1,9 @@
 //! Public runtime event contract for SDK/UI consumers.
 
 use crate::{
-    ErrorInfo, PendingToolCall, PendingToolCallBatch, PlanDocument, PlanId, PlanModeState,
-    PlanReviewDecision, SessionId, SessionUsage, SubagentId, SubagentTaskId, TodoItem, ToolCallId,
-    ToolCallResult,
+    ErrorInfo, MediaSummary, PendingToolCall, PendingToolCallBatch, PlanDocument, PlanId,
+    PlanModeState, PlanReviewDecision, SessionId, SessionUsage, SubagentId, SubagentTaskId,
+    TodoItem, ToolCallId, ToolCallResult,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,11 @@ pub enum RuntimeEvent {
     /// The assistant produced user-facing text.
     AssistantMessage {
         text: String,
+        source: RuntimeEventSource,
+    },
+    /// The assistant produced a durably stored multimedia artifact (metadata only; no raw bytes).
+    AssistantMediaProduced {
+        media: MediaSummary,
         source: RuntimeEventSource,
     },
     /// Incremental assistant text from the active model stream.

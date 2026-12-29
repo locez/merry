@@ -94,6 +94,8 @@ pub(super) enum JournalItem {
         id: u64,
         model_turn_id: ModelTurnId,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<StoredMediaRef>,
     },
     AssistantReasoning {
         id: u64,
@@ -302,6 +304,7 @@ pub(super) fn collect_journal_media_keys(bytes: &[u8]) -> std::collections::BTre
             let (images, media) = match item {
                 JournalItem::UserMessage { images, media, .. }
                 | JournalItem::ToolResult { images, media, .. } => (images, media),
+                JournalItem::AssistantText { media, .. } => (Vec::new(), media),
                 _ => continue,
             };
             for image in images {

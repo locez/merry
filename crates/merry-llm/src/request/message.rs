@@ -34,9 +34,9 @@ impl ModelMessage {
         if !content.has_media() {
             validate_text("ModelMessage content", content.as_text())?;
         }
-        if role != ModelMessageRole::User && content.has_media() {
+        if role == ModelMessageRole::System && content.has_media() {
             return Err(ModelError::invalid_request(
-                "ModelMessage media content is allowed only for the user role",
+                "ModelMessage media content is allowed only for user and assistant roles",
             ));
         }
         Ok(Self { role, content })

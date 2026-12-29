@@ -1,7 +1,8 @@
 use crate::assert_json_round_trip;
 use merry_core::{
-    AgentRunState, ErrorInfo, QueuedInputView, QueuedInputsView, RuntimeEvent, RuntimeEventSource,
-    RuntimeJournalEvent, RuntimeJournalPayload, SessionId, ToolCallId,
+    AgentRunState, ArtifactId, ErrorInfo, MediaSummary, QueuedInputView, QueuedInputsView,
+    RuntimeEvent, RuntimeEventSource, RuntimeJournalEvent, RuntimeJournalPayload, SessionId,
+    ToolCallId,
 };
 use serde_json::json;
 
@@ -233,6 +234,18 @@ fn runtime_event_uses_stable_snake_case_tags_and_round_trips() {
         }))
         .is_err()
     );
+
+    let raw = json!({
+        "artifact_id": ArtifactId::random(), "kind": "image", "mime_type": "image/png",
+        "label": "generated-1.png", "byte_len": 64, "sha256": "a".repeat(64)
+    });
+    let media: MediaSummary = serde_json::from_value(raw).unwrap();
+    let source = RuntimeEventSource::new(SessionId::new("session-1").unwrap(), 12);
+    let media_ev = RuntimeEvent::AssistantMediaProduced { media, source };
+    let val = serde_json::to_value(&media_ev).unwrap();
+    assert_eq!(val["type"], "assistant_media_produced");
+    assert!(val["media"].get("bytes").is_none());
+    assert_json_round_trip(&media_ev);
 }
 
 #[test]

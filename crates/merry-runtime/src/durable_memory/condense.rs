@@ -175,7 +175,8 @@ fn render_item(
             stats.user_text_trimmed |= trimmed;
             serde_json::json!({"role": "user", "text": text})
         }
-        TranscriptItemSnapshot::AssistantText { text } => {
+        TranscriptItemSnapshot::AssistantText { text, media } => {
+            stats.images_dropped |= !media.is_empty();
             let (text, _) = bounded(text, ASSISTANT_TEXT_MAX);
             serde_json::json!({"role": "assistant", "text": text})
         }

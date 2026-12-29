@@ -57,22 +57,27 @@ fn renders_system_tool_batches_results_and_output_limit() {
 
 #[test]
 fn renders_user_png_as_ordered_anthropic_image_content() {
-    let content = ModelContent::user_with_media(
-        "inspect [Image #1]",
-        vec![
-            ModelMedia::png(
-                "[Image #1]",
-                Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 42]),
-                1,
-                1,
-            )
-            .expect("valid image"),
-        ],
+    let img = ModelMedia::png(
+        "[Image #1]",
+        Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 42]),
+        1,
+        1,
     )
-    .expect("valid image content");
+    .expect("valid image");
+    let content = ModelContent::user_with_media("inspect [Image #1]", vec![img.clone()])
+        .expect("valid image content");
+    let assistant_parts = vec![ModelContentPart::Media { media: img }];
+    let assistant = ModelMessage::new(
+        ModelMessageRole::Assistant,
+        ModelContent::from_parts(assistant_parts).expect("valid assistant media"),
+    )
+    .expect("valid assistant message");
     let request = ModelRequest::new(
         ModelName::new("claude-image-test").expect("valid model"),
-        vec![ModelMessage::new(ModelMessageRole::User, content).expect("valid user message")],
+        vec![
+            ModelMessage::new(ModelMessageRole::User, content).expect("valid user message"),
+            assistant,
+        ],
         Vec::new(),
         GenerationConfig::default(),
     )
@@ -88,6 +93,11 @@ fn renders_user_png_as_ordered_anthropic_image_content() {
             {"type": "text", "text": "</image>"},
             {"type": "text", "text": "inspect [Image #1]"}
         ])
+    );
+    assert_eq!(rendered["messages"][1]["role"], "assistant");
+    assert_eq!(
+        rendered["messages"][1]["content"],
+        json!([{"type": "text", "text": "[Assistant media: [Image #1] (image/png, 9 bytes)]", "cache_control": {"type": "ephemeral"}}])
     );
 }
 

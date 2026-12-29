@@ -91,7 +91,7 @@ fn terminal_model_turn_rejects_reclose_reabort_and_new_output() {
         Err(RuntimeError::InvalidModelTurnTransition { .. })
     ));
     assert!(matches!(
-        transcript.push_assistant_text(completed, "late-assistant".into()),
+        transcript.push_assistant_text(completed, "late-assistant".into(), Vec::new()),
         Err(RuntimeError::InvalidModelTurnTransition { .. })
     ));
 
@@ -414,6 +414,7 @@ fn provider_transcript_projection_skips_blank_assistant_items_and_compiles() {
         .record_model_tool_call_response(
             turn1,
             Some(" \n\n ".to_owned()),
+            Vec::new(),
             vec![call.clone()],
             Some("turn 1 thought".to_owned()),
         )
@@ -455,7 +456,7 @@ fn provider_transcript_projection_skips_blank_assistant_items_and_compiles() {
 
     let snapshot = session.provider_transcript_snapshot();
     assert!(snapshot.iter().all(|item| match item {
-        TranscriptItemSnapshot::AssistantText { text } => !text.trim().is_empty(),
+        TranscriptItemSnapshot::AssistantText { text, .. } => !text.trim().is_empty(),
         TranscriptItemSnapshot::AssistantReasoning { text } => text == "turn 1 thought",
         _ => true,
     }));
@@ -465,7 +466,7 @@ fn provider_transcript_projection_skips_blank_assistant_items_and_compiles() {
     )));
     assert!(snapshot.iter().any(|item| matches!(
         item,
-        TranscriptItemSnapshot::AssistantText { text } if text == "final answer"
+        TranscriptItemSnapshot::AssistantText { text, .. } if text == "final answer"
     )));
 
     let context = ContextCompiler::new()

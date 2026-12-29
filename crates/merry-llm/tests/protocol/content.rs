@@ -135,25 +135,24 @@ fn model_image_rejects_invalid_normalized_png_values() {
 }
 
 #[test]
-fn model_message_allows_images_only_for_user_role() {
-    for role in [ModelMessageRole::System, ModelMessageRole::Assistant] {
-        let content = ModelContent::user_with_media(
-            "inspect [Image #1]",
-            vec![
-                ModelMedia::png(
-                    "[Image #1]",
-                    Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]),
-                    1,
-                    1,
-                )
-                .expect("valid image"),
-            ],
-        )
-        .expect("valid multimodal content");
-
-        let error = ModelMessage::new(role, content).expect_err("role should reject image input");
-        assert!(error.to_string().contains("user role"));
-    }
+fn model_message_allows_media_for_user_and_assistant_only() {
+    let content = ModelContent::user_with_media(
+        "inspect [Image #1]",
+        vec![
+            ModelMedia::png(
+                "[Image #1]",
+                Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]),
+                1,
+                1,
+            )
+            .expect("valid image"),
+        ],
+    )
+    .expect("valid multimodal content");
+    let err = ModelMessage::new(ModelMessageRole::System, content.clone())
+        .expect_err("system role should reject media input");
+    assert!(err.to_string().contains("user and assistant roles"));
+    assert!(ModelMessage::new(ModelMessageRole::Assistant, content).is_ok());
     let media_only = ModelContent::user_with_media(
         "  ",
         vec![
@@ -167,7 +166,8 @@ fn model_message_allows_images_only_for_user_role() {
         ],
     )
     .expect("media-only content");
-    assert!(ModelMessage::new(ModelMessageRole::User, media_only).is_ok());
+    assert!(ModelMessage::new(ModelMessageRole::User, media_only.clone()).is_ok());
+    assert!(ModelMessage::new(ModelMessageRole::Assistant, media_only).is_ok());
 }
 
 #[test]

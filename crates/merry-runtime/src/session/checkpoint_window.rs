@@ -728,9 +728,13 @@ fn hash_transcript(transcript: &Transcript, hash: &mut u64) -> Result<(), Runtim
                     }],
                 );
             }
-            TranscriptItem::AssistantText { text, .. } => {
+            TranscriptItem::AssistantText { text, media, .. } => {
                 fnv_update(hash, &[2]);
                 fnv_update(hash, text.as_bytes());
+                for item in media {
+                    fnv_update(hash, item.summary.sha256.as_bytes());
+                    fnv_u64(hash, item.summary.byte_len);
+                }
             }
             TranscriptItem::AssistantReasoning { text, .. } => {
                 fnv_update(hash, &[5]);

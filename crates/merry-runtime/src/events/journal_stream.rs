@@ -44,10 +44,6 @@ enum RuntimeJournalEventBatchKind {
 }
 
 impl RuntimeJournalEventBatch {
-    pub(crate) fn pair(first: RuntimeJournalEvent, second: RuntimeJournalEvent) -> Self {
-        Self(RuntimeJournalEventBatchKind::Multiple(vec![first, second]))
-    }
-
     pub(crate) fn from_events(mut events: Vec<RuntimeJournalEvent>) -> Option<Self> {
         match events.len() {
             0 => None,

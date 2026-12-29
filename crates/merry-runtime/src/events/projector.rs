@@ -94,6 +94,9 @@ impl RuntimeEventProjector {
             RuntimeJournalPayload::AssistantOutputRecorded { text } => {
                 Ok(Some(RuntimeEvent::AssistantMessage { text, source }))
             }
+            RuntimeJournalPayload::AssistantMediaProduced { media } => {
+                Ok(Some(RuntimeEvent::AssistantMediaProduced { media, source }))
+            }
             RuntimeJournalPayload::ToolCallPending { call }
             | RuntimeJournalPayload::BridgeToolCallRequested { call } => {
                 let inserted = self.started_tool_calls.insert(call.id().clone());

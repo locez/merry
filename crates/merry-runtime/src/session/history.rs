@@ -40,6 +40,7 @@ pub(super) enum CompactionHistoryItemKind<'a> {
     },
     Assistant {
         text: &'a str,
+        media: &'a [StoredMediaRef],
     },
     ToolExchange {
         call: &'a PendingToolCall,
@@ -70,10 +71,10 @@ impl<'a> CompactionHistoryItem<'a> {
         }
     }
 
-    pub(super) fn assistant(history_id: u64, text: &'a str) -> Self {
+    pub(super) fn assistant(history_id: u64, text: &'a str, media: &'a [StoredMediaRef]) -> Self {
         Self {
             history_id,
-            kind: CompactionHistoryItemKind::Assistant { text },
+            kind: CompactionHistoryItemKind::Assistant { text, media },
         }
     }
 
@@ -109,11 +110,13 @@ impl<'a> CompactionHistoryItem<'a> {
                 ref_id.to_owned(),
                 append_media_placeholders(text, media),
             ),
-            CompactionHistoryItemKind::Assistant { text } => CitationCompactionTurnItem::assistant(
-                self.history_id,
-                ref_id.to_owned(),
-                (*text).to_owned(),
-            ),
+            CompactionHistoryItemKind::Assistant { text, media } => {
+                CitationCompactionTurnItem::assistant(
+                    self.history_id,
+                    ref_id.to_owned(),
+                    append_media_placeholders(text, media),
+                )
+            }
             CompactionHistoryItemKind::ToolExchange {
                 call,
                 result,
@@ -151,10 +154,10 @@ impl<'a> CompactionHistoryItem<'a> {
         archived_tool_call_ids: &BTreeSet<merry_core::ToolCallId>,
     ) -> Result<u64, RuntimeError> {
         match &self.kind {
-            CompactionHistoryItemKind::User { text, media } => {
+            CompactionHistoryItemKind::User { text, media }
+            | CompactionHistoryItemKind::Assistant { text, media } => {
                 Ok(estimate_text_tokens(text).saturating_add(estimate_stored_media_tokens(media)))
             }
-            CompactionHistoryItemKind::Assistant { text } => Ok(estimate_text_tokens(text)),
             CompactionHistoryItemKind::ToolExchange {
                 call,
                 result,
@@ -214,12 +217,9 @@ impl<'a> CompactionHistoryItem<'a> {
     /// value and re-plans when this estimate was too optimistic.
     pub(super) fn compaction_payload_token_estimate(&self) -> Result<u64, RuntimeError> {
         let (content_tokens, envelope_bytes) = match &self.kind {
-            CompactionHistoryItemKind::User { text, media } => (
+            CompactionHistoryItemKind::User { text, media }
+            | CompactionHistoryItemKind::Assistant { text, media } => (
                 estimate_text_tokens(&append_media_placeholders(text, media)),
-                COMPACTION_PAYLOAD_ITEM_ENVELOPE_BYTES,
-            ),
-            CompactionHistoryItemKind::Assistant { text } => (
-                estimate_text_tokens(text),
                 COMPACTION_PAYLOAD_ITEM_ENVELOPE_BYTES,
             ),
             CompactionHistoryItemKind::ToolExchange {
@@ -295,7 +295,7 @@ pub(super) fn permission_review_context_entry(
             "user",
             crate::compaction::bounded_excerpt(text, PERMISSION_REVIEW_ENTRY_MAX_BYTES),
         ),
-        CompactionHistoryItemKind::Assistant { text } => PermissionReviewContextEntry::new(
+        CompactionHistoryItemKind::Assistant { text, .. } => PermissionReviewContextEntry::new(
             "assistant",
             crate::compaction::bounded_excerpt(text, PERMISSION_REVIEW_ENTRY_MAX_BYTES),
         ),
@@ -357,7 +357,7 @@ fn compaction_tool_result_text<'a>(
     }
 }
 
-fn append_media_placeholders(text: &str, media: &[StoredMediaRef]) -> String {
+pub(crate) fn append_media_placeholders(text: &str, media: &[StoredMediaRef]) -> String {
     if media.is_empty() {
         return text.to_owned();
     }

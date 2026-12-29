@@ -1,6 +1,6 @@
 //! Provider-neutral model responses.
 
-use crate::{ModelToolCall, Usage};
+use crate::{ModelMedia, ModelToolCall, Usage};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,8 @@ impl FinishDetail {
 pub enum ModelOutput {
     /// Final text output.
     Text { text: String },
+    /// Final multimedia output.
+    Media { media: ModelMedia },
     /// Tool call output.
     ToolCall { call: ModelToolCall },
 }
@@ -65,6 +67,12 @@ impl ModelOutput {
         Self::Text {
             text: text.to_owned(),
         }
+    }
+
+    /// Creates a multimedia output item.
+    #[must_use]
+    pub fn media(media: ModelMedia) -> Self {
+        Self::Media { media }
     }
 
     /// Creates a tool call output item.
@@ -122,6 +130,14 @@ impl ModelResponse {
     #[must_use]
     pub fn outputs(&self) -> &[ModelOutput] {
         &self.outputs
+    }
+
+    /// Iterates over multimedia output items in response order.
+    pub fn output_media(&self) -> impl Iterator<Item = &ModelMedia> {
+        self.outputs.iter().filter_map(|o| match o {
+            ModelOutput::Media { media } => Some(media),
+            _ => None,
+        })
     }
 
     /// Provider-neutral finish reason.

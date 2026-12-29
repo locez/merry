@@ -34,7 +34,7 @@ pub(crate) struct ChatStreamOptions {
 pub(crate) enum ChatMessage<'a> {
     Text {
         role: &'static str,
-        content: &'a str,
+        content: Cow<'a, str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<&'a str>,
     },
@@ -44,7 +44,7 @@ pub(crate) enum ChatMessage<'a> {
     },
     AssistantToolCalls {
         role: &'static str,
-        content: Option<&'a str>,
+        content: Option<Cow<'a, str>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<&'a str>,
         tool_calls: Vec<ChatToolCall<'a>>,
@@ -162,8 +162,16 @@ pub(crate) struct ChatDelta {
     pub(crate) content: Option<String>,
     pub(crate) reasoning_content: Option<String>,
     pub(crate) reasoning: Option<String>,
+    pub(crate) audio: Option<ChatAudioDelta>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(crate) tool_calls: Vec<ChatToolCallDelta>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ChatAudioDelta {
+    pub(crate) data: Option<String>,
+    pub(crate) transcript: Option<String>,
+    pub(crate) format: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

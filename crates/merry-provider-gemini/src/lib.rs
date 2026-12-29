@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
-const MAX_INLINE_BYTES: u64 = 20 * 1024 * 1024;
+pub(crate) const MAX_INLINE_BYTES: u64 = 20 * 1024 * 1024;
 const PROTOCOL: &str = "Gemini GenerateContent";
 
 /// Errors returned by the Google Gemini provider adapter.
@@ -106,6 +106,7 @@ impl GeminiProviderConfig {
             supports_files_api: true,
             supports_remote_urls: false,
             supports_tool_result_media: true,
+            supports_assistant_media: true,
             max_inline_request_bytes: Some(MAX_INLINE_BYTES),
             max_inline_part_bytes: Some(MAX_INLINE_BYTES),
         };

@@ -405,6 +405,7 @@ async fn session_state_round_trip_preserves_reasoning_and_hides_orphaned_final_o
         .record_model_tool_call_response(
             final_turn,
             None,
+            Vec::new(),
             vec![final_call.clone()],
             Some("Format the final JSON payload.".to_owned()),
         )

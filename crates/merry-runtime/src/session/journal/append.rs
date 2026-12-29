@@ -552,7 +552,9 @@ pub(crate) fn collect_unflushed_media_from_items(
 
 fn item_media(item: &TranscriptItem) -> &[StoredMediaRef] {
     match item {
-        TranscriptItem::UserMessage { media, .. } => media,
+        TranscriptItem::UserMessage { media, .. } | TranscriptItem::AssistantText { media, .. } => {
+            media
+        }
         TranscriptItem::ToolResult { payload, .. } => payload.media(),
         _ => &[],
     }
@@ -584,11 +586,16 @@ fn journal_item_from_transcript(
             id,
             model_turn_id,
             text,
-        } => JournalItem::AssistantText {
-            id: id.as_u64(),
-            model_turn_id: *model_turn_id,
-            text: text.to_string(),
-        },
+            media,
+        } => {
+            collect_media_files(media, media_files);
+            JournalItem::AssistantText {
+                id: id.as_u64(),
+                model_turn_id: *model_turn_id,
+                text: text.to_string(),
+                media: media.clone(),
+            }
+        }
         TranscriptItem::AssistantReasoning {
             id,
             model_turn_id,

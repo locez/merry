@@ -16,6 +16,8 @@ pub struct MediaCapabilities {
     pub supports_remote_urls: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_tool_result_media: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_assistant_media: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_inline_request_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

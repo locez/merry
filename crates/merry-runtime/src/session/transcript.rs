@@ -138,6 +138,7 @@ pub(crate) enum TranscriptItem {
         id: TranscriptItemId,
         model_turn_id: ModelTurnId,
         text: Arc<str>,
+        media: Vec<StoredMediaRef>,
     },
     AssistantReasoning {
         id: TranscriptItemId,
@@ -193,6 +194,7 @@ pub(crate) enum TranscriptItemSnapshot {
     },
     AssistantText {
         text: String,
+        media: Vec<StoredMediaRef>,
     },
     AssistantReasoning {
         text: String,
@@ -237,7 +239,7 @@ impl TranscriptItem {
 
     pub(super) fn is_visible_assistant_output(&self) -> bool {
         match self {
-            Self::AssistantText { text, .. } => !text.trim().is_empty(),
+            Self::AssistantText { text, media, .. } => !text.trim().is_empty() || !media.is_empty(),
             Self::ToolCall {
                 prompt_projection: ToolCallPromptProjection::Full,
                 ..
@@ -258,8 +260,9 @@ impl TranscriptItem {
                 media: media.clone(),
                 origin: *origin,
             },
-            Self::AssistantText { text, .. } => TranscriptItemSnapshot::AssistantText {
+            Self::AssistantText { text, media, .. } => TranscriptItemSnapshot::AssistantText {
                 text: text.to_string(),
+                media: media.clone(),
             },
             Self::AssistantReasoning { text, .. } => TranscriptItemSnapshot::AssistantReasoning {
                 text: text.to_string(),
@@ -406,6 +409,7 @@ impl Transcript {
         &mut self,
         model_turn_id: ModelTurnId,
         text: Arc<str>,
+        media: Vec<StoredMediaRef>,
     ) -> Result<TranscriptItemId, RuntimeError> {
         self.ensure_model_turn_in_progress(model_turn_id)?;
         let id = self.allocate_id()?;
@@ -413,6 +417,7 @@ impl Transcript {
             id,
             model_turn_id,
             text,
+            media,
         });
         Ok(id)
     }
@@ -742,7 +747,11 @@ impl SessionState {
                         prompt_projection: ToolResultPromptProjection::Hidden,
                         ..
                     } => None,
-                    TranscriptItem::AssistantText { text, .. } if text.trim().is_empty() => None,
+                    TranscriptItem::AssistantText { text, media, .. }
+                        if text.trim().is_empty() && media.is_empty() =>
+                    {
+                        None
+                    }
                     TranscriptItem::AssistantReasoning { text, .. } if text.trim().is_empty() => {
                         None
                     }

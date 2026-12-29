@@ -109,18 +109,20 @@ async fn stream_sse_multimodal_schema_thought_signature_and_tool_media() {
     let seen: Cap = Arc::default();
     let turn = Arc::new(AtomicUsize::new(0));
     let (sh, th) = (Arc::clone(&seen), Arc::clone(&turn));
+    let sse_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, PNG);
     let app = Router::new().route("/v1beta/models/{action}", post(move |u: Uri, h: HeaderMap, b: Bytes| {
-        let (sh, th) = (Arc::clone(&sh), Arc::clone(&th));
+        let (sh, th, sse_b64) = (Arc::clone(&sh), Arc::clone(&th), sse_b64.clone());
         async move {
             let g = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_owned);
             sh.lock().unwrap().push((u.to_string(), g("x-goog-api-key"), g("x-custom"), serde_json::from_slice(&b).unwrap()));
-            let sse = if th.fetch_add(1, Ordering::SeqCst) == 0 {
-                concat!(
+            let sse = match th.fetch_add(1, Ordering::SeqCst) {
+                0 => concat!(
                     "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"plan\"},{\"text\":\"Hi \"}]}}]}\n\n",
                     "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_1\",\"name\":\"inspect\",\"args\":{\"path\":\"a.png\"}},\"thoughtSignature\":\"sig_xyz\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":100,\"cachedContentTokenCount\":40,\"candidatesTokenCount\":12,\"thoughtsTokenCount\":8,\"totalTokenCount\":120}}\n\n",
-                )
-            } else {
-                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":150,\"candidatesTokenCount\":5,\"totalTokenCount\":155}}\n\n"
+                ).into(),
+                1 => format!("data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"Done\"}},{{\"inlineData\":{{\"mimeType\":\"image/png\",\"data\":\"{sse_b64}\"}}}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":150,\"candidatesTokenCount\":5,\"totalTokenCount\":155}}}}\n\n"),
+                2 => "data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"!!!\"}}]},\"finishReason\":\"STOP\"}]}\n\n".into(),
+                _ => format!("data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"inlineData\":{{\"mimeType\":\"image/png\",\"data\":\"{}\"}}}}]}},\"finishReason\":\"STOP\"}}]}}\n\n", "A".repeat(28_000_000)),
             };
             ([("content-type", "text/event-stream")], sse)
         }
@@ -145,11 +147,14 @@ async fn stream_sse_multimodal_schema_thought_signature_and_tool_media() {
         Item::Message(msg(Role::System, txt("Be brief"))),
         Item::Message(msg(Role::User, u1)),
     ];
+    let mut om = ModelModalities::default();
+    (om.text, om.image) = (true, true);
+    let g1 = GenerationConfig::default().with_output_modalities(om);
     let r1 = ModelRequest::new_with_input_and_stable_prefix_and_response_format(
         mn("gemini-2.5-pro"),
         in1,
         vec![tool.clone()],
-        Default::default(),
+        g1,
         1,
         Some(fmt),
     )
@@ -192,10 +197,28 @@ async fn stream_sse_multimodal_schema_thought_signature_and_tool_media() {
     let Some(Ok(Ev::Completed { response: resp2 })) = ev2.last() else {
         panic!("turn 2 incomplete")
     };
+    let Some(Ok(Ev::OutputMedia { media: m })) =
+        ev2.iter().find(|e| matches!(e, Ok(Ev::OutputMedia { .. })))
+    else {
+        panic!("output media")
+    };
+    let meta = (m.mime_type.as_str(), m.width, m.height);
+    assert_eq!(meta, ("image/png", Some(1), Some(1)));
     assert_eq!(resp2.finish_reason(), FinishReason::Stop);
+    assert_eq!(resp2.output_media().count(), 1);
+    let am = ModelContent::from_parts(vec![ModelContentPart::Media { media: m.clone() }]).unwrap();
+    let ms3 = vec![msg(Role::Assistant, am)];
+    let r3 = ModelRequest::new(mn("gemini-2.5-pro"), ms3, vec![], Default::default()).unwrap();
+    let ev3 = all_ev(&p, r3).await;
+    assert!(
+        ev3.iter()
+            .any(|e| matches!(e, Err(err) if err.kind() == Kind::Protocol))
+    );
+    let ev4 = all_ev(&p, u_req("gemini-2.5-pro", txt("oversized"))).await;
+    assert!(ev4.iter().any(|e| matches!(e, Err(err) if err.kind() == Kind::Protocol && err.message().contains("20 MiB"))));
 
     let cap = seen.lock().unwrap().clone();
-    let (p0, b0, b1) = (&cap[0], &cap[0].3, &cap[1].3);
+    let (p0, b0, b1, m2) = (&cap[0], &cap[0].3, &cap[1].3, &cap[2].3["contents"][1]);
     let ep = "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse";
     assert_eq!(p0.0, ep);
     assert_eq!(p0.1.as_deref(), Some("AIza-hdr"));
@@ -203,7 +226,10 @@ async fn stream_sse_multimodal_schema_thought_signature_and_tool_media() {
     assert_eq!(b0["cachedContent"], "cachedContents/c1");
     let gc = &b0["generationConfig"];
     assert_eq!(gc["responseMimeType"], "application/json");
+    assert_eq!(gc["responseModalities"], json!(["TEXT", "IMAGE"]));
     assert_eq!(gc["thinkingConfig"]["thinkingBudget"], 4096);
+    assert_eq!(m2["role"], "model");
+    assert_eq!(m2["parts"][0]["inlineData"]["mimeType"], "image/png");
     let par = &b0["tools"][0]["functionDeclarations"][0]["parameters"];
     assert!(par["$schema"].is_null() && par["additionalProperties"].is_null());
     assert!(par["$defs"].is_null());

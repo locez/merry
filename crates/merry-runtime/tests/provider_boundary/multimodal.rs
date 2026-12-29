@@ -34,6 +34,9 @@ async fn run_step(rt: &Runtime, input: StepInput) -> Vec<RuntimeJournalEvent> {
         .collect()
         .await
 }
+fn txt(text: &str) -> StepInput {
+    StepInput::user_text(text).unwrap()
+}
 fn msg_in(text: &str, media: Vec<UserMediaInput>) -> StepInput {
     StepInput::from_user_messages([UserMessageInput::new(text, media).unwrap()]).unwrap()
 }
@@ -76,20 +79,46 @@ impl ModelFileStore for CountingFiles {
     }
 }
 
+fn files_prov(
+    turns: Vec<Vec<Result<ModelEvent, ModelError>>>,
+    files: &Arc<CountingFiles>,
+    supports_assistant_media: bool,
+) -> FakeModelProvider {
+    let media_caps = MediaCapabilities {
+        input_modalities: ModelModalities {
+            text: true,
+            image: true,
+            pdf: true,
+            ..Default::default()
+        },
+        supports_files_api: true,
+        supports_tool_result_media: true,
+        supports_assistant_media,
+        ..Default::default()
+    };
+    let caps = ModelCapabilities::new(true, true, false, true, None, None)
+        .unwrap()
+        .with_media(media_caps);
+    FakeModelProvider::with_turns_and_capabilities(turns, caps).with_file_store(files.clone())
+}
+
+async fn resume_counting(
+    store: Arc<FileSessionStore>,
+    sid: SessionId,
+    prov: Option<FakeModelProvider>,
+) -> (Runtime, Arc<AtomicUsize>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let blobs = Arc::new(CountingBlobs(store.media_blobs().unwrap(), reads.clone()));
+    let mut b = Runtime::builder(sid).media_blob_store(blobs);
+    if let Some(p) = prov {
+        b = b.model_provider(Arc::new(p), model_name());
+    }
+    (b.resume_from_store(store).await.unwrap(), reads)
+}
+
 #[tokio::test]
 async fn upload_once_dedup_prefix_hash_and_404_recovery() {
     let files = Arc::new(CountingFiles::default());
-    let mods = ModelModalities {
-        text: true,
-        image: true,
-        pdf: true,
-        ..Default::default()
-    };
-    let mc = MediaCapabilities {
-        input_modalities: mods,
-        supports_files_api: true,
-        ..Default::default()
-    };
     let turns = vec![
         vec![Ok(completed_text_event("t1"))],
         vec![Ok(completed_text_event("t2"))],
@@ -99,18 +128,14 @@ async fn upload_once_dedup_prefix_hash_and_404_recovery() {
         ))],
         vec![Ok(completed_text_event("t3 ok"))],
     ];
-    let prov = FakeModelProvider::with_turns_and_capabilities(
-        turns,
-        ModelCapabilities::default().with_media(mc),
-    )
-    .with_file_store(files.clone());
+    let prov = files_prov(turns, &files, false);
     let rt = Runtime::builder(session_id("mm-up"))
         .model_provider(Arc::new(prov.clone()), model_name())
         .build()
         .unwrap();
     run_step(&rt, msg_in("read", vec![pdf_in()])).await;
-    run_step(&rt, StepInput::user_text("next").unwrap()).await;
-    let ev3 = run_step(&rt, StepInput::user_text("after 404").unwrap()).await;
+    run_step(&rt, txt("next")).await;
+    let ev3 = run_step(&rt, txt("after 404")).await;
     assert!(ev3.iter().any(|e| matches!(&e.payload, RuntimeJournalPayload::AssistantOutputRecorded { text } if text == "t3 ok")));
     assert_eq!(files.0.load(Ordering::SeqCst), 2);
     let reqs = prov.recorded_requests();
@@ -205,13 +230,7 @@ async fn lazy_resume_media_handle_file_probe_and_legacy_images() {
     rt.save_session().await.unwrap();
     drop(rt);
 
-    let reads = Arc::new(AtomicUsize::new(0));
-    let blobs = Arc::new(CountingBlobs(store.media_blobs().unwrap(), reads.clone()));
-    let resumed = Runtime::builder(sid)
-        .media_blob_store(blobs)
-        .resume_from_store(store.clone())
-        .await
-        .unwrap();
+    let (resumed, reads) = resume_counting(store.clone(), sid, None).await;
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(
         resumed.media().read_bytes(&art_id).await.unwrap().as_ref(),
@@ -238,17 +257,10 @@ async fn lazy_resume_media_handle_file_probe_and_legacy_images() {
          \"model_turns\":[{{\"id\":1,\"status\":\"completed\"}}]}}}}\n"
     );
     std::fs::write(dir.path().join("sessions/mm-legacy/journal.jsonl"), j).unwrap();
-    let lreads = Arc::new(AtomicUsize::new(0));
-    let lblobs = Arc::new(CountingBlobs(store.media_blobs().unwrap(), lreads.clone()));
     let lprov = FakeModelProvider::new(vec![Ok(completed_text_event("saw"))]);
-    let lrt = Runtime::builder(leg_sid)
-        .media_blob_store(lblobs)
-        .model_provider(Arc::new(lprov.clone()), model_name())
-        .resume_from_store(store)
-        .await
-        .unwrap();
+    let (lrt, lreads) = resume_counting(store, leg_sid, Some(lprov.clone())).await;
     assert_eq!(lreads.load(Ordering::SeqCst), 0);
-    run_step(&lrt, StepInput::user_text("next").unwrap()).await;
+    run_step(&lrt, txt("next")).await;
     assert_eq!(lreads.load(Ordering::SeqCst), 1);
     assert!(
         lprov.recorded_requests()[0]
@@ -297,15 +309,19 @@ impl ToolExecutor for ShotTool {
     }
 }
 
+fn shot_call(id: &str) -> ModelToolCall {
+    let args = serde_json::Map::from_iter([("query".into(), serde_json::json!("ok"))]);
+    ModelToolCall::new(
+        ModelToolCallId::new(id).unwrap(),
+        ToolName::new("shot").unwrap(),
+        ToolArguments::new(args),
+    )
+}
+
 #[tokio::test]
 async fn custom_processor_after_tool_hook_demotion_and_inline_budget() {
     for tool_media in [true, false] {
-        let args = serde_json::Map::from_iter([("query".into(), serde_json::json!("ok"))]);
-        let tc = ModelToolCall::new(
-            ModelToolCallId::new("c1").unwrap(),
-            ToolName::new("shot").unwrap(),
-            ToolArguments::new(args),
-        );
+        let tc = shot_call("c1");
         let turns = vec![
             vec![Ok(completed_outputs_event(
                 vec![ModelOutput::tool_call(tc)],
@@ -385,4 +401,163 @@ async fn custom_processor_after_tool_hook_demotion_and_inline_budget() {
         .await;
         assert!(evs.iter().any(|e| matches!(&e.payload, RuntimeJournalPayload::Failed { diagnostic } if diagnostic.message().contains("inline media part exceeds limit"))));
     }
+}
+
+fn has_assistant_media(req: &ModelRequest) -> bool {
+    req.input().iter().any(|item| match item {
+        ModelInputItem::Message(msg) => {
+            msg.role() == ModelMessageRole::Assistant && msg.content().has_media()
+        }
+        _ => false,
+    })
+}
+
+fn media_artifact_id(event: &RuntimeJournalEvent) -> Option<ArtifactId> {
+    match &event.payload {
+        RuntimeJournalPayload::AssistantMediaProduced { media } => media.artifact_id.clone(),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn model_output_media_savepoint_lazy_resume_gate_and_atomic_turns() {
+    let (dir, png) = (tempfile::tempdir().unwrap(), png_32x16());
+    let mut png_v2 = png.clone();
+    png_v2.push(0x42);
+    let media_v1 = ModelMedia::png("gen.png", png.clone(), 32, 16).unwrap();
+    let media_v2 = ModelMedia::png("gen2.png", png_v2.clone(), 32, 16).unwrap();
+    let output_ev = |media: &ModelMedia| {
+        Ok(ModelEvent::OutputMedia {
+            media: media.clone(),
+        })
+    };
+    let stop_media = |media: &ModelMedia| {
+        Ok(completed_outputs_event(
+            vec![ModelOutput::media(media.clone())],
+            FinishReason::Stop,
+        ))
+    };
+    let tool_outputs = vec![
+        ModelOutput::media(media_v1.clone()),
+        ModelOutput::tool_call(shot_call("tc-1")),
+    ];
+    let turns = vec![
+        vec![output_ev(&media_v1), stop_media(&media_v1)],
+        vec![
+            output_ev(&media_v1),
+            Err(ModelError::provider(ProviderErrorKind::Unavailable, "tmp")),
+        ],
+        vec![output_ev(&media_v2), stop_media(&media_v2)],
+        vec![
+            output_ev(&media_v1),
+            Err(ModelError::provider(
+                ProviderErrorKind::InvalidRequest,
+                "bad",
+            )),
+        ],
+        vec![
+            output_ev(&media_v1),
+            Ok(completed_outputs_event(
+                tool_outputs,
+                FinishReason::ToolCalls,
+            )),
+        ],
+        vec![Ok(completed_text_event("after tool"))],
+    ];
+    let ms = std::time::Duration::from_millis(1);
+    let retry = ModelRetryPolicy::new(true, 2, ms, ms, ms * 1000, false).unwrap();
+    let files = Arc::new(CountingFiles::default());
+    let store = Arc::new(FileSessionStore::new(dir.path().join("sessions")));
+    let (prov, sid) = (files_prov(turns, &files, true), session_id("mm-out"));
+    let shot = RegisteredTool::read_only(test_tool_spec("shot"), Arc::new(ShotTool));
+    let rt = Runtime::builder(sid.clone())
+        .session_store(store.clone())
+        .model_provider(Arc::new(prov.clone()), model_name())
+        .model_retry_policy(retry)
+        .register_tool(shot)
+        .open()
+        .await
+        .unwrap();
+
+    // 1. Live metadata-only event + read/export/from_artifact + savepoint lazy resume.
+    let mut stream = rt.stream(txt("draw"), StepContext::default()).unwrap();
+    let mut produced = None;
+    while let Some(event) = stream.next().await {
+        if let RuntimeEvent::AssistantMediaProduced { media: summary, .. } = &event {
+            let encoded = serde_json::to_string(&event).unwrap();
+            assert!(encoded.contains("assistant_media_produced") && !encoded.contains("bytes"));
+            assert!(encoded.len() < 1024);
+            let id = summary.artifact_id.clone().unwrap();
+            assert_eq!(rt.media().read_bytes(&id).await.unwrap().as_ref(), png);
+            produced = Some((id, summary.mime_type.clone()));
+        }
+    }
+    let (art_id, mime) = produced.expect("AssistantMediaProduced event");
+    let agent = Agent::new(rt.clone(), AgentConfig::default());
+    let out_path = dir.path().join("out.png");
+    agent.media().export(&art_id, &out_path).await.unwrap();
+    assert_eq!(agent.media().list().await.len(), 1);
+    assert_eq!(std::fs::read(&out_path).unwrap(), png);
+    assert!(UserMediaInput::from_artifact("ref", mime, art_id.clone()).is_ok());
+    let (resumed, reads) = resume_counting(store, sid, None).await;
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    let got = resumed.media().read_bytes(&art_id).await.unwrap();
+    assert_eq!((got.as_ref(), reads.load(Ordering::SeqCst)), (&png[..], 1));
+
+    // 2. Retry deduplicates mid-stream OutputMedia + Turn 2 replays via ProviderFileCache.
+    let retry_events = run_step(&rt, txt("retry")).await;
+    let ids: Vec<_> = retry_events.iter().filter_map(media_artifact_id).collect();
+    assert_eq!((ids.len(), rt.media().list().await.len()), (1, 2));
+    let v2_bytes = rt.media().read_bytes(&ids[0]).await.unwrap();
+    assert_eq!(v2_bytes.as_ref(), png_v2.as_slice());
+    let req2 = &prov.recorded_requests()[1];
+    assert_eq!(files.0.load(Ordering::SeqCst), 1);
+    assert_eq!(first_file_id(req2), Some("file-1"));
+    assert!(has_assistant_media(req2));
+
+    // 3. Terminal error + pre-cancelled turn leak zero events/artifacts.
+    let err_events = run_step(&rt, txt("fail")).await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let step = rt.step(txt("cancel"), StepContext::new(cancel)).unwrap();
+    let cancel_events: Vec<_> = step.collect().await;
+    assert!(
+        err_events
+            .iter()
+            .chain(&cancel_events)
+            .all(|ev| media_artifact_id(ev).is_none())
+    );
+    assert_eq!(rt.media().list().await.len(), 2);
+
+    // 4. FinishReason::ToolCalls with media (blank commentary) persists & replays on next turn.
+    let turn_req = TurnRequest::new(txt("tool"), StepContext::default());
+    agent.run_turn(turn_req).await.unwrap();
+    assert!(rt.media().list().await.len() >= 3);
+    assert!(has_assistant_media(
+        prov.recorded_requests().last().unwrap()
+    ));
+
+    // 5. Capability gate: supports_assistant_media=false demotes without uploading.
+    let no_files = Arc::new(CountingFiles::default());
+    let no_turns = vec![
+        vec![output_ev(&media_v1), stop_media(&media_v1)],
+        vec![Ok(completed_text_event("ok"))],
+    ];
+    let no_prov = files_prov(no_turns, &no_files, false);
+    let no_rt = Runtime::builder(session_id("mm-gate"))
+        .model_provider(Arc::new(no_prov.clone()), model_name())
+        .build()
+        .unwrap();
+    run_step(&no_rt, txt("draw")).await;
+    run_step(&no_rt, txt("next")).await;
+    let gate = &no_prov.recorded_requests()[1];
+    assert_eq!(no_files.0.load(Ordering::SeqCst), 0);
+    assert!(!has_assistant_media(gate));
+    assert!(gate.input().iter().any(|item| match item {
+        ModelInputItem::Message(msg) => {
+            msg.role() == ModelMessageRole::Assistant
+                && msg.content().as_text().contains("not directly supported")
+        }
+        _ => false,
+    }));
 }

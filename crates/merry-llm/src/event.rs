@@ -1,6 +1,6 @@
 //! Normalized model event protocol.
 
-use crate::{ModelOutputProgress, ModelResponse, ModelToolCall};
+use crate::{ModelMedia, ModelOutputProgress, ModelResponse, ModelToolCall};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -19,6 +19,8 @@ pub enum ModelEvent {
         /// Delta text.
         delta: String,
     },
+    /// Model-generated multimedia output item.
+    OutputMedia { media: ModelMedia },
     /// Incremental provider reasoning text. A summary is used only when raw reasoning is absent.
     ReasoningTextDelta {
         /// Delta text.
@@ -46,6 +48,9 @@ enum ModelEventWire {
     OutputTextDelta {
         delta: String,
     },
+    OutputMedia {
+        media: ModelMedia,
+    },
     ReasoningTextDelta {
         delta: String,
     },
@@ -67,6 +72,7 @@ impl<'de> Deserialize<'de> for ModelEvent {
             ModelEventWire::Started {} => Self::Started,
             ModelEventWire::OutputProgress { progress } => Self::OutputProgress { progress },
             ModelEventWire::OutputTextDelta { delta } => Self::OutputTextDelta { delta },
+            ModelEventWire::OutputMedia { media } => Self::OutputMedia { media },
             ModelEventWire::ReasoningTextDelta { delta } => Self::ReasoningTextDelta { delta },
             ModelEventWire::ToolCallRequested { call } => Self::ToolCallRequested { call },
             ModelEventWire::Completed { response } => Self::Completed { response },
