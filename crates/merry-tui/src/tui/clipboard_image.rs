@@ -436,6 +436,23 @@ fn normalize_rgba(
     normalize_dynamic_image(DynamicImage::ImageRgba8(rgba))
 }
 
+fn encode_jpeg_q85(image: &DynamicImage) -> Result<Vec<u8>, image::ImageError> {
+    let rgb = if image.color().has_alpha() {
+        let rgba = image.to_rgba8();
+        image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            let (a, inv) = (u32::from(a), 255 - u32::from(a));
+            let mix = |c: u8| ((u32::from(c) * a + 255 * inv + 127) / 255) as u8;
+            image::Rgb([mix(r), mix(g), mix(b)])
+        })
+    } else {
+        image.to_rgb8()
+    };
+    let mut buf = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85).encode_image(&rgb)?;
+    Ok(buf)
+}
+
 fn normalize_dynamic_image(image: DynamicImage) -> Result<ClipboardImage, ClipboardImageError> {
     let (orig_w, orig_h) = image.dimensions();
     validate_dimensions(orig_w, orig_h)?;
@@ -461,11 +478,25 @@ fn normalize_dynamic_image(image: DynamicImage) -> Result<ClipboardImage, Clipbo
         let png = buf.into_inner();
         if fits_embedded(width, height, png.len()) {
             return Ok(ClipboardImage {
-                mime_type: MimeType::new("image/png").expect("static png mime"),
+                mime_type: MimeType::new("image/png")
+                    .map_err(|error| ClipboardImageError::Encode(error.to_string()))?,
                 bytes: png.into(),
                 width,
                 height,
             });
+        }
+        if png.len() > MAX_CLIPBOARD_EMBEDDED_BYTES && fits_embedded(width, height, 0) {
+            let jpeg = encode_jpeg_q85(cur)
+                .map_err(|error| ClipboardImageError::Encode(error.to_string()))?;
+            if fits_embedded(width, height, jpeg.len()) {
+                return Ok(ClipboardImage {
+                    mime_type: MimeType::new("image/jpeg")
+                        .map_err(|error| ClipboardImageError::Encode(error.to_string()))?,
+                    bytes: jpeg.into(),
+                    width,
+                    height,
+                });
+            }
         }
         if max_side <= MIN_CLIPBOARD_IMAGE_DIMENSION {
             validate_encoded_png_size(png.len())?;
@@ -591,6 +622,30 @@ mod tests {
         assert!(large.width() <= 2_000 && large.height() <= 2_000);
         assert!(u64::from(large.width()) * u64::from(large.height()) <= 2_073_600);
         assert!(large.bytes().len() <= 3 * 1024 * 1024);
+
+        // Noisy 1400x1000 RGBA (>3 MiB as PNG) falls back to JPEG Q=85 without crushing dims.
+        let (w, h) = (1_400_usize, 1_000_usize);
+        let mut noisy = vec![0u8; w * h * 4];
+        let mut s = 0x9e37_79b9_7f4a_7c15_u64;
+        for chunk in noisy.as_chunks_mut::<4>().0 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            chunk[0] = (s >> 16) as u8;
+            chunk[1] = (s >> 24) as u8;
+            chunk[2] = (s >> 32) as u8;
+            chunk[3] = 255;
+        }
+        let jpeg = normalize_rgba(w, h, &noisy).expect("noisy RGBA encodes via JPEG fallback");
+        assert_eq!(jpeg.mime_type().as_str(), "image/jpeg");
+        assert_eq!((jpeg.width(), jpeg.height()), (1_400, 1_000));
+        assert!(jpeg.bytes().len() <= 3 * 1024 * 1024);
+        assert_eq!(
+            image::load_from_memory(jpeg.bytes())
+                .expect("JPEG fallback should decode")
+                .dimensions(),
+            (1_400, 1_000)
+        );
     }
 
     #[test]

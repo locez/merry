@@ -52,7 +52,10 @@ pub use patch::envelope::{
 };
 #[cfg(feature = "pdf")]
 pub use read::render_pdf_bytes_to_png_pages;
-pub use read::{WorkspaceReadImageSuccess, WorkspaceReadPdfPagesSuccess};
+pub use read::{
+    NormalizedDeliveryImage, WorkspaceReadImageSuccess, WorkspaceReadPdfPagesSuccess,
+    normalize_image_for_delivery,
+};
 pub use registry::WorkspaceTools;
 pub use web_fetch::{WEB_FETCH_TOOL, WebFetchConfig, WebFetchTool};
 

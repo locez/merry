@@ -121,6 +121,7 @@ pub trait AgentProfile: Send + Sync {
 
 impl AgentProfile for CodingAgentProfile {
     fn configure(&self, context: &mut AgentProfileContext) -> Result<(), AgentProfileError> {
+        context.media_processor(Arc::new(merry_coding::PdfRasterizingMediaProcessor))?;
         context.apply_runtime_profile(self.runtime_profile())?;
         let loop_config = CodingAgentProfile::loop_config(self)
             .map_err(|source| AgentProfileError::LoopConfig { source })?;

@@ -28,8 +28,14 @@ const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Maximum encoded source file size accepted for image reads (20 MiB).
 pub(crate) const MAX_IMAGE_SOURCE_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum encoded source file size accepted for pre-delivery normalization (64 MiB).
+const MAX_DELIVERY_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum decoded pixel count accepted before refusing to decode (64 Mpx).
 const MAX_IMAGE_DECODE_PIXELS: u64 = 64_000_000;
+/// Maximum decoded pixel count accepted for pre-delivery normalization (100 Mpx).
+const MAX_DELIVERY_DECODE_PIXELS: u64 = 100_000_000;
+/// JPEG quality used when falling back from oversized PNGs.
+const JPEG_FALLBACK_QUALITY: u8 = 85;
 /// Maximum width or height for images embedded by `read_file` after downscaling.
 pub(crate) const MAX_EMBEDDED_IMAGE_DIMENSION: u32 = 2_000;
 /// Maximum total pixel area (1920x1080) for images embedded by `read_file` after downscaling.
@@ -279,10 +285,70 @@ pub(crate) struct NormalizedImage {
     pub(crate) bytes: Vec<u8>,
 }
 
-/// Validates, decodes, and normalizes encoded PNG/JPEG/GIF/WebP bytes into a
-/// structurally complete PNG within the supplied dimension, pixel, and byte budgets.
+/// Normalized raster image ready for model delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedDeliveryImage {
+    /// Validated encoded image bytes (`image/png`, `image/jpeg`, `image/gif`, or `image/webp`).
+    pub bytes: Vec<u8>,
+    /// MIME type matching `bytes`.
+    pub mime_type: MimeType,
+    /// Final width in pixels.
+    pub width: u32,
+    /// Final height in pixels.
+    pub height: u32,
+}
+
+/// Validates, decodes, and normalizes encoded PNG/JPEG/GIF/WebP bytes within
+/// delivery dimension, pixel, and byte budgets (accepting up to 64 MiB / 100 Mpx sources).
+pub fn normalize_image_for_delivery(
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    max_side_px: u32,
+    max_pixels: u64,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<NormalizedDeliveryImage, String> {
+    let normalized = normalize_encoded_image_inner(
+        bytes,
+        (MAX_DELIVERY_SOURCE_BYTES, MAX_DELIVERY_DECODE_PIXELS),
+        max_bytes,
+        max_side_px,
+        max_pixels,
+        is_cancelled,
+    )
+    .map_err(|error| match error {
+        BlockingToolError::Cancelled => "image normalization cancelled".to_owned(),
+        BlockingToolError::Domain(domain) => domain.message,
+    })?;
+    Ok(NormalizedDeliveryImage {
+        bytes: normalized.bytes,
+        mime_type: normalized.mime_type,
+        width: normalized.width,
+        height: normalized.height,
+    })
+}
+
+/// Validates, decodes, and normalizes encoded PNG/JPEG/GIF/WebP bytes within
+/// the supplied dimension, pixel, and byte budgets.
 pub(crate) fn normalize_encoded_image(
     bytes: Vec<u8>,
+    max_bytes: usize,
+    max_side_px: u32,
+    max_pixels: u64,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<NormalizedImage, BlockingToolError> {
+    normalize_encoded_image_inner(
+        bytes,
+        (MAX_IMAGE_SOURCE_BYTES, MAX_IMAGE_DECODE_PIXELS),
+        max_bytes,
+        max_side_px,
+        max_pixels,
+        is_cancelled,
+    )
+}
+
+fn normalize_encoded_image_inner(
+    bytes: Vec<u8>,
+    (max_source_bytes, max_decode_pixels): (usize, u64),
     max_bytes: usize,
     max_side_px: u32,
     max_pixels: u64,
@@ -291,10 +357,11 @@ pub(crate) fn normalize_encoded_image(
     if is_cancelled() {
         return Err(BlockingToolError::Cancelled);
     }
-    if bytes.len() > MAX_IMAGE_SOURCE_BYTES {
+    if bytes.len() > max_source_bytes {
+        let max_mib = max_source_bytes / (1024 * 1024);
         return Err(DomainError::new(
             ERROR_IMAGE_TOO_LARGE,
-            "image exceeds the 20 MiB source limit",
+            format!("image exceeds the {max_mib} MiB source limit"),
         )
         .into());
     }
@@ -319,7 +386,7 @@ pub(crate) fn normalize_encoded_image(
                     format!("could not read {source_format} image dimensions: {error}"),
                 )
             })?;
-    validate_decode_dimensions(header_width, header_height)?;
+    validate_decode_dimensions(header_width, header_height, max_decode_pixels)?;
 
     if is_cancelled() {
         return Err(BlockingToolError::Cancelled);
@@ -327,7 +394,7 @@ pub(crate) fn normalize_encoded_image(
 
     let (decoded, is_animated) = decode_image(&bytes, format)?;
     let (source_width, source_height) = decoded.dimensions();
-    validate_decode_dimensions(source_width, source_height)?;
+    validate_decode_dimensions(source_width, source_height, max_decode_pixels)?;
 
     let (bytes, mime_type, width, height) = encode_under_budget(
         &decoded,
@@ -335,6 +402,7 @@ pub(crate) fn normalize_encoded_image(
         max_bytes,
         max_side_px,
         max_pixels,
+        true,
         is_cancelled,
     )?;
 
@@ -365,12 +433,17 @@ pub(super) fn encode_dynamic_image_under_budget(
         max_bytes,
         max_side_px,
         max_pixels,
+        false,
         is_cancelled,
     )?;
     Ok((bytes, w, h))
 }
 
-fn validate_decode_dimensions(width: u32, height: u32) -> Result<(), DomainError> {
+fn validate_decode_dimensions(
+    width: u32,
+    height: u32,
+    max_decode_pixels: u64,
+) -> Result<(), DomainError> {
     if width == 0 || height == 0 {
         return Err(DomainError::new(
             ERROR_INVALID_IMAGE,
@@ -380,11 +453,11 @@ fn validate_decode_dimensions(width: u32, height: u32) -> Result<(), DomainError
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or_else(|| DomainError::new(ERROR_IMAGE_TOO_LARGE, "image pixel count overflowed"))?;
-    if pixels > MAX_IMAGE_DECODE_PIXELS {
+    if pixels > max_decode_pixels {
         return Err(DomainError::new(
             ERROR_IMAGE_TOO_LARGE,
             format!(
-                "image pixel count ({width}x{height}) exceeds the {MAX_IMAGE_DECODE_PIXELS} pixel decode limit"
+                "image pixel count ({width}x{height}) exceeds the {max_decode_pixels} pixel decode limit"
             ),
         ));
     }
@@ -428,14 +501,44 @@ fn decode_image(
     }
 }
 
+fn encode_jpeg_q85(image: &DynamicImage) -> Result<Vec<u8>, image::ImageError> {
+    let rgb = if image.color().has_alpha() {
+        let rgba = image.to_rgba8();
+        image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            let (a, inv) = (u32::from(a), 255 - u32::from(a));
+            let mix = |c: u8| ((u32::from(c) * a + 255 * inv + 127) / 255) as u8;
+            image::Rgb([mix(r), mix(g), mix(b)])
+        })
+    } else {
+        image.to_rgb8()
+    };
+    let mut buf = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, JPEG_FALLBACK_QUALITY)
+        .encode_image(&rgb)?;
+    Ok(buf)
+}
+
+fn image_mime(raw: &'static str) -> Result<MimeType, DomainError> {
+    MimeType::new(raw).map_err(|error| DomainError::new(ERROR_INVALID_IMAGE, error.to_string()))
+}
+
 fn encode_under_budget(
     decoded: &DynamicImage,
     original: Option<(Vec<u8>, SupportedRasterFormat, bool)>,
     max_bytes: usize,
     max_side_px: u32,
     max_pixels: u64,
+    allow_jpeg: bool,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(Vec<u8>, MimeType, u32, u32), BlockingToolError> {
+    if max_bytes == 0 || max_side_px == 0 || max_pixels == 0 {
+        return Err(DomainError::new(
+            ERROR_IMAGE_TOO_LARGE,
+            "image budget must be greater than zero",
+        )
+        .into());
+    }
     let (orig_w, orig_h) = decoded.dimensions();
     let exceeds_caps = orig_w > max_side_px
         || orig_h > max_side_px
@@ -447,7 +550,8 @@ fn encode_under_budget(
         && original_bytes.len() <= max_bytes
         && (format != SupportedRasterFormat::Png || png_has_complete_chunks(&original_bytes))
     {
-        let mime = MimeType::from_extension(format.as_str()).expect("static image mime");
+        let mime = MimeType::from_extension(format.as_str())
+            .ok_or_else(|| DomainError::new(ERROR_INVALID_IMAGE, "unsupported image mime"))?;
         return Ok((original_bytes, mime, orig_w, orig_h));
     }
 
@@ -484,12 +588,22 @@ fn encode_under_budget(
             })?;
 
         if buf.len() <= max_bytes {
-            return Ok((
-                buf,
-                MimeType::new("image/png").expect("static png mime"),
-                w,
-                h,
-            ));
+            return Ok((buf, image_mime("image/png")?, w, h));
+        }
+
+        if allow_jpeg {
+            if is_cancelled() {
+                return Err(BlockingToolError::Cancelled);
+            }
+            let jpeg = encode_jpeg_q85(&scaled).map_err(|error| {
+                DomainError::new(
+                    ERROR_INVALID_IMAGE,
+                    format!("could not encode normalized JPEG image: {error}"),
+                )
+            })?;
+            if jpeg.len() <= max_bytes {
+                return Ok((jpeg, image_mime("image/jpeg")?, w, h));
+            }
         }
 
         if max_side <= MIN_EMBEDDED_IMAGE_DIMENSION {

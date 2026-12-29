@@ -35,6 +35,8 @@ type MRes<T = ()> = Result<T, RuntimeError>;
 type CacheMap = BTreeMap<String, ProviderFileHandle>;
 
 const CACHE_KEY: &str = "cache/provider_files.json";
+const FILES_API_IMAGE_MAX_SIDE: u32 = 4_096;
+const FILES_API_IMAGE_MAX_BYTES: u64 = 15 * 1024 * 1024;
 
 fn merr(reason: impl Into<String>) -> RuntimeError {
     RuntimeError::InvalidUserImageInput {
@@ -735,10 +737,16 @@ impl ResolveCtx<'_> {
     ) -> Result<(Vec<ModelMedia>, Vec<String>), Reject> {
         let s = &item.summary;
         let native = is_native(item, self.caps);
-        if let Some(fs) = self.file_store
-            && item.remote_url.is_none()
-            && native
-            && fs.supports_media(s.kind, &s.mime_type)
+        let can_upload_via_files_api = self.file_store.is_some_and(|fs| {
+            item.remote_url.is_none() && native && fs.supports_media(s.kind, &s.mime_type)
+        });
+        let files_api_direct_ok = s.kind != MediaKind::Image
+            || (s.byte_len <= FILES_API_IMAGE_MAX_BYTES
+                && s.width.is_some_and(|w| w <= FILES_API_IMAGE_MAX_SIDE)
+                && s.height.is_some_and(|h| h <= FILES_API_IMAGE_MAX_SIDE));
+        if can_upload_via_files_api
+            && files_api_direct_ok
+            && let Some(fs) = self.file_store
         {
             self.charge(s.kind, None, true)?;
             let source = match self.loader.local_path(item) {
@@ -751,13 +759,19 @@ impl ResolveCtx<'_> {
             return Ok((vec![m], Vec::new()));
         }
         let fast_inline =
-            is_historical && item.remote_url.is_none() && self.file_store.is_none() && native;
-        if fast_inline && s.byte_len > 0 {
-            self.charge(s.kind, Some(s.byte_len), false)?;
+            is_historical && item.remote_url.is_none() && !can_upload_via_files_api && native;
+        if fast_inline {
+            if s.kind == MediaKind::Image {
+                self.charge(s.kind, None, false)?;
+            } else if s.byte_len > 0 {
+                self.charge(s.kind, Some(s.byte_len), false)?;
+            }
         }
+        let mut effective_caps = *self.caps;
+        effective_caps.supports_files_api = can_upload_via_files_api;
         let proc = &self.inner.media.processor;
         let (delivered, extra) = match proc
-            .adapt_for_model(item, &self.loader, self.caps, self.cancel.clone())
+            .adapt_for_model(item, &self.loader, &effective_caps, self.cancel.clone())
             .await?
         {
             AdaptedMedia::DemoteToArtifact { note } => return Ok((Vec::new(), vec![note])),

@@ -21,6 +21,7 @@ const ARCHIVE_PREFIX: &str = "archive/";
 const IMAGES_PREFIX: &str = "images/";
 const MEDIA_PREFIX: &str = "media/";
 const PDF_PAGES_CACHE_PREFIX: &str = "cache/pdf_pages/";
+const IMAGE_CACHE_PREFIX: &str = "cache/images/";
 const INDEX_BLOB_KEY: &str = "archive/INDEX.md";
 
 /// Pruned transcript slice produced when a checkpoint compaction evicts turns
@@ -372,10 +373,13 @@ async fn gc_orphan_media(
             .list_blobs(session_id, &blob_prefix(IMAGES_PREFIX))
             .await?,
     );
-    let pdf_cache_blobs = store
-        .list_blobs(session_id, &blob_prefix(PDF_PAGES_CACHE_PREFIX))
-        .await?;
-    if blobs.is_empty() && pdf_cache_blobs.is_empty() {
+    let mut cache_blobs = Vec::new();
+    for prefix in [PDF_PAGES_CACHE_PREFIX, IMAGE_CACHE_PREFIX] {
+        for blob in store.list_blobs(session_id, &blob_prefix(prefix)).await? {
+            cache_blobs.push((prefix, blob));
+        }
+    }
+    if blobs.is_empty() && cache_blobs.is_empty() {
         return Ok(());
     }
     let mut referenced = collect_journal_media_keys(live_journal_bytes);
@@ -394,16 +398,16 @@ async fn gc_orphan_media(
             store.delete_blob(session_id, &blob.key).await?;
         }
     }
-    if !pdf_cache_blobs.is_empty() {
+    if !cache_blobs.is_empty() {
         let live_shas: BTreeSet<&str> = referenced
             .iter()
             .filter_map(|key| key.rsplit('/').next()?.split('.').next())
             .collect();
-        for blob in pdf_cache_blobs {
+        for (prefix, blob) in cache_blobs {
             let sha = blob
                 .key
                 .as_str()
-                .strip_prefix(PDF_PAGES_CACHE_PREFIX)
+                .strip_prefix(prefix)
                 .and_then(|name| name.split('_').next());
             if sha.is_none_or(|sha| !live_shas.contains(sha)) {
                 store.delete_blob(session_id, &blob.key).await?;

@@ -49,11 +49,11 @@ mod pdf_hayro;
 mod pptx;
 mod xlsx;
 
-pub use image::WorkspaceReadImageSuccess;
 #[cfg(test)]
 pub(crate) use image::{
     MAX_EMBEDDED_IMAGE_DIMENSION, MAX_EMBEDDED_IMAGE_PIXELS, MAX_IMAGE_SOURCE_BYTES, png_crc32,
 };
+pub use image::{NormalizedDeliveryImage, WorkspaceReadImageSuccess, normalize_image_for_delivery};
 pub(crate) use input::{PdfReadFormat, ReadFileInput, spec};
 pub use pdf::WorkspaceReadPdfPagesSuccess;
 #[cfg(all(test, feature = "pdf"))]

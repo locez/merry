@@ -423,6 +423,83 @@ fn read_file_keeps_svg_and_png_prefixed_svg_on_text_path_and_rejects_corrupt_or_
 }
 
 #[test]
+fn normalize_image_for_delivery_falls_back_to_jpeg_q85_for_noisy_rgba_and_checks_guards() {
+    let (w, h) = (900_u32, 700_u32);
+    let mut img = RgbaImage::new(w, h);
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let alpha = if x < 16 && y < 16 {
+            0
+        } else {
+            ((state >> 48) as u8) | 0x80
+        };
+        *px = Rgba([
+            (state >> 16) as u8,
+            (state >> 24) as u8,
+            (state >> 32) as u8,
+            alpha,
+        ]);
+    }
+    let mut noisy_png = Vec::new();
+    DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut noisy_png), ImageFormat::Png)
+        .expect("noisy RGBA PNG fixture encodes");
+    let max_bytes = 1_500_000_usize;
+    assert!(
+        noisy_png.len() > max_bytes,
+        "fixture PNG ({}) must exceed test max_bytes ({max_bytes})",
+        noisy_png.len()
+    );
+
+    let out = crate::normalize_image_for_delivery(
+        noisy_png.clone(),
+        max_bytes,
+        2_000,
+        4_000_000,
+        &|| false,
+    )
+    .expect("noisy RGBA PNG should fall back to JPEG Q=85");
+    assert_eq!(out.mime_type.as_str(), "image/jpeg");
+    assert_eq!((out.width, out.height), (w, h));
+    assert!(out.bytes.len() <= max_bytes);
+
+    let shrunk =
+        crate::normalize_image_for_delivery(noisy_png.clone(), 700_000, 2_000, 4_000_000, &|| {
+            false
+        })
+        .expect("tighter byte budget should step down via 3/4 after JPEG Q=85");
+    assert_eq!(shrunk.mime_type.as_str(), "image/jpeg");
+    assert!(shrunk.width < w && shrunk.height < h && shrunk.bytes.len() <= 700_000);
+
+    let decoded = image::load_from_memory(&out.bytes)
+        .expect("JPEG output should decode")
+        .to_rgb8();
+    let corner = decoded.get_pixel(4, 4);
+    assert!(
+        corner[0] >= 240 && corner[1] >= 240 && corner[2] >= 240,
+        "transparent RGBA pixels should composite onto white, got {corner:?}"
+    );
+
+    let cancelled =
+        crate::normalize_image_for_delivery(noisy_png, max_bytes, 2_000, 4_000_000, &|| true)
+            .expect_err("cancelled call must error");
+    assert!(cancelled.contains("cancelled"), "{cancelled}");
+    assert!(
+        crate::normalize_image_for_delivery(
+            b"corrupt".to_vec(),
+            max_bytes,
+            2_000,
+            4_000_000,
+            &|| false
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn read_file_attaches_audio_and_video_media_and_rejects_corrupt_magic_bytes() {
     let temp = TempWorkspace::new("read-file-audio-video");
     temp.write_bytes("clip.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ");

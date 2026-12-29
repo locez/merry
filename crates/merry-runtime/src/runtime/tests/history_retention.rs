@@ -578,6 +578,15 @@ async fn production_step_media_gc_archive_markdown_journal_delta_and_file_cache(
     let live_pdf_png =
         crate::SessionBlobKey::new(format!("cache/pdf_pages/{d1_sha}_20_1048576_0_p1.png"))
             .unwrap();
+    let evicted_img_jpg =
+        crate::SessionBlobKey::new(format!("cache/images/{t1_sha}_inline_2000_3500000.jpg"))
+            .unwrap();
+    let evicted_img_png =
+        crate::SessionBlobKey::new(format!("cache/images/{t1_sha}_files_4096_15728640.png"))
+            .unwrap();
+    let live_img_jpg =
+        crate::SessionBlobKey::new(format!("cache/images/{d1_sha}_inline_2000_3500000.jpg"))
+            .unwrap();
     store
         .put_blob(&id, &evicted_pdf_png, b"stale-page")
         .await
@@ -585,6 +594,18 @@ async fn production_step_media_gc_archive_markdown_journal_delta_and_file_cache(
     store.put_blob(&id, &evicted_pdf_txt, b"1/1").await.unwrap();
     store
         .put_blob(&id, &live_pdf_png, b"live-page")
+        .await
+        .unwrap();
+    store
+        .put_blob(&id, &evicted_img_jpg, b"stale-img-jpg")
+        .await
+        .unwrap();
+    store
+        .put_blob(&id, &evicted_img_png, b"stale-img-png")
+        .await
+        .unwrap();
+    store
+        .put_blob(&id, &live_img_jpg, b"live-img-jpg")
         .await
         .unwrap();
     let _: Vec<_> = rt
@@ -615,6 +636,21 @@ async fn production_step_media_gc_archive_markdown_journal_delta_and_file_cache(
             .is_none()
     );
     assert!(store.get_blob(&id, &live_pdf_png).await.unwrap().is_some());
+    assert!(
+        store
+            .get_blob(&id, &evicted_img_jpg)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_blob(&id, &evicted_img_png)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.get_blob(&id, &live_img_jpg).await.unwrap().is_some());
 
     #[derive(Debug)]
     struct PutCount(Arc<dyn MediaBlobStore>, Arc<AtomicUsize>);
