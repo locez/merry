@@ -160,7 +160,6 @@ pub(super) fn form_field_label(
 ) -> &'static str {
     match field {
         ProviderFormField::DisplayName => "Provider name",
-        ProviderFormField::Alias => "Config alias",
         ProviderFormField::Kind => "API type",
         ProviderFormField::Protocol => "API protocol",
         ProviderFormField::BaseUrl => "Base URL",

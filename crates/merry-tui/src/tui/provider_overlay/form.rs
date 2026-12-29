@@ -15,10 +15,15 @@ const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
+const DISPLAY_NAME_INPUT: usize = 0;
+const BASE_URL_INPUT: usize = 1;
+const API_KEY_INPUT: usize = 2;
+const MODEL_INPUT: usize = 3;
+const REASONING_EFFORT_INPUT: usize = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProviderFormField {
     DisplayName,
-    Alias,
     Kind,
     Protocol,
     BaseUrl,
@@ -30,9 +35,8 @@ pub(crate) enum ProviderFormField {
 }
 
 impl ProviderFormField {
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::DisplayName,
-        Self::Alias,
         Self::Kind,
         Self::Protocol,
         Self::BaseUrl,
@@ -138,7 +142,8 @@ impl ProviderFormValues {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ProviderFormOverlay {
-    fields: [TextInput; 6],
+    fields: [TextInput; 5],
+    alias: String,
     used_aliases: BTreeSet<String>,
     mode: ProviderFormMode,
     kind: ConfiguredProviderKind,
@@ -147,7 +152,6 @@ pub(crate) struct ProviderFormOverlay {
     anthropic_speed: Option<AnthropicSpeed>,
     selected: usize,
     notice: Option<String>,
-    alias_edited: bool,
 }
 
 impl fmt::Debug for ProviderFormOverlay {
@@ -155,7 +159,7 @@ impl fmt::Debug for ProviderFormOverlay {
         formatter
             .debug_struct("ProviderFormOverlay")
             .field("display_name", &self.field(ProviderFormField::DisplayName))
-            .field("alias", &self.field(ProviderFormField::Alias))
+            .field("alias", &self.alias)
             .field("kind", &self.kind)
             .field("protocol", &self.protocol())
             .field("base_url", &self.field(ProviderFormField::BaseUrl))
@@ -170,32 +174,32 @@ impl fmt::Debug for ProviderFormOverlay {
 }
 
 impl ProviderFormOverlay {
-    pub(crate) fn new(alias: String, used_aliases: BTreeSet<String>) -> Self {
+    pub(crate) fn new(used_aliases: BTreeSet<String>) -> Self {
+        let kind = ConfiguredProviderKind::OpenAiCompatible;
+        let alias = derive_add_alias("", kind, &used_aliases);
         let mut fields = std::array::from_fn(|_| TextInput::default());
-        fields[1].replace_text(alias);
-        fields[2].replace_text(DEFAULT_OPENAI_BASE_URL.to_owned());
+        fields[BASE_URL_INPUT].replace_text(DEFAULT_OPENAI_BASE_URL.to_owned());
         Self {
             fields,
+            alias,
             used_aliases,
             mode: ProviderFormMode::Add,
-            kind: ConfiguredProviderKind::OpenAiCompatible,
+            kind,
             openai_protocol: OpenAiProtocol::Responses,
             openai_service_tier: None,
             anthropic_speed: None,
             selected: 0,
             notice: None,
-            alias_edited: false,
         }
     }
 
     pub(crate) fn edit(seed: ProviderFormSeed, used_aliases: BTreeSet<String>) -> Self {
         let mut fields = std::array::from_fn(|_| TextInput::default());
-        fields[0].replace_text(seed.display_name);
-        fields[1].replace_text(seed.alias);
-        fields[2].replace_text(seed.base_url);
-        fields[4].replace_text(seed.model);
+        fields[DISPLAY_NAME_INPUT].replace_text(seed.display_name);
+        fields[BASE_URL_INPUT].replace_text(seed.base_url);
+        fields[MODEL_INPUT].replace_text(seed.model);
         if let Some(reasoning_effort) = seed.reasoning_effort {
-            fields[5].replace_text(reasoning_effort.as_str().to_owned());
+            fields[REASONING_EFFORT_INPUT].replace_text(reasoning_effort.as_str().to_owned());
         }
         let (openai_service_tier, anthropic_speed) = match (seed.kind, seed.tier) {
             (ConfiguredProviderKind::Anthropic, s) => {
@@ -205,6 +209,7 @@ impl ProviderFormOverlay {
         };
         Self {
             fields,
+            alias: seed.alias,
             used_aliases,
             mode: ProviderFormMode::Edit {
                 original_alias: seed.original_alias,
@@ -215,8 +220,11 @@ impl ProviderFormOverlay {
             anthropic_speed,
             selected: 0,
             notice: None,
-            alias_edited: true,
         }
+    }
+
+    pub(crate) fn alias(&self) -> &str {
+        &self.alias
     }
 
     pub(crate) fn is_editing(&self) -> bool {
@@ -260,10 +268,6 @@ impl ProviderFormOverlay {
                 ProviderOverlayAction::Consumed
             }
             ProviderFormField::Save => self.save_action(),
-            ProviderFormField::Alias if self.is_editing() => {
-                self.notice = Some("Config alias is the stable provider ID".to_owned());
-                ProviderOverlayAction::Consumed
-            }
             _ => ProviderOverlayAction::Consumed,
         }
     }
@@ -375,11 +379,8 @@ impl ProviderFormOverlay {
     }
 
     pub(crate) fn set_model(&mut self, model: &str) {
-        self.fields[4].replace_text(model.to_owned());
-        self.selected = ProviderFormField::ALL
-            .iter()
-            .position(|field| *field == ProviderFormField::Save)
-            .expect("save field is present");
+        self.fields[MODEL_INPUT].replace_text(model.to_owned());
+        self.select_field(ProviderFormField::Save);
     }
 
     pub(crate) fn trigger_test_connection(&self) -> ProviderOverlayAction {
@@ -399,13 +400,13 @@ impl ProviderFormOverlay {
     }
 
     pub(crate) fn insert_paste(&mut self, text: &str) {
-        if self.selected_field() == ProviderFormField::Alias && self.is_editing() {
-            self.notice = Some("Config alias is the stable provider ID".to_owned());
-            return;
-        }
-        if let Some(index) = field_input_index(self.selected_field()) {
+        let selected = self.selected_field();
+        if let Some(index) = field_input_index(selected) {
             let single_line = crate::text::single_line_paste_stripped(text);
             self.fields[index].insert_str(&single_line);
+            if selected == ProviderFormField::DisplayName {
+                self.refresh_add_alias();
+            }
         }
     }
 
@@ -491,23 +492,23 @@ impl ProviderFormOverlay {
             _ => {
                 let selected = self.selected_field();
                 if let Some(index) = field_input_index(selected) {
-                    if selected == ProviderFormField::Alias && self.is_editing() {
-                        self.notice = Some("Config alias is the stable provider ID".to_owned());
-                        return ProviderOverlayAction::Consumed;
-                    }
                     self.fields[index].handle_key(key);
-                    if selected == ProviderFormField::Alias {
-                        self.alias_edited = true;
-                    } else if selected == ProviderFormField::DisplayName
-                        && !self.alias_edited
-                        && let Ok(alias) =
-                            derive_provider_alias(self.fields[index].text(), &self.used_aliases)
-                    {
-                        self.fields[1].replace_text(alias.as_str().to_owned());
+                    if selected == ProviderFormField::DisplayName {
+                        self.refresh_add_alias();
                     }
                 }
                 ProviderOverlayAction::Consumed
             }
+        }
+    }
+
+    fn refresh_add_alias(&mut self) {
+        if matches!(self.mode, ProviderFormMode::Add) {
+            self.alias = derive_add_alias(
+                self.fields[DISPLAY_NAME_INPUT].text(),
+                self.kind,
+                &self.used_aliases,
+            );
         }
     }
 
@@ -522,10 +523,11 @@ impl ProviderFormOverlay {
             | ConfiguredProviderKind::Gemini
             | ConfiguredProviderKind::ChatGptPlan => ConfiguredProviderKind::OpenAiCompatible,
         };
-        let current_url = self.fields[2].text().trim();
+        let current_url = self.fields[BASE_URL_INPUT].text().trim();
         if current_url.is_empty() || current_url == old_default {
-            self.fields[2].replace_text(default_base_url(self.kind).to_owned());
+            self.fields[BASE_URL_INPUT].replace_text(default_base_url(self.kind).to_owned());
         }
+        self.refresh_add_alias();
     }
 
     fn toggle_protocol(&mut self) {
@@ -568,7 +570,7 @@ impl ProviderFormOverlay {
             .iter()
             .position(|value| *value == current)
             .map_or(0, |index| (index + 1) % REASONING_EFFORT_PRESETS.len());
-        self.fields[5].replace_text(REASONING_EFFORT_PRESETS[next].to_owned());
+        self.fields[REASONING_EFFORT_INPUT].replace_text(REASONING_EFFORT_PRESETS[next].to_owned());
     }
 
     fn save_action(&self) -> ProviderOverlayAction {
@@ -584,7 +586,7 @@ impl ProviderFormOverlay {
     fn values(&self) -> ProviderFormValues {
         ProviderFormValues {
             display_name: self.field(ProviderFormField::DisplayName).to_owned(),
-            alias: self.field(ProviderFormField::Alias).to_owned(),
+            alias: self.alias.clone(),
             kind: self.kind,
             protocol: self.protocol(),
             base_url: self.field(ProviderFormField::BaseUrl).to_owned(),
@@ -594,6 +596,31 @@ impl ProviderFormOverlay {
             tier: self.tier(),
         }
     }
+}
+
+fn kind_alias_slug(kind: ConfiguredProviderKind) -> &'static str {
+    match kind {
+        ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan => "openai",
+        ConfiguredProviderKind::Anthropic => "anthropic",
+        ConfiguredProviderKind::Gemini => "gemini",
+    }
+}
+
+fn derive_add_alias(
+    display_name: &str,
+    kind: ConfiguredProviderKind,
+    used: &BTreeSet<String>,
+) -> String {
+    let trimmed = display_name.trim();
+    if trimmed.chars().any(|c| c.is_ascii_alphanumeric())
+        && let Ok(alias) = derive_provider_alias(trimmed, used)
+    {
+        return alias.as_str().to_owned();
+    }
+    let slug = kind_alias_slug(kind);
+    derive_provider_alias(slug, used)
+        .map(|alias| alias.as_str().to_owned())
+        .unwrap_or_else(|_| slug.to_owned())
 }
 
 fn default_base_url(kind: ConfiguredProviderKind) -> &'static str {
@@ -608,14 +635,13 @@ fn default_base_url(kind: ConfiguredProviderKind) -> &'static str {
 
 fn field_input_index(field: ProviderFormField) -> Option<usize> {
     match field {
-        ProviderFormField::DisplayName => Some(0),
-        ProviderFormField::Alias => Some(1),
+        ProviderFormField::DisplayName => Some(DISPLAY_NAME_INPUT),
         ProviderFormField::Kind => None,
         ProviderFormField::Protocol => None,
-        ProviderFormField::BaseUrl => Some(2),
-        ProviderFormField::ApiKey => Some(3),
-        ProviderFormField::Model => Some(4),
-        ProviderFormField::ReasoningEffort => Some(5),
+        ProviderFormField::BaseUrl => Some(BASE_URL_INPUT),
+        ProviderFormField::ApiKey => Some(API_KEY_INPUT),
+        ProviderFormField::Model => Some(MODEL_INPUT),
+        ProviderFormField::ReasoningEffort => Some(REASONING_EFFORT_INPUT),
         ProviderFormField::ServiceTier => None,
         ProviderFormField::Save => None,
     }

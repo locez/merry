@@ -4,6 +4,7 @@ use super::{form_field_index, form_field_label};
 use crate::{
     config::ConfiguredProviderKind,
     tui::{
+        click_target::truncate_columns,
         modal_frame::{modal_selection_style, modal_surface_style, pad_spans_to_width},
         overlay_render::semantic_style,
         provider_overlay::{ProviderFormField, ProviderFormOverlay, ProviderListSelection},
@@ -45,6 +46,7 @@ pub(super) fn render_form_detail_pane(
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(usize::from(area.height));
 
+    let area_width = usize::from(area.width);
     let heading = if !form.is_editing() {
         "Add provider"
     } else if is_managed {
@@ -52,26 +54,34 @@ pub(super) fn render_form_detail_pane(
     } else {
         "Provider config (read-only)"
     };
-    let badge = if !form.is_editing() {
-        " [draft]"
+    let visible_heading = truncate_columns(heading, area_width);
+    let mut heading_spans = vec![Span::styled(
+        visible_heading.clone(),
+        semantic_style(state, SemanticColor::Heading)
+            .add_modifier(Modifier::BOLD)
+            .patch(surface),
+    )];
+    let remaining = area_width.saturating_sub(UnicodeWidthStr::width(visible_heading.as_str()));
+    let badge_status = if !form.is_editing() {
+        "draft"
     } else if is_managed && is_active {
-        " [active · managed]"
+        "active · managed"
     } else if is_managed {
-        " [managed]"
+        "managed"
     } else if is_active {
-        " [active · config]"
+        "active · config"
     } else {
-        " [config]"
+        "config"
     };
-    lines.push(Line::from(vec![
-        Span::styled(
-            heading,
-            semantic_style(state, SemanticColor::Heading)
-                .add_modifier(Modifier::BOLD)
-                .patch(surface),
-        ),
-        Span::styled(
-            badge,
+    let badge_inner = if form.alias().is_empty() {
+        badge_status.to_owned()
+    } else {
+        format!("{badge_status} · {}", form.alias())
+    };
+    if remaining >= 5 {
+        let fitted = truncate_columns(&badge_inner, remaining.saturating_sub(3));
+        heading_spans.push(Span::styled(
+            format!(" [{fitted}]"),
             semantic_style(
                 state,
                 if is_active {
@@ -81,8 +91,9 @@ pub(super) fn render_form_detail_pane(
                 },
             )
             .patch(surface),
-        ),
-    ]));
+        ));
+    }
+    lines.push(pad_spans_to_width(heading_spans, area.width, surface));
 
     let has_header_gap = area.height >= 13;
     if has_header_gap {
@@ -193,8 +204,7 @@ pub(super) fn render_form_detail_pane(
                     value_width
                 };
                 let masked = form.masked_api_key();
-                let visible_masked =
-                    crate::tui::click_target::truncate_columns(&masked, key_budget);
+                let visible_masked = truncate_columns(&masked, key_budget);
                 let is_saved_placeholder =
                     form.field(ProviderFormField::ApiKey).is_empty() && form.is_editing();
                 let val_style = if is_saved_placeholder {
@@ -257,15 +267,8 @@ pub(super) fn render_form_detail_pane(
                     .field_viewport(field, value_width)
                     .map(|vp| vp.text)
                     .unwrap_or_default();
-                let val_style = if field == ProviderFormField::Alias && form.is_editing() {
-                    semantic_style(state, SemanticColor::Muted).patch(base)
-                } else {
-                    semantic_style(state, SemanticColor::ToolKeyword).patch(if selected {
-                        base
-                    } else {
-                        input_bg
-                    })
-                };
+                let val_style = semantic_style(state, SemanticColor::ToolKeyword)
+                    .patch(if selected { base } else { input_bg });
                 spans.push(Span::styled(text, val_style));
             }
         }
@@ -276,13 +279,13 @@ pub(super) fn render_form_detail_pane(
 
     if focused {
         let selected = form.selected_field();
-        if selected != ProviderFormField::Kind
-            && selected != ProviderFormField::Protocol
-            && selected != ProviderFormField::ApiKey
-            && selected != ProviderFormField::ServiceTier
-            && selected != ProviderFormField::Save
-            && !(selected == ProviderFormField::Alias && form.is_editing())
-        {
+        if matches!(
+            selected,
+            ProviderFormField::DisplayName
+                | ProviderFormField::BaseUrl
+                | ProviderFormField::Model
+                | ProviderFormField::ReasoningEffort
+        ) {
             let budget = if selected == ProviderFormField::Model {
                 value_width.saturating_sub(11).max(1)
             } else {
@@ -530,8 +533,7 @@ fn radio_pills(
     };
     let arrows_width = "◂ ".width() + active_label.width() + " ▸".width();
     if arrows_width > max_width {
-        let truncated =
-            crate::tui::click_target::truncate_columns(&format!("◂ {active_label} ▸"), max_width);
+        let truncated = truncate_columns(&format!("◂ {active_label} ▸"), max_width);
         return vec![Span::styled(truncated, active_style)];
     }
     let mut spans = vec![

@@ -9,12 +9,17 @@ use crate::tui::{
     command_details::{CapturedOutput, apply_output},
     controller::{
         ControllerEffect, handle_key_event, handle_mouse_input, handle_mouse_scroll_down,
-        handle_mouse_scroll_up,
+        handle_mouse_scroll_up, handle_paste_event,
     },
     overlay::Overlay,
+    preferences::TuiPreferences,
     projector::TuiProjector,
-    provider_overlay::{ProviderListItem, ProviderWorkbenchFocus},
-    render::{cockpit_rects, prepare_viewport, render_to_buffer, timeline_task_dock_rect},
+    provider_overlay::{ProviderFormField, ProviderListItem, ProviderWorkbenchFocus},
+    provider_render::{ProviderWorkbenchPointer, provider_manager_pointer},
+    render::{
+        cockpit_rects, prepare_viewport, render_to_buffer, render_to_buffer_and_cursor,
+        timeline_task_dock_rect,
+    },
     skills_overlay::{SkillsOverlay, SkillsPointer, skills_overlay_pointer},
     state::TimelineItem,
     subagent_view::subagent_view_timeline_rect,
@@ -344,12 +349,7 @@ fn command_details_compact_list_wheel_subagent_sync_and_skills_tiny_height() {
     }
 }
 
-fn render_add_provider_radio_rows(size: Size) -> (String, String) {
-    let mut state = base_state();
-    prepare_viewport(&mut state, size);
-    state.open_provider_manager_adding(vec![sample_provider("alpha", true)]);
-    let buf = draw(&mut state, size);
-
+fn modal_row_inside_borders(buf: &ratatui::buffer::Buffer, size: Size, label: &str) -> String {
     let (left_x, right_x) = (0..size.height)
         .find_map(|y| {
             let left = (0..size.width).find(|&x| buf[(x, y)].symbol() == "╭")?;
@@ -360,39 +360,42 @@ fn render_add_provider_radio_rows(size: Size) -> (String, String) {
         })
         .expect("provider workbench rounded modal border");
     let modal_width = right_x - left_x + 1;
-
-    let row_inside_modal = |label: &str| -> String {
-        let (_, y) = find_text_position(&buf, label).unwrap_or_else(|| {
-            panic!(
-                "missing {label:?} at {size:?}:\n{}",
-                rendered_buffer_text(&buf)
-            )
-        });
+    let (_, y) = find_text_position(buf, label).unwrap_or_else(|| {
+        panic!(
+            "missing {label:?} at {size:?}:\n{}",
+            rendered_buffer_text(buf)
+        )
+    });
+    assert_eq!(
+        buf[(left_x, y)].symbol(),
+        "│",
+        "left modal border intact on {label} row at {size:?}"
+    );
+    assert_eq!(
+        buf[(right_x, y)].symbol(),
+        "│",
+        "right modal border intact on {label} row at {size:?}"
+    );
+    if modal_width >= 32 {
         assert_eq!(
-            buf[(left_x, y)].symbol(),
-            "│",
-            "left modal border intact on {label} row at {size:?}"
+            buf[(right_x - 1, y)].symbol(),
+            " ",
+            "content must not bleed into right inner padding on {label} row at {size:?}"
         );
-        assert_eq!(
-            buf[(right_x, y)].symbol(),
-            "│",
-            "right modal border intact on {label} row at {size:?}"
-        );
-        if modal_width >= 32 {
-            assert_eq!(
-                buf[(right_x - 1, y)].symbol(),
-                " ",
-                "content must not bleed into right inner padding on {label} row at {size:?}"
-            );
-        }
-        (left_x + 1..right_x)
-            .map(|x| buf[(x, y)].symbol())
-            .collect()
-    };
+    }
+    (left_x + 1..right_x)
+        .map(|x| buf[(x, y)].symbol())
+        .collect()
+}
 
+fn render_add_provider_radio_rows(size: Size) -> (String, String) {
+    let mut state = base_state();
+    prepare_viewport(&mut state, size);
+    state.open_provider_manager_adding(vec![sample_provider("alpha", true)]);
+    let buf = draw(&mut state, size);
     (
-        row_inside_modal("API type"),
-        row_inside_modal("API protocol"),
+        modal_row_inside_borders(&buf, size, "API type"),
+        modal_row_inside_borders(&buf, size, "API protocol"),
     )
 }
 
@@ -500,4 +503,171 @@ fn provider_workbench_radio_pills_fit_modal_across_standard_compact_and_narrow_w
         detail_text.contains(expected_desc),
         "Add-provider description mismatch: {detail_text}"
     );
+}
+
+#[test]
+fn provider_workbench_hides_alias_row_shows_heading_badge_and_aligns_hits() {
+    let standard = Size::new(104, 28);
+
+    // 1. Add modal omits Config alias, updates heading badge live, fits narrow widths, and Tab skips directly to API type.
+    for size in [
+        Size::new(32, 24),
+        Size::new(44, 24),
+        Size::new(54, 24),
+        Size::new(88, 24),
+        standard,
+    ] {
+        let mut state = base_state();
+        prepare_viewport(&mut state, size);
+        state.open_provider_manager_adding(vec![sample_provider("alpha", true)]);
+        let buf = draw(&mut state, size);
+        let text = rendered_buffer_text(&buf);
+        assert!(
+            !text.contains("Config alias"),
+            "Add form must omit Config alias at {size:?}:\n{text}"
+        );
+        let heading_row = modal_row_inside_borders(&buf, size, "Add provider");
+        if size == standard {
+            assert!(
+                heading_row.contains("Add provider [draft · openai]"),
+                "expected draft alias badge: {heading_row:?}"
+            );
+            handle_paste_event("OpenCode Gateway", &mut state);
+            let updated_buf = draw(&mut state, size);
+            let updated_heading = modal_row_inside_borders(&updated_buf, size, "Add provider");
+            assert!(
+                updated_heading.contains("Add provider [draft · opencode-gateway]"),
+                "expected updated draft alias badge: {updated_heading:?}"
+            );
+            key(&mut state, KeyCode::Tab);
+            assert!(matches!(
+                state.overlay(),
+                Some(Overlay::ProviderManager(m))
+                    if m.detail_form().map(|f| f.selected_field()) == Some(ProviderFormField::Kind)
+            ));
+        }
+    }
+
+    // 2. Edit modal shows active/managed/config badges with alias and truncates long aliases cleanly across widths.
+    let long_alias = "very-long-managed-provider-alias-for-narrow-check";
+    let cases = [
+        (
+            "alpha",
+            true,
+            Some("alpha"),
+            "Edit provider",
+            "Edit provider [active · managed · alpha]",
+        ),
+        (
+            "beta",
+            true,
+            Some("alpha"),
+            "Edit provider",
+            "Edit provider [managed · beta]",
+        ),
+        (
+            "env-ro",
+            false,
+            Some("env-ro"),
+            "Provider config (read-only)",
+            "Provider config (read-only) [active · config · env-ro]",
+        ),
+        (
+            "env-ro",
+            false,
+            Some("alpha"),
+            "Provider config (read-only)",
+            "Provider config (read-only) [config · env-ro]",
+        ),
+    ];
+    for (alias, managed, active, heading, expected_badge) in cases {
+        let mut state = base_state();
+        if let Some(active_alias) = active {
+            let mut prefs = TuiPreferences::default();
+            prefs.provider = Some(active_alias.to_owned());
+            state.replace_preferences(prefs);
+        }
+        prepare_viewport(&mut state, standard);
+        state.open_provider_manager(vec![sample_provider(alias, managed)]);
+        let buf = draw(&mut state, standard);
+        let text = rendered_buffer_text(&buf);
+        assert!(!text.contains("Config alias"), "{text}");
+        let row = modal_row_inside_borders(&buf, standard, heading);
+        assert!(row.contains(expected_badge), "got {row:?}");
+    }
+    for size in [Size::new(32, 24), Size::new(44, 24), standard] {
+        let mut state = base_state();
+        prepare_viewport(&mut state, size);
+        state.open_provider_manager(vec![sample_provider(long_alias, true)]);
+        if size != standard {
+            let _ = draw(&mut state, size);
+            key(&mut state, KeyCode::Enter);
+        }
+        let buf = draw(&mut state, size);
+        let row = modal_row_inside_borders(&buf, size, "Edit provider");
+        assert!(row.contains("Edit provider [managed ·"), "got {row:?}");
+        assert!(
+            row.contains(']'),
+            "truncated badge keeps closing bracket: {row:?}"
+        );
+    }
+
+    // 3. Pointer hit-testing and cursor positioning align on every field and action chip in the 9-field form.
+    let mut state = base_state();
+    prepare_viewport(&mut state, standard);
+    state.open_provider_manager(vec![sample_provider("beta", true)]);
+    let buf = draw(&mut state, standard);
+    let area = Rect::new(0, 0, standard.width, standard.height);
+    let manager = match state.overlay() {
+        Some(Overlay::ProviderManager(m)) => m,
+        other => panic!("expected ProviderManager, got {other:?}"),
+    };
+    let field_checks = [
+        ("Provider name", ProviderFormField::DisplayName, true),
+        ("API type", ProviderFormField::Kind, false),
+        ("API protocol", ProviderFormField::Protocol, false),
+        ("Base URL", ProviderFormField::BaseUrl, true),
+        ("API key", ProviderFormField::ApiKey, false),
+        ("Initial model", ProviderFormField::Model, true),
+        ("Thinking mode", ProviderFormField::ReasoningEffort, true),
+        ("Service tier", ProviderFormField::ServiceTier, false),
+    ];
+    for (label, expected_field, has_cursor) in field_checks {
+        let (x, y) = find_text_position(&buf, label).expect(label);
+        assert_eq!(
+            provider_manager_pointer(area, manager, Position::new(x, y)),
+            Some(ProviderWorkbenchPointer::Field(expected_field)),
+            "clicking {label:?} must target {expected_field:?}"
+        );
+        if has_cursor {
+            let mut cursor_state = state.clone();
+            handle_mouse_input(
+                MouseInput::Down(Position::new(x, y)),
+                standard,
+                &mut cursor_state,
+            );
+            let (_, cursor) =
+                render_to_buffer_and_cursor(&cursor_state, standard.width, standard.height);
+            assert_eq!(cursor.y, y, "cursor y must match {label:?} row");
+        }
+    }
+    let chip_checks = [
+        ("[Copy]", ProviderWorkbenchPointer::CopyApiKey),
+        ("[Browse ▸]", ProviderWorkbenchPointer::BrowseModels),
+        (
+            "[Save provider]",
+            ProviderWorkbenchPointer::Field(ProviderFormField::Save),
+        ),
+        ("[Test]", ProviderWorkbenchPointer::TestConnection),
+        ("[Set active]", ProviderWorkbenchPointer::SetActive),
+        ("[Delete]", ProviderWorkbenchPointer::DeleteSelected),
+    ];
+    for (chip, expected_pointer) in chip_checks {
+        let (x, y) = find_text_position(&buf, chip).expect(chip);
+        assert_eq!(
+            provider_manager_pointer(area, manager, Position::new(x + 1, y)),
+            Some(expected_pointer),
+            "clicking {chip:?} must target {expected_pointer:?}"
+        );
+    }
 }

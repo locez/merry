@@ -1,15 +1,22 @@
 use crate::config::ConfiguredProviderKind;
 use crate::tui::provider_overlay::{
-    ProviderFormField, ProviderFormOverlay, ProviderFormSeed, ProviderOverlayAction,
+    ProviderDraftMode, ProviderFormField, ProviderFormOverlay, ProviderFormSeed,
+    ProviderOverlayAction,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::providers::{OpenAiProtocol, ReasoningEffort};
 use std::collections::BTreeSet;
 
+fn type_text(form: &mut ProviderFormOverlay, text: &str) {
+    for character in text.chars() {
+        let _ = form.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+    }
+}
+
 #[test]
 fn provider_form_masks_secret_and_never_debugs_it() {
-    let mut form = ProviderFormOverlay::new("opencode".to_owned(), BTreeSet::new());
-    for _ in 0..5 {
+    let mut form = ProviderFormOverlay::new(BTreeSet::new());
+    for _ in 0..4 {
         let _ = form.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
     assert_eq!(form.selected_field(), ProviderFormField::ApiKey);
@@ -21,33 +28,79 @@ fn provider_form_masks_secret_and_never_debugs_it() {
 }
 
 #[test]
-fn provider_form_derives_readable_alias_until_the_alias_is_manually_edited() {
-    let mut form = ProviderFormOverlay::new("provider".to_owned(), BTreeSet::new());
-    for character in "OpenCode Gateway".chars() {
-        let _ = form.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
-    }
+fn provider_form_derives_readable_alias_and_advances_tab_to_kind() {
+    let mut form = ProviderFormOverlay::new(BTreeSet::new());
+    assert_eq!(form.alias(), "openai");
+    type_text(&mut form, "OpenCode Gateway");
+    assert_eq!(form.alias(), "opencode-gateway");
 
-    assert_eq!(form.field(ProviderFormField::Alias), "opencode-gateway");
+    form.insert_paste(" Plus");
+    assert_eq!(form.alias(), "opencode-gateway-plus");
+
+    let _ = form.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(form.selected_field(), ProviderFormField::Kind);
+    let _ = form.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(form.selected_field(), ProviderFormField::DisplayName);
 }
 
 #[test]
 fn provider_form_derives_alias_without_colliding_with_existing_provider() {
-    let mut form = ProviderFormOverlay::new(
-        "provider".to_owned(),
-        BTreeSet::from(["opencode".to_owned()]),
-    );
-    for character in "OpenCode".chars() {
-        let _ = form.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
-    }
+    let mut form =
+        ProviderFormOverlay::new(BTreeSet::from(["opencode".to_owned(), "openai".to_owned()]));
+    assert_eq!(form.alias(), "openai-2");
+    type_text(&mut form, "OpenCode");
 
-    assert_eq!(form.field(ProviderFormField::Alias), "opencode-2");
+    assert_eq!(form.alias(), "opencode-2");
+}
+
+#[test]
+fn provider_form_falls_back_to_kind_slug_for_non_ascii_and_reserved_names() {
+    let used = BTreeSet::from([
+        "openai".to_owned(),
+        "anthropic".to_owned(),
+        "gemini".to_owned(),
+    ]);
+    let right = KeyEvent::new(KeyCode::Right, KeyModifiers::NONE);
+
+    for name in ["谷歌", "Default", "Managed", "Retry"] {
+        let mut form = ProviderFormOverlay::new(used.clone());
+        form.insert_paste(name);
+        form.select_field(ProviderFormField::ApiKey);
+        form.insert_paste("sk-valid-key");
+        form.select_field(ProviderFormField::Model);
+        form.insert_paste("model-x");
+        form.select_field(ProviderFormField::Kind);
+
+        let mut expected_aliases = vec!["openai-2", "anthropic-2"];
+        if cfg!(feature = "gemini") {
+            expected_aliases.push("gemini-2");
+        }
+        expected_aliases.push("openai-2");
+
+        for (step, expected_alias) in expected_aliases.into_iter().enumerate() {
+            if step > 0 {
+                let _ = form.handle_key(right);
+            }
+            assert_eq!(form.alias(), expected_alias, "name={name:?} step={step}");
+            let action = form.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+            let ProviderOverlayAction::SaveProvider(values) = action else {
+                panic!("expected SaveProvider action, got {action:?}");
+            };
+            let (alias, _model, draft) = values
+                .to_draft(ProviderDraftMode::Create)
+                .expect("derived fallback alias must pass draft validation");
+            assert_eq!(alias.as_str(), expected_alias);
+            assert_eq!(draft.alias().as_str(), expected_alias);
+            assert_eq!(values.display_name, name);
+        }
+    }
 }
 
 #[test]
 fn provider_form_exposes_openai_protocol_selection() {
-    let mut form = ProviderFormOverlay::new("provider".to_owned(), BTreeSet::new());
+    let mut form = ProviderFormOverlay::new(BTreeSet::new());
     assert_eq!(form.protocol(), Some(OpenAiProtocol::Responses));
-    for _ in 0..3 {
+    for _ in 0..2 {
         let _ = form.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
 
@@ -59,8 +112,8 @@ fn provider_form_exposes_openai_protocol_selection() {
 
 #[test]
 fn provider_form_exposes_reasoning_effort_selection() {
-    let mut form = ProviderFormOverlay::new("provider".to_owned(), BTreeSet::new());
-    for _ in 0..7 {
+    let mut form = ProviderFormOverlay::new(BTreeSet::new());
+    for _ in 0..6 {
         let _ = form.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
     assert_eq!(form.selected_field(), ProviderFormField::ReasoningEffort);
@@ -84,8 +137,8 @@ fn provider_form_exposes_reasoning_effort_selection() {
 
 #[test]
 fn provider_form_supports_builtin_and_custom_reasoning_efforts() {
-    let mut form = ProviderFormOverlay::new("provider".to_owned(), BTreeSet::new());
-    for _ in 0..7 {
+    let mut form = ProviderFormOverlay::new(BTreeSet::new());
+    for _ in 0..6 {
         let _ = form.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
 
@@ -108,7 +161,7 @@ fn provider_form_supports_builtin_and_custom_reasoning_efforts() {
 }
 
 #[test]
-fn provider_edit_form_prefills_values_retains_secret_and_emits_update() {
+fn provider_edit_form_prefills_values_retains_secret_and_preserves_alias() {
     let mut form = ProviderFormOverlay::edit(
         ProviderFormSeed {
             original_alias: "opencode".to_owned(),
@@ -124,18 +177,21 @@ fn provider_edit_form_prefills_values_retains_secret_and_emits_update() {
         BTreeSet::from(["opencode".to_owned()]),
     );
     assert_eq!(form.field(ProviderFormField::DisplayName), "OpenCode");
+    assert_eq!(form.alias(), "opencode");
     assert_eq!(form.masked_api_key(), "•••••••••••• (saved)");
 
-    let _ = form.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    form.insert_paste("-pasted");
-    let _ = form.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-    assert_eq!(form.field(ProviderFormField::Alias), "opencode");
-    assert!(
-        form.notice()
-            .is_some_and(|notice| notice.contains("stable provider ID"))
+    // Editing DisplayName must keep original_alias unchanged.
+    form.insert_paste(" Renamed");
+    assert_eq!(
+        form.field(ProviderFormField::DisplayName),
+        "OpenCode Renamed"
     );
+    assert_eq!(form.alias(), "opencode");
+
     let _ = form.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(form.selected_field(), ProviderFormField::Kind);
     let _ = form.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(form.selected_field(), ProviderFormField::Protocol);
     let _ = form.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
     for _ in 0..6 {
         let _ = form.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -147,6 +203,8 @@ fn provider_edit_form_prefills_values_retains_secret_and_emits_update() {
         action,
         ProviderOverlayAction::UpdateProvider { original_alias, values }
             if original_alias == "opencode"
+                && values.alias == "opencode"
+                && values.display_name == "OpenCode Renamed"
                 && values.protocol == Some(OpenAiProtocol::ChatCompletions)
                 && values.api_key.is_empty()
     ));
@@ -168,7 +226,7 @@ fn provider_form_model_enter_discovers_before_explicit_save() {
         },
         BTreeSet::from(["opencode".to_owned()]),
     );
-    for _ in 0..6 {
+    for _ in 0..5 {
         let _ = form.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
 
@@ -195,7 +253,7 @@ fn provider_form_model_enter_discovers_before_explicit_save() {
 
 #[test]
 fn provider_form_ctrl_s_saves_from_any_field() {
-    let mut form = ProviderFormOverlay::new("provider".to_owned(), BTreeSet::new());
+    let mut form = ProviderFormOverlay::new(BTreeSet::new());
 
     let action = form.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
 
@@ -284,7 +342,7 @@ fn provider_form_kind_and_protocol_toggle_preserves_independent_slots_and_clears
 
 #[test]
 fn provider_form_kind_toggle_updates_builtin_default_base_url_only() {
-    let mut form = ProviderFormOverlay::new("provider".to_owned(), BTreeSet::new());
+    let mut form = ProviderFormOverlay::new(BTreeSet::new());
     assert_eq!(
         form.field(ProviderFormField::BaseUrl),
         "https://api.openai.com/v1"
@@ -313,7 +371,7 @@ fn provider_form_kind_toggle_updates_builtin_default_base_url_only() {
 
 #[test]
 fn provider_form_ctrl_y_requests_copy_for_saved_and_draft_api_keys() {
-    let mut add_form = ProviderFormOverlay::new("provider".to_owned(), BTreeSet::new());
+    let mut add_form = ProviderFormOverlay::new(BTreeSet::new());
     add_form.select_field(ProviderFormField::ApiKey);
     assert_eq!(
         add_form.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),

@@ -6,7 +6,7 @@ use super::{
     chatgpt::{cycle_optional_str, handle_chatgpt_detail_key},
 };
 use crate::{
-    config::{ChatGptPlanSettingPatch, ConfiguredProviderKind, derive_provider_alias},
+    config::{ChatGptPlanSettingPatch, ConfiguredProviderKind},
     tui::preferences::REASONING_EFFORT_PRESETS,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -441,13 +441,10 @@ impl ProviderManagerOverlay {
 
     pub(crate) fn start_inline_add(&mut self) {
         let used = self.used_aliases();
-        let alias = derive_provider_alias("Provider", &used)
-            .map(|alias| alias.as_str().to_owned())
-            .unwrap_or_else(|_| "provider".to_owned());
         self.adding_new = true;
         self.pending_delete_alias = None;
         self.notice = None;
-        self.detail_form = Some(ProviderFormOverlay::new(alias, used));
+        self.detail_form = Some(ProviderFormOverlay::new(used));
         self.focus = ProviderWorkbenchFocus::Detail;
     }
 
