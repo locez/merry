@@ -1,0 +1,32 @@
+[package]
+name = "merry-provider-gemini"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories = ["api-bindings", "asynchronous"]
+description = "Google Gemini GenerateContent and Files API provider adapter for the Merry agent runtime."
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+futures-util.workspace = true
+merry-core = { path = "../merry-core", version = "0.2.1" }
+merry-llm = { path = "../merry-llm", version = "0.2.1" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "test-util"] }

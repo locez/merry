@@ -2464,6 +2464,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "merry-provider-gemini"
+version = "0.2.1"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "futures-util",
+ "merry-core",
+ "merry-llm",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "merry-provider-openai"
 version = "0.2.1"
 dependencies = [
