@@ -49,7 +49,7 @@ What started as a personal terminal agent grew into a **runtime-first Rust archi
   <tr>
     <td width="50%" valign="top">
       <h3>🎀 A TUI Built for Flow, Not Just Chat</h3>
-      Built for people who live in the terminal: press <code>!</code> for instant shell commands attached to your next turn, edit queued prompts mid-run, comment inline on the timeline (<code>Alt+C</code>), think first in <strong>Plan Mode</strong> (<code>Alt+P</code>), or <code>/handoff</code> cleanly before context rots — with 7 themes and a built-in Web trajectory viewer (<code>Alt+G</code>).
+      Built for people who live in the terminal: press <code>!</code> for instant shell commands attached to your next turn, edit queued prompts mid-run, comment inline on the timeline (<code>Alt+C</code>), think first in <strong>Plan Mode</strong> (<code>Alt+P</code>), or <code>/handoff</code> cleanly before context rots — with 8 themes and a built-in Web trajectory viewer (<code>Alt+G</code>).
     </td>
     <td width="50%" valign="top">
       <h3>🛡️ Autonomy Without YOLO</h3>
@@ -188,7 +188,7 @@ For file-based configuration (global instructions, subagent roles, MCP servers, 
 
 ## Interactive TUI & Workflows
 
-Merry's `ratatui` interface is built for long coding sessions: streaming Markdown & syntax-highlighted diffs, clickable reply/code copy buttons, lazy-loaded archive scrollback, and **7 built-in themes** (`Sakura`, `Tokyo Night`, `Catppuccin Mocha`, `Nord`, `Paper Light`, `Everforest`, `Terminal`) with live transparency and per-slot color overrides.
+Merry's `ratatui` interface is built for long coding sessions: streaming Markdown & syntax-highlighted diffs, clickable reply/code copy buttons, lazy-loaded archive scrollback, and **8 built-in themes** (`Sakura`, `Tokyo Night`, `Catppuccin Mocha`, `Nord`, `Paper Light`, `Everforest`, `Starlight Ink`, `Terminal`) with live transparency and per-slot color overrides.
 
 ### Keyboard Shortcuts
 

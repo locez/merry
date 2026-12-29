@@ -49,7 +49,7 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
   <tr>
     <td width="50%" valign="top">
       <h3>🎀 为编码心流而生的终端界面</h3>
-      不只是套壳聊天框：行首敲 <code>!</code> 顺手跑本地命令并带入下轮上下文、运行中随时改待发队列、时间线选中即评注（<code>Alt+C</code>）、先在 <strong>Plan 模式</strong>（<code>Alt+P</code>）想清楚再动手、长会话一键 <code>/handoff</code> 干净交接——自带 7 套主题与本地 Web 轨迹查看器（<code>Alt+G</code>）。
+      不只是套壳聊天框：行首敲 <code>!</code> 顺手跑本地命令并带入下轮上下文、运行中随时改待发队列、时间线选中即评注（<code>Alt+C</code>）、先在 <strong>Plan 模式</strong>（<code>Alt+P</code>）想清楚再动手、长会话一键 <code>/handoff</code> 干净交接——自带 8 套主题与本地 Web 轨迹查看器（<code>Alt+G</code>）。
     </td>
     <td width="50%" valign="top">
       <h3>🛡️ 敢放手，但不必「裸奔」</h3>
@@ -188,7 +188,7 @@ merry completions fish                  # 输出 Shell 补全脚本（bash, zsh,
 
 ## 交互式 TUI 与工作流
 
-Merry 的 `ratatui` 界面专为长时间编码会话打造：流式 Markdown 与语法高亮 Diff、可点击的回复/代码复制按钮、向上滚动懒加载压缩归档，以及 **7 套内置主题**（`Sakura`、`Tokyo Night`、`Catppuccin Mocha`、`Nord`、`Paper Light`、`Everforest`、`Terminal`），支持实时切换透明背景与逐槽位自定义配色。
+Merry 的 `ratatui` 界面专为长时间编码会话打造：流式 Markdown 与语法高亮 Diff、可点击的回复/代码复制按钮、向上滚动懒加载压缩归档，以及 **8 套内置主题**（`Sakura`、`Tokyo Night`、`Catppuccin Mocha`、`Nord`、`Paper Light`、`Everforest`、`Starlight Ink`、`Terminal`），支持实时切换透明背景与逐槽位自定义配色。
 
 ### 快捷键
 

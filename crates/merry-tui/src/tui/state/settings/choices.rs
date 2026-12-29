@@ -24,7 +24,7 @@ const CODE_THEMES: [CodeTheme; 3] = [
     CodeTheme::CatppuccinMocha,
     CodeTheme::MonokaiBright,
 ];
-const UI_THEMES: [Option<ThemePreset>; 8] = [
+const UI_THEMES: [Option<ThemePreset>; 9] = [
     None,
     Some(ThemePreset::Sakura),
     Some(ThemePreset::Terminal),
@@ -33,6 +33,7 @@ const UI_THEMES: [Option<ThemePreset>; 8] = [
     Some(ThemePreset::Nord),
     Some(ThemePreset::PaperLight),
     Some(ThemePreset::Everforest),
+    Some(ThemePreset::StarlightInk),
 ];
 const MAX_THREADS_CHOICES: [Option<usize>; 8] = [
     None,

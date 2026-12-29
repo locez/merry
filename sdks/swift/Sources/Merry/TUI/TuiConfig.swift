@@ -24,6 +24,7 @@ extension TuiSession {
         case nord
         case paperLight
         case everforest
+        case starlightInk
 
         internal func toFFI() -> MerryFFI.TuiThemePreset {
             switch self {
@@ -34,6 +35,7 @@ extension TuiSession {
             case .nord: return .nord
             case .paperLight: return .paperLight
             case .everforest: return .everforest
+            case .starlightInk: return .starlightInk
             }
         }
     }
