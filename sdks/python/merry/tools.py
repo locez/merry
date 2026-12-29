@@ -7,6 +7,7 @@ from ._models import (
     ToolCallBatch,
     ToolContent,
     ToolDiagnostic,
+    ToolOutput,
     ToolResult,
     ToolSubmission,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "ToolContent",
     "ToolDiagnostic",
     "ToolHandler",
+    "ToolOutput",
     "ToolOutputValue",
     "ToolRegistration",
     "ToolRegistry",

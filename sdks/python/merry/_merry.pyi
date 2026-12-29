@@ -1,4 +1,9 @@
 from collections.abc import Awaitable
+from typing import TypeAlias
+
+MediaInputTuple: TypeAlias = tuple[
+    str, str | bytes | bytearray | memoryview, str | None, str | None, str | None
+]
 
 class NativeMerryError(Exception):
     """Rust-originated error carrying a serialized MerryErrorInfo payload."""
@@ -25,6 +30,8 @@ class AgentBuilder:
         service_tier: str | None = None,
         headers_json: str | None = None,
         extra_body_json: str | None = None,
+        files_api_enabled: bool | None = None,
+        compaction: bool = False,
     ) -> None: ...
     def with_anthropic(
         self,
@@ -35,27 +42,20 @@ class AgentBuilder:
         speed: str | None = None,
         headers_json: str | None = None,
         extra_body_json: str | None = None,
+        files_api_enabled: bool | None = None,
+        compaction: bool = False,
     ) -> None: ...
-    def with_compaction_openai_compatible(
-        self,
-        api_key: str,
-        model: str,
-        base_url: str | None = None,
-        protocol: str | None = None,
-        context_window_tokens: int | None = None,
-        service_tier: str | None = None,
-        headers_json: str | None = None,
-        extra_body_json: str | None = None,
-    ) -> None: ...
-    def with_compaction_anthropic(
+    def with_gemini(
         self,
         api_key: str,
         model: str,
         base_url: str | None = None,
         context_window_tokens: int | None = None,
-        speed: str | None = None,
+        thinking_budget: int | None = None,
         headers_json: str | None = None,
         extra_body_json: str | None = None,
+        files_api_enabled: bool | None = None,
+        compaction: bool = False,
     ) -> None: ...
     def with_prompt_profile(
         self,
@@ -114,19 +114,28 @@ class Agent:
         final_output_schema_json: str | None = None,
         ephemeral_context_json: str | None = None,
         final_output_options_json: str | None = None,
+        attachments: list[MediaInputTuple] | None = None,
     ) -> AgentRun: ...
     def start_session(self) -> AgentRun: ...
     def compact(
         self, focus: str | None = None, policy_json: str | None = None
     ) -> Awaitable[str | None]: ...
     def save_session(self, store: object | None = None) -> Awaitable[None]: ...
+    def media_ingest(self, source: MediaInputTuple) -> Awaitable[str]: ...
+    def media_list(self) -> Awaitable[str]: ...
+    def media_read_bytes(self, artifact_id: str) -> Awaitable[bytes]: ...
+    def media_export(self, artifact_id: str, dest_path: str) -> Awaitable[str]: ...
     def is_closed(self) -> bool: ...
     def close(self) -> Awaitable[None]: ...
 
 class AgentRun:
     def next(self) -> Awaitable[str | None]: ...
     def submit_tool_results(
-        self, batch_id: str, results_json: str
+        self,
+        batch_id: str,
+        results_json: str,
+        media_batches: list[list[MediaInputTuple]] | None = None,
+        artifact_batches: list[list[str]] | None = None,
     ) -> Awaitable[str]: ...
     def submit_hook_decision(
         self, invocation_id: str, decision_json: str
@@ -137,10 +146,21 @@ class AgentRun:
     def result(self) -> Awaitable[str]: ...
     def cancel(self) -> Awaitable[str]: ...
     def submit(
-        self, text: str, ephemeral_context_json: str | None = None
+        self,
+        text: str,
+        ephemeral_context_json: str | None = None,
+        attachments: list[MediaInputTuple] | None = None,
     ) -> Awaitable[str]: ...
-    def steer(self, text: str) -> Awaitable[str]: ...
-    def queue(self, text: str) -> Awaitable[str]: ...
+    def steer(
+        self,
+        text: str,
+        attachments: list[MediaInputTuple] | None = None,
+    ) -> Awaitable[str]: ...
+    def queue(
+        self,
+        text: str,
+        attachments: list[MediaInputTuple] | None = None,
+    ) -> Awaitable[str]: ...
     def update_input(self, input_id: int, text: str) -> Awaitable[None]: ...
     def remove_input(self, input_id: int) -> Awaitable[None]: ...
     def set_paused(self, paused: bool) -> Awaitable[None]: ...

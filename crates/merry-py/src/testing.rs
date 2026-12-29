@@ -2,7 +2,7 @@
 
 use crate::{agent::PyAgent, builder::PyAgentBuilder, error, session_store as store_bridge};
 use merry::events::{ModelUsage, ProviderName, SessionId, ToolInputSchema, ToolName, ToolSpec};
-use merry::{AgentBuilder, GenerationConfig, ModelName, ParallelToolCalls, ReasoningEffort};
+use merry::{AgentBuilder, ModelName};
 use merry_llm::testing::FakeModelProvider;
 use merry_llm::{
     FinishReason, ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelOutput,
@@ -17,42 +17,50 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    macro_rules! add { ($($f:ident),+ $(,)?) => { $(module.add_function(wrap_pyfunction!($f, module)?)?;)+ }; }
     module.add_class::<PyRecordedRequests>()?;
-    module.add_function(wrap_pyfunction!(test_agent_with_fake_response, module)?)?;
-    module.add_function(wrap_pyfunction!(
+    add!(
+        test_agent_with_fake_response,
         test_agent_with_streamed_text_delta,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
         test_agent_with_scripted_tool_call,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
         test_agent_with_parallel_tool_calls,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(test_agent_with_final_output, module)?)?;
-    module.add_function(wrap_pyfunction!(test_agent_with_pending_response, module)?)?;
-    module.add_function(wrap_pyfunction!(test_agent_with_scripted_turns, module)?)?;
-    module.add_function(wrap_pyfunction!(test_agent_echoing_request, module)?)?;
-    module.add_function(wrap_pyfunction!(test_agent_with_context_and_hooks, module)?)?;
-    module.add_function(wrap_pyfunction!(test_agent_for_compaction, module)?)?;
-    module.add_function(wrap_pyfunction!(test_fake_builder, module)?)?;
-    module.add_function(wrap_pyfunction!(test_save_via_subagents_store, module)?)?;
-    module.add_function(wrap_pyfunction!(test_seed_image_session, module)?)?;
+        test_agent_with_final_output,
+        test_agent_with_pending_response,
+        test_agent_with_scripted_turns,
+        test_agent_echoing_request,
+        test_agent_with_context_and_hooks,
+        test_agent_for_compaction,
+        test_fake_builder,
+        test_save_via_subagents_store,
+        test_seed_image_session,
+        test_multimodal_agent,
+    );
     Ok(())
+}
+
+fn nz_u64(v: u64, name: &str) -> PyResult<std::num::NonZeroU64> {
+    std::num::NonZeroU64::new(v)
+        .ok_or_else(|| error::config_message_to_py(format!("{name} must be greater than zero")))
+}
+
+fn completed(
+    outputs: Vec<ModelOutput>,
+    reason: FinishReason,
+    usage: Option<ModelUsage>,
+) -> Result<ModelEvent, ModelError> {
+    Ok(ModelEvent::Completed {
+        response: ModelResponse::new(outputs, reason, usage),
+    })
 }
 
 #[pyfunction]
 fn test_agent_with_fake_response(session_id: String, final_text: String) -> PyResult<PyAgent> {
-    let provider = Arc::new(FakeModelProvider::new(vec![Ok(ModelEvent::Completed {
-        response: ModelResponse::new(
-            vec![ModelOutput::text(&final_text)],
-            FinishReason::Stop,
-            None,
-        ),
-    })]));
-    build_agent(session_id, provider)
+    let ev = completed(
+        vec![ModelOutput::text(&final_text)],
+        FinishReason::Stop,
+        None,
+    );
+    build_agent(session_id, Arc::new(FakeModelProvider::new(vec![ev])))
 }
 
 #[pyfunction]
@@ -61,17 +69,15 @@ fn test_agent_with_streamed_text_delta(
     delta: String,
     final_text: String,
 ) -> PyResult<PyAgent> {
-    let provider = Arc::new(FakeModelProvider::new(vec![
+    let evs = vec![
         Ok(ModelEvent::OutputTextDelta { delta }),
-        Ok(ModelEvent::Completed {
-            response: ModelResponse::new(
-                vec![ModelOutput::text(&final_text)],
-                FinishReason::Stop,
-                None,
-            ),
-        }),
-    ]));
-    build_agent(session_id, provider)
+        completed(
+            vec![ModelOutput::text(&final_text)],
+            FinishReason::Stop,
+            None,
+        ),
+    ];
+    build_agent(session_id, Arc::new(FakeModelProvider::new(evs)))
 }
 
 #[pyfunction]
@@ -81,43 +87,18 @@ fn test_agent_with_scripted_tool_call(
     arguments_json: String,
     final_text: String,
 ) -> PyResult<PyAgent> {
-    let session_id = SessionId::new(&session_id)
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let model_name = ModelName::new("fake-model")
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let tool_name = ToolName::new(&tool_name)
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let arguments = parse_tool_arguments(&arguments_json)?;
-    let call_id = ModelToolCallId::new("test-call")
-        .map_err(|error| error::protocol_message_to_py(error.to_string()))?;
-    let call = ModelToolCall::new(call_id, tool_name.clone(), arguments);
-    let first_turn = vec![Ok(ModelEvent::Completed {
-        response: ModelResponse::new(
-            vec![ModelOutput::tool_call(call)],
-            FinishReason::ToolCalls,
-            None,
-        ),
-    })];
-    let second_turn = vec![Ok(ModelEvent::Completed {
-        response: ModelResponse::new(
-            vec![ModelOutput::text(&final_text)],
-            FinishReason::Stop,
-            None,
-        ),
-    })];
-    let provider = Arc::new(FakeModelProvider::new_turns(vec![first_turn, second_turn]));
-    let spec = permissive_bridge_tool(tool_name)?;
-    let agent = AgentBuilder::new(session_id)
-        .model_provider(provider, model_name)
-        .bridge_tool(
-            spec.name().clone(),
-            spec.description(),
-            spec.input_schema().clone(),
-        )
-        .map_err(error::agent_build_error_to_py)?
-        .build()
-        .map_err(error::agent_build_error_to_py)?;
-    Ok(PyAgent::new(agent, None))
+    let call = ModelToolCall::new(
+        ModelToolCallId::new("test-call")
+            .map_err(|e| error::protocol_message_to_py(e.to_string()))?,
+        ToolName::new(&tool_name).map_err(|e| error::config_message_to_py(e.to_string()))?,
+        parse_tool_arguments(&arguments_json)?,
+    );
+    build_scripted_tool_agent(
+        session_id,
+        vec![ModelOutput::tool_call(call)],
+        vec![tool_name],
+        final_text,
+    )
 }
 
 #[derive(Deserialize)]
@@ -127,60 +108,53 @@ struct ScriptedCallSpec {
     arguments: Value,
 }
 
+fn parse_calls(specs: Vec<ScriptedCallSpec>) -> PyResult<(Vec<ModelOutput>, Vec<String>)> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut outputs = Vec::with_capacity(specs.len());
+    for item in specs {
+        let tn =
+            ToolName::new(&item.name).map_err(|e| error::config_message_to_py(e.to_string()))?;
+        let cid = ModelToolCallId::new(&item.id)
+            .map_err(|e| error::protocol_message_to_py(e.to_string()))?;
+        let args = ToolArguments::try_from(item.arguments)
+            .map_err(|e| error::protocol_message_to_py(e.to_string()))?;
+        names.insert(item.name);
+        outputs.push(ModelOutput::tool_call(ModelToolCall::new(cid, tn, args)));
+    }
+    Ok((outputs, names.into_iter().collect()))
+}
+
 #[pyfunction]
 fn test_agent_with_parallel_tool_calls(
     session_id: String,
     calls_json: String,
     final_text: String,
 ) -> PyResult<PyAgent> {
-    let session_id = SessionId::new(&session_id)
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let model_name = ModelName::new("fake-model")
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
     let specs = serde_json::from_str::<Vec<ScriptedCallSpec>>(&calls_json)
-        .map_err(|error| error::protocol_message_to_py(error.to_string()))?;
+        .map_err(|e| error::protocol_message_to_py(e.to_string()))?;
+    let (outputs, names) = parse_calls(specs)?;
+    build_scripted_tool_agent(session_id, outputs, names, final_text)
+}
 
-    let mut outputs = Vec::with_capacity(specs.len());
-    let mut registered_names = std::collections::BTreeSet::new();
-    let mut builder = AgentBuilder::new(session_id);
-
-    for item in specs {
-        let tool_name = ToolName::new(&item.name)
-            .map_err(|error| error::config_message_to_py(error.to_string()))?;
-        let call_id = ModelToolCallId::new(&item.id)
-            .map_err(|error| error::protocol_message_to_py(error.to_string()))?;
-        let arguments = ToolArguments::try_from(item.arguments)
-            .map_err(|error| error::protocol_message_to_py(error.to_string()))?;
-        if registered_names.insert(tool_name.clone()) {
-            let spec = permissive_bridge_tool(tool_name.clone())?;
-            builder = builder
-                .bridge_tool(
-                    spec.name().clone(),
-                    spec.description(),
-                    spec.input_schema().clone(),
-                )
-                .map_err(error::agent_build_error_to_py)?;
-        }
-        outputs.push(ModelOutput::tool_call(ModelToolCall::new(
-            call_id, tool_name, arguments,
-        )));
-    }
-
-    let first_turn = vec![Ok(ModelEvent::Completed {
-        response: ModelResponse::new(outputs, FinishReason::ToolCalls, None),
-    })];
-    let second_turn = vec![Ok(ModelEvent::Completed {
-        response: ModelResponse::new(
-            vec![ModelOutput::text(&final_text)],
-            FinishReason::Stop,
-            None,
-        ),
-    })];
-    let provider = Arc::new(FakeModelProvider::new_turns(vec![first_turn, second_turn]));
-    let agent = builder
-        .model_provider(provider, model_name)
-        .build()
-        .map_err(error::agent_build_error_to_py)?;
+fn build_scripted_tool_agent(
+    session_id: String,
+    outputs: Vec<ModelOutput>,
+    tool_names: Vec<String>,
+    final_text: String,
+) -> PyResult<PyAgent> {
+    let t1 = vec![completed(outputs, FinishReason::ToolCalls, None)];
+    let t2 = vec![completed(
+        vec![ModelOutput::text(&final_text)],
+        FinishReason::Stop,
+        None,
+    )];
+    let provider = Arc::new(FakeModelProvider::new_turns(vec![t1, t2]));
+    let agent = register_bridge_tools(
+        AgentBuilder::new(parse_sid(&session_id)?).model_provider(provider, model("fake-model")),
+        tool_names,
+    )?
+    .build()
+    .map_err(error::agent_build_error_to_py)?;
     Ok(PyAgent::new(agent, None))
 }
 
@@ -191,52 +165,10 @@ enum ScriptedTurnSpec {
     ToolCalls { calls: Vec<ScriptedCallSpec> },
 }
 
-#[pyfunction]
-#[pyo3(signature = (session_id, turns_json, tool_names, session_store=None))]
-fn test_agent_with_scripted_turns(
-    py: Python<'_>,
-    session_id: String,
-    turns_json: String,
+fn register_bridge_tools(
+    mut builder: AgentBuilder,
     tool_names: Vec<String>,
-    session_store: Option<Bound<'_, PyAny>>,
-) -> PyResult<PyAgent> {
-    let session_id = parse_sid(&session_id)?;
-    let turn_specs = serde_json::from_str::<Vec<ScriptedTurnSpec>>(&turns_json)
-        .map_err(|error| error::protocol_message_to_py(error.to_string()))?;
-
-    let mut turns = Vec::with_capacity(turn_specs.len());
-    for spec in turn_specs {
-        let turn = match spec {
-            ScriptedTurnSpec::Text { text } => vec![Ok(ModelEvent::Completed {
-                response: ModelResponse::new(
-                    vec![ModelOutput::text(&text)],
-                    FinishReason::Stop,
-                    None,
-                ),
-            })],
-            ScriptedTurnSpec::ToolCalls { calls } => {
-                let mut outputs = Vec::with_capacity(calls.len());
-                for item in calls {
-                    let tool_name = ToolName::new(&item.name)
-                        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-                    let call_id = ModelToolCallId::new(&item.id)
-                        .map_err(|error| error::protocol_message_to_py(error.to_string()))?;
-                    let arguments = ToolArguments::try_from(item.arguments)
-                        .map_err(|error| error::protocol_message_to_py(error.to_string()))?;
-                    outputs.push(ModelOutput::tool_call(ModelToolCall::new(
-                        call_id, tool_name, arguments,
-                    )));
-                }
-                vec![Ok(ModelEvent::Completed {
-                    response: ModelResponse::new(outputs, FinishReason::ToolCalls, None),
-                })]
-            }
-        };
-        turns.push(turn);
-    }
-
-    let provider = Arc::new(FakeModelProvider::new_turns(turns));
-    let mut builder = AgentBuilder::new(session_id).model_provider(provider, model("fake-model"));
+) -> PyResult<AgentBuilder> {
     for raw_name in tool_names {
         let tool_name = ToolName::new(&raw_name)
             .map_err(|error| error::config_message_to_py(error.to_string()))?;
@@ -249,6 +181,16 @@ fn test_agent_with_scripted_turns(
             )
             .map_err(error::agent_build_error_to_py)?;
     }
+    Ok(builder)
+}
+
+fn build_with_store(
+    py: Python<'_>,
+    mut builder: AgentBuilder,
+    tool_names: Vec<String>,
+    session_store: Option<Bound<'_, PyAny>>,
+) -> PyResult<PyAgent> {
+    builder = register_bridge_tools(builder, tool_names)?;
     let store = session_store
         .map(|o| store_bridge::resolve_store(py, &o, None, None))
         .transpose()?;
@@ -259,6 +201,26 @@ fn test_agent_with_scripted_turns(
         .detach(|| builder.build())
         .map_err(error::agent_build_error_to_py)?;
     Ok(PyAgent::new(agent, store.map(|(s, _)| s)))
+}
+
+#[pyfunction]
+#[pyo3(signature = (session_id, turns_json, tool_names, session_store=None))]
+fn test_agent_with_scripted_turns(
+    py: Python<'_>,
+    session_id: String,
+    turns_json: String,
+    tool_names: Vec<String>,
+    session_store: Option<Bound<'_, PyAny>>,
+) -> PyResult<PyAgent> {
+    let turns = parse_scripted_turns(&turns_json)?
+        .into_iter()
+        .map(|(o, r)| vec![completed(o, r, None)])
+        .collect();
+    let b = AgentBuilder::new(parse_sid(&session_id)?).model_provider(
+        Arc::new(FakeModelProvider::new_turns(turns)),
+        model("fake-model"),
+    );
+    build_with_store(py, b, tool_names, session_store)
 }
 
 // Keep test-only PyO3 factory scalar-only to mirror PyAgentBuilder's ABI.
@@ -282,63 +244,25 @@ fn test_agent_with_context_and_hooks(
     hook_subscriptions_json: Option<String>,
     max_model_turns: Option<usize>,
 ) -> PyResult<PyAgent> {
-    let session_id = SessionId::new(&session_id)
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let model_name = ModelName::new("fake-model")
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let turn_specs = serde_json::from_str::<Vec<ScriptedTurnSpec>>(&turns_json)
-        .map_err(|error| error::protocol_message_to_py(error.to_string()))?;
-
-    let mut turns = Vec::with_capacity(turn_specs.len());
-    for spec in turn_specs {
-        let usage = Some(ModelUsage::new(100, 25));
-        let turn = match spec {
-            ScriptedTurnSpec::Text { text } => vec![Ok(ModelEvent::Completed {
-                response: ModelResponse::new(
-                    vec![ModelOutput::text(&text)],
-                    FinishReason::Stop,
-                    usage,
-                ),
-            })],
-            ScriptedTurnSpec::ToolCalls { calls } => {
-                let mut outputs = Vec::with_capacity(calls.len());
-                for item in calls {
-                    let tool_name = ToolName::new(&item.name)
-                        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-                    let call_id = ModelToolCallId::new(&item.id)
-                        .map_err(|error| error::protocol_message_to_py(error.to_string()))?;
-                    let arguments = ToolArguments::try_from(item.arguments)
-                        .map_err(|error| error::protocol_message_to_py(error.to_string()))?;
-                    outputs.push(ModelOutput::tool_call(ModelToolCall::new(
-                        call_id, tool_name, arguments,
-                    )));
-                }
-                vec![Ok(ModelEvent::Completed {
-                    response: ModelResponse::new(outputs, FinishReason::ToolCalls, usage),
-                })]
-            }
-        };
-        turns.push(turn);
-    }
+    let session_id = parse_sid(&session_id)?;
+    let turns = parse_scripted_turns(&turns_json)?
+        .into_iter()
+        .map(|(o, r)| vec![completed(o, r, Some(ModelUsage::new(100, 25)))])
+        .collect();
 
     let mut capabilities = ModelCapabilities::new(true, true, true, true, None, None)
         .map_err(|error| error::config_message_to_py(error.to_string()))?;
     if let Some(tokens) = provider_context_window_tokens {
-        let tokens = std::num::NonZeroU64::new(tokens).ok_or_else(|| {
-            error::config_message_to_py("provider_context_window_tokens must be greater than zero")
-        })?;
-        capabilities = capabilities.with_max_input_tokens(tokens);
+        capabilities =
+            capabilities.with_max_input_tokens(nz_u64(tokens, "provider_context_window_tokens")?);
     }
     let provider = Arc::new(FakeModelProvider::with_turns_and_capabilities(
         turns,
         capabilities,
     ));
-    let mut builder = AgentBuilder::new(session_id).model_provider(provider, model_name);
+    let mut builder = AgentBuilder::new(session_id).model_provider(provider, model("fake-model"));
     if let Some(tokens) = explicit_context_window_tokens {
-        let tokens = std::num::NonZeroU64::new(tokens).ok_or_else(|| {
-            error::config_message_to_py("explicit_context_window_tokens must be greater than zero")
-        })?;
-        builder = builder.context_window_tokens(tokens);
+        builder = builder.context_window_tokens(nz_u64(tokens, "explicit_context_window_tokens")?);
     }
     if let Some(turns_limit) = max_model_turns {
         let loop_cfg = merry::AgentLoopConfig::new(turns_limit)
@@ -352,19 +276,9 @@ fn test_agent_with_context_and_hooks(
             builder = builder.bridge_hook_subscriptions(subs);
         }
     }
-    for raw_name in tool_names {
-        let tool_name = ToolName::new(&raw_name)
-            .map_err(|error| error::config_message_to_py(error.to_string()))?;
-        let spec = permissive_bridge_tool(tool_name)?;
-        builder = builder
-            .bridge_tool(
-                spec.name().clone(),
-                spec.description(),
-                spec.input_schema().clone(),
-            )
-            .map_err(error::agent_build_error_to_py)?;
-    }
-    let agent = builder.build().map_err(error::agent_build_error_to_py)?;
+    let agent = register_bridge_tools(builder, tool_names)?
+        .build()
+        .map_err(error::agent_build_error_to_py)?;
     Ok(PyAgent::new(agent, None))
 }
 
@@ -383,11 +297,6 @@ fn test_agent_echoing_request(
     reasoning_effort: Option<String>,
     reasoning_visibility: Option<String>,
 ) -> PyResult<PyAgent> {
-    let session_id = SessionId::new(&session_id)
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let model_name = ModelName::new("echo-model")
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-
     let profile = merry::binding::config::build_prompt_profile(
         base_instructions,
         progress_commentary_instructions,
@@ -395,89 +304,56 @@ fn test_agent_echoing_request(
         reasoning_visibility.as_deref(),
     )
     .map_err(error::config_message_to_py)?;
-
-    let parallel = match parallel_tool_calls.as_deref() {
-        None | Some("auto") => ParallelToolCalls::Auto,
-        Some("enabled") => ParallelToolCalls::Enabled,
-        Some("disabled") => ParallelToolCalls::Disabled,
-        Some(other) => {
-            return Err(error::config_message_to_py(format!(
-                "unsupported parallel_tool_calls mode: {other}"
-            )));
-        }
-    };
-    let reasoning = reasoning_effort
-        .as_deref()
-        .map(ReasoningEffort::new)
-        .transpose()
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let generation = GenerationConfig::new(max_output_tokens, false)
-        .map_err(|error| error::config_message_to_py(error.to_string()))?
-        .with_parallel_tool_calls(parallel)
-        .with_reasoning_effort(reasoning);
-
-    let mut builder = AgentBuilder::new(session_id)
-        .model_provider(Arc::new(EchoRequestProvider::new()), model_name)
+    let generation = merry::binding::config::build_generation_config(
+        max_output_tokens,
+        parallel_tool_calls.as_deref(),
+        reasoning_effort.as_deref(),
+    )
+    .map_err(error::config_message_to_py)?;
+    let mut builder = AgentBuilder::new(parse_sid(&session_id)?)
+        .model_provider(Arc::new(EchoRequestProvider::new()), model("echo-model"))
         .prompt_profile(profile)
         .generation_config(generation);
     if let Some(enabled) = progress_commentary {
         builder = builder.progress_commentary(enabled);
     }
-    let agent = builder.build().map_err(error::agent_build_error_to_py)?;
-    Ok(PyAgent::new(agent, None))
+    Ok(PyAgent::new(
+        builder.build().map_err(error::agent_build_error_to_py)?,
+        None,
+    ))
 }
 
 #[pyfunction]
 fn test_agent_with_final_output(
     session_id: String,
     arguments_json: String,
-    final_text: String,
+    _final_text: String,
 ) -> PyResult<PyAgent> {
-    let session_id = SessionId::new(&session_id)
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let model_name = ModelName::new("fake-model")
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let tool_name = ToolName::new(merry::FINAL_OUTPUT_TOOL_NAME)
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let arguments = parse_tool_arguments(&arguments_json)?;
-    let call_id = ModelToolCallId::new("test-final-output-call")
-        .map_err(|error| error::protocol_message_to_py(error.to_string()))?;
-    let call = ModelToolCall::new(call_id, tool_name, arguments);
-    let provider = Arc::new(FakeModelProvider::new(vec![Ok(ModelEvent::Completed {
-        response: ModelResponse::new(
-            vec![ModelOutput::tool_call(call)],
-            FinishReason::ToolCalls,
-            None,
-        ),
-    })]));
-    let agent = AgentBuilder::new(session_id)
-        .model_provider(provider, model_name)
-        .build()
-        .map_err(error::agent_build_error_to_py)?;
-    let _ = final_text;
-    Ok(PyAgent::new(agent, None))
+    let call = ModelToolCall::new(
+        ModelToolCallId::new("test-final-output-call").expect("static"),
+        ToolName::new(merry::FINAL_OUTPUT_TOOL_NAME).expect("static"),
+        parse_tool_arguments(&arguments_json)?,
+    );
+    let ev = completed(
+        vec![ModelOutput::tool_call(call)],
+        FinishReason::ToolCalls,
+        None,
+    );
+    build_agent(session_id, Arc::new(FakeModelProvider::new(vec![ev])))
 }
 
 #[pyfunction]
 fn test_agent_with_pending_response(session_id: String) -> PyResult<PyAgent> {
-    let session_id = SessionId::new(&session_id)
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let model_name = ModelName::new("pending-model")
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let agent = AgentBuilder::new(session_id)
-        .model_provider(Arc::new(PendingProvider::new()), model_name)
+    let agent = AgentBuilder::new(parse_sid(&session_id)?)
+        .model_provider(Arc::new(PendingProvider::new()), model("pending-model"))
         .build()
         .map_err(error::agent_build_error_to_py)?;
     Ok(PyAgent::new(agent, None))
 }
 
 fn build_agent(session_id: String, provider: Arc<FakeModelProvider>) -> PyResult<PyAgent> {
-    let session_id = SessionId::new(&session_id)
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let model_name = ModelName::new("fake-model")
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let agent = AgentBuilder::new(session_id)
-        .model_provider(provider, model_name)
+    let agent = AgentBuilder::new(parse_sid(&session_id)?)
+        .model_provider(provider, model("fake-model"))
         .build()
         .map_err(error::agent_build_error_to_py)?;
     Ok(PyAgent::new(agent, None))
@@ -499,71 +375,54 @@ fn permissive_bridge_tool(tool_name: ToolName) -> PyResult<ToolSpec> {
     let schema = ToolInputSchema::new(schema)
         .map_err(|error| error::protocol_message_to_py(error.to_string()))?;
     ToolSpec::new(tool_name, "Test bridge tool.", schema)
-        .map_err(|error| error::protocol_message_to_py(error.to_string()))
+        .map_err(|error| error::config_message_to_py(error.to_string()))
 }
 
-struct PendingProvider {
-    name: ProviderName,
-    capabilities: ModelCapabilities,
+fn static_caps() -> ModelCapabilities {
+    ModelCapabilities::new(true, true, false, false, None, None).expect("static caps")
 }
 
+struct PendingProvider(ProviderName, ModelCapabilities);
 impl PendingProvider {
     fn new() -> Self {
-        Self {
-            name: ProviderName::new("pending-test-provider")
-                .expect("static provider name should be valid"),
-            capabilities: ModelCapabilities::new(true, true, false, false, None, None)
-                .expect("static provider capabilities should be valid"),
-        }
+        Self(
+            ProviderName::new("pending-test-provider").expect("static"),
+            static_caps(),
+        )
     }
 }
-
 impl ModelProvider for PendingProvider {
     fn name(&self) -> &ProviderName {
-        &self.name
+        &self.0
     }
-
     fn capabilities(&self) -> &ModelCapabilities {
-        &self.capabilities
+        &self.1
     }
-
     fn stream_model<'a>(
         &'a self,
         _request: ModelRequest,
         _context: ModelStreamContext,
     ) -> ModelProviderFuture<'a, Result<ModelEventStream, ModelError>> {
-        Box::pin(async {
-            let stream: ModelEventStream = Box::pin(futures_util::stream::pending());
-            Ok(stream)
-        })
+        Box::pin(async { Ok(Box::pin(futures_util::stream::pending()) as ModelEventStream) })
     }
 }
 
-struct EchoRequestProvider {
-    name: ProviderName,
-    capabilities: ModelCapabilities,
-}
-
+struct EchoRequestProvider(ProviderName, ModelCapabilities);
 impl EchoRequestProvider {
     fn new() -> Self {
-        Self {
-            name: ProviderName::new("echo-test-provider")
-                .expect("static provider name should be valid"),
-            capabilities: ModelCapabilities::new(true, true, false, false, None, None)
-                .expect("static provider capabilities should be valid"),
-        }
+        Self(
+            ProviderName::new("echo-test-provider").expect("static"),
+            static_caps(),
+        )
     }
 }
-
 impl ModelProvider for EchoRequestProvider {
     fn name(&self) -> &ProviderName {
-        &self.name
+        &self.0
     }
-
     fn capabilities(&self) -> &ModelCapabilities {
-        &self.capabilities
+        &self.1
     }
-
     fn stream_model<'a>(
         &'a self,
         request: ModelRequest,
@@ -573,23 +432,15 @@ impl ModelProvider for EchoRequestProvider {
             let stable_prefix: Vec<&str> = request
                 .stable_prefix_messages()
                 .iter()
-                .map(|message| message.content().as_text())
+                .map(|m| m.content().as_text())
                 .collect();
-            let payload = serde_json::json!({
+            let text = serde_json::json!({
                 "stable_prefix": stable_prefix,
                 "generation": request.generation(),
-            });
-            let text = payload.to_string();
-            let stream: ModelEventStream = Box::pin(futures_util::stream::iter(vec![Ok(
-                ModelEvent::Completed {
-                    response: ModelResponse::new(
-                        vec![ModelOutput::text(&text)],
-                        FinishReason::Stop,
-                        None,
-                    ),
-                },
-            )]));
-            Ok(stream)
+            })
+            .to_string();
+            let ev = completed(vec![ModelOutput::text(&text)], FinishReason::Stop, None);
+            Ok(Box::pin(futures_util::stream::iter(vec![ev])) as ModelEventStream)
         })
     }
 }
@@ -610,11 +461,47 @@ impl PyRecordedRequests {
     }
 }
 
+fn parse_scripted_turns(turns_json: &str) -> PyResult<Vec<(Vec<ModelOutput>, FinishReason)>> {
+    let specs = serde_json::from_str::<Vec<ScriptedTurnSpec>>(turns_json)
+        .map_err(|e| error::protocol_message_to_py(e.to_string()))?;
+    specs
+        .into_iter()
+        .map(|spec| match spec {
+            ScriptedTurnSpec::Text { text } => {
+                Ok((vec![ModelOutput::text(&text)], FinishReason::Stop))
+            }
+            ScriptedTurnSpec::ToolCalls { calls } => {
+                Ok((parse_calls(calls)?.0, FinishReason::ToolCalls))
+            }
+        })
+        .collect()
+}
+
+fn record_media_part(origin: &'static str, p: &merry_llm::ModelMedia) -> Value {
+    let source = match &p.source {
+        merry_llm::ModelMediaSource::InlineBytes { bytes } => format!("inline:{}", bytes.len()),
+        merry_llm::ModelMediaSource::RemoteUrl { url } => format!("url:{url}"),
+        merry_llm::ModelMediaSource::ProviderFile { file_id, .. } => format!("file:{file_id}"),
+    };
+    serde_json::json!({
+        "origin": origin, "kind": p.kind.as_str(), "mime_type": p.mime_type.as_str(),
+        "label": p.label, "byte_len": p.byte_len, "sha256": p.sha256,
+        "filename": p.filename, "source": source,
+    })
+}
+
+fn text_turns(responses: Vec<String>) -> Vec<(Vec<ModelOutput>, FinishReason)> {
+    responses
+        .into_iter()
+        .map(|t| (vec![ModelOutput::text(&t)], FinishReason::Stop))
+        .collect()
+}
+
 struct RecordingScriptedProvider {
     name: ProviderName,
     role_tag: &'static str,
     capabilities: ModelCapabilities,
-    responses: Mutex<std::collections::VecDeque<String>>,
+    turns: Mutex<std::collections::VecDeque<(Vec<ModelOutput>, FinishReason)>>,
     records: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -623,23 +510,36 @@ impl RecordingScriptedProvider {
         provider_name: &str,
         role_tag: &'static str,
         context_window_tokens: Option<u64>,
-        responses: Vec<String>,
+        turns: Vec<(Vec<ModelOutput>, FinishReason)>,
         records: Arc<Mutex<Vec<Value>>>,
     ) -> PyResult<Self> {
+        let media = merry_llm::MediaCapabilities {
+            input_modalities: merry_llm::ModelModalities {
+                text: true,
+                image: true,
+                pdf: true,
+                audio: true,
+                video: true,
+            },
+            supports_files_api: false,
+            supports_remote_urls: true,
+            supports_tool_result_media: true,
+            max_inline_request_bytes: None,
+            max_inline_part_bytes: None,
+        };
         let mut capabilities = ModelCapabilities::new(true, true, true, true, None, None)
-            .map_err(|error| error::config_message_to_py(error.to_string()))?;
+            .map_err(|e| error::config_message_to_py(e.to_string()))?
+            .with_media(media);
         if let Some(tokens) = context_window_tokens {
-            let tokens = std::num::NonZeroU64::new(tokens).ok_or_else(|| {
-                error::config_message_to_py("context_window_tokens must be greater than zero")
-            })?;
-            capabilities = capabilities.with_max_input_tokens(tokens);
+            capabilities =
+                capabilities.with_max_input_tokens(nz_u64(tokens, "context_window_tokens")?);
         }
         Ok(Self {
             name: ProviderName::new(provider_name)
-                .map_err(|error| error::config_message_to_py(error.to_string()))?,
+                .map_err(|e| error::config_message_to_py(e.to_string()))?,
             role_tag,
             capabilities,
-            responses: Mutex::new(responses.into()),
+            turns: Mutex::new(turns.into()),
             records,
         })
     }
@@ -649,69 +549,98 @@ impl ModelProvider for RecordingScriptedProvider {
     fn name(&self) -> &ProviderName {
         &self.name
     }
-
     fn capabilities(&self) -> &ModelCapabilities {
         &self.capabilities
     }
-
     fn stream_model<'a>(
         &'a self,
         request: ModelRequest,
         _context: ModelStreamContext,
     ) -> ModelProviderFuture<'a, Result<ModelEventStream, ModelError>> {
-        let role_tag = self.role_tag;
-        let model = request.model().as_str().to_owned();
-        let reasoning_effort = request
-            .generation()
-            .reasoning_effort()
-            .map(|effort| effort.as_str().to_owned());
-        let max_output_tokens = request.generation().max_output_tokens();
-        let last_user_message = request
+        let mut media_items = Vec::new();
+        for item in request.input() {
+            match item {
+                merry_llm::ModelInputItem::Message(m) => {
+                    media_items.extend(m.content().media().map(|p| record_media_part("user", p)));
+                }
+                merry_llm::ModelInputItem::ToolResult(r) => {
+                    media_items.extend(r.media().iter().map(|p| record_media_part("tool", p)));
+                }
+                _ => {}
+            }
+        }
+        let image_count = media_items
+            .iter()
+            .filter(|m| m["origin"] == "user" && m["kind"] == "image")
+            .count();
+        let last_user = request
             .messages()
             .iter()
             .rev()
-            .find(|message| message.role() == merry_llm::ModelMessageRole::User)
-            .map(|message| message.content().as_text().to_owned());
-        let images = request
-            .messages()
-            .iter()
-            .map(|m| m.content().images().count());
+            .find(|m| m.role() == merry_llm::ModelMessageRole::User)
+            .map(|m| m.content().as_text());
         let record = serde_json::json!({
-            "role": role_tag,
-            "model": model,
-            "reasoning_effort": reasoning_effort,
-            "max_output_tokens": max_output_tokens,
-            "last_user_message": last_user_message,
-            "image_count": images.sum::<usize>(),
+            "role": self.role_tag,
+            "model": request.model().as_str(),
+            "reasoning_effort": request.generation().reasoning_effort().map(|e| e.as_str()),
+            "max_output_tokens": request.generation().max_output_tokens(),
+            "last_user_message": last_user,
+            "image_count": image_count,
+            "media": media_items,
         });
         if let Ok(mut guard) = self.records.lock() {
             guard.push(record);
         }
-        let input_bytes: usize = request
+        let bytes: usize = request
             .messages()
             .iter()
-            .map(|message| message.content().as_text().len())
+            .map(|m| m.content().as_text().len())
             .sum();
-        let estimated_input_tokens = ((input_bytes / 4) as u64).max(100);
-        let next_text = self
-            .responses
+        let tokens = ((bytes / 4) as u64).max(100);
+        let (outputs, reason) = self
+            .turns
             .lock()
             .ok()
-            .and_then(|mut queue| queue.pop_front())
-            .unwrap_or_else(|| "<summary>\ndefault summary\n</summary>".to_owned());
-        Box::pin(async move {
-            let stream: ModelEventStream = Box::pin(futures_util::stream::iter(vec![Ok(
-                ModelEvent::Completed {
-                    response: ModelResponse::new(
-                        vec![ModelOutput::text(&next_text)],
-                        FinishReason::Stop,
-                        Some(ModelUsage::new(estimated_input_tokens, 25)),
-                    ),
-                },
-            )]));
-            Ok(stream)
-        })
+            .and_then(|mut q| q.pop_front())
+            .unwrap_or_else(|| {
+                (
+                    vec![ModelOutput::text("<summary>\ndefault summary\n</summary>")],
+                    FinishReason::Stop,
+                )
+            });
+        let ev = completed(outputs, reason, Some(ModelUsage::new(tokens, 25)));
+        Box::pin(
+            async move { Ok(Box::pin(futures_util::stream::iter(vec![ev])) as ModelEventStream) },
+        )
     }
+}
+
+fn recording_builder(
+    session_id: &str,
+    primary_turns: Vec<(Vec<ModelOutput>, FinishReason)>,
+    compaction_responses: Option<Vec<String>>,
+    compaction_window: Option<u64>,
+) -> PyResult<(AgentBuilder, PyRecordedRequests)> {
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let mk = |name, role, win, turns| {
+        RecordingScriptedProvider::new(name, role, win, turns, Arc::clone(&records)).map(Arc::new)
+    };
+    let mut b = AgentBuilder::new(parse_sid(session_id)?).model_provider(
+        mk("primary-test-provider", "primary", None, primary_turns)?,
+        model("primary-test-model"),
+    );
+    if let Some(replies) = compaction_responses {
+        b = b.compaction_model_provider(
+            mk(
+                "compaction-test-provider",
+                "compaction",
+                compaction_window,
+                text_turns(replies),
+            )?,
+            model("compaction-test-model"),
+        );
+    }
+    Ok((b, PyRecordedRequests { records }))
 }
 
 #[pyfunction]
@@ -732,46 +661,24 @@ fn test_agent_for_compaction(
     explicit_context_window_tokens: Option<u64>,
     compaction_config_json: Option<String>,
 ) -> PyResult<(PyAgent, PyRecordedRequests)> {
-    let session_id = SessionId::new(&session_id)
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let primary_model = ModelName::new("primary-test-model")
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let records = Arc::new(Mutex::new(Vec::new()));
-    let primary_provider = Arc::new(RecordingScriptedProvider::new(
-        "primary-test-provider",
-        "primary",
-        None,
-        primary_responses,
-        Arc::clone(&records),
-    )?);
-    let mut builder = AgentBuilder::new(session_id).model_provider(primary_provider, primary_model);
-    if let Some(compaction_replies) = compaction_responses {
-        let compaction_model = ModelName::new("compaction-test-model")
-            .map_err(|error| error::config_message_to_py(error.to_string()))?;
-        let compaction_provider = Arc::new(RecordingScriptedProvider::new(
-            "compaction-test-provider",
-            "compaction",
-            compaction_context_window_tokens,
-            compaction_replies,
-            Arc::clone(&records),
-        )?);
-        builder = builder.compaction_model_provider(compaction_provider, compaction_model);
-    }
+    let (mut builder, rec) = recording_builder(
+        &session_id,
+        text_turns(primary_responses),
+        compaction_responses,
+        compaction_context_window_tokens,
+    )?;
     if let Some(tokens) = explicit_context_window_tokens {
-        let tokens = std::num::NonZeroU64::new(tokens).ok_or_else(|| {
-            error::config_message_to_py("explicit_context_window_tokens must be greater than zero")
-        })?;
-        builder = builder.context_window_tokens(tokens);
+        builder = builder.context_window_tokens(nz_u64(tokens, "explicit_context_window_tokens")?);
     }
-    if let Some(config_json) = compaction_config_json {
-        let config = crate::config::parse_compaction_config(&config_json)
-            .map_err(error::config_message_to_py)?;
-        builder = builder.compaction(config);
+    if let Some(cfg) = compaction_config_json {
+        builder = builder.compaction(
+            crate::config::parse_compaction_config(&cfg).map_err(error::config_message_to_py)?,
+        );
     }
     let agent = py
         .detach(|| builder.build())
         .map_err(error::agent_build_error_to_py)?;
-    Ok((PyAgent::new(agent, None), PyRecordedRequests { records }))
+    Ok((PyAgent::new(agent, None), rec))
 }
 
 fn parse_sid(s: &str) -> PyResult<SessionId> {
@@ -789,16 +696,12 @@ fn test_fake_builder(
     primary_responses: Vec<String>,
     compaction_responses: Option<Vec<String>>,
 ) -> PyResult<(PyAgentBuilder, PyRecordedRequests)> {
-    let records = Arc::new(Mutex::new(Vec::new()));
-    let mk =
-        |t, v| RecordingScriptedProvider::new(t, t, None, v, Arc::clone(&records)).map(Arc::new);
-    let p = mk("primary", primary_responses)?;
-    let mut b =
-        AgentBuilder::new(parse_sid(&session_id)?).model_provider(p, model("primary-test-model"));
-    if let Some(c) = compaction_responses {
-        b = b.compaction_model_provider(mk("compaction", c)?, model("compaction-test-model"));
-    }
-    let rec = PyRecordedRequests { records };
+    let (b, rec) = recording_builder(
+        &session_id,
+        text_turns(primary_responses),
+        compaction_responses,
+        None,
+    )?;
     Ok((PyAgentBuilder::from_inner(b), rec))
 }
 
@@ -838,26 +741,48 @@ fn test_seed_image_session<'py>(
     store: Bound<'_, PyAny>,
     png_bytes: Vec<u8>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    use merry::{events::UserImageInput, events::UserMessageInput, runtime as rt};
-    let img = UserImageInput::png("[Image #1]", png_bytes, 1, 1).map_err(agent_err)?;
+    use merry::{
+        media::{UserMediaInput, UserMessageInput},
+        runtime as rt,
+    };
+    let img = UserMediaInput::png("[Image #1]", png_bytes, 1, 1).map_err(agent_err)?;
     let msg = UserMessageInput::new("See [Image #1]", vec![img]).map_err(agent_err)?;
     let step = rt::StepInput::from_user_messages(vec![msg]).map_err(agent_err)?;
     let (sid, locals) = (parse_sid(&session_id)?, get_current_locals(py)?);
     let (target, guard) = store_bridge::resolve_store(py, &store, None, Some(&locals))?;
-    let reply = vec![ModelOutput::text("Observed image.")];
-    let response = ModelResponse::new(reply, FinishReason::Stop, None);
-    let ev = Ok(ModelEvent::Completed { response });
+    let ev = completed(
+        vec![ModelOutput::text("Observed image.")],
+        FinishReason::Stop,
+        None,
+    );
     let prov = Arc::new(FakeModelProvider::new(vec![ev]));
     future_into_py_with_locals(py, locals, async move {
         let _guard = guard;
-        let b = rt::Runtime::builder(sid).model_provider(prov, model("fake-model"));
-        let build_err = |e: rt::RuntimeError| error::agent_build_error_to_py(e.into());
-        let runtime = b.build().map_err(build_err)?;
+        let runtime = rt::Runtime::builder(sid)
+            .model_provider(prov, model("fake-model"))
+            .build()
+            .map_err(|e| error::agent_build_error_to_py(e.into()))?;
         let ag = rt::RuntimeAgent::new(runtime.clone(), Default::default());
-        let req = merry::TurnRequest::new(step, Default::default());
-        ag.run_turn(req).await.map_err(agent_err)?;
-        let dst = target.store();
-        runtime.save_session_to(dst).await.map_err(agent_err)?;
+        ag.run_turn(merry::TurnRequest::new(step, Default::default()))
+            .await
+            .map_err(agent_err)?;
+        runtime
+            .save_session_to(target.store())
+            .await
+            .map_err(agent_err)?;
         runtime.close().await.map_err(agent_err)
     })
+}
+
+#[pyfunction]
+#[pyo3(signature = (session_id, turns_json, tool_names, session_store=None))]
+fn test_multimodal_agent(
+    py: Python<'_>,
+    session_id: String,
+    turns_json: String,
+    tool_names: Vec<String>,
+    session_store: Option<Bound<'_, PyAny>>,
+) -> PyResult<(PyAgent, PyRecordedRequests)> {
+    let (b, rec) = recording_builder(&session_id, parse_scripted_turns(&turns_json)?, None, None)?;
+    Ok((build_with_store(py, b, tool_names, session_store)?, rec))
 }

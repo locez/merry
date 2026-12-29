@@ -310,8 +310,23 @@ class _AgentRunCore(_RunControlMixin, Generic[OutputT]):
             [result.to_wire() for result in results],
             "tool result batch",
         )
+        media_b = (
+            [[m._to_native() for m in r.media] for r in results]
+            if any(r.media for r in results)
+            else None
+        )
+        art_b = (
+            [list(r.artifacts) for r in results]
+            if any(r.artifacts for r in results)
+            else None
+        )
         try:
-            native_payload = await self._native.submit_tool_results(batch_id, payload)
+            coro = (
+                self._native.submit_tool_results(batch_id, payload)
+                if media_b is None and art_b is None
+                else self._native.submit_tool_results(batch_id, payload, media_b, art_b)
+            )
+            native_payload = await coro
             if not isinstance(native_payload, str):
                 raise TypeError("native tool submission must return a JSON string")
             try:

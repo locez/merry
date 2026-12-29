@@ -34,7 +34,6 @@ from ._errors import (
 )
 from ._json import (
     JsonObject,
-    JsonPrimitive,
     JsonValue,
     require_json_object,
     require_json_value,
@@ -46,6 +45,8 @@ from ._models import (
     ToolCallBatch,
     ToolContent,
     ToolDiagnostic,
+    ToolOutput,
+    ToolOutputContent,
     ToolResult,
     ToolSubmission,
     _validate_text,
@@ -55,13 +56,7 @@ from ._schema import synthesize_input_model, validate_model, validate_output_mod
 
 _LOGGER = logging.getLogger(__name__)
 
-ToolOutputValue: TypeAlias = (
-    BaseModel
-    | ToolContent
-    | JsonPrimitive
-    | Sequence["ToolOutputValue"]
-    | Mapping[str, "ToolOutputValue"]
-)
+ToolOutputValue: TypeAlias = ToolOutput | ToolOutputContent
 OutputT_co = TypeVar("OutputT_co", bound=ToolOutputValue, covariant=True)
 HandlerInputT_contra = TypeVar(
     "HandlerInputT_contra", bound=BaseModel, contravariant=True
@@ -208,6 +203,22 @@ class Tool:
         if not output_received:
             raise tool_handler_error()
 
+        if isinstance(output, ToolOutput):
+            raw = output.content
+            if (
+                isinstance(raw, str)
+                and not raw.strip()
+                and (output.media or output.artifacts)
+            ):
+                parts = [
+                    m.label or f"[Media #{i}]" for i, m in enumerate(output.media, 1)
+                ]
+                raw = " ".join(parts or [f"[Artifact {a}]" for a in output.artifacts])
+            content = _encode_tool_output(raw, self.output_model)
+            return ToolResult.succeeded(
+                invocation.id, content, media=output.media, artifacts=output.artifacts
+            )
+
         content = _encode_tool_output(output, self.output_model)
         return ToolResult.succeeded(invocation.id, content)
 
@@ -257,7 +268,7 @@ def tool(
 
 
 def _encode_tool_output(
-    output: ToolOutputValue,
+    output: ToolOutputContent,
     expected_model: type[BaseModel] | None,
 ) -> ToolContent:
     if expected_model is not None:

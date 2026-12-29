@@ -73,8 +73,27 @@ def _normalize_provider_extensions(
         )
 
 
-def _redacted_mapping_summary(mapping: Mapping[str, object] | None) -> str | None:
-    return None if mapping is None else f"<redacted:{len(mapping)}>"
+def _validate_provider(p: Provider) -> None:
+    require_text("api_key", p.api_key)
+    require_text("model", p.model)
+    if p.base_url is not None:
+        require_text("base_url", p.base_url)
+    if p.context_window_tokens is not None:
+        require_positive_int("context_window_tokens", p.context_window_tokens)
+    if p.files_api_enabled is not None and type(p.files_api_enabled) is not bool:
+        raise TypeError("files_api_enabled must be a boolean or None")
+    _normalize_provider_extensions(p, p.headers, p.extra_body)
+
+
+def _provider_repr(p: Provider, extra: str) -> str:
+    b = None if p.base_url is None else "<configured>"
+    h = None if p.headers is None else f"<redacted:{len(p.headers)}>"
+    eb = None if p.extra_body is None else f"<redacted:{len(p.extra_body)}>"
+    return (
+        f"{type(p).__name__}(api_key='<redacted>', model={p.model!r}, base_url={b!r}, "
+        f"context_window_tokens={p.context_window_tokens!r}, {extra}, "
+        f"headers={h!r}, extra_body={eb!r}, files_api_enabled={p.files_api_enabled!r})"
+    )
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -89,16 +108,12 @@ class OpenAICompatible:
     service_tier: OpenAIServiceTier | None = None
     headers: Mapping[str, str] | None = None
     extra_body: JsonObject | None = None
+    files_api_enabled: bool | None = None
 
     def __post_init__(self) -> None:
-        require_text("api_key", self.api_key)
-        require_text("model", self.model)
-        if self.base_url is not None:
-            require_text("base_url", self.base_url)
+        _validate_provider(self)
         if self.protocol not in {"responses", "chat_completions"}:
             raise ValueError("protocol must be 'responses' or 'chat_completions'")
-        if self.context_window_tokens is not None:
-            require_positive_int("context_window_tokens", self.context_window_tokens)
         if self.service_tier is not None and not isinstance(
             self.service_tier, OpenAIServiceTier
         ):
@@ -108,19 +123,10 @@ class OpenAICompatible:
             and self.service_tier is OpenAIServiceTier.ULTRAFAST
         ):
             raise ValueError("service_tier='ultrafast' requires protocol='responses'")
-        _normalize_provider_extensions(self, self.headers, self.extra_body)
 
     def __repr__(self) -> str:
-        base_url = None if self.base_url is None else "<configured>"
-        headers = _redacted_mapping_summary(self.headers)
-        extra_body = _redacted_mapping_summary(self.extra_body)
-        return (
-            "OpenAICompatible(api_key='<redacted>', "
-            f"model={self.model!r}, base_url={base_url!r}, "
-            f"protocol={self.protocol!r}, "
-            f"context_window_tokens={self.context_window_tokens!r}, "
-            f"service_tier={self.service_tier!r}, "
-            f"headers={headers!r}, extra_body={extra_body!r})"
+        return _provider_repr(
+            self, f"protocol={self.protocol!r}, service_tier={self.service_tier!r}"
         )
 
 
@@ -135,29 +141,42 @@ class Anthropic:
     speed: AnthropicSpeed | None = None
     headers: Mapping[str, str] | None = None
     extra_body: JsonObject | None = None
+    files_api_enabled: bool | None = None
 
     def __post_init__(self) -> None:
-        require_text("api_key", self.api_key)
-        require_text("model", self.model)
-        if self.base_url is not None:
-            require_text("base_url", self.base_url)
-        if self.context_window_tokens is not None:
-            require_positive_int("context_window_tokens", self.context_window_tokens)
+        _validate_provider(self)
         if self.speed is not None and not isinstance(self.speed, AnthropicSpeed):
             raise TypeError("speed must be an AnthropicSpeed value or None")
-        _normalize_provider_extensions(self, self.headers, self.extra_body)
 
     def __repr__(self) -> str:
-        base_url = None if self.base_url is None else "<configured>"
-        headers = _redacted_mapping_summary(self.headers)
-        extra_body = _redacted_mapping_summary(self.extra_body)
-        return (
-            "Anthropic(api_key='<redacted>', "
-            f"model={self.model!r}, base_url={base_url!r}, "
-            f"context_window_tokens={self.context_window_tokens!r}, "
-            f"speed={self.speed!r}, "
-            f"headers={headers!r}, extra_body={extra_body!r})"
-        )
+        return _provider_repr(self, f"speed={self.speed!r}")
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Gemini:
+    """Google Gemini GenerateContent provider settings."""
+
+    api_key: str
+    model: str
+    base_url: str | None = None
+    context_window_tokens: int | None = None
+    thinking_budget: int | None = None
+    headers: Mapping[str, str] | None = None
+    extra_body: JsonObject | None = None
+    files_api_enabled: bool | None = None
+
+    def __post_init__(self) -> None:
+        _validate_provider(self)
+        if self.thinking_budget is not None:
+            if type(self.thinking_budget) is not int:
+                raise TypeError("thinking_budget must be an integer or None")
+            if self.thinking_budget < 0 or self.thinking_budget > 0xFFFF_FFFF:
+                raise ValueError(
+                    "thinking_budget must fit in an unsigned 32-bit integer"
+                )
+
+    def __repr__(self) -> str:
+        return _provider_repr(self, f"thinking_budget={self.thinking_budget!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -561,10 +580,12 @@ class InteractiveSettingsUpdate:
         if (
             not isinstance(self.compaction_provider, _UnsetSentinel)
             and self.compaction_provider is not None
-            and not isinstance(self.compaction_provider, (OpenAICompatible, Anthropic))
+            and not isinstance(
+                self.compaction_provider, (OpenAICompatible, Anthropic, Gemini)
+            )
         ):
             raise TypeError(
-                "compaction_provider must be OpenAICompatible, Anthropic, None, or UNSET"
+                "compaction_provider must be OpenAICompatible, Anthropic, Gemini, None, or UNSET"
             )
         if self.max_parallel_tool_calls is not None:
             require_positive_int(
@@ -575,37 +596,34 @@ class InteractiveSettingsUpdate:
 def provider_to_wire(provider: Provider) -> JsonObject:
     """Serialize a typed Provider config into the native JSON wire representation."""
 
+    if not isinstance(provider, (OpenAICompatible, Anthropic, Gemini)):
+        raise TypeError("provider must be OpenAICompatible, Anthropic, or Gemini")
     headers_wire: JsonObject | None = (
         None
         if provider.headers is None
         else {name: value for name, value in provider.headers.items()}
     )
+    base: JsonObject = {
+        "api_key": provider.api_key,
+        "model": provider.model,
+        "base_url": provider.base_url,
+        "context_window_tokens": provider.context_window_tokens,
+        "headers": headers_wire,
+        "extra_body": provider.extra_body,
+        "files_api_enabled": provider.files_api_enabled,
+    }
     if isinstance(provider, OpenAICompatible):
+        tier = None if provider.service_tier is None else provider.service_tier.value
         return {
+            **base,
             "kind": "openai_compatible",
-            "api_key": provider.api_key,
-            "model": provider.model,
-            "base_url": provider.base_url,
             "protocol": provider.protocol,
-            "context_window_tokens": provider.context_window_tokens,
-            "service_tier": None
-            if provider.service_tier is None
-            else provider.service_tier.value,
-            "headers": headers_wire,
-            "extra_body": provider.extra_body,
+            "service_tier": tier,
         }
     if isinstance(provider, Anthropic):
-        return {
-            "kind": "anthropic",
-            "api_key": provider.api_key,
-            "model": provider.model,
-            "base_url": provider.base_url,
-            "context_window_tokens": provider.context_window_tokens,
-            "speed": None if provider.speed is None else provider.speed.value,
-            "headers": headers_wire,
-            "extra_body": provider.extra_body,
-        }
-    raise TypeError("provider must be OpenAICompatible or Anthropic")
+        speed = None if provider.speed is None else provider.speed.value
+        return {**base, "kind": "anthropic", "speed": speed}
+    return {**base, "kind": "gemini", "thinking_budget": provider.thinking_budget}
 
 
-Provider: TypeAlias = OpenAICompatible | Anthropic
+Provider: TypeAlias = OpenAICompatible | Anthropic | Gemini

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
 from typing import Protocol, TypeVar
 
@@ -26,6 +26,7 @@ from ._errors import (
 )
 from ._event_types import QueuedInputs
 from ._json import JsonValue, dump_json
+from ._media import MediaAttachment, NativeMediaTuple, encode_attachments
 from ._protocol import (
     decode_optional_compaction_outcome,
     encode_compact_args,
@@ -39,7 +40,11 @@ class _NativeRun(Protocol):
     def next(self) -> Awaitable[str | None]: ...
 
     def submit_tool_results(
-        self, batch_id: str, results_json: str
+        self,
+        batch_id: str,
+        results_json: str,
+        media_batches: list[list[NativeMediaTuple]] | None = None,
+        artifact_batches: list[list[str]] | None = None,
     ) -> Awaitable[str]: ...
 
     def submit_hook_decision(
@@ -55,12 +60,23 @@ class _NativeRun(Protocol):
     def cancel(self) -> Awaitable[str]: ...
 
     def submit(
-        self, text: str, ephemeral_context_json: str | None = None
+        self,
+        text: str,
+        ephemeral_context_json: str | None = None,
+        attachments: list[NativeMediaTuple] | None = None,
     ) -> Awaitable[str]: ...
 
-    def steer(self, text: str) -> Awaitable[str]: ...
+    def steer(
+        self,
+        text: str,
+        attachments: list[NativeMediaTuple] | None = None,
+    ) -> Awaitable[str]: ...
 
-    def queue(self, text: str) -> Awaitable[str]: ...
+    def queue(
+        self,
+        text: str,
+        attachments: list[NativeMediaTuple] | None = None,
+    ) -> Awaitable[str]: ...
 
     def update_input(self, input_id: int, text: str) -> Awaitable[None]: ...
 
@@ -281,37 +297,39 @@ class _RunControlMixin:
 
     async def send(
         self,
-        text: str,
+        text: str = "",
         *,
         ephemeral_context: EphemeralContext | None = None,
+        attachments: Sequence[MediaAttachment] = (),
     ) -> InteractiveInputItem:
         """Submit user input (runs immediately when idle, otherwise queues)."""
-
         ephemeral_json: str | None = None
         if ephemeral_context is not None:
             if not isinstance(ephemeral_context, EphemeralContext):
                 raise TypeError("ephemeral_context must be an EphemeralContext or None")
             ephemeral_json = dump_json(ephemeral_context.to_wire(), "ephemeral context")
-        try:
-            payload = await self._native.submit(text, ephemeral_json)
-        except NativeMerryError as error:
-            raise _decode_native_error(error) from error
-        return self._parse_input_item(payload)
+        encoded = encode_attachments(attachments)
+        return await self._await_input(
+            self._native.submit(text, ephemeral_json, encoded)
+        )
 
-    async def steer(self, text: str) -> InteractiveInputItem:
+    async def steer(
+        self, text: str = "", *, attachments: Sequence[MediaAttachment] = ()
+    ) -> InteractiveInputItem:
         """Submit a steering message injected at the next safe step boundary."""
+        encoded = encode_attachments(attachments)
+        return await self._await_input(self._native.steer(text, encoded))
 
-        try:
-            payload = await self._native.steer(text)
-        except NativeMerryError as error:
-            raise _decode_native_error(error) from error
-        return self._parse_input_item(payload)
-
-    async def queue(self, text: str) -> InteractiveInputItem:
+    async def queue(
+        self, text: str = "", *, attachments: Sequence[MediaAttachment] = ()
+    ) -> InteractiveInputItem:
         """Queue a follow-up message to run after the active turn completes."""
+        encoded = encode_attachments(attachments)
+        return await self._await_input(self._native.queue(text, encoded))
 
+    async def _await_input(self, coro: Awaitable[str]) -> InteractiveInputItem:
         try:
-            payload = await self._native.queue(text)
+            payload = await coro
         except NativeMerryError as error:
             raise _decode_native_error(error) from error
         return self._parse_input_item(payload)

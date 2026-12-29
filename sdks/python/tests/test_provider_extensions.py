@@ -16,7 +16,7 @@ from _support import loopback_http_server
 import merry
 from merry._json import JsonObject
 
-ProtocolKind = Literal["responses", "chat_completions", "anthropic"]
+ProtocolKind = Literal["responses", "chat_completions", "anthropic", "gemini"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +41,12 @@ def _sse_reply(protocol: ProtocolKind) -> bytes:
             b'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
             b'"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}\n\n'
             b"data: [DONE]\n\n"
+        )
+    if protocol == "gemini":
+        return (
+            b'data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},'
+            b'"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,'
+            b'"candidatesTokenCount":2,"totalTokenCount":6}}\n\n'
         )
     return (
         b"event: message_start\n"
@@ -91,7 +97,7 @@ def capture_provider_request(
             pass
 
     with loopback_http_server(Handler, name=f"mock-{protocol}-provider") as port:
-        suffix = "" if protocol == "anthropic" else "/v1"
+        suffix = "" if protocol in {"anthropic", "gemini"} else "/v1"
         yield f"http://127.0.0.1:{port}{suffix}", captured
 
 
@@ -107,7 +113,9 @@ def test_loopback_mock_server_skips_reverse_dns(
         assert base_url.endswith("/v1")
 
 
-@pytest.mark.parametrize("protocol", ["responses", "chat_completions", "anthropic"])
+@pytest.mark.parametrize(
+    "protocol", ["responses", "chat_completions", "anthropic", "gemini"]
+)
 def test_provider_headers_and_extra_body_reach_wire_across_protocols(
     protocol: ProtocolKind,
 ) -> None:
@@ -127,6 +135,15 @@ def test_provider_headers_and_extra_body_reach_wire_across_protocols(
                 base_url=base_url,
                 headers=headers,
                 extra_body=extra_body,
+            )
+        elif protocol == "gemini":
+            provider = merry.Gemini(
+                api_key="gm-test",
+                model="gemini-2.5-flash",
+                base_url=base_url,
+                headers=headers,
+                extra_body=extra_body,
+                files_api_enabled=False,
             )
         else:
             provider = merry.OpenAICompatible(

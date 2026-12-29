@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Generic, Protocol, TypeAlias, TypeVar
 
 from pydantic import BaseModel
 
@@ -15,6 +15,7 @@ from ._errors import MerryErrorInfo, ToolDomainError
 from ._event_types import EventDiagnostic
 from ._json import (
     JsonObject,
+    JsonPrimitive,
     JsonValue,
     _contains_control,
     _sanitize_bounded_text,
@@ -22,6 +23,13 @@ from ._json import (
     require_json_object,
     require_json_value,
     validate_object_keys,
+)
+from ._media import (
+    MediaAttachment,
+    MediaInput,
+    MediaRef,
+    normalize_artifact_ids,
+    normalize_media_seq,
 )
 
 if TYPE_CHECKING:
@@ -99,6 +107,34 @@ class JsonContent:
 
 ToolContent = TextContent | JsonContent
 
+ToolOutputContent: TypeAlias = (
+    BaseModel
+    | ToolContent
+    | JsonPrimitive
+    | Sequence["ToolOutputContent"]
+    | Mapping[str, "ToolOutputContent"]
+)
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class ToolOutput:
+    """Structured tool return value with optional model-visible media and artifacts."""
+
+    content: ToolOutputContent
+    media: tuple[MediaInput, ...]
+    artifacts: tuple[str, ...]
+
+    def __init__(
+        self,
+        content: ToolOutputContent = "",
+        *,
+        media: Sequence[MediaAttachment] = (),
+        artifacts: Sequence[MediaRef | str] = (),
+    ) -> None:
+        object.__setattr__(self, "content", content)
+        object.__setattr__(self, "media", normalize_media_seq(media))
+        object.__setattr__(self, "artifacts", normalize_artifact_ids(artifacts))
+
 
 @dataclass(frozen=True, slots=True)
 class ToolDiagnostic:
@@ -127,11 +163,15 @@ class ToolResult:
     call_id: str
     content: ToolContent
     diagnostic: ToolDiagnostic | MerryErrorInfo | None = None
+    media: tuple[MediaInput, ...] = ()
+    artifacts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_identifier("tool result call id", self.call_id, 256)
         if not isinstance(self.content, (TextContent, JsonContent)):
             raise TypeError("tool result content must be TextContent or JsonContent")
+        object.__setattr__(self, "media", normalize_media_seq(self.media))
+        object.__setattr__(self, "artifacts", normalize_artifact_ids(self.artifacts))
         if self.diagnostic is None:
             return
         if isinstance(self.diagnostic, MerryErrorInfo):
@@ -144,8 +184,16 @@ class ToolResult:
             )
 
     @classmethod
-    def succeeded(cls, call_id: str, content: ToolContent) -> ToolResult:
-        return cls(call_id=call_id, content=content)
+    def succeeded(
+        cls,
+        call_id: str,
+        content: ToolContent,
+        *,
+        media: Sequence[MediaAttachment] = (),
+        artifacts: Sequence[MediaRef | str] = (),
+    ) -> ToolResult:
+        m, a = normalize_media_seq(media), normalize_artifact_ids(artifacts)
+        return cls(call_id, content, None, m, a)
 
     @classmethod
     def failed(
@@ -153,8 +201,12 @@ class ToolResult:
         call_id: str,
         content: ToolContent,
         diagnostic: ToolDiagnostic | MerryErrorInfo,
+        *,
+        media: Sequence[MediaAttachment] = (),
+        artifacts: Sequence[MediaRef | str] = (),
     ) -> ToolResult:
-        return cls(call_id=call_id, content=content, diagnostic=diagnostic)
+        m, a = normalize_media_seq(media), normalize_artifact_ids(artifacts)
+        return cls(call_id, content, diagnostic, m, a)
 
     @classmethod
     def from_domain_error(cls, call_id: str, error: ToolDomainError) -> ToolResult:

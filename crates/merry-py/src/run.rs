@@ -1,7 +1,7 @@
 //! PyO3 adapter for the unified owned agent run (single-turn and long-lived sessions).
 
 use crate::{
-    config, error, protocol,
+    config, error, media, protocol,
     session_store::{self, ConfiguredStore},
 };
 use merry::{
@@ -45,6 +45,34 @@ impl PyAgentRun {
     {
         future_into_py_with_locals(py, self.refresh(py)?, fut)
     }
+
+    fn send_input<'py>(
+        &self,
+        py: Python<'py>,
+        text: String,
+        attachments: Option<Vec<Bound<'_, PyAny>>>,
+        ephemeral_json: Option<String>,
+        mode: u8,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let raw_media = media::extract_raw_media_list(py, attachments)?;
+        let ephemeral = ephemeral_json
+            .as_deref()
+            .map(protocol::parse_ephemeral_turn_context)
+            .transpose()
+            .map_err(error::protocol_message_to_py)?;
+        let run = self.inner.clone();
+        self.run_async(py, async move {
+            let input = media::build_task_input_async(text, raw_media).await?;
+            let item = match mode {
+                0 => run.submit_input(input, ephemeral).await,
+                1 => run.steer_input(input).await,
+                _ => run.queue_input(input).await,
+            }
+            .map_err(error::binding_run_error_to_py)?;
+            protocol::interactive_input_item_to_json(&item)
+                .map_err(error::serialization_error_to_py)
+        })
+    }
 }
 
 #[pymethods]
@@ -64,18 +92,25 @@ impl PyAgentRun {
         })
     }
 
+    #[pyo3(signature = (batch_id, results_json, media_batches=None, artifact_batches=None))]
     fn submit_tool_results<'py>(
         &self,
         py: Python<'py>,
         batch_id: String,
         results_json: String,
+        media_batches: Option<Vec<Vec<Bound<'_, PyAny>>>>,
+        artifact_batches: Option<Vec<Vec<String>>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let batch_id =
             protocol::parse_batch_id(&batch_id).map_err(error::protocol_message_to_py)?;
         let results =
             protocol::parse_tool_results(&results_json).map_err(error::protocol_message_to_py)?;
-        let run = self.inner.clone();
+        let (raw_media, parsed_artifacts) =
+            media::extract_tool_batches(py, results.len(), media_batches, artifact_batches)?;
+        let (run, agent) = (self.inner.clone(), Arc::clone(&self.agent));
         self.run_async(py, async move {
+            let results =
+                media::attach_tool_media(&agent, results, raw_media, parsed_artifacts).await?;
             let submission = run
                 .submit_tool_results(batch_id, results)
                 .await
@@ -136,51 +171,35 @@ impl PyAgentRun {
         })
     }
 
-    #[pyo3(signature = (text, ephemeral_context_json=None))]
+    #[pyo3(signature = (text, ephemeral_context_json=None, attachments=None))]
     fn submit<'py>(
         &self,
         py: Python<'py>,
         text: String,
         ephemeral_context_json: Option<String>,
+        attachments: Option<Vec<Bound<'_, PyAny>>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let ephemeral_context = ephemeral_context_json
-            .as_deref()
-            .map(protocol::parse_ephemeral_turn_context)
-            .transpose()
-            .map_err(error::protocol_message_to_py)?;
-        let run = self.inner.clone();
-        self.run_async(py, async move {
-            let item = run
-                .submit_input(&text, ephemeral_context)
-                .await
-                .map_err(error::binding_run_error_to_py)?;
-            protocol::interactive_input_item_to_json(&item)
-                .map_err(error::serialization_error_to_py)
-        })
+        self.send_input(py, text, attachments, ephemeral_context_json, 0)
     }
 
-    fn steer<'py>(&self, py: Python<'py>, text: String) -> PyResult<Bound<'py, PyAny>> {
-        let run = self.inner.clone();
-        self.run_async(py, async move {
-            let item = run
-                .steer_input(&text)
-                .await
-                .map_err(error::binding_run_error_to_py)?;
-            protocol::interactive_input_item_to_json(&item)
-                .map_err(error::serialization_error_to_py)
-        })
+    #[pyo3(signature = (text, attachments=None))]
+    fn steer<'py>(
+        &self,
+        py: Python<'py>,
+        text: String,
+        attachments: Option<Vec<Bound<'_, PyAny>>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.send_input(py, text, attachments, None, 1)
     }
 
-    fn queue<'py>(&self, py: Python<'py>, text: String) -> PyResult<Bound<'py, PyAny>> {
-        let run = self.inner.clone();
-        self.run_async(py, async move {
-            let item = run
-                .queue_input(&text)
-                .await
-                .map_err(error::binding_run_error_to_py)?;
-            protocol::interactive_input_item_to_json(&item)
-                .map_err(error::serialization_error_to_py)
-        })
+    #[pyo3(signature = (text, attachments=None))]
+    fn queue<'py>(
+        &self,
+        py: Python<'py>,
+        text: String,
+        attachments: Option<Vec<Bound<'_, PyAny>>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.send_input(py, text, attachments, None, 2)
     }
 
     fn update_input<'py>(
@@ -273,8 +292,7 @@ impl PyAgentRun {
         py: Python<'py>,
         settings_json: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let update = config::parse_interactive_settings_update(&settings_json)
-            .map_err(config::ProviderBuildError::into_py_err)?;
+        let update = config::parse_interactive_settings_update(&settings_json)?;
         let run = self.inner.clone();
         self.run_async(py, async move {
             run.update_settings(update)

@@ -7,8 +7,9 @@ use crate::{
 };
 use merry::{
     AgentBuilder, AgentLoopConfig, PromptProfile, StructuredOutputRetryPolicy, ToolName, ToolSpec,
-    binding::config::{
-        self as binding_config, BindingWorkspaceProfileError, WorkspaceProfileInput,
+    binding::{
+        config::{self as binding_config, BindingWorkspaceProfileError, WorkspaceProfileInput},
+        wire,
     },
 };
 use pyo3::prelude::*;
@@ -35,9 +36,9 @@ impl PyAgentBuilder {
         Ok(Self::from_inner(AgentBuilder::new(session_id)))
     }
 
-    // Keep the PyO3 ABI scalar-only; Python groups these fields in OpenAICompatible.
+    // Keep the PyO3 ABI scalar-only; Python groups these fields in OpenAICompatible/Anthropic/Gemini.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (api_key, model, base_url=None, protocol=None, context_window_tokens=None, service_tier=None, headers_json=None, extra_body_json=None))]
+    #[pyo3(signature = (api_key, model, base_url=None, protocol=None, context_window_tokens=None, service_tier=None, headers_json=None, extra_body_json=None, files_api_enabled=None, compaction=false))]
     fn with_openai_compatible(
         &mut self,
         api_key: String,
@@ -48,26 +49,29 @@ impl PyAgentBuilder {
         service_tier: Option<String>,
         headers_json: Option<String>,
         extra_body_json: Option<String>,
+        files_api_enabled: Option<bool>,
+        compaction: bool,
     ) -> PyResult<()> {
-        let provider = config::build_openai_compatible_provider(
+        let (h, eb) =
+            config::parse_provider_extensions(headers_json.as_deref(), extra_body_json.as_deref())?;
+        let p = wire::build_openai_compatible_provider(
             &api_key,
             &model,
             base_url.as_deref(),
             protocol.as_deref(),
-            context_window_tokens,
             service_tier.as_deref(),
-            headers_json.as_deref(),
-            extra_body_json.as_deref(),
+            context_window_tokens,
+            None,
+            h.as_ref(),
+            eb.as_ref(),
+            files_api_enabled,
         )
-        .map_err(config::ProviderBuildError::into_py_err)?;
-        let builder = self.take_builder()?;
-        self.inner = Some(builder.provider(provider));
-        Ok(())
+        .map_err(config::provider_err)?;
+        self.set_provider(p, compaction)
     }
 
-    // Keep the PyO3 ABI scalar-only; Python groups these fields in Anthropic.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (api_key, model, base_url=None, context_window_tokens=None, speed=None, headers_json=None, extra_body_json=None))]
+    #[pyo3(signature = (api_key, model, base_url=None, context_window_tokens=None, speed=None, headers_json=None, extra_body_json=None, files_api_enabled=None, compaction=false))]
     fn with_anthropic(
         &mut self,
         api_key: String,
@@ -77,78 +81,55 @@ impl PyAgentBuilder {
         speed: Option<String>,
         headers_json: Option<String>,
         extra_body_json: Option<String>,
+        files_api_enabled: Option<bool>,
+        compaction: bool,
     ) -> PyResult<()> {
-        let provider = config::build_anthropic_provider(
+        let (h, eb) =
+            config::parse_provider_extensions(headers_json.as_deref(), extra_body_json.as_deref())?;
+        let p = wire::build_anthropic_provider(
             &api_key,
             &model,
             base_url.as_deref(),
-            context_window_tokens,
             speed.as_deref(),
-            headers_json.as_deref(),
-            extra_body_json.as_deref(),
-        )
-        .map_err(config::ProviderBuildError::into_py_err)?;
-        let builder = self.take_builder()?;
-        self.inner = Some(builder.provider(provider));
-        Ok(())
-    }
-
-    // Keep the PyO3 ABI scalar-only; Python groups these fields in OpenAICompatible.
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (api_key, model, base_url=None, protocol=None, context_window_tokens=None, service_tier=None, headers_json=None, extra_body_json=None))]
-    fn with_compaction_openai_compatible(
-        &mut self,
-        api_key: String,
-        model: String,
-        base_url: Option<String>,
-        protocol: Option<String>,
-        context_window_tokens: Option<u64>,
-        service_tier: Option<String>,
-        headers_json: Option<String>,
-        extra_body_json: Option<String>,
-    ) -> PyResult<()> {
-        let provider = config::build_openai_compatible_provider(
-            &api_key,
-            &model,
-            base_url.as_deref(),
-            protocol.as_deref(),
             context_window_tokens,
-            service_tier.as_deref(),
-            headers_json.as_deref(),
-            extra_body_json.as_deref(),
+            None,
+            h.as_ref(),
+            eb.as_ref(),
+            files_api_enabled,
         )
-        .map_err(config::ProviderBuildError::into_py_err)?;
-        let builder = self.take_builder()?;
-        self.inner = Some(builder.compaction_provider(provider));
-        Ok(())
+        .map_err(config::provider_err)?;
+        self.set_provider(p, compaction)
     }
 
-    // Keep the PyO3 ABI scalar-only; Python groups these fields in Anthropic.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (api_key, model, base_url=None, context_window_tokens=None, speed=None, headers_json=None, extra_body_json=None))]
-    fn with_compaction_anthropic(
+    #[pyo3(signature = (api_key, model, base_url=None, context_window_tokens=None, thinking_budget=None, headers_json=None, extra_body_json=None, files_api_enabled=None, compaction=false))]
+    fn with_gemini(
         &mut self,
         api_key: String,
         model: String,
         base_url: Option<String>,
         context_window_tokens: Option<u64>,
-        speed: Option<String>,
+        thinking_budget: Option<u32>,
         headers_json: Option<String>,
         extra_body_json: Option<String>,
+        files_api_enabled: Option<bool>,
+        compaction: bool,
     ) -> PyResult<()> {
-        let provider = config::build_anthropic_provider(
-            &api_key,
-            &model,
-            base_url.as_deref(),
+        let (h, eb) =
+            config::parse_provider_extensions(headers_json.as_deref(), extra_body_json.as_deref())?;
+        let p = wire::build_gemini_provider(wire::GeminiProviderInput {
+            api_key: &api_key,
+            model: &model,
+            base_url: base_url.as_deref(),
+            thinking_budget,
             context_window_tokens,
-            speed.as_deref(),
-            headers_json.as_deref(),
-            extra_body_json.as_deref(),
-        )
-        .map_err(config::ProviderBuildError::into_py_err)?;
-        let builder = self.take_builder()?;
-        self.inner = Some(builder.compaction_provider(provider));
-        Ok(())
+            proxy_policy: None,
+            headers: h.as_ref(),
+            extra_body: eb.as_ref(),
+            files_api_enabled,
+        })
+        .map_err(config::provider_err)?;
+        self.set_provider(p, compaction)
     }
 
     #[pyo3(signature = (base_instructions, progress_commentary, progress_commentary_instructions, stable_blocks, reasoning_visibility=None))]
@@ -416,6 +397,20 @@ impl PyAgentBuilder {
             }
         })
     }
+    fn set_provider(
+        &mut self,
+        provider: merry::providers::ConfiguredModelProvider,
+        compaction: bool,
+    ) -> PyResult<()> {
+        let builder = self.take_builder()?;
+        self.inner = Some(if compaction {
+            builder.compaction_provider(provider)
+        } else {
+            builder.provider(provider)
+        });
+        Ok(())
+    }
+
     fn take_builder(&mut self) -> PyResult<AgentBuilder> {
         self.inner.take().ok_or_else(error::builder_consumed_to_py)
     }

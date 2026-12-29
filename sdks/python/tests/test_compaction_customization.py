@@ -126,15 +126,15 @@ def test_compaction_policy_prompt_and_config_validation_and_builder_wiring() -> 
     # Native boundary preserves MerryConfigError vs MerryProviderError domains
     raw_builder = merry._merry.AgentBuilder("py-native-domain-check")
     with pytest.raises(NativeMerryError) as bad_proto:
-        raw_builder.with_compaction_openai_compatible(
-            "k", "m", None, "unsupported_proto", None
+        raw_builder.with_openai_compatible(
+            "k", "m", None, "unsupported_proto", compaction=True
         )
     assert isinstance(_decode_native_error(bad_proto.value), MerryConfigError)
     with pytest.raises(NativeMerryError) as zero_window:
-        raw_builder.with_compaction_anthropic("k", "m", None, 0)
+        raw_builder.with_anthropic("k", "m", None, 0, compaction=True)
     assert isinstance(_decode_native_error(zero_window.value), MerryConfigError)
     with pytest.raises(NativeMerryError) as bad_key:
-        raw_builder.with_compaction_anthropic("", "m", None, None)
+        raw_builder.with_anthropic("", "m", None, None, compaction=True)
     assert isinstance(_decode_native_error(bad_key.value), MerryProviderError)
 
 

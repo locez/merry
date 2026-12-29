@@ -30,6 +30,7 @@ from ._errors import (
 )
 from ._hook_registry import Hooks
 from ._json import dump_json, require_json_object
+from ._media import MediaAttachment, MediaHandle, encode_attachments
 from ._models import RunResult, ToolCallBatch, ToolSubmission
 from ._pending import PendingAgent
 from ._protocol import decode_optional_compaction_outcome, encode_compact_args
@@ -207,6 +208,11 @@ class Agent:
         """Return the host tool registry bound to this agent."""
         return self._registry
 
+    @property
+    def media(self) -> MediaHandle:
+        """Return the scoped media handle for this session."""
+        return MediaHandle(self._native_agent)
+
     async def execute_tool_batch(self, batch: ToolCallBatch) -> ToolSubmission:
         """Execute a pending host tool batch using this agent's registered tools."""
         return await self._registry.execute(batch)
@@ -214,8 +220,9 @@ class Agent:
     @overload
     def stream(
         self,
-        task: str,
+        task: str = "",
         *,
+        attachments: Sequence[MediaAttachment] = (),
         final_output_model: type[FinalOutputT] | None = None,
         structured_output_options: StructuredOutputOptions | None = None,
         ephemeral_context: EphemeralContext | None = None,
@@ -226,8 +233,9 @@ class Agent:
     @overload
     def stream(
         self,
-        task: str,
+        task: str = "",
         *,
+        attachments: Sequence[MediaAttachment] = (),
         final_output_model: type[FinalOutputT] | None = None,
         structured_output_options: StructuredOutputOptions | None = None,
         ephemeral_context: EphemeralContext | None = None,
@@ -238,8 +246,9 @@ class Agent:
     @overload
     def stream(
         self,
-        task: str,
+        task: str = "",
         *,
+        attachments: Sequence[MediaAttachment] = (),
         final_output_model: type[FinalOutputT] | None = None,
         structured_output_options: StructuredOutputOptions | None = None,
         ephemeral_context: EphemeralContext | None = None,
@@ -249,15 +258,17 @@ class Agent:
 
     def stream(
         self,
-        task: str,
+        task: str = "",
         *,
+        attachments: Sequence[MediaAttachment] = (),
         final_output_model: type[FinalOutputT] | None = None,
         structured_output_options: StructuredOutputOptions | None = None,
         ephemeral_context: EphemeralContext | None = None,
         auto_hooks: bool = True,
         auto_tools: bool = False,
     ) -> AgentRun[FinalOutputT] | ManualHookAgentRun[FinalOutputT]:
-        """Start a message-first run with optional typed final output."""
+        """Start a message-first run with optional attachments and typed final output."""
+        encoded_attachments = encode_attachments(attachments)
         if structured_output_options is not None and not isinstance(
             structured_output_options, StructuredOutputOptions
         ):
@@ -302,7 +313,11 @@ class Agent:
             ephemeral_json = dump_json(ephemeral_context.to_wire(), "ephemeral context")
         try:
             native_run = self._native_agent.stream(
-                task, schema_json, ephemeral_json, options_json
+                task,
+                schema_json,
+                ephemeral_json,
+                options_json,
+                encoded_attachments,
             )
         except NativeMerryError as error:
             raise _decode_native_error(error) from error
@@ -317,8 +332,9 @@ class Agent:
 
     async def run(
         self,
-        task: str,
+        task: str = "",
         *,
+        attachments: Sequence[MediaAttachment] = (),
         final_output_model: type[FinalOutputT] | None = None,
         structured_output_options: StructuredOutputOptions | None = None,
         ephemeral_context: EphemeralContext | None = None,
@@ -326,6 +342,7 @@ class Agent:
         """Run a task, executing registered host tools and lifecycle hooks in Python."""
         async with self.stream(
             task,
+            attachments=attachments,
             final_output_model=final_output_model,
             structured_output_options=structured_output_options,
             ephemeral_context=ephemeral_context,

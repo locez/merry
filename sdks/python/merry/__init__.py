@@ -5,6 +5,7 @@ from . import config as config
 from . import errors as errors
 from . import events as events
 from . import hooks as hooks
+from . import media as media
 from . import session_store as session_store
 from . import tools as tools
 from ._agent import Agent, PendingAgent
@@ -22,6 +23,7 @@ from ._config import (
     AnthropicSpeed,
     EphemeralContext,
     EphemeralContextScope,
+    Gemini,
     GenerationConfig,
     HistoryRetention,
     HistoryRetentionMode,
@@ -75,6 +77,14 @@ from ._hooks import (
     HookPoint,
 )
 from ._input_queue import InputQueue, InteractiveInputItem
+from ._media import (
+    MediaAttachment,
+    MediaHandle,
+    MediaInput,
+    MediaKind,
+    MediaRef,
+    MediaSummary,
+)
 from ._models import (
     BlockedReason,
     CompactionUsageWindow,
@@ -89,6 +99,7 @@ from ._models import (
     ToolCall,
     ToolCallBatch,
     ToolDiagnostic,
+    ToolOutput,
     ToolResult,
     ToolSubmission,
     UsageContextWindow,
@@ -135,6 +146,7 @@ __all__ = [
     "EventType",
     "FileSessionStore",
     "FinalOutputRecord",
+    "Gemini",
     "GenerationConfig",
     "HistoryRetention",
     "HistoryRetentionMode",
@@ -148,6 +160,12 @@ __all__ = [
     "InteractiveSettingsUpdate",
     "JsonContent",
     "ManualHookAgentRun",
+    "MediaAttachment",
+    "MediaHandle",
+    "MediaInput",
+    "MediaKind",
+    "MediaRef",
+    "MediaSummary",
     "MerryCompactionError",
     "MerryConfigError",
     "MerryContextError",
@@ -188,6 +206,7 @@ __all__ = [
     "ToolDiagnostic",
     "ToolDomainError",
     "ToolHandler",
+    "ToolOutput",
     "ToolRegistry",
     "ToolResult",
     "ToolSubmission",
@@ -201,6 +220,7 @@ __all__ = [
     "events",
     "hooks",
     "max_token_budget_hook",
+    "media",
     "require_condition_before_stop_hook",
     "session_store",
     "tool",

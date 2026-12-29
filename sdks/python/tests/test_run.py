@@ -16,7 +16,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import merry
 from merry import events
+from merry._media import NativeMediaTuple
 from merry._protocol import parse_message
+
+_MT = list[NativeMediaTuple] | None
 from merry._run import AgentRun
 
 
@@ -30,7 +33,13 @@ class _StubNativeRun:
     async def next(self) -> str | None:
         return None
 
-    async def submit_tool_results(self, batch_id: str, results_json: str) -> str:
+    async def submit_tool_results(
+        self,
+        batch_id: str,
+        results_json: str,
+        media_batches: list[list[NativeMediaTuple]] | None = None,
+        artifact_batches: list[list[str]] | None = None,
+    ) -> str:
         raise AssertionError(f"unexpected submission: {batch_id}, {results_json}")
 
     async def submit_hook_decision(
@@ -49,13 +58,18 @@ class _StubNativeRun:
     async def cancel(self) -> str:
         raise AssertionError("unexpected cancel call")
 
-    async def submit(self, text: str, ephemeral_context_json: str | None = None) -> str:
+    async def submit(
+        self,
+        text: str,
+        ephemeral_context_json: str | None = None,
+        attachments: _MT = None,
+    ) -> str:
         raise AssertionError(f"unexpected submit: {text}, {ephemeral_context_json}")
 
-    async def steer(self, text: str) -> str:
+    async def steer(self, text: str, attachments: _MT = None) -> str:
         raise AssertionError(f"unexpected steer: {text}")
 
-    async def queue(self, text: str) -> str:
+    async def queue(self, text: str, attachments: _MT = None) -> str:
         raise AssertionError(f"unexpected queue: {text}")
 
     async def update_input(self, input_id: int, text: str) -> None:

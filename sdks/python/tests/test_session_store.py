@@ -124,7 +124,12 @@ async def test_archive_compaction_image_gc_and_minimal_retention() -> None:
     lines = [ln for ln in store.journals["arch"].decode().splitlines() if ln]
     assert [json.loads(ln) for ln in lines]
     await helpers.seed_image_session("img-1", store, helpers.MINIMAL_PNG)
-    img_keys = [k for k in store.blobs["img-1"] if k.startswith("images/")]
+    await store.put_blob("img-1", "media/orphan.png", b"stale")
+    img_keys = [
+        k
+        for k in store.blobs["img-1"]
+        if k.startswith("media/") and k != "media/orphan.png"
+    ]
     assert len(img_keys) == 1 and img_keys[0].endswith(".png")
     assert store.blobs["img-1"][img_keys[0]] == helpers.MINIMAL_PNG
     img_agent, rec = await open_fake(
@@ -134,8 +139,9 @@ async def test_archive_compaction_image_gc_and_minimal_retention() -> None:
         await img_agent.run("follow-up")
         assert rec.requests()[0]["image_count"] == 1
         assert await img_agent.compact(policy=policy) is not None
-    assert ("del", img_keys[0]) in ops
-    assert not [k for k in store.blobs.get("img-1", {}) if k.startswith("images/")]
+    assert ("del", "media/orphan.png") in ops
+    assert "media/orphan.png" not in store.blobs.get("img-1", {})
+    assert img_keys[0] in store.blobs.get("img-1", {})
     minimal = helpers.MinimalJournalStore()
     for sid, mode, want_rep in (("min-def", None, 0), ("min-ctx", "context_only", 1)):
         agent, _ = await open_fake(

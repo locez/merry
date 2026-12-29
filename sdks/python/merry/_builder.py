@@ -12,6 +12,7 @@ from . import _merry
 from ._compaction import CompactionConfig
 from ._config import (
     Anthropic,
+    Gemini,
     GenerationConfig,
     HistoryRetention,
     OpenAICompatible,
@@ -73,36 +74,7 @@ class AgentBuilder:
         """Configure the primary model provider."""
 
         self._ensure_open()
-        try:
-            if isinstance(provider, OpenAICompatible):
-                headers_json, extra_body_json = _provider_extension_json(provider)
-                self._native.with_openai_compatible(
-                    provider.api_key,
-                    provider.model,
-                    provider.base_url,
-                    provider.protocol,
-                    provider.context_window_tokens,
-                    None
-                    if provider.service_tier is None
-                    else provider.service_tier.value,
-                    headers_json,
-                    extra_body_json,
-                )
-            elif isinstance(provider, Anthropic):
-                headers_json, extra_body_json = _provider_extension_json(provider)
-                self._native.with_anthropic(
-                    provider.api_key,
-                    provider.model,
-                    provider.base_url,
-                    provider.context_window_tokens,
-                    None if provider.speed is None else provider.speed.value,
-                    headers_json,
-                    extra_body_json,
-                )
-            else:
-                raise TypeError("provider must be OpenAICompatible or Anthropic")
-        except NativeMerryError as error:
-            self._handle_native_error(error)
+        self._apply_provider(provider, compaction=False)
         self._provider_configured = True
         return self
 
@@ -110,39 +82,60 @@ class AgentBuilder:
         """Configure a dedicated model provider for context compaction."""
 
         self._ensure_open()
+        self._apply_provider(provider, compaction=True)
+        return self
+
+    def _apply_provider(self, provider: Provider, *, compaction: bool) -> None:
+        label = "compaction_provider" if compaction else "provider"
+        if not isinstance(provider, (OpenAICompatible, Anthropic, Gemini)):
+            raise TypeError(f"{label} must be OpenAICompatible, Anthropic, or Gemini")
+        headers_json, extra_body_json = _provider_extension_json(provider)
         try:
             if isinstance(provider, OpenAICompatible):
-                headers_json, extra_body_json = _provider_extension_json(provider)
-                self._native.with_compaction_openai_compatible(
+                tier = (
+                    None
+                    if provider.service_tier is None
+                    else provider.service_tier.value
+                )
+                self._native.with_openai_compatible(
                     provider.api_key,
                     provider.model,
                     provider.base_url,
                     provider.protocol,
                     provider.context_window_tokens,
-                    None
-                    if provider.service_tier is None
-                    else provider.service_tier.value,
+                    tier,
                     headers_json,
                     extra_body_json,
+                    provider.files_api_enabled,
+                    compaction,
                 )
             elif isinstance(provider, Anthropic):
-                headers_json, extra_body_json = _provider_extension_json(provider)
-                self._native.with_compaction_anthropic(
+                speed = None if provider.speed is None else provider.speed.value
+                self._native.with_anthropic(
                     provider.api_key,
                     provider.model,
                     provider.base_url,
                     provider.context_window_tokens,
-                    None if provider.speed is None else provider.speed.value,
+                    speed,
                     headers_json,
                     extra_body_json,
+                    provider.files_api_enabled,
+                    compaction,
                 )
             else:
-                raise TypeError(
-                    "compaction_provider must be OpenAICompatible or Anthropic"
+                self._native.with_gemini(
+                    provider.api_key,
+                    provider.model,
+                    provider.base_url,
+                    provider.context_window_tokens,
+                    provider.thinking_budget,
+                    headers_json,
+                    extra_body_json,
+                    provider.files_api_enabled,
+                    compaction,
                 )
         except NativeMerryError as error:
             self._handle_native_error(error)
-        return self
 
     def system_prompt(self, prompt: str | PromptProfile) -> Self:
         """Configure stable system instructions or a full PromptProfile."""

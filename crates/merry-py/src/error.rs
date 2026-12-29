@@ -37,10 +37,12 @@ pub(crate) fn agent_error_to_py(error: merry::AgentError) -> PyErr {
     error_info_to_py(diagnostics::classify_agent_error(&error))
 }
 
+pub(crate) fn runtime_error_to_py(error: merry::runtime::RuntimeError) -> PyErr {
+    agent_error_to_py(merry::AgentError::from(error))
+}
+
 pub(crate) fn session_store_error_to_py(error: merry::SessionStoreError) -> PyErr {
-    agent_error_to_py(merry::AgentError::from(
-        merry::runtime::RuntimeError::SessionStore { source: error },
-    ))
+    runtime_error_to_py(merry::runtime::RuntimeError::SessionStore { source: error })
 }
 
 pub(crate) fn builder_consumed_to_py() -> PyErr {

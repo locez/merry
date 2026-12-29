@@ -8,6 +8,7 @@ mod agent;
 mod builder;
 mod config;
 mod error;
+mod media;
 mod protocol;
 mod run;
 mod session_store;
