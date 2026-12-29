@@ -694,19 +694,29 @@ async fn pasted_media_paths_attach_existing_files_fallback_on_missing_and_slash_
     let (tx, mut rx) = mpsc::channel::<ControllerCompletion>(8);
     let mut tasks = JoinSet::new();
 
+    let spawn_paste = |paste: &str, state: &mut TuiState, tasks: &mut JoinSet<()>| {
+        let effect = handle_paste_event(paste, state);
+        let ControllerEffect::AttachPastedPaths {
+            raw_text,
+            paths,
+            draft_generation,
+        } = effect
+        else {
+            panic!("expected AttachPastedPaths for {paste:?}, got {effect:?}");
+        };
+        spawn_attach_pasted_paths(
+            raw_text,
+            paths,
+            draft_generation,
+            state.workspace_root().to_path_buf(),
+            tx.clone(),
+            tasks,
+        );
+    };
+
     // Drag-and-drop / paste of existing PDF, Audio, Video attaches all three chips.
     let paste = format!("'{}' ./voice.mp3 ./clip.mp4", pdf.display());
-    let effect = handle_paste_event(&paste, &mut state);
-    let ControllerEffect::AttachPastedPaths { raw_text, paths } = effect else {
-        panic!("expected AttachPastedPaths, got {effect:?}");
-    };
-    spawn_attach_pasted_paths(
-        raw_text,
-        paths,
-        state.workspace_root().to_path_buf(),
-        tx.clone(),
-        &mut tasks,
-    );
+    spawn_paste(&paste, &mut state, &mut tasks);
     let completion = rx.recv().await.expect("paste completion");
     assert!(apply_controller_completion(
         completion,
@@ -729,18 +739,7 @@ async fn pasted_media_paths_attach_existing_files_fallback_on_missing_and_slash_
 
     // Pasting a non-existent `.pdf` path falls back to inserting raw text with zero diagnostic.
     let missing_paste = "/nonexistent/merry-missing-file.pdf";
-    let ControllerEffect::AttachPastedPaths { raw_text, paths } =
-        handle_paste_event(missing_paste, &mut state)
-    else {
-        panic!("missing path should still check via AttachPastedPaths");
-    };
-    spawn_attach_pasted_paths(
-        raw_text,
-        paths,
-        state.workspace_root().to_path_buf(),
-        tx.clone(),
-        &mut tasks,
-    );
+    spawn_paste(missing_paste, &mut state, &mut tasks);
     let fallback = rx.recv().await.expect("fallback completion");
     assert!(apply_controller_completion(
         fallback,
@@ -751,12 +750,54 @@ async fn pasted_media_paths_attach_existing_files_fallback_on_missing_and_slash_
     assert_eq!(state.input_text(), missing_paste);
     assert!(state.timeline().is_empty());
 
+    // Stale async paste completions are dropped when draft is submitted, an overlay opens,
+    // or shell mode starts while `spawn_blocking` is in flight.
+    state.clear_input();
+    state.insert_input_str("send now");
+    spawn_paste("./voice.mp3", &mut state, &mut tasks);
+    let stale_after_submit = rx.recv().await.expect("stale submit completion");
+    assert!(state.take_input_for_submit().is_some());
+    assert!(!apply_controller_completion(
+        stale_after_submit,
+        &mut state,
+        &mut projector,
+        &mut handoff_cancel,
+    ));
+    assert_eq!(state.input_text(), "");
+
+    spawn_paste("./voice.mp3", &mut state, &mut tasks);
+    let stale_while_overlay = rx.recv().await.expect("stale overlay completion");
+    state.open_command_palette();
+    assert!(!apply_controller_completion(
+        stale_while_overlay,
+        &mut state,
+        &mut projector,
+        &mut handoff_cancel,
+    ));
+    assert_eq!(state.input_text(), "");
+    state.close_overlay();
+
+    spawn_paste("./voice.mp3", &mut state, &mut tasks);
+    let stale_while_shell = rx.recv().await.expect("stale shell completion");
+    state.enter_shell_mode();
+    assert!(!apply_controller_completion(
+        stale_while_shell,
+        &mut state,
+        &mut projector,
+        &mut handoff_cancel,
+    ));
+    assert!(state.is_shell_mode());
+    assert_eq!(state.input_text(), "");
+    state.exit_shell_mode();
+
     // `/attach file:///...` with percent-encoded space resolves cleanly end-to-end.
     state.clear_input();
-    let pdf_uri = format!(
-        "file://{}",
-        pdf.to_string_lossy().replace('\\', "/").replace(' ', "%20")
-    );
+    let slash_path = pdf.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+    let pdf_uri = if slash_path.starts_with('/') {
+        format!("file://{slash_path}")
+    } else {
+        format!("file:///{slash_path}")
+    };
     state.insert_input_str(&format!("/attach {pdf_uri}"));
     let ControllerEffect::AttachFile(arg) = handle_key_action(KeyAction::Submit, &mut state) else {
         panic!("expected AttachFile effect from /attach");

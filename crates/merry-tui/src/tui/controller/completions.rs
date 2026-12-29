@@ -17,6 +17,7 @@ pub(in crate::tui) enum ControllerCompletion {
     PastedMediaOrFallback {
         raw_text: String,
         attachments: Option<Vec<DraftImage>>,
+        draft_generation: u64,
     },
     CommandOutput {
         call_id: merry::events::ToolCallId,
@@ -66,7 +67,13 @@ impl ControllerCompletion {
             Self::PastedMediaOrFallback {
                 raw_text,
                 attachments,
+                draft_generation,
             } => {
+                if draft_generation != state.input_draft_generation()
+                    || !super::input::can_auto_attach_pasted_media(state)
+                {
+                    return false;
+                }
                 match attachments {
                     Some(media) => apply_clipboard_image_completion(Ok(media), state),
                     None => state.insert_input_paste(&raw_text),

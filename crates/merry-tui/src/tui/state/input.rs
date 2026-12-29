@@ -335,6 +335,10 @@ impl TuiState {
         self.refresh_completion_menu(false);
     }
 
+    pub(crate) const fn input_draft_generation(&self) -> u64 {
+        self.input.draft_generation()
+    }
+
     pub(crate) fn input_image_count(&self) -> usize {
         self.input.image_count()
     }

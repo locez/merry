@@ -627,15 +627,13 @@ pub(crate) fn handle_paste_event(text: &str, state: &mut TuiState) -> Controller
         ControllerEffect::None
     } else {
         state.unfocus_pending_dock();
-        if !state.is_editing_pending()
-            && !state.is_shell_mode()
-            && !state.is_commenting()
-            && !is_attach_command_draft(state)
+        if can_auto_attach_pasted_media(state)
             && let Some(paths) = crate::tui::media_paste::parse_pasted_media_paths(text)
         {
             ControllerEffect::AttachPastedPaths {
                 raw_text: text.to_owned(),
                 paths,
+                draft_generation: state.input_draft_generation(),
             }
         } else {
             state.insert_input_paste(text);
@@ -646,10 +644,24 @@ pub(crate) fn handle_paste_event(text: &str, state: &mut TuiState) -> Controller
     effect
 }
 
+pub(super) fn can_auto_attach_pasted_media(state: &TuiState) -> bool {
+    state.overlay().is_none()
+        && state.permission_dock().is_none()
+        && !state.history_search_active()
+        && !state.is_pending_dock_focused()
+        && !state.is_editing_pending()
+        && !state.is_shell_mode()
+        && !state.is_commenting()
+        && !is_attach_command_draft(state)
+}
+
 fn is_attach_command_draft(state: &TuiState) -> bool {
     state.plain_input_text().is_some_and(|draft| {
-        let trimmed = draft.trim_start();
-        trimmed.starts_with("/attach ") || trimmed.starts_with("／attach ")
+        matches!(
+            crate::tui::command::match_slash_input(draft),
+            crate::tui::command::SlashCommandMatch::Known(spec, _)
+                if spec.command == crate::tui::command::PaletteCommand::Attach
+        )
     })
 }
 

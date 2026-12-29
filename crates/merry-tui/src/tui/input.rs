@@ -74,9 +74,14 @@ pub(crate) struct TextInput {
     undo_stack: Vec<TextInputSnapshot>,
     redo_stack: Vec<TextInputSnapshot>,
     last_edit_kind: Option<EditKind>,
+    draft_generation: u64,
 }
 
 impl TextInput {
+    pub(crate) const fn draft_generation(&self) -> u64 {
+        self.draft_generation
+    }
+
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
@@ -343,6 +348,7 @@ impl TextInput {
         self.text = value;
         self.elements.clear();
         self.last_edit_kind = None;
+        self.draft_generation = self.draft_generation.wrapping_add(1);
     }
 
     pub(crate) fn replace_range(&mut self, range: std::ops::Range<usize>, value: &str) {
@@ -606,6 +612,7 @@ impl TextInput {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.last_edit_kind = None;
+        self.draft_generation = self.draft_generation.wrapping_add(1);
     }
 
     #[cfg(test)]

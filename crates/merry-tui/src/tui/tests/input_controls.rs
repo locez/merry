@@ -127,6 +127,7 @@ fn paste_event_only_auto_attaches_media_paths_in_active_main_composer() {
         ControllerEffect::AttachPastedPaths {
             raw_text: "/tmp/report.pdf".to_owned(),
             paths: vec!["/tmp/report.pdf".to_owned()],
+            draft_generation: state.input_draft_generation(),
         }
     );
     assert_eq!(state.input_text(), "");
@@ -138,7 +139,8 @@ fn paste_event_only_auto_attaches_media_paths_in_active_main_composer() {
     );
     assert_eq!(state.input_text(), "/tmp/main.rs");
 
-    // Inside `/attach `, pasting a media path stays text so Enter runs `/attach`.
+    // Inside `/attach ` or `/attach\t`, pasting a media path stays text so Enter runs `/attach`;
+    // leading space escapes slash syntax so `" /attach "` still allows auto-attach.
     state.clear_input();
     state.insert_input_str("/attach ");
     assert_eq!(
@@ -146,6 +148,25 @@ fn paste_event_only_auto_attaches_media_paths_in_active_main_composer() {
         ControllerEffect::None
     );
     assert_eq!(state.input_text(), "/attach file:///tmp/my%20file.pdf");
+
+    state.clear_input();
+    state.insert_input_str("/attach\t");
+    assert_eq!(
+        handle_paste_event("/tmp/report.pdf", &mut state),
+        ControllerEffect::None
+    );
+    assert_eq!(state.input_text(), "/attach\t/tmp/report.pdf");
+
+    state.clear_input();
+    state.insert_input_str(" /attach ");
+    assert_eq!(
+        handle_paste_event("/tmp/report.pdf", &mut state),
+        ControllerEffect::AttachPastedPaths {
+            raw_text: "/tmp/report.pdf".to_owned(),
+            paths: vec!["/tmp/report.pdf".to_owned()],
+            draft_generation: state.input_draft_generation(),
+        }
+    );
 
     // Shell mode does not hijack pasted media paths.
     state.clear_input();

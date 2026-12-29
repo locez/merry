@@ -310,10 +310,15 @@ pub(super) async fn dispatch_effect(
             );
             Ok(None)
         }
-        ControllerEffect::AttachPastedPaths { raw_text, paths } => {
+        ControllerEffect::AttachPastedPaths {
+            raw_text,
+            paths,
+            draft_generation,
+        } => {
             spawn_attach_pasted_paths(
                 raw_text,
                 paths,
+                draft_generation,
                 state.workspace_root().to_path_buf(),
                 completion_tx.clone(),
                 background_tasks,
@@ -811,6 +816,7 @@ pub(super) fn spawn_attach_file(
 pub(super) fn spawn_attach_pasted_paths(
     raw_text: String,
     paths: Vec<String>,
+    draft_generation: u64,
     root: std::path::PathBuf,
     sender: mpsc::Sender<ControllerCompletion>,
     background_tasks: &mut JoinSet<()>,
@@ -826,6 +832,7 @@ pub(super) fn spawn_attach_pasted_paths(
             .send(ControllerCompletion::PastedMediaOrFallback {
                 raw_text,
                 attachments,
+                draft_generation,
             })
             .await;
     });

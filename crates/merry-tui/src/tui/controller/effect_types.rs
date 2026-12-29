@@ -37,6 +37,7 @@ pub(crate) enum ControllerEffect {
     AttachPastedPaths {
         raw_text: String,
         paths: Vec<String>,
+        draft_generation: u64,
     },
     LoadCommandOutput(merry::events::ToolCallId),
     LoadArchiveSegment(u32),
