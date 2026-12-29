@@ -80,6 +80,7 @@ impl TuiTheme {
             ThemePreset::Nord => Self::nord(),
             ThemePreset::PaperLight => Self::paper_light(),
             ThemePreset::Everforest => Self::everforest(),
+            ThemePreset::StarlightInk => Self::starlight_ink(),
         }
     }
 
@@ -384,6 +385,7 @@ mod tests {
             ThemePreset::Nord,
             ThemePreset::PaperLight,
             ThemePreset::Everforest,
+            ThemePreset::StarlightInk,
         ];
         let mut cursor = ThemePreset::Sakura;
         for expected in presets {
@@ -427,6 +429,21 @@ mod tests {
         assert_eq!(
             everforest.color(SemanticColor::Assistant),
             Some(Color::Rgb(211, 198, 170))
+        );
+
+        // Starlight Ink keeps an opaque ink-charcoal canvas with warm parchment text.
+        let starlight_ink = TuiTheme::from_preset(ThemePreset::StarlightInk);
+        assert_eq!(
+            starlight_ink.bg_color(SemanticColor::Background),
+            Some(Color::Rgb(20, 21, 28))
+        );
+        assert_eq!(
+            starlight_ink.color(SemanticColor::Assistant),
+            Some(Color::Rgb(239, 231, 216))
+        );
+        assert_eq!(
+            starlight_ink.bg_color(SemanticColor::InlineCodeBackground),
+            None
         );
     }
 

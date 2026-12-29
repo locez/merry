@@ -32,6 +32,8 @@ pub enum ThemePreset {
     PaperLight,
     /// Forest-green dark surfaces with warm parchment text and botanical accents.
     Everforest,
+    /// Deep ink-charcoal surfaces with warm parchment text and indigo-orchid accents.
+    StarlightInk,
 }
 
 impl ThemePreset {
@@ -46,6 +48,7 @@ impl ThemePreset {
             Self::Nord => "Nord",
             Self::PaperLight => "Paper Light",
             Self::Everforest => "Everforest",
+            Self::StarlightInk => "Starlight Ink",
         }
     }
 
@@ -59,7 +62,8 @@ impl ThemePreset {
             Self::CatppuccinMocha => Self::Nord,
             Self::Nord => Self::PaperLight,
             Self::PaperLight => Self::Everforest,
-            Self::Everforest => Self::Sakura,
+            Self::Everforest => Self::StarlightInk,
+            Self::StarlightInk => Self::Sakura,
         }
     }
 
@@ -67,13 +71,14 @@ impl ThemePreset {
     #[must_use]
     pub const fn previous(self) -> Self {
         match self {
-            Self::Sakura => Self::Everforest,
+            Self::Sakura => Self::StarlightInk,
             Self::Terminal => Self::Sakura,
             Self::TokyoNight => Self::Terminal,
             Self::CatppuccinMocha => Self::TokyoNight,
             Self::Nord => Self::CatppuccinMocha,
             Self::PaperLight => Self::Nord,
             Self::Everforest => Self::PaperLight,
+            Self::StarlightInk => Self::Everforest,
         }
     }
 }

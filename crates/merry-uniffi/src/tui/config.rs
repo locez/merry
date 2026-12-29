@@ -43,6 +43,7 @@ pub enum TuiThemePreset {
     Nord,
     PaperLight,
     Everforest,
+    StarlightInk,
 }
 
 impl From<TuiThemePreset> for ThemePreset {
@@ -55,6 +56,7 @@ impl From<TuiThemePreset> for ThemePreset {
             TuiThemePreset::Nord => Self::Nord,
             TuiThemePreset::PaperLight => Self::PaperLight,
             TuiThemePreset::Everforest => Self::Everforest,
+            TuiThemePreset::StarlightInk => Self::StarlightInk,
         }
     }
 }

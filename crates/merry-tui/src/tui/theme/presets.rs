@@ -288,4 +288,43 @@ impl TuiTheme {
             is_transparent: false,
         }
     }
+
+    pub(super) fn starlight_ink() -> Self {
+        Self {
+            colors: vec![
+                (SemanticColor::Background, Color::Rgb(20, 21, 28)),
+                (SemanticColor::Surface, Color::Rgb(29, 30, 42)),
+                (SemanticColor::SurfaceSubtle, Color::Rgb(24, 25, 36)),
+                (SemanticColor::HeaderBackground, Color::Rgb(38, 37, 60)),
+                (SemanticColor::StatusBackground, Color::Rgb(20, 21, 28)),
+                (SemanticColor::UserBackground, Color::Rgb(34, 34, 54)),
+                (SemanticColor::CodeBackground, Color::Rgb(25, 26, 37)),
+                (SemanticColor::InlineCodeBackground, Color::Reset),
+                (SemanticColor::SelectionBackground, Color::Rgb(57, 55, 92)),
+                (SemanticColor::ChipBackground, Color::Reset),
+                (SemanticColor::Border, Color::Rgb(62, 62, 88)),
+                (SemanticColor::BorderFocus, Color::Rgb(138, 140, 214)),
+                (SemanticColor::DiffAddBackground, Color::Rgb(27, 46, 40)),
+                (SemanticColor::DiffDeleteBackground, Color::Rgb(54, 29, 42)),
+                (SemanticColor::Status, Color::Rgb(216, 150, 224)),
+                (SemanticColor::Muted, Color::Rgb(133, 128, 150)),
+                (SemanticColor::TextSecondary, Color::Rgb(198, 188, 174)),
+                (SemanticColor::Focus, Color::Rgb(138, 140, 214)),
+                (SemanticColor::Assistant, Color::Rgb(239, 231, 216)),
+                (SemanticColor::Heading, Color::Rgb(216, 150, 224)),
+                (SemanticColor::Link, Color::Rgb(159, 162, 232)),
+                (SemanticColor::Selection, Color::Rgb(224, 164, 232)),
+                (SemanticColor::ToolKeyword, Color::Rgb(200, 162, 240)),
+                (SemanticColor::Command, Color::Rgb(138, 140, 214)),
+                (SemanticColor::DiffAdd, Color::Rgb(142, 212, 178)),
+                (SemanticColor::DiffDelete, Color::Rgb(234, 126, 155)),
+                (SemanticColor::Warning, Color::Rgb(232, 196, 106)),
+                (SemanticColor::Error, Color::Rgb(234, 126, 155)),
+                (SemanticColor::Risk, Color::Rgb(232, 152, 120)),
+                (SemanticColor::Success, Color::Rgb(155, 224, 190)),
+            ],
+            motion_mode: ThemeMotionMode::DarkRgb,
+            is_transparent: false,
+        }
+    }
 }

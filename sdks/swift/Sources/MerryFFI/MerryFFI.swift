@@ -7341,6 +7341,7 @@ public enum TuiThemePreset: Equatable, Hashable {
     case nord
     case paperLight
     case everforest
+    case starlightInk
 
 
 
@@ -7376,6 +7377,8 @@ public struct FfiConverterTypeTuiThemePreset: FfiConverterRustBuffer {
         
         case 7: return .everforest
         
+        case 8: return .starlightInk
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -7410,6 +7413,10 @@ public struct FfiConverterTypeTuiThemePreset: FfiConverterRustBuffer {
         
         case .everforest:
             writeInt(&buf, Int32(7))
+        
+        
+        case .starlightInk:
+            writeInt(&buf, Int32(8))
         
         }
     }
