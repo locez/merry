@@ -64,7 +64,12 @@ pub(crate) enum AnthropicContentBlock<'a> {
         cache_control: Option<AnthropicCacheControl>,
     },
     Image {
-        source: AnthropicImageSource,
+        source: AnthropicImageSource<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<AnthropicCacheControl>,
+    },
+    Document {
+        source: AnthropicDocumentSource<'a>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<AnthropicCacheControl>,
     },
@@ -77,7 +82,7 @@ pub(crate) enum AnthropicContentBlock<'a> {
     },
     ToolResult {
         tool_use_id: &'a str,
-        content: &'a str,
+        content: AnthropicToolResultContent<'a>,
         is_error: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<AnthropicCacheControl>,
@@ -95,6 +100,10 @@ impl AnthropicContentBlock<'_> {
                 cache_control: slot,
                 ..
             }
+            | Self::Document {
+                cache_control: slot,
+                ..
+            }
             | Self::ToolUse {
                 cache_control: slot,
                 ..
@@ -108,11 +117,37 @@ impl AnthropicContentBlock<'_> {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct AnthropicImageSource {
-    #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
-    pub(crate) media_type: &'static str,
-    pub(crate) data: String,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum AnthropicImageSource<'a> {
+    Base64 { media_type: &'a str, data: String },
+    Url { url: &'a str },
+    File { file_id: &'a str },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum AnthropicDocumentSource<'a> {
+    Base64 {
+        media_type: &'a str,
+        data: String,
+    },
+    Text {
+        media_type: &'static str,
+        data: &'a str,
+    },
+    Url {
+        url: &'a str,
+    },
+    File {
+        file_id: &'a str,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum AnthropicToolResultContent<'a> {
+    Text(&'a str),
+    Blocks(Vec<AnthropicContentBlock<'a>>),
 }
 
 #[derive(Debug, Serialize)]

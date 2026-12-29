@@ -30,6 +30,7 @@ fn chatgpt_config() -> OpenAiProviderConfig {
 fn chatgpt_plan_config_defaults_redaction_and_fail_closed_constraints() {
     let config = chatgpt_config();
     assert!(config.is_chatgpt_plan());
+    assert!(!config.files_api_enabled());
     assert!(!config.capabilities().supports_structured_output());
     assert!(!config.capabilities().supports_json_object());
     assert_eq!(config.api_key_redacted(), None);
@@ -153,14 +154,15 @@ fn chatgpt_plan_wire_rendering_extracts_instructions_maps_developer_and_forwards
     assert_eq!(rendered.header("OpenAI-Organization"), None);
     assert_eq!(rendered.header("OpenAI-Project"), None);
     assert_eq!(rendered.header("OpenAI-Service-Tier"), Some("ultrafast"));
+    let body = rendered.body_json();
     assert_eq!(
-        rendered.body["instructions"],
+        body["instructions"],
         json!("System part one.\n\nSystem part two.")
     );
-    assert!(rendered.body.get("max_output_tokens").is_none());
-    assert_eq!(rendered.body["service_tier"], json!("ultrafast"));
+    assert!(body.get("max_output_tokens").is_none());
+    assert_eq!(body["service_tier"], json!("ultrafast"));
     assert_eq!(
-        rendered.body["input"],
+        body["input"],
         json!([
             {
                 "role": "user",
@@ -199,8 +201,9 @@ fn chatgpt_plan_wire_rendering_omits_instructions_when_no_leading_system_message
     )
     .expect("request renders");
 
-    assert!(rendered.body.get("instructions").is_none());
-    assert!(rendered.body.get("service_tier").is_none());
+    let body = rendered.body_json();
+    assert!(body.get("instructions").is_none());
+    assert!(body.get("service_tier").is_none());
     assert_eq!(rendered.header("OpenAI-Service-Tier"), None);
 }
 
@@ -248,7 +251,7 @@ fn siwc_response_failed_stream_errors_map_kinds_and_preserve_safe_copy() {
 fn siwc_detail_payload_and_secret_marker_redaction_keep_actionable_fallback() {
     let body = br#"{"detail":"Invalid access_token presented"}"#;
     let details = extract_openai_error_details(body);
-    let (kind, refined) = refine_http_error(ProviderErrorKind::Authentication, details, true);
+    let (kind, refined) = refine_http_error(401, ProviderErrorKind::Authentication, details, true);
     assert_eq!(kind, ProviderErrorKind::Authentication);
     let formatted = format_http_error_message(
         "OpenAI Responses",
@@ -262,7 +265,7 @@ fn siwc_detail_payload_and_secret_marker_redaction_keep_actionable_fallback() {
 
     let detail_safe = br#"{"detail":"ChatGPT workspace policy denies access"}"#;
     let details = extract_openai_error_details(detail_safe);
-    let (kind, refined) = refine_http_error(ProviderErrorKind::Authentication, details, true);
+    let (kind, refined) = refine_http_error(401, ProviderErrorKind::Authentication, details, true);
     assert_eq!(kind, ProviderErrorKind::Authentication);
     assert_eq!(
         refined.as_ref().and_then(|d| d.message.as_deref()),
@@ -274,7 +277,7 @@ fn siwc_detail_payload_and_secret_marker_redaction_keep_actionable_fallback() {
 fn openai_429_insufficient_quota_refines_to_quota_exceeded_and_extracts_reset_hint() {
     let body = br#"{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota","resets_in_seconds":900}}"#;
     let details = extract_openai_error_details(body);
-    let (kind, _) = refine_http_error(ProviderErrorKind::RateLimited, details, false);
+    let (kind, _) = refine_http_error(429, ProviderErrorKind::RateLimited, details, false);
     assert_eq!(kind, ProviderErrorKind::QuotaExceeded);
     let retry_after =
         merry_llm::provider_support::extract_http_retry_after(429, std::iter::empty(), body);

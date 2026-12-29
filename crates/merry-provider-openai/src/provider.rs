@@ -13,8 +13,8 @@ use futures_util::stream;
 use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
     AuthTokenError, BearerTokenRefresh, ModelCapabilities, ModelError, ModelEvent,
-    ModelEventStream, ModelOutputProgress, ModelProvider, ModelProviderFuture, ModelRequest,
-    ModelStreamContext, ProviderErrorKind, ProviderTierSpec, ResolvedHttpHeader,
+    ModelEventStream, ModelFileStore, ModelOutputProgress, ModelProvider, ModelProviderFuture,
+    ModelRequest, ModelStreamContext, ProviderErrorKind, ProviderTierSpec, ResolvedHttpHeader,
     provider_support::{
         self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, ProviderErrorDetails,
         SseEventStreamBuffer, SseLineParser, bounded_provider_metadata, classify_http_status_code,
@@ -161,6 +161,15 @@ impl ModelProvider for OpenAiProvider {
 
     fn capabilities(&self) -> &ModelCapabilities {
         self.config.capabilities()
+    }
+
+    fn file_store(&self) -> Option<Arc<dyn ModelFileStore>> {
+        self.config.files_api_enabled().then(|| {
+            Arc::new(crate::files::OpenAiFileStore::new(
+                self.config.clone(),
+                self.client.clone(),
+            )) as Arc<dyn ModelFileStore>
+        })
     }
 
     fn tier_spec(&self) -> Option<ProviderTierSpec> {
@@ -585,14 +594,19 @@ pub(crate) fn attach_resolved_headers(
 async fn send_openai_http_request(
     client: &reqwest::Client,
     endpoint: &reqwest::Url,
-    body: &serde_json::Value,
+    body: &[u8],
     headers: &[ResolvedHttpHeader],
     token: &CancellationToken,
     protocol: OpenAiProtocol,
     endpoint_host: Option<&str>,
 ) -> Result<reqwest::Response, ModelError> {
-    let request_builder =
-        attach_resolved_headers(client.post(endpoint.clone()).json(body), headers)?;
+    let request_builder = attach_resolved_headers(
+        client
+            .post(endpoint.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_vec()),
+        headers,
+    )?;
     tracing::debug!("openai http send start");
     tokio::select! {
         () = token.cancelled() => {
@@ -605,15 +619,15 @@ async fn send_openai_http_request(
     }
 }
 
-struct ParsedHttpErrorPayload {
-    status: reqwest::StatusCode,
+pub(crate) struct ParsedHttpErrorPayload {
+    pub(crate) status: reqwest::StatusCode,
     request_host: Option<String>,
     retry_after: Option<Duration>,
     request_id: Option<String>,
-    details: Option<ProviderErrorDetails>,
+    pub(crate) details: Option<ProviderErrorDetails>,
 }
 
-async fn read_status_error_payload(
+pub(crate) async fn read_status_error_payload(
     response: reqwest::Response,
     cancellation_token: &CancellationToken,
 ) -> Result<ParsedHttpErrorPayload, ModelError> {
@@ -659,14 +673,19 @@ async fn read_status_error_payload(
     })
 }
 
-fn finalize_status_error(
+pub(crate) fn finalize_status_error(
     payload: ParsedHttpErrorPayload,
     protocol: OpenAiProtocol,
     provider_name: &str,
     is_chatgpt_plan: bool,
 ) -> ModelError {
     let default_kind = classify_http_status_code(payload.status.as_u16());
-    let (kind, details) = refine_http_error(default_kind, payload.details, is_chatgpt_plan);
+    let (kind, details) = refine_http_error(
+        payload.status.as_u16(),
+        default_kind,
+        payload.details,
+        is_chatgpt_plan,
+    );
     let protocol_name = openai_protocol_name(protocol);
     tracing::warn!(
         event = "runtime.provider.http_error",
@@ -708,7 +727,7 @@ fn finalize_status_error(
     ))
 }
 
-fn map_transport_error(
+pub(crate) fn map_transport_error(
     error: &reqwest::Error,
     protocol: OpenAiProtocol,
     request_host: Option<&str>,

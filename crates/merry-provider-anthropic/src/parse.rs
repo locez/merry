@@ -401,9 +401,8 @@ fn classify_anthropic_stream_error(
             ProviderErrorKind::QuotaExceeded
         }
         Some("authentication_error" | "permission_error") => ProviderErrorKind::Authentication,
-        Some("invalid_request_error" | "not_found_error" | "request_too_large") => {
-            ProviderErrorKind::InvalidRequest
-        }
+        Some("request_too_large") => ProviderErrorKind::PayloadTooLarge,
+        Some("invalid_request_error" | "not_found_error") => ProviderErrorKind::InvalidRequest,
         _ => ProviderErrorKind::Protocol,
     };
     AnthropicProviderError::provider_with_retry_after(kind, message, retry_after)

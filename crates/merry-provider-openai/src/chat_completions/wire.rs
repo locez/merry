@@ -60,12 +60,31 @@ pub(crate) enum ChatMessage<'a> {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ChatContentPart<'a> {
     Text { text: Cow<'a, str> },
-    ImageUrl { image_url: ChatImageUrl },
+    ImageUrl { image_url: ChatUrl },
+    InputAudio { input_audio: ChatInputAudio },
+    File { file: ChatFile<'a> },
+    VideoUrl { video_url: ChatUrl },
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct ChatImageUrl {
+pub(crate) struct ChatUrl {
     pub(crate) url: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ChatInputAudio {
+    pub(crate) data: String,
+    pub(crate) format: &'static str,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct ChatFile<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) file_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) filename: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) file_data: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

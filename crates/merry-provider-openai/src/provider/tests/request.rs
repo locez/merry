@@ -172,10 +172,11 @@ fn builds_responses_http_request_without_network() {
     assert_eq!(request.header("OpenAI-Organization"), Some("org-test"));
     assert_eq!(request.header("OpenAI-Project"), Some("proj-test"));
     assert_eq!(request.header("OpenAI-Service-Tier"), None);
-    assert_eq!(request.body["model"], "debug-model");
-    assert_eq!(request.body["stream"], true);
-    assert_eq!(request.body["store"], false);
-    assert_eq!(request.body["parallel_tool_calls"], false);
+    let body = request.body_json();
+    assert_eq!(body["model"], "debug-model");
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["store"], false);
+    assert_eq!(body["parallel_tool_calls"], false);
 }
 
 #[test]
@@ -187,7 +188,7 @@ fn builds_responses_http_request_with_prompt_cache_key_from_stream_context() {
     let request = build_openai_http_request(&config, "sk-test", &model_request(), &context)
         .expect("request should build");
 
-    assert_eq!(request.body["prompt_cache_key"], "cache-session");
+    assert_eq!(request.body_json()["prompt_cache_key"], "cache-session");
 }
 
 #[test]
@@ -210,11 +211,12 @@ fn builds_chat_completions_http_request_without_responses_state() {
         request.endpoint.as_str(),
         "https://api.example.test/v1/chat/completions"
     );
-    assert_eq!(request.body["model"], "debug-model");
-    assert_eq!(request.body["stream"], true);
-    assert_eq!(request.body["stream_options"]["include_usage"], true);
-    assert!(request.body.get("store").is_none());
-    assert!(request.body.get("prompt_cache_key").is_none());
+    let body = request.body_json();
+    assert_eq!(body["model"], "debug-model");
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["stream_options"]["include_usage"], true);
+    assert!(body.get("store").is_none());
+    assert!(body.get("prompt_cache_key").is_none());
 }
 
 #[test]
@@ -225,7 +227,7 @@ fn responses_http_request_sets_tier_header_chat_omits_and_trait_switches_tier() 
         .with_service_tier(Some(OpenAiServiceTier::Ultrafast))
         .unwrap();
     let rh = build_openai_http_request(&r, "sk-test", &req, &ctx).unwrap();
-    assert_eq!(rh.body["service_tier"], "ultrafast");
+    assert_eq!(rh.body_json()["service_tier"], "ultrafast");
     assert_eq!(rh.header("OpenAI-Service-Tier"), Some("ultrafast"));
 
     let c = base()
@@ -233,7 +235,7 @@ fn responses_http_request_sets_tier_header_chat_omits_and_trait_switches_tier() 
         .unwrap();
     let c = c.with_service_tier(Some(OpenAiServiceTier::Fast)).unwrap();
     let ch = build_openai_http_request(&c, "sk-test", &req, &ctx).unwrap();
-    assert_eq!(ch.body["service_tier"], "fast");
+    assert_eq!(ch.body_json()["service_tier"], "fast");
     assert_eq!(ch.header("OpenAI-Service-Tier"), None);
 
     let p = OpenAiProvider::new(base()).unwrap();
@@ -417,14 +419,14 @@ fn chat_completions_reasoning_replay_defaults_by_protocol_and_host() {
         build_openai_http_request(&deepseek_url_first, "sk-deepseek", &request, &context)
             .expect("renders");
     assert_eq!(
-        deepseek_http.body["messages"][0]["reasoning_content"],
+        deepseek_http.body_json()["messages"][0]["reasoning_content"],
         "think first"
     );
 
     let official_http = build_openai_http_request(&official_chat, "sk-openai", &request, &context)
         .expect("renders");
     assert!(
-        official_http.body["messages"][0]
+        official_http.body_json()["messages"][0]
             .get("reasoning_content")
             .is_none()
     );
@@ -495,12 +497,13 @@ fn openai_custom_headers_and_extra_body_merge_and_replace() {
             .count(),
         1
     );
-    assert_eq!(rendered.body["store"], json!(true));
-    assert_eq!(rendered.body["parallel_tool_calls"], json!(false));
-    assert_eq!(rendered.body["text"]["verbosity"], json!("low"));
-    assert_eq!(rendered.body["text"]["format"]["name"], json!("review"));
-    assert_eq!(rendered.body["reasoning"]["effort"], json!("high"));
-    assert_eq!(rendered.body["reasoning"]["summary"], json!("detailed"));
+    let body = rendered.body_json();
+    assert_eq!(body["store"], json!(true));
+    assert_eq!(body["parallel_tool_calls"], json!(false));
+    assert_eq!(body["text"]["verbosity"], json!("low"));
+    assert_eq!(body["text"]["format"]["name"], json!("review"));
+    assert_eq!(body["reasoning"]["effort"], json!("high"));
+    assert_eq!(body["reasoning"]["summary"], json!("detailed"));
 
     let chat_cfg = config
         .with_protocol(OpenAiProtocol::ChatCompletions)
@@ -513,5 +516,5 @@ fn openai_custom_headers_and_extra_body_merge_and_replace() {
     )
     .unwrap();
     assert_eq!(chat.header("x-opencode-session"), None);
-    assert_eq!(chat.body["parallel_tool_calls"], json!(false));
+    assert_eq!(chat.body_json()["parallel_tool_calls"], json!(false));
 }

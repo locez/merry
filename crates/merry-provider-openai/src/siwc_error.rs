@@ -146,6 +146,10 @@ pub(crate) fn openai_error_kind_from_metadata(
             | "usage_limit_reached"
             | "usage_limit_exceeded"
             | "quota_exceeded" => return Some(ProviderErrorKind::QuotaExceeded),
+            "request_too_large" | "payload_too_large" => {
+                return Some(ProviderErrorKind::PayloadTooLarge);
+            }
+            "file_not_found" | "no_such_file" => return Some(ProviderErrorKind::FileNotFound),
             "rate_limit_exceeded" | "rate_limit_error" => {
                 return Some(ProviderErrorKind::RateLimited);
             }
@@ -167,6 +171,7 @@ pub(crate) fn openai_error_kind_from_metadata(
 /// Refines an HTTP error classification and ensures a safe, actionable message
 /// survives redaction of secret markers such as `access_token` or `bearer `.
 pub(crate) fn refine_http_error(
+    status: u16,
     default_kind: ProviderErrorKind,
     mut details: Option<ProviderErrorDetails>,
     is_chatgpt_plan: bool,
@@ -178,8 +183,18 @@ pub(crate) fn refine_http_error(
             .and_then(|details| details.error_type.as_deref());
         let refined_kind = siwc_error_kind(code)
             .or_else(|| {
+                let meta = openai_error_kind_from_metadata(code, error_type);
+                if meta == Some(ProviderErrorKind::PayloadTooLarge) {
+                    return meta;
+                }
+                if details
+                    .as_ref()
+                    .is_some_and(|d| is_openai_file_not_found(status, d))
+                {
+                    return Some(ProviderErrorKind::FileNotFound);
+                }
                 (default_kind == ProviderErrorKind::RateLimited)
-                    .then(|| openai_error_kind_from_metadata(code, error_type))
+                    .then_some(meta)
                     .flatten()
             })
             .unwrap_or(default_kind);
@@ -272,6 +287,26 @@ pub(crate) fn map_auth_token_error_to_catalog(error: AuthTokenError) -> ModelCat
             &safe_auth_reason("temporary ChatGPT authentication error", &reason),
         ),
     }
+}
+
+fn is_openai_file_not_found(status: u16, d: &ProviderErrorDetails) -> bool {
+    if !matches!(status, 400 | 404) {
+        return false;
+    }
+    if matches!(d.code.as_deref(), Some("file_not_found" | "no_such_file")) {
+        return true;
+    }
+    let param = d.param.as_deref().is_some_and(|p| p.contains("file_id"));
+    let msg = d
+        .message
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let missing = ["not found", "no such file", "does not exist", "expired"]
+        .iter()
+        .any(|k| msg.contains(k));
+    (param && (status == 404 || missing || msg.contains("invalid")))
+        || (missing && msg.contains("file"))
 }
 
 fn safe_auth_reason(prefix: &str, reason: &str) -> String {

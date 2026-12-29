@@ -7,6 +7,7 @@ use merry_llm::{
     ModelError, ModelRequest, ModelStreamContext, ResolvedHttpHeader,
     provider_support::PROVIDER_USER_AGENT,
 };
+#[cfg(test)]
 use serde_json::Value;
 use std::borrow::Cow;
 
@@ -22,7 +23,7 @@ const OPENAI_SERVICE_TIER_HEADER: &str = "OpenAI-Service-Tier";
 pub(super) struct OpenAiHttpRequest {
     pub(super) endpoint: reqwest::Url,
     pub(super) headers: Vec<ResolvedHttpHeader>,
-    pub(super) body: Value,
+    pub(super) body: Vec<u8>,
 }
 
 impl OpenAiHttpRequest {
@@ -32,6 +33,11 @@ impl OpenAiHttpRequest {
             .iter()
             .find(|header| header.name.eq_ignore_ascii_case(name))
             .map(|header| header.value.as_str())
+    }
+
+    #[cfg(test)]
+    pub(super) fn body_json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("valid rendered json")
     }
 }
 
@@ -116,30 +122,31 @@ pub(super) fn build_openai_http_request(
     } else {
         ResponsesWireMode::Standard
     };
-    let (endpoint, mut body) = match config.protocol() {
+    let (endpoint, body) = match config.protocol() {
         OpenAiProtocol::Responses => (
             responses_endpoint(config.base_url())?,
-            crate::render::render_responses_request_with_options(
+            crate::render::render_responses_request_bytes(
                 request,
                 context
                     .prompt_cache_key()
                     .map(merry_core::SessionId::as_str),
                 config.service_tier(),
                 wire_mode,
+                config.extra_body(),
             )?,
         ),
         OpenAiProtocol::ChatCompletions => (
             chat_completions_endpoint(config.base_url())?,
-            crate::chat_completions::render::render_chat_request(
+            crate::chat_completions::render::render_chat_request_bytes(
                 request,
                 crate::chat_completions::render::ReasoningReplay::from_capabilities(
                     config.capabilities(),
                 ),
                 config.service_tier(),
+                config.extra_body(),
             )?,
         ),
     };
-    config.extra_body().apply_to(&mut body);
     Ok(OpenAiHttpRequest {
         endpoint,
         headers: request_headers(config, bearer_token, context.session_id()),

@@ -1,7 +1,8 @@
 use crate::AnthropicProviderError;
 use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
-    ModelCapabilities, ProviderExtraBody, ProviderHeaders, ProviderTierSpec,
+    MediaCapabilities, ModelCapabilities, ModelCard, ModelModalities, ProviderExtraBody,
+    ProviderHeaders, ProviderTierSpec,
     provider_support::{redact_secret, validate_required_config_text},
 };
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,20 @@ const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const DEFAULT_API_VERSION: &str = "2023-06-01";
 const DEFAULT_PROVIDER_NAME: &str = "anthropic";
 const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_000;
+const DEFAULT_MEDIA: MediaCapabilities = MediaCapabilities {
+    input_modalities: ModelModalities {
+        text: true,
+        image: true,
+        pdf: true,
+        audio: false,
+        video: false,
+    },
+    supports_files_api: true,
+    supports_remote_urls: true,
+    supports_tool_result_media: true,
+    max_inline_request_bytes: Some(32 * 1024 * 1024),
+    max_inline_part_bytes: Some(5 * 1024 * 1024),
+};
 const ANTHROPIC_SPEED_OPTIONS: &[&str] = &["fast", "standard"];
 
 /// Anthropic Messages API `speed` parameter (`"fast"` / `"standard"`).
@@ -57,6 +72,7 @@ pub struct AnthropicProviderConfig {
     default_max_output_tokens: NonZeroU64,
     provider_name: ProviderName,
     capabilities: ModelCapabilities,
+    files_api_enabled: bool,
     speed: Option<AnthropicSpeed>,
     headers: ProviderHeaders,
     extra_body: ProviderExtraBody,
@@ -79,12 +95,16 @@ impl AnthropicProviderConfig {
                 ))
             })?,
             capabilities: ModelCapabilities::new(true, true, true, true, None, None)
-                .map(|caps| caps.with_tool_choice_none_invalidates_messages_cache(true))
+                .map(|caps| {
+                    caps.with_tool_choice_none_invalidates_messages_cache(true)
+                        .with_media(DEFAULT_MEDIA)
+                })
                 .map_err(|error| {
                     AnthropicProviderError::invalid_config(format!(
                         "default capabilities are invalid: {error}"
                     ))
                 })?,
+            files_api_enabled: true,
             speed: None,
             headers: ProviderHeaders::default(),
             extra_body: ProviderExtraBody::default(),
@@ -133,6 +153,12 @@ impl AnthropicProviderConfig {
     #[must_use]
     pub fn capabilities(&self) -> &ModelCapabilities {
         &self.capabilities
+    }
+
+    /// Returns whether Anthropic Files API uploads are enabled for this config.
+    #[must_use]
+    pub fn files_api_enabled(&self) -> bool {
+        self.files_api_enabled
     }
 
     /// Returns the configured Anthropic `speed` mode, if any.
@@ -194,6 +220,23 @@ impl AnthropicProviderConfig {
     #[must_use]
     pub fn with_context_window_tokens(mut self, tokens: NonZeroU64) -> Self {
         self.capabilities = self.capabilities.with_max_input_tokens(tokens);
+        self
+    }
+
+    /// Enables or disables Anthropic Files API uploads for this configuration.
+    #[must_use]
+    pub fn with_files_api_enabled(mut self, enabled: bool) -> Self {
+        self.files_api_enabled = enabled;
+        let mut media = *self.capabilities.media();
+        media.supports_files_api = enabled;
+        self.capabilities = self.capabilities.with_media(media);
+        self
+    }
+
+    /// Folds model-card modalities and structured-output capabilities into this config.
+    #[must_use]
+    pub fn with_model_card(mut self, card: &ModelCard) -> Self {
+        self.capabilities = self.capabilities.with_model_card(card);
         self
     }
 

@@ -2,15 +2,18 @@
 
 use crate::{
     OpenAiProviderError, OpenAiServiceTier,
-    image::png_data_url,
+    image::{data_url, is_openai_image_mime, media_filename, serialize_json_body},
     wire::{
-        ResponsesInputContent, ResponsesInputItem, ResponsesReasoning, ResponsesRequest,
+        ResponsesFunctionCallOutput, ResponsesInputContent as C, ResponsesInputFile as F,
+        ResponsesInputImage as I, ResponsesInputItem, ResponsesReasoning, ResponsesRequest,
         ResponsesText, ResponsesTextFormat, ResponsesTool,
     },
 };
+use merry_core::MediaKind;
 use merry_llm::{
-    ModelContentPart, ModelInputItem, ModelMessageRole, ModelRequest, ModelResponseFormat,
-    ModelStructuredOutputFormat, ModelToolCall, ModelToolResult,
+    ModelContentPart, ModelInputItem, ModelMedia, ModelMediaSource as S, ModelMessageRole,
+    ModelRequest, ModelResponseFormat, ModelStructuredOutputFormat, ModelToolCall, ModelToolResult,
+    ProviderExtraBody,
 };
 use serde_json::{Map, Value};
 
@@ -21,18 +24,28 @@ pub(crate) enum ResponsesWireMode {
 }
 
 #[cfg(test)]
-pub(crate) fn render_responses_request(
-    request: &ModelRequest,
-) -> Result<Value, OpenAiProviderError> {
-    render_responses_request_with_options(request, None, None, ResponsesWireMode::Standard)
+pub(crate) fn render_responses_request(r: &ModelRequest) -> Result<Value, OpenAiProviderError> {
+    render_responses_request_with_options(r, None, None, ResponsesWireMode::Standard)
 }
 
+#[cfg(test)]
 pub(crate) fn render_responses_request_with_options(
+    r: &ModelRequest,
+    k: Option<&str>,
+    t: Option<OpenAiServiceTier>,
+    m: ResponsesWireMode,
+) -> Result<Value, OpenAiProviderError> {
+    let b = render_responses_request_bytes(r, k, t, m, &ProviderExtraBody::default())?;
+    serde_json::from_slice(&b).map_err(|e| OpenAiProviderError::invalid_request(e.to_string()))
+}
+
+pub(crate) fn render_responses_request_bytes(
     request: &ModelRequest,
     prompt_cache_key: Option<&str>,
     service_tier: Option<OpenAiServiceTier>,
     wire_mode: ResponsesWireMode,
-) -> Result<Value, OpenAiProviderError> {
+    extra_body: &ProviderExtraBody,
+) -> Result<Vec<u8>, OpenAiProviderError> {
     let (instructions, remaining_input) = match wire_mode {
         ResponsesWireMode::Standard => (None, request.input()),
         ResponsesWireMode::ChatGptPlan => extract_leading_system_instructions(request),
@@ -80,11 +93,7 @@ pub(crate) fn render_responses_request_with_options(
         tools,
     };
 
-    serde_json::to_value(wire).map_err(|error| {
-        OpenAiProviderError::invalid_request(format!(
-            "failed to serialize Responses request: {error}"
-        ))
-    })
+    serialize_json_body(&wire, extra_body, "Responses request")
 }
 
 fn extract_leading_system_instructions(
@@ -96,7 +105,7 @@ fn extract_leading_system_instructions(
     let mut leading_count = 0;
     for item in &input[..leading_limit] {
         match item {
-            ModelInputItem::Message(message) if !message.content().has_images() => {
+            ModelInputItem::Message(message) if !message.content().has_media() => {
                 let text = message.content().as_text();
                 if !text.is_empty() {
                     leading_texts.push(text);
@@ -179,82 +188,102 @@ fn render_input_items<'a>(
     wire_mode: ResponsesWireMode,
 ) -> Result<Vec<ResponsesInputItem<'a>>, OpenAiProviderError> {
     let mut rendered = Vec::with_capacity(input.len());
-    let mut index = 0;
-    while index < input.len() {
-        match &input[index] {
-            ModelInputItem::Message(message) if message.content().has_images() => {
+    for item in input {
+        match item {
+            ModelInputItem::Message(msg) if msg.content().has_media() => {
+                let content = msg
+                    .content()
+                    .parts()
+                    .iter()
+                    .map(|p| match p {
+                        ModelContentPart::Text { text } => Ok(C::input_text(text)),
+                        ModelContentPart::Media { media } => render_media_content(media),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 rendered.push(ResponsesInputItem::message_content(
-                    render_role(message.role(), wire_mode),
-                    message
-                        .content()
-                        .parts()
-                        .iter()
-                        .map(|part| match part {
-                            ModelContentPart::Text { text } => {
-                                ResponsesInputContent::input_text(text)
-                            }
-                            ModelContentPart::Image { image } => {
-                                ResponsesInputContent::input_image(png_data_url(image.png_bytes()))
-                            }
-                        })
-                        .collect(),
+                    render_role(msg.role(), wire_mode),
+                    content,
                 ));
-                index += 1;
             }
-            ModelInputItem::Message(message) => {
-                rendered.push(ResponsesInputItem::message(
-                    render_role(message.role(), wire_mode),
-                    message.content().as_text(),
-                ));
-                index += 1;
-            }
-            // Responses reasoning replay is provider-managed for the OpenAI
-            // endpoint, so the neutral reasoning item is not rendered here.
-            ModelInputItem::Reasoning(_) => {
-                index += 1;
-            }
+            ModelInputItem::Message(msg) => rendered.push(ResponsesInputItem::message(
+                render_role(msg.role(), wire_mode),
+                msg.content().as_text(),
+            )),
+            ModelInputItem::Reasoning(_) => {}
             ModelInputItem::ToolCall(call) => {
-                let call = render_tool_call(call)?;
-                rendered.push(ResponsesInputItem::function_call(
-                    call.id,
-                    call.name,
-                    call.arguments,
-                ));
-                index += 1;
+                let c = render_tool_call(call)?;
+                rendered.push(ResponsesInputItem::function_call(c.id, c.name, c.arguments));
             }
-            ModelInputItem::ToolResult(_) => {
-                let mut tool_images = Vec::new();
-                while let Some(ModelInputItem::ToolResult(result)) = input.get(index) {
-                    rendered.push(ResponsesInputItem::function_call_output(
-                        result.call_id().as_str(),
-                        result.content().as_str(),
-                    ));
-                    append_tool_result_images(&mut tool_images, result);
-                    index += 1;
-                }
-                if !tool_images.is_empty() {
-                    rendered.push(ResponsesInputItem::message_content("user", tool_images));
-                }
+            ModelInputItem::ToolResult(res) => {
+                rendered.push(ResponsesInputItem::function_call_output(
+                    res.call_id().as_str(),
+                    render_tool_out(res)?,
+                ))
             }
         }
     }
     Ok(rendered)
 }
 
-fn append_tool_result_images<'a>(
-    content: &mut Vec<ResponsesInputContent<'a>>,
-    result: &'a ModelToolResult,
-) {
-    for image in result.images() {
-        content.push(ResponsesInputContent::owned_text(format!(
-            "<image name={}>",
-            image.label()
-        )));
-        content.push(ResponsesInputContent::input_image(png_data_url(
-            image.png_bytes(),
-        )));
-        content.push(ResponsesInputContent::input_text("</image>"));
+fn render_media_content<'a>(m: &'a ModelMedia) -> Result<C<'a>, OpenAiProviderError> {
+    let (d, f) = (I::default(), F::default());
+    match (m.kind, &m.source) {
+        (MediaKind::Image, _) if !is_openai_image_mime(&m.mime_type) => Err(
+            OpenAiProviderError::invalid_request(format!("unsupported image {}", m.mime_type)),
+        ),
+        (MediaKind::Image, S::InlineBytes { bytes }) => Ok(C::Image(I {
+            image_url: Some(data_url(&m.mime_type, bytes)),
+            ..d
+        })),
+        (MediaKind::Image, S::RemoteUrl { url }) => Ok(C::Image(I {
+            image_url: Some(url.clone()),
+            ..d
+        })),
+        (MediaKind::Image, S::ProviderFile { file_id, .. }) => Ok(C::Image(I {
+            file_id: Some(file_id),
+            ..d
+        })),
+        (MediaKind::Document, S::ProviderFile { file_id, .. }) => Ok(C::File(F {
+            file_id: Some(file_id),
+            ..f
+        })),
+        (MediaKind::Document, S::RemoteUrl { url }) => Ok(C::File(F {
+            file_url: Some(url),
+            ..f
+        })),
+        (MediaKind::Document, S::InlineBytes { bytes }) => Ok(C::File(F {
+            filename: Some(media_filename(m)),
+            file_data: Some(data_url(&m.mime_type, bytes)),
+            ..f
+        })),
+        _ => Err(OpenAiProviderError::invalid_request(format!(
+            "Responses does not support {} ({})",
+            m.kind.as_str(),
+            m.mime_type
+        ))),
     }
+}
+
+fn render_tool_out<'a>(
+    r: &'a ModelToolResult,
+) -> Result<ResponsesFunctionCallOutput<'a>, OpenAiProviderError> {
+    if r.media().is_empty() {
+        return Ok(ResponsesFunctionCallOutput::Text(r.content().as_str()));
+    }
+    let mut parts = vec![C::input_text(r.content().as_str())];
+    for m in r.media() {
+        let (t, c) = if m.kind == MediaKind::Image {
+            ("image", "</image>")
+        } else {
+            ("media", "</media>")
+        };
+        parts.extend([
+            C::owned_text(format!("<{t} name={}>", m.label)),
+            render_media_content(m)?,
+            C::input_text(c),
+        ]);
+    }
+    Ok(ResponsesFunctionCallOutput::Parts(parts))
 }
 
 fn render_tool_call<'a>(
@@ -311,9 +340,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::render_tool_continuation;
-    use merry_core::{ErrorInfo, ToolCallResultStatus, ToolName};
+    use merry_core::{ErrorInfo, MimeType, ToolCallResultStatus, ToolName};
     use merry_llm::{
-        GenerationConfig, ModelContent, ModelImage, ModelInputItem, ModelMessage, ModelMessageRole,
+        GenerationConfig, ModelContent, ModelInputItem, ModelMedia, ModelMessage, ModelMessageRole,
         ModelName, ModelRequest, ModelToolCall, ModelToolCallId, ModelToolContinuation,
         ModelToolResult, ModelToolResultContent, ToolArguments,
     };
@@ -549,10 +578,10 @@ mod tests {
 
     #[test]
     fn renders_user_png_as_ordered_responses_input_image_content() {
-        let content = ModelContent::user_with_images(
+        let content = ModelContent::user_with_media(
             "inspect [Image #1]",
             vec![
-                ModelImage::png(
+                ModelMedia::png(
                     "[Image #1]",
                     Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 42]),
                     1,
@@ -584,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_tool_result_images_after_contiguous_function_call_outputs() {
+    fn renders_tool_result_media_as_native_function_call_output_array() {
         let call_1 = ModelToolCall::new(
             ModelToolCallId::new("call_1").expect("valid id"),
             ToolName::new("browser_tab").expect("valid name"),
@@ -595,7 +624,7 @@ mod tests {
             ToolName::new("browser_tab").expect("valid name"),
             ToolArguments::try_from(json!({"action": "console"})).expect("valid args"),
         );
-        let screenshot = ModelImage::png(
+        let screenshot = ModelMedia::png(
             "browser-snapshot.png",
             Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 42]),
             1,
@@ -606,7 +635,7 @@ mod tests {
             call_1.id().clone(),
             ModelToolResultContent::text("snapshot captured").expect("valid content"),
         )
-        .with_images(vec![screenshot]);
+        .with_media(vec![screenshot]);
         let result_2 = ModelToolResult::succeeded(
             call_2.id().clone(),
             ModelToolResultContent::text("no console errors").expect("valid content"),
@@ -626,17 +655,72 @@ mod tests {
         .expect("valid request");
 
         let rendered = super::render_responses_request(&request).expect("request should render");
-        assert_eq!(rendered["input"][2]["type"], "function_call_output");
-        assert_eq!(rendered["input"][3]["type"], "function_call_output");
-        assert_eq!(rendered["input"][4]["role"], "user");
+        assert_eq!(rendered["input"].as_array().unwrap().len(), 4);
         assert_eq!(
-            rendered["input"][4]["content"],
+            rendered["input"][2]["output"],
             json!([
+                {"type": "input_text", "text": "snapshot captured"},
                 {"type": "input_text", "text": "<image name=browser-snapshot.png>"},
                 {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgoq"},
                 {"type": "input_text", "text": "</image>"}
             ])
         );
+        assert_eq!(rendered["input"][3]["output"], json!("no console errors"));
+    }
+
+    #[test]
+    fn renders_multimodal_images_and_files_and_rejects_audio_video() {
+        let mt = |s| MimeType::new(s).unwrap();
+        let sha = "a".repeat(64);
+        let ib = |m, b: &[u8]| ModelMedia::inline_bytes(mt(m), "b", b).unwrap();
+        let ru = |m, u: &str| ModelMedia::remote_url(mt(m), "u", u.into()).unwrap();
+        let pf = |m, id: &str| {
+            ModelMedia::provider_file(mt(m), "f", sha.clone(), 4, id.into(), None, "o:1".into())
+                .unwrap()
+        };
+        let req = |m| {
+            let msg = ModelMessage::new(
+                ModelMessageRole::User,
+                ModelContent::user_with_media("x", m).unwrap(),
+            )
+            .unwrap();
+            ModelRequest::new(
+                ModelName::new("gpt-5").unwrap(),
+                vec![msg],
+                vec![],
+                GenerationConfig::default(),
+            )
+            .unwrap()
+        };
+        let media = vec![
+            ib("image/jpeg", &[0xff, 0xd8, 0xff, 0xe0]),
+            ru("image/webp", "https://example.com/a.webp"),
+            pf("image/gif", "file-img"),
+            pf("application/pdf", "file-pdf"),
+            ru("application/pdf", "https://example.com/a.pdf"),
+            ib("application/pdf", b"%PDF-1.7"),
+        ];
+        let parts =
+            super::render_responses_request(&req(media)).unwrap()["input"][0]["content"].clone();
+        for (i, exp) in [
+            json!({"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/4A=="}),
+            json!({"type": "input_image", "image_url": "https://example.com/a.webp"}),
+            json!({"type": "input_image", "file_id": "file-img"}),
+            json!({"type": "input_file", "file_id": "file-pdf"}),
+            json!({"type": "input_file", "file_url": "https://example.com/a.pdf"}),
+            json!({"type": "input_file", "filename": "attachment.pdf", "file_data": "data:application/pdf;base64,JVBERi0xLjc="}),
+        ].into_iter().enumerate() {
+            assert_eq!(parts[i * 3 + 1], exp);
+        }
+        for (m, b) in [
+            ("audio/mpeg", b"ID3x".as_slice()),
+            ("video/mp4", b"\0\0\0\x18ftyp".as_slice()),
+        ] {
+            assert!(matches!(
+                super::render_responses_request(&req(vec![ib(m, b)])),
+                Err(crate::OpenAiProviderError::InvalidRequest { .. })
+            ));
+        }
     }
 
     #[test]

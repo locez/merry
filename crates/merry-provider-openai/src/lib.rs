@@ -3,6 +3,7 @@
 mod chat_completions;
 mod config;
 mod error;
+mod files;
 mod image;
 mod models;
 mod parse;

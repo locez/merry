@@ -1,24 +1,42 @@
 use crate::{
     AnthropicProviderConfig, AnthropicProviderError, AnthropicSpeed,
     wire::{
-        AnthropicCacheControl, AnthropicContentBlock, AnthropicImageSource, AnthropicMessage,
-        AnthropicMessageRole, AnthropicOutputConfig, AnthropicOutputFormat, AnthropicRequest,
-        AnthropicSystemBlock, AnthropicTool, AnthropicToolChoice,
+        AnthropicCacheControl, AnthropicContentBlock as B, AnthropicDocumentSource as D,
+        AnthropicImageSource as I, AnthropicMessage, AnthropicMessageRole, AnthropicOutputConfig,
+        AnthropicOutputFormat, AnthropicRequest, AnthropicSystemBlock, AnthropicTool,
+        AnthropicToolChoice, AnthropicToolResultContent as TRC,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use merry_core::ToolCallResultStatus;
+use merry_core::{MediaKind, MimeType, ToolCallResultStatus};
 use merry_llm::{
-    ModelContentPart, ModelInputItem, ModelMessageRole, ModelRequest, ModelResponseFormat,
-    ModelToolResult, ToolChoice,
+    ModelContentPart, ModelInputItem, ModelMedia, ModelMediaSource as S, ModelMessageRole,
+    ModelRequest, ModelResponseFormat, ModelToolResult, ToolChoice,
 };
+#[cfg(test)]
 use serde_json::Value;
 use std::borrow::Cow;
 
+pub(crate) fn is_anthropic_image_mime(m: &MimeType) -> bool {
+    matches!(
+        m.as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn render_anthropic_request(
+    c: &AnthropicProviderConfig,
+    r: &ModelRequest,
+) -> Result<Value, AnthropicProviderError> {
+    let (b, _) = render_anthropic_request_bytes(c, r)?;
+    serde_json::from_slice(&b).map_err(|e| AnthropicProviderError::invalid_request(e.to_string()))
+}
+
+pub(crate) fn render_anthropic_request_bytes(
     config: &AnthropicProviderConfig,
     request: &ModelRequest,
-) -> Result<Value, AnthropicProviderError> {
+) -> Result<(Vec<u8>, bool), AnthropicProviderError> {
     let stable_prefix_len = request.stable_prefix_item_count();
     let leading_system_end = request.leading_system_item_count();
     let mut stable_system = Vec::new();
@@ -51,11 +69,13 @@ pub(crate) fn render_anthropic_request(
     let tool_count = request.tools().len();
     let has_tools = tool_count > 0;
     let volatile_offset = request.turn_volatile_start() - leading_system_end;
+    let mut uses_files_api = false;
     let messages = render_messages(
         &request.input()[leading_system_end..],
         volatile_offset,
         has_tools,
-    );
+        &mut uses_files_api,
+    )?;
     if messages.is_empty() {
         return Err(AnthropicProviderError::invalid_request(
             "Anthropic request must contain at least one user or assistant message",
@@ -118,11 +138,19 @@ pub(crate) fn render_anthropic_request(
         output_config,
         speed: config.speed().map(AnthropicSpeed::as_str),
     };
-    serde_json::to_value(wire).map_err(|error| {
+    let ser_err = |e| {
         AnthropicProviderError::invalid_request(format!(
-            "failed to serialize Anthropic request: {error}"
+            "failed to serialize Anthropic request: {e}"
         ))
-    })
+    };
+    let bytes = if config.extra_body().is_empty() {
+        serde_json::to_vec(&wire).map_err(ser_err)?
+    } else {
+        let mut value = serde_json::to_value(&wire).map_err(ser_err)?;
+        config.extra_body().apply_to(&mut value);
+        serde_json::to_vec(&value).map_err(ser_err)?
+    };
+    Ok((bytes, uses_files_api))
 }
 
 /// Synthetic leading user turn prepended when provider-neutral history starts
@@ -135,7 +163,8 @@ fn render_messages<'a>(
     input: &'a [ModelInputItem],
     volatile_offset: usize,
     has_tools: bool,
-) -> Vec<AnthropicMessage<'a>> {
+    uses_files_api: &mut bool,
+) -> Result<Vec<AnthropicMessage<'a>>, AnthropicProviderError> {
     let mut messages = Vec::new();
     let mut index = 0;
     let mut pre_volatile_breakpoint: Option<(usize, usize)> = None;
@@ -150,17 +179,19 @@ fn render_messages<'a>(
                     ModelMessageRole::System | ModelMessageRole::User => AnthropicMessageRole::User,
                     ModelMessageRole::Assistant => AnthropicMessageRole::Assistant,
                 };
-                if message.content().has_images() {
-                    append_blocks(
-                        &mut messages,
-                        role,
-                        message.content().parts().iter().map(render_content_part),
-                    );
+                if message.content().has_media() {
+                    let blocks = message
+                        .content()
+                        .parts()
+                        .iter()
+                        .map(|part| render_content_part(part, uses_files_api))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    append_blocks(&mut messages, role, blocks);
                 } else {
                     append_blocks(
                         &mut messages,
                         role,
-                        std::iter::once(AnthropicContentBlock::Text {
+                        std::iter::once(B::Text {
                             text: Cow::Borrowed(message.content().as_text()),
                             cache_control: None,
                         }),
@@ -175,7 +206,7 @@ fn render_messages<'a>(
                 append_blocks(
                     &mut messages,
                     AnthropicMessageRole::Assistant,
-                    std::iter::once(AnthropicContentBlock::ToolUse {
+                    std::iter::once(B::ToolUse {
                         id: call.id().as_str(),
                         name: call.name().as_str(),
                         input: call.arguments().as_object(),
@@ -185,9 +216,7 @@ fn render_messages<'a>(
                 index += 1;
             }
             ModelInputItem::ToolResult(first) => {
-                let mut tool_results = Vec::new();
-                let mut image_blocks = Vec::new();
-                append_tool_result(&mut tool_results, &mut image_blocks, first);
+                let mut tool_results = vec![render_tool_result(first, uses_files_api)?];
                 index += 1;
                 while index < input.len() {
                     if has_volatile && index == volatile_offset {
@@ -196,14 +225,10 @@ fn render_messages<'a>(
                     let ModelInputItem::ToolResult(next) = &input[index] else {
                         break;
                     };
-                    append_tool_result(&mut tool_results, &mut image_blocks, next);
+                    tool_results.push(render_tool_result(next, uses_files_api)?);
                     index += 1;
                 }
-                append_blocks(
-                    &mut messages,
-                    AnthropicMessageRole::User,
-                    tool_results.into_iter().chain(image_blocks),
-                );
+                append_blocks(&mut messages, AnthropicMessageRole::User, tool_results);
             }
         }
     }
@@ -225,7 +250,7 @@ fn render_messages<'a>(
         block.set_cache_control(AnthropicCacheControl::ephemeral());
     }
 
-    messages
+    Ok(messages)
 }
 
 fn last_content_block_position(messages: &[AnthropicMessage<'_>]) -> Option<(usize, usize)> {
@@ -234,35 +259,113 @@ fn last_content_block_position(messages: &[AnthropicMessage<'_>]) -> Option<(usi
     Some((message_index, block_index))
 }
 
-fn render_content_part(part: &ModelContentPart) -> AnthropicContentBlock<'_> {
+fn render_content_part<'a>(
+    part: &'a ModelContentPart,
+    uses_files_api: &mut bool,
+) -> Result<B<'a>, AnthropicProviderError> {
     match part {
-        ModelContentPart::Text { text } => AnthropicContentBlock::Text {
+        ModelContentPart::Text { text } => Ok(B::Text {
             text: Cow::Borrowed(text),
             cache_control: None,
-        },
-        ModelContentPart::Image { image } => AnthropicContentBlock::Image {
-            source: AnthropicImageSource {
-                kind: "base64",
-                media_type: "image/png",
-                data: STANDARD.encode(image.png_bytes()),
-            },
-            cache_control: None,
-        },
+        }),
+        ModelContentPart::Media { media } => render_media_block(media, uses_files_api),
     }
 }
 
-fn append_tool_result<'a>(
-    tool_results: &mut Vec<AnthropicContentBlock<'a>>,
-    image_blocks: &mut Vec<AnthropicContentBlock<'a>>,
-    result: &'a ModelToolResult,
-) {
-    tool_results.push(AnthropicContentBlock::ToolResult {
-        tool_use_id: result.call_id().as_str(),
-        content: result.content().as_str(),
-        is_error: result.status() == ToolCallResultStatus::Failed,
+fn render_media_block<'a>(
+    m: &'a ModelMedia,
+    uses_files: &mut bool,
+) -> Result<B<'a>, AnthropicProviderError> {
+    let err = |msg: String| AnthropicProviderError::invalid_request(msg);
+    let mime = m.mime_type.as_str();
+    match (m.kind, &m.source) {
+        (MediaKind::Image, _) if !is_anthropic_image_mime(&m.mime_type) => {
+            Err(err(format!("unsupported Anthropic image {mime}")))
+        }
+        (MediaKind::Image, s) => {
+            let source = match s {
+                S::InlineBytes { bytes } => I::Base64 {
+                    media_type: mime,
+                    data: STANDARD.encode(bytes),
+                },
+                S::RemoteUrl { url } => I::Url { url },
+                S::ProviderFile { file_id, .. } => {
+                    *uses_files = true;
+                    I::File { file_id }
+                }
+            };
+            Ok(B::Image {
+                source,
+                cache_control: None,
+            })
+        }
+        (MediaKind::Document, _) if !matches!(mime, "application/pdf" | "text/plain") => Err(err(
+            format!("Anthropic documents require pdf/text; got {mime}"),
+        )),
+        (MediaKind::Document, s) => {
+            let source = match s {
+                S::InlineBytes { bytes } if mime == "text/plain" => D::Text {
+                    media_type: "text/plain",
+                    data: std::str::from_utf8(bytes)
+                        .map_err(|_| err("text/plain must be UTF-8".into()))?,
+                },
+                S::InlineBytes { bytes } => D::Base64 {
+                    media_type: mime,
+                    data: STANDARD.encode(bytes),
+                },
+                S::RemoteUrl { url } if mime == "application/pdf" => D::Url { url },
+                S::RemoteUrl { .. } => {
+                    return Err(err("Anthropic URL documents require pdf".into()));
+                }
+                S::ProviderFile { file_id, .. } => {
+                    *uses_files = true;
+                    D::File { file_id }
+                }
+            };
+            Ok(B::Document {
+                source,
+                cache_control: None,
+            })
+        }
+        _ => Err(err(format!(
+            "Anthropic does not support {} ({mime})",
+            m.kind.as_str()
+        ))),
+    }
+}
+
+fn render_tool_result<'a>(
+    r: &'a ModelToolResult,
+    uses_files: &mut bool,
+) -> Result<B<'a>, AnthropicProviderError> {
+    let txt = |text| B::Text {
+        text,
         cache_control: None,
-    });
-    append_tool_result_images(image_blocks, result);
+    };
+    let content = if r.media().is_empty() {
+        TRC::Text(r.content().as_str())
+    } else {
+        let mut blocks = vec![txt(Cow::Borrowed(r.content().as_str()))];
+        for m in r.media() {
+            let (t, c) = if m.kind == MediaKind::Image {
+                ("image", "</image>")
+            } else {
+                ("media", "</media>")
+            };
+            blocks.extend([
+                txt(Cow::Owned(format!("<{t} name={}>", m.label))),
+                render_media_block(m, uses_files)?,
+                txt(Cow::Borrowed(c)),
+            ]);
+        }
+        TRC::Blocks(blocks)
+    };
+    Ok(B::ToolResult {
+        tool_use_id: r.call_id().as_str(),
+        content,
+        is_error: r.status() == ToolCallResultStatus::Failed,
+        cache_control: None,
+    })
 }
 
 /// Appends content blocks under `role`, merging adjacent same-role messages
@@ -270,7 +373,7 @@ fn append_tool_result<'a>(
 fn append_blocks<'a>(
     messages: &mut Vec<AnthropicMessage<'a>>,
     role: AnthropicMessageRole,
-    blocks: impl IntoIterator<Item = AnthropicContentBlock<'a>>,
+    blocks: impl IntoIterator<Item = B<'a>>,
 ) {
     let mut blocks = blocks.into_iter().peekable();
     if blocks.peek().is_none() {
@@ -279,7 +382,7 @@ fn append_blocks<'a>(
     if messages.is_empty() && role != AnthropicMessageRole::User {
         messages.push(AnthropicMessage {
             role: AnthropicMessageRole::User,
-            content: vec![AnthropicContentBlock::Text {
+            content: vec![B::Text {
                 text: Cow::Borrowed(LEADING_USER_BRIDGE_TEXT),
                 cache_control: None,
             }],
@@ -293,30 +396,6 @@ fn append_blocks<'a>(
         messages.push(AnthropicMessage {
             role,
             content: blocks.collect(),
-        });
-    }
-}
-
-fn append_tool_result_images<'a>(
-    content: &mut Vec<AnthropicContentBlock<'a>>,
-    result: &'a ModelToolResult,
-) {
-    for image in result.images() {
-        content.push(AnthropicContentBlock::Text {
-            text: Cow::Owned(format!("<image name={}>", image.label())),
-            cache_control: None,
-        });
-        content.push(AnthropicContentBlock::Image {
-            source: AnthropicImageSource {
-                kind: "base64",
-                media_type: "image/png",
-                data: STANDARD.encode(image.png_bytes()),
-            },
-            cache_control: None,
-        });
-        content.push(AnthropicContentBlock::Text {
-            text: Cow::Borrowed("</image>"),
-            cache_control: None,
         });
     }
 }

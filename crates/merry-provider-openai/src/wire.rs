@@ -75,7 +75,10 @@ impl<'a> ResponsesInputItem<'a> {
         })
     }
 
-    pub(crate) fn function_call_output(call_id: &'a str, output: &'a str) -> Self {
+    pub(crate) fn function_call_output(
+        call_id: &'a str,
+        output: ResponsesFunctionCallOutput<'a>,
+    ) -> Self {
         Self::FunctionCallOutput(ResponsesFunctionCallOutputInputItem {
             kind: "function_call_output",
             call_id,
@@ -98,30 +101,48 @@ pub(crate) struct ResponsesAssistantMessageInputItem<'a> {
     pub(crate) content: Vec<ResponsesOutputMessageContent<'a>>,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct ResponsesInputImage<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) image_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) file_id: Option<&'a str>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct ResponsesInputFile<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) file_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) file_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) filename: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) file_data: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type")]
 pub(crate) enum ResponsesInputContent<'a> {
     #[serde(rename = "input_text")]
-    InputText { text: Cow<'a, str> },
+    Text { text: Cow<'a, str> },
     #[serde(rename = "input_image")]
-    InputImage { image_url: String },
+    Image(ResponsesInputImage<'a>),
+    #[serde(rename = "input_file")]
+    File(ResponsesInputFile<'a>),
 }
 
 impl<'a> ResponsesInputContent<'a> {
     pub(crate) fn input_text(text: &'a str) -> Self {
-        Self::InputText {
+        Self::Text {
             text: Cow::Borrowed(text),
         }
     }
 
     pub(crate) fn owned_text(text: String) -> Self {
-        Self::InputText {
+        Self::Text {
             text: Cow::Owned(text),
         }
-    }
-
-    pub(crate) fn input_image(image_url: String) -> Self {
-        Self::InputImage { image_url }
     }
 }
 
@@ -153,11 +174,18 @@ pub(crate) struct ResponsesFunctionCallInputItem<'a> {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ResponsesFunctionCallOutput<'a> {
+    Text(&'a str),
+    Parts(Vec<ResponsesInputContent<'a>>),
+}
+
+#[derive(Debug, Serialize)]
 pub(crate) struct ResponsesFunctionCallOutputInputItem<'a> {
     #[serde(rename = "type")]
     pub(crate) kind: &'static str,
     pub(crate) call_id: &'a str,
-    pub(crate) output: &'a str,
+    pub(crate) output: ResponsesFunctionCallOutput<'a>,
 }
 
 #[derive(Debug, Serialize)]

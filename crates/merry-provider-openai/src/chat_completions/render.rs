@@ -1,12 +1,19 @@
 use super::wire::{
-    ChatContentPart, ChatImageUrl, ChatJsonSchema, ChatMessage, ChatRequest, ChatResponseFormat,
-    ChatStreamOptions, ChatTool, ChatToolCall, ChatToolCallFunction, ChatToolFunction,
+    ChatContentPart as P, ChatFile, ChatInputAudio, ChatJsonSchema, ChatMessage, ChatRequest,
+    ChatResponseFormat, ChatStreamOptions, ChatTool, ChatToolCall, ChatToolCallFunction,
+    ChatToolFunction, ChatUrl,
 };
-use crate::{OpenAiProtocol, OpenAiProviderError, OpenAiServiceTier, image::png_data_url};
+use crate::{
+    OpenAiProtocol, OpenAiProviderError, OpenAiServiceTier,
+    image::{data_url, is_openai_image_mime, media_filename, serialize_json_body},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use merry_core::MediaKind;
 use merry_llm::{
-    ModelCapabilities, ModelContentPart, ModelInputItem, ModelMessageRole, ModelRequest,
-    ModelResponseFormat, ModelToolResult,
+    ModelCapabilities, ModelContentPart, ModelInputItem, ModelMedia, ModelMediaSource as S,
+    ModelMessageRole, ModelRequest, ModelResponseFormat, ModelToolResult, ProviderExtraBody,
 };
+#[cfg(test)]
 use serde_json::Value;
 use std::borrow::Cow;
 
@@ -26,11 +33,22 @@ impl ReasoningReplay {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn render_chat_request(
+    r: &ModelRequest,
+    rr: ReasoningReplay,
+    t: Option<OpenAiServiceTier>,
+) -> Result<Value, OpenAiProviderError> {
+    let b = render_chat_request_bytes(r, rr, t, &ProviderExtraBody::default())?;
+    serde_json::from_slice(&b).map_err(|e| OpenAiProviderError::invalid_request(e.to_string()))
+}
+
+pub(crate) fn render_chat_request_bytes(
     request: &ModelRequest,
     reasoning_replay: ReasoningReplay,
     service_tier: Option<OpenAiServiceTier>,
-) -> Result<Value, OpenAiProviderError> {
+    extra_body: &ProviderExtraBody,
+) -> Result<Vec<u8>, OpenAiProviderError> {
     let messages = render_messages(request, reasoning_replay)?;
     let tools = request
         .tools()
@@ -97,11 +115,7 @@ pub(crate) fn render_chat_request(
         tool_choice: has_tools.then_some(request.generation().tool_choice().as_str()),
     };
 
-    serde_json::to_value(wire).map_err(|error| {
-        OpenAiProviderError::invalid_request(format!(
-            "failed to serialize Chat Completions request: {error}"
-        ))
-    })
+    serialize_json_body(&wire, extra_body, "Chat Completions request")
 }
 
 /// Renders normalized input items into Chat Completions wire messages.
@@ -134,25 +148,19 @@ fn render_messages<'a>(
                     }
                     None
                 };
-                if message.content().has_images() {
-                    messages.push(ChatMessage::Multimodal {
-                        role,
-                        content: message
-                            .content()
-                            .parts()
-                            .iter()
-                            .map(|part| match part {
-                                ModelContentPart::Text { text } => ChatContentPart::Text {
-                                    text: Cow::Borrowed(text),
-                                },
-                                ModelContentPart::Image { image } => ChatContentPart::ImageUrl {
-                                    image_url: ChatImageUrl {
-                                        url: png_data_url(image.png_bytes()),
-                                    },
-                                },
-                            })
-                            .collect(),
-                    });
+                if message.content().has_media() {
+                    let content = message
+                        .content()
+                        .parts()
+                        .iter()
+                        .map(|part| match part {
+                            ModelContentPart::Text { text } => Ok(P::Text {
+                                text: Cow::Borrowed(text),
+                            }),
+                            ModelContentPart::Media { media } => render_media_part(media),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    messages.push(ChatMessage::Multimodal { role, content });
                 } else if message.role() == ModelMessageRole::Assistant
                     && matches!(
                         request.input().get(index + 1),
@@ -203,20 +211,20 @@ fn render_messages<'a>(
                         "assistant reasoning must be followed by an assistant message or tool call",
                     ));
                 }
-                let mut tool_images = Vec::new();
+                let mut tool_media = Vec::new();
                 while let Some(ModelInputItem::ToolResult(result)) = request.input().get(index) {
                     messages.push(ChatMessage::ToolResult {
                         role: "tool",
                         tool_call_id: result.call_id().as_str(),
                         content: result.content().as_str(),
                     });
-                    append_tool_result_images(&mut tool_images, result);
+                    append_tool_result_media(&mut tool_media, result)?;
                     index += 1;
                 }
-                if !tool_images.is_empty() {
+                if !tool_media.is_empty() {
                     messages.push(ChatMessage::Multimodal {
                         role: "user",
-                        content: tool_images,
+                        content: tool_media,
                     });
                 }
             }
@@ -255,23 +263,81 @@ fn render_tool_calls<'a>(
     Ok(tool_calls)
 }
 
-fn append_tool_result_images<'a>(
-    content: &mut Vec<ChatContentPart<'a>>,
-    result: &'a ModelToolResult,
-) {
-    for image in result.images() {
-        content.push(ChatContentPart::Text {
-            text: Cow::Owned(format!("<image name={}>", image.label())),
-        });
-        content.push(ChatContentPart::ImageUrl {
-            image_url: ChatImageUrl {
-                url: png_data_url(image.png_bytes()),
+fn render_media_part<'a>(m: &'a ModelMedia) -> Result<P<'a>, OpenAiProviderError> {
+    let err = |msg: &str| OpenAiProviderError::invalid_request(msg);
+    let url_of = |s: &S, k| match s {
+        S::InlineBytes { bytes } => Ok(data_url(&m.mime_type, bytes)),
+        S::RemoteUrl { url } => Ok(url.clone()),
+        S::ProviderFile { .. } => Err(err(&format!("Chat {k} does not support file_id"))),
+    };
+    let f = ChatFile::default();
+    match (m.kind, &m.source) {
+        (MediaKind::Image, _) if !is_openai_image_mime(&m.mime_type) => {
+            Err(err(&format!("unsupported Chat image {}", m.mime_type)))
+        }
+        (MediaKind::Image, s) => Ok(P::ImageUrl {
+            image_url: ChatUrl {
+                url: url_of(s, "image_url")?,
             },
-        });
-        content.push(ChatContentPart::Text {
-            text: Cow::Borrowed("</image>"),
-        });
+        }),
+        (MediaKind::Audio, S::InlineBytes { bytes }) => {
+            let format = match m.mime_type.as_str() {
+                "audio/wav" | "audio/x-wav" => "wav",
+                "audio/mpeg" => "mp3",
+                o => return Err(err(&format!("unsupported Chat audio {o}"))),
+            };
+            Ok(P::InputAudio {
+                input_audio: ChatInputAudio {
+                    data: STANDARD.encode(bytes),
+                    format,
+                },
+            })
+        }
+        (MediaKind::Audio, _) => Err(err("Chat input_audio requires inline bytes")),
+        (MediaKind::Document, S::ProviderFile { file_id, .. }) => Ok(P::File {
+            file: ChatFile {
+                file_id: Some(file_id),
+                ..f
+            },
+        }),
+        (MediaKind::Document, S::InlineBytes { bytes }) => Ok(P::File {
+            file: ChatFile {
+                filename: Some(media_filename(m)),
+                file_data: Some(data_url(&m.mime_type, bytes)),
+                ..f
+            },
+        }),
+        (MediaKind::Document, S::RemoteUrl { .. }) => Err(err("Chat file does not support URLs")),
+        (MediaKind::Video, s) => Ok(P::VideoUrl {
+            video_url: ChatUrl {
+                url: url_of(s, "video_url")?,
+            },
+        }),
+        (MediaKind::Binary, _) => Err(err(&format!("unsupported Chat binary {}", m.mime_type))),
     }
+}
+
+fn append_tool_result_media<'a>(
+    out: &mut Vec<P<'a>>,
+    r: &'a ModelToolResult,
+) -> Result<(), OpenAiProviderError> {
+    for m in r.media() {
+        let (t, c) = if m.kind == MediaKind::Image {
+            ("image", "</image>")
+        } else {
+            ("media", "</media>")
+        };
+        out.extend([
+            P::Text {
+                text: Cow::Owned(format!("<{t} name={}>", m.label)),
+            },
+            render_media_part(m)?,
+            P::Text {
+                text: Cow::Borrowed(c),
+            },
+        ]);
+    }
+    Ok(())
 }
 
 fn render_role(role: ModelMessageRole) -> &'static str {
@@ -285,9 +351,9 @@ fn render_role(role: ModelMessageRole) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use merry_core::{ToolCallResultStatus, ToolInputSchema, ToolName, ToolSpec};
+    use merry_core::{MimeType, ToolCallResultStatus, ToolInputSchema, ToolName, ToolSpec};
     use merry_llm::{
-        GenerationConfig, ModelContent, ModelImage, ModelInputItem, ModelMessage, ModelName,
+        GenerationConfig, ModelContent, ModelInputItem, ModelMedia, ModelMessage, ModelName,
         ModelReasoning, ModelToolCall, ModelToolCallId, ModelToolResult, ModelToolResultContent,
         ToolArguments,
     };
@@ -511,10 +577,10 @@ mod tests {
 
     #[test]
     fn renders_user_png_as_ordered_chat_image_url_content() {
-        let content = ModelContent::user_with_images(
+        let content = ModelContent::user_with_media(
             "inspect [Image #1]",
             vec![
-                ModelImage::png(
+                ModelMedia::png(
                     "[Image #1]",
                     Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 42]),
                     1,
@@ -550,14 +616,14 @@ mod tests {
     fn renders_tool_result_images_after_contiguous_tool_messages() {
         let call_1 = call("call-1", "alpha");
         let call_2 = call("call-2", "beta");
-        let screenshot = ModelImage::png(
+        let screenshot = ModelMedia::png(
             "browser-snapshot.png",
             Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 42]),
             1,
             1,
         )
         .expect("valid image");
-        let result_1 = result(&call_1, "one").with_images(vec![screenshot]);
+        let result_1 = result(&call_1, "one").with_media(vec![screenshot]);
         let result_2 = result(&call_2, "two");
         let request = ModelRequest::new_with_input_and_stable_prefix(
             ModelName::new("gpt-chat-image-test").expect("valid model"),
@@ -585,6 +651,65 @@ mod tests {
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoq"}},
                 {"type": "text", "text": "</image>"}
             ])
+        );
+    }
+
+    #[test]
+    fn renders_chat_audio_file_video_and_rejects_unsupported_sources() {
+        let mt = |s| MimeType::new(s).unwrap();
+        let ib = |m, b: &[u8]| ModelMedia::inline_bytes(mt(m), "b", b).unwrap();
+        let req = |m| {
+            let msg = ModelMessage::new(
+                ModelMessageRole::User,
+                ModelContent::user_with_media("x", m).unwrap(),
+            )
+            .unwrap();
+            ModelRequest::new(
+                ModelName::new("gpt-4o").unwrap(),
+                vec![msg],
+                vec![],
+                GenerationConfig::default(),
+            )
+            .unwrap()
+        };
+        let pf = ModelMedia::provider_file(
+            mt("application/pdf"),
+            "c",
+            "b".repeat(64),
+            10,
+            "file-1".into(),
+            None,
+            "o:1".into(),
+        )
+        .unwrap();
+        let media = vec![
+            ib("audio/wav", b"RIFF\x04\0\0\0WAVE"),
+            ib("audio/mpeg", b"ID3x"),
+            pf,
+            ib("application/pdf", b"%PDF-1.7"),
+            ModelMedia::remote_url(mt("video/mp4"), "e", "https://example.com/v.mp4".into())
+                .unwrap(),
+        ];
+        let parts =
+            render_chat_request(&req(media), ReasoningReplay::Disabled, None).unwrap()["messages"]
+                [0]["content"]
+                .clone();
+        for (i, exp) in [
+            json!({"type": "input_audio", "input_audio": {"data": "UklGRgQAAABXQVZF", "format": "wav"}}),
+            json!({"type": "input_audio", "input_audio": {"data": "SUQzeA==", "format": "mp3"}}),
+            json!({"type": "file", "file": {"file_id": "file-1"}}),
+            json!({"type": "file", "file": {"filename": "attachment.pdf", "file_data": "data:application/pdf;base64,JVBERi0xLjc="}}),
+            json!({"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}}),
+        ].into_iter().enumerate() {
+            assert_eq!(parts[i * 3 + 1], exp);
+        }
+        assert!(
+            render_chat_request(
+                &req(vec![ib("audio/ogg", b"OggSx")]),
+                ReasoningReplay::Disabled,
+                None
+            )
+            .is_err()
         );
     }
 

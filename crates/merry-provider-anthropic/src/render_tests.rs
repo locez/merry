@@ -1,7 +1,7 @@
 use super::*;
-use merry_core::{ToolInputSchema, ToolName, ToolSpec};
+use merry_core::{MimeType, ToolInputSchema, ToolName, ToolSpec};
 use merry_llm::{
-    GenerationConfig, ModelContent, ModelImage, ModelInputItem, ModelMessage, ModelName,
+    GenerationConfig, ModelContent, ModelInputItem, ModelMedia, ModelMessage, ModelName,
     ModelReasoning, ModelToolCall, ModelToolCallId, ModelToolResult, ModelToolResultContent,
     ToolArguments, ToolChoice,
 };
@@ -57,10 +57,10 @@ fn renders_system_tool_batches_results_and_output_limit() {
 
 #[test]
 fn renders_user_png_as_ordered_anthropic_image_content() {
-    let content = ModelContent::user_with_images(
+    let content = ModelContent::user_with_media(
         "inspect [Image #1]",
         vec![
-            ModelImage::png(
+            ModelMedia::png(
                 "[Image #1]",
                 Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 42]),
                 1,
@@ -92,18 +92,18 @@ fn renders_user_png_as_ordered_anthropic_image_content() {
 }
 
 #[test]
-fn renders_tool_result_images_in_same_user_message_after_tool_results() {
+fn renders_tool_result_media_natively_and_preserves_cache_breakpoints() {
     let call_1 = call("call-1", "a");
     let call_2 = call("call-2", "b");
-    let screenshot = ModelImage::png(
+    let screenshot = ModelMedia::png(
         "browser-snapshot.png",
         Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 42]),
         1,
         1,
     )
     .expect("valid image");
-    let result_1 = result(&call_1, "one").with_images(vec![screenshot]);
-    let result_2 = result(&call_2, "two");
+    let result_1 = result(&call_1, "one");
+    let result_2 = result(&call_2, "two").with_media(vec![screenshot]);
     let request = ModelRequest::new_with_input_and_stable_prefix(
         ModelName::new("claude-image-test").expect("valid model"),
         vec![
@@ -121,23 +121,84 @@ fn renders_tool_result_images_in_same_user_message_after_tool_results() {
     let rendered = render_request(&request);
 
     assert_eq!(rendered["messages"].as_array().expect("messages").len(), 3);
-    assert_eq!(rendered["messages"][0]["role"], "user");
-    assert_eq!(
-        rendered["messages"][0]["content"],
-        json!([{"type": "text", "text": LEADING_USER_BRIDGE_TEXT}])
-    );
-    assert_eq!(rendered["messages"][1]["role"], "assistant");
     assert_eq!(rendered["messages"][2]["role"], "user");
     assert_eq!(
         rendered["messages"][2]["content"],
         json!([
             {"type": "tool_result", "tool_use_id": "call-1", "content": "one", "is_error": false},
-            {"type": "tool_result", "tool_use_id": "call-2", "content": "two", "is_error": false},
-            {"type": "text", "text": "<image name=browser-snapshot.png>"},
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoq"}},
-            {"type": "text", "text": "</image>", "cache_control": {"type": "ephemeral"}}
+            {
+                "type": "tool_result",
+                "tool_use_id": "call-2",
+                "content": [
+                    {"type": "text", "text": "two"},
+                    {"type": "text", "text": "<image name=browser-snapshot.png>"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoq"}},
+                    {"type": "text", "text": "</image>"}
+                ],
+                "is_error": false,
+                "cache_control": {"type": "ephemeral"}
+            }
         ])
     );
+}
+
+#[test]
+fn renders_multimodal_images_documents_flags_files_beta_and_rejects_audio_video() {
+    let mt = |s| MimeType::new(s).unwrap();
+    let sha = "c".repeat(64);
+    let ib = |m, b: &[u8]| ModelMedia::inline_bytes(mt(m), "b", b).unwrap();
+    let ru = |m, u: &str| ModelMedia::remote_url(mt(m), "u", u.into()).unwrap();
+    let pf = |m, id: &str| {
+        ModelMedia::provider_file(mt(m), "f", sha.clone(), 4, id.into(), None, "a:1".into())
+            .unwrap()
+    };
+    let req = |m| {
+        let msg = ModelMessage::new(
+            ModelMessageRole::User,
+            ModelContent::user_with_media("x", m).unwrap(),
+        )
+        .unwrap();
+        ModelRequest::new(
+            ModelName::new("claude-sonnet").unwrap(),
+            vec![msg],
+            vec![],
+            GenerationConfig::default(),
+        )
+        .unwrap()
+    };
+    let media = vec![
+        ib("image/jpeg", &[0xff, 0xd8, 0xff, 0xe0]),
+        ru("image/webp", "https://example.com/a.webp"),
+        pf("image/gif", "file_img"),
+        ib("application/pdf", b"%PDF-1.7"),
+        ru("application/pdf", "https://example.com/a.pdf"),
+        pf("application/pdf", "file_pdf"),
+        ib("text/plain", b"plain notes"),
+    ];
+    let cfg = AnthropicProviderConfig::new("sk-ant-test").unwrap();
+    let (bytes, uses_files) = render_anthropic_request_bytes(&cfg, &req(media)).unwrap();
+    assert!(uses_files);
+    let blocks = serde_json::from_slice::<Value>(&bytes).unwrap()["messages"][0]["content"].clone();
+    for (i, exp) in [
+        json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "/9j/4A=="}}),
+        json!({"type": "image", "source": {"type": "url", "url": "https://example.com/a.webp"}}),
+        json!({"type": "image", "source": {"type": "file", "file_id": "file_img"}}),
+        json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjc="}}),
+        json!({"type": "document", "source": {"type": "url", "url": "https://example.com/a.pdf"}}),
+        json!({"type": "document", "source": {"type": "file", "file_id": "file_pdf"}}),
+        json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "plain notes"}}),
+    ].into_iter().enumerate() {
+        assert_eq!(blocks[i * 3 + 1], exp);
+    }
+    for (m, b) in [
+        ("audio/mpeg", b"ID3x".as_slice()),
+        ("video/mp4", b"\0\0\0\x18ftyp".as_slice()),
+    ] {
+        assert!(matches!(
+            render_anthropic_request(&cfg, &req(vec![ib(m, b)])),
+            Err(AnthropicProviderError::InvalidRequest { .. })
+        ));
+    }
 }
 
 #[test]

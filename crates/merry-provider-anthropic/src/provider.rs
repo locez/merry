@@ -1,13 +1,13 @@
 use crate::{
     AnthropicProviderConfig, AnthropicProviderError, AnthropicSpeed, parse::AnthropicStreamParser,
-    render::render_anthropic_request,
+    render::render_anthropic_request_bytes,
 };
 use futures_util::stream;
 use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
-    ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelOutputProgress,
-    ModelProvider, ModelProviderFuture, ModelRequest, ModelStreamContext, ProviderErrorKind,
-    ProviderTierSpec, ResolvedHttpHeader,
+    ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelFileStore,
+    ModelOutputProgress, ModelProvider, ModelProviderFuture, ModelRequest, ModelStreamContext,
+    ProviderErrorKind, ProviderTierSpec, ResolvedHttpHeader,
     provider_support::{
         self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, PROVIDER_USER_AGENT,
         SseEventStreamBuffer, SseLineParser, bounded_provider_metadata, classify_http_status_code,
@@ -23,6 +23,7 @@ use std::{
 use tracing::Instrument;
 
 const ANTHROPIC_PROVIDER_PROTOCOL: &str = "Anthropic Messages";
+const FILES_API_BETA_HEADER: &str = "files-api-2025-04-14";
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 const HTTP_STREAM_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(300);
@@ -91,6 +92,15 @@ impl ModelProvider for AnthropicProvider {
         self.config.capabilities()
     }
 
+    fn file_store(&self) -> Option<Arc<dyn ModelFileStore>> {
+        self.config.files_api_enabled().then(|| {
+            Arc::new(crate::files::AnthropicFileStore::new(
+                self.config.clone(),
+                self.client.clone(),
+            )) as Arc<dyn ModelFileStore>
+        })
+    }
+
     fn tier_spec(&self) -> Option<ProviderTierSpec> {
         Some(AnthropicProviderConfig::tier_spec())
     }
@@ -136,7 +146,8 @@ impl ModelProvider for AnthropicProvider {
                 }
                 let endpoint = messages_endpoint(self.config.base_url())?;
                 let endpoint_host = bounded_url_host(&endpoint);
-                let body = build_anthropic_request_body(&self.config, &request)?;
+                let (body, uses_files_api) =
+                    render_anthropic_request_bytes(&self.config, &request)?;
                 tracing::debug!(
                     event = "runtime.provider.request",
                     provider_name = self.config.provider_name().as_str(),
@@ -147,13 +158,21 @@ impl ModelProvider for AnthropicProvider {
                     endpoint_path = endpoint.path(),
                     "runtime provider request metadata"
                 );
-                let headers = anthropic_request_headers(
+                let mut headers = anthropic_request_headers(
                     &self.config,
                     "text/event-stream",
                     context.session_id(),
                 );
-                let request_builder =
-                    attach_resolved_headers(self.client.post(endpoint).json(&body), &headers)?;
+                if uses_files_api {
+                    merge_anthropic_beta(&mut headers, FILES_API_BETA_HEADER);
+                }
+                let request_builder = attach_resolved_headers(
+                    self.client
+                        .post(endpoint)
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .body(body),
+                    &headers,
+                )?;
                 let token = context.cancellation_token().clone();
                 let response = tokio::select! {
                     () = token.cancelled() => return Err(ModelError::Cancelled),
@@ -360,13 +379,24 @@ impl SseLineParser for AnthropicStreamParser {
     }
 }
 
-fn build_anthropic_request_body(
-    config: &AnthropicProviderConfig,
-    request: &ModelRequest,
-) -> Result<serde_json::Value, AnthropicProviderError> {
-    let mut body = render_anthropic_request(config, request)?;
-    config.extra_body().apply_to(&mut body);
-    Ok(body)
+pub(crate) fn merge_anthropic_beta(headers: &mut Vec<ResolvedHttpHeader>, beta: &str) {
+    if let Some(h) = headers
+        .iter_mut()
+        .find(|h| h.name.eq_ignore_ascii_case("anthropic-beta"))
+    {
+        if !h.value.split(',').any(|t| t.trim() == beta) {
+            if !h.value.trim().is_empty() {
+                h.value.push(',');
+            }
+            h.value.push_str(beta);
+        }
+    } else {
+        headers.push(ResolvedHttpHeader {
+            name: Cow::Borrowed("anthropic-beta"),
+            value: beta.to_owned(),
+            sensitive: false,
+        });
+    }
 }
 
 pub(crate) fn anthropic_request_headers(
@@ -455,7 +485,7 @@ fn messages_endpoint(base_url: &str) -> Result<reqwest::Url, ModelError> {
     })
 }
 
-async fn map_status_error(
+pub(crate) async fn map_status_error(
     response: reqwest::Response,
     token: &tokio_util::sync::CancellationToken,
     default_kind: ProviderErrorKind,
@@ -494,7 +524,7 @@ async fn map_status_error(
         &body,
     );
     let details = extract_json_error_details(&body);
-    let kind = refine_anthropic_http_error_kind(default_kind, details.as_ref());
+    let kind = refine_anthropic_http_error_kind(status.as_u16(), default_kind, details.as_ref());
     tracing::warn!(
         event = "runtime.provider.http_error",
         provider_name,
@@ -527,33 +557,50 @@ async fn map_status_error(
 }
 
 fn refine_anthropic_http_error_kind(
+    status: u16,
     default_kind: ProviderErrorKind,
     details: Option<&merry_llm::provider_support::ProviderErrorDetails>,
 ) -> ProviderErrorKind {
-    if default_kind != ProviderErrorKind::RateLimited {
-        return default_kind;
-    }
-    let Some(details) = details else {
+    let Some(d) = details else {
         return default_kind;
     };
-    for token in [details.error_type.as_deref(), details.code.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        if matches!(
-            token,
-            "quota_exceeded"
-                | "usage_limit_reached"
-                | "usage_limit_exceeded"
-                | "insufficient_quota"
-        ) {
-            return ProviderErrorKind::QuotaExceeded;
+    let toks = [d.error_type.as_deref(), d.code.as_deref()];
+    if toks.contains(&Some("request_too_large")) {
+        return ProviderErrorKind::PayloadTooLarge;
+    }
+    if matches!(status, 400 | 404) {
+        let msg = d
+            .message
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if toks.contains(&Some("file_not_found"))
+            || ((status == 404 || msg.contains("not found") || msg.contains("could not find"))
+                && msg.contains("file"))
+        {
+            return ProviderErrorKind::FileNotFound;
         }
+    }
+    if default_kind == ProviderErrorKind::RateLimited
+        && toks.into_iter().flatten().any(|t| {
+            matches!(
+                t,
+                "quota_exceeded"
+                    | "usage_limit_reached"
+                    | "usage_limit_exceeded"
+                    | "insufficient_quota"
+            )
+        })
+    {
+        return ProviderErrorKind::QuotaExceeded;
     }
     default_kind
 }
 
-fn map_transport_error(error: &reqwest::Error, request_host: Option<&str>) -> ModelError {
+pub(crate) fn map_transport_error(
+    error: &reqwest::Error,
+    request_host: Option<&str>,
+) -> ModelError {
     let message = format_transport_error_message(ANTHROPIC_PROVIDER_PROTOCOL, request_host, error);
     tracing::warn!(
         event = "runtime.provider.transport_error",
@@ -894,7 +941,7 @@ mod tests {
                 .with_reasoning_effort(Some(ReasoningEffort::new("high").unwrap())),
         )
         .unwrap();
-        let body = build_anthropic_request_body(&cfg, &request).unwrap();
+        let body = crate::render::render_anthropic_request(&cfg, &request).unwrap();
         assert_eq!(body["output_config"]["effort"], json!("high"));
         assert_eq!(body["output_config"]["custom_flag"], json!(true));
         assert_eq!(body["metadata"]["tenant"], json!("acme"));

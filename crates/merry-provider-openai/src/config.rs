@@ -3,7 +3,8 @@
 use crate::OpenAiProviderError;
 use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
-    BearerTokenProvider, ModelCapabilities, ProviderExtraBody, ProviderHeaders, ProviderTierSpec,
+    BearerTokenProvider, MediaCapabilities, ModelCapabilities, ModelCard, ModelModalities,
+    ProviderExtraBody, ProviderHeaders, ProviderTierSpec,
     provider_support::{redact_secret, validate_required_config_text},
 };
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,20 @@ use std::{fmt, sync::Arc};
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_PROVIDER_NAME: &str = "openai-compatible";
 const CHATGPT_PLAN_PROVIDER_NAME: &str = "chatgpt";
+const DEFAULT_MEDIA: MediaCapabilities = MediaCapabilities {
+    input_modalities: ModelModalities {
+        text: true,
+        image: true,
+        pdf: true,
+        audio: false,
+        video: false,
+    },
+    supports_files_api: true,
+    supports_remote_urls: true,
+    supports_tool_result_media: true,
+    max_inline_request_bytes: Some(50 * 1024 * 1024),
+    max_inline_part_bytes: Some(20 * 1024 * 1024),
+};
 
 const RESPONSES_TIER_OPTIONS: &[&str] = &[
     "ultrafast",
@@ -131,6 +146,8 @@ pub struct OpenAiProviderConfig {
     provider_name: ProviderName,
     capabilities: ModelCapabilities,
     custom_capabilities: bool,
+    files_api_enabled: Option<bool>,
+    structured_output_override: Option<bool>,
     protocol: OpenAiProtocol,
     service_tier: Option<OpenAiServiceTier>,
     headers: ProviderHeaders,
@@ -150,6 +167,8 @@ impl OpenAiProviderConfig {
             provider_name,
             capabilities: default_capabilities()?,
             custom_capabilities: false,
+            files_api_enabled: None,
+            structured_output_override: None,
             protocol: OpenAiProtocol::Responses,
             service_tier: None,
             headers: ProviderHeaders::default(),
@@ -250,6 +269,13 @@ impl OpenAiProviderConfig {
         &self.capabilities
     }
 
+    /// Returns whether OpenAI Files API uploads are enabled for this config.
+    #[must_use]
+    pub fn files_api_enabled(&self) -> bool {
+        self.files_api_enabled
+            .unwrap_or(!self.is_chatgpt_plan() && is_official_openai_base_url(&self.base_url))
+    }
+
     /// Returns the selected OpenAI-compatible wire protocol.
     #[must_use]
     pub fn protocol(&self) -> OpenAiProtocol {
@@ -335,6 +361,28 @@ impl OpenAiProviderConfig {
         self
     }
 
+    /// Enables or disables OpenAI Files API uploads for this configuration.
+    #[must_use]
+    pub fn with_files_api_enabled(mut self, enabled: bool) -> Self {
+        self.files_api_enabled = Some(enabled);
+        if !self.custom_capabilities {
+            let mut media = *self.capabilities.media();
+            media.supports_files_api = enabled;
+            self.capabilities = self.capabilities.with_media(media);
+        }
+        self
+    }
+
+    /// Folds model-card modalities and structured-output capabilities into this config.
+    #[must_use]
+    pub fn with_model_card(mut self, card: &ModelCard) -> Self {
+        self.capabilities = self.capabilities.with_model_card(card);
+        if card.supports_structured_output.is_some() {
+            self.structured_output_override = card.supports_structured_output;
+        }
+        self
+    }
+
     /// Returns a config using the selected OpenAI-compatible wire protocol.
     pub fn with_protocol(mut self, protocol: OpenAiProtocol) -> Result<Self, OpenAiProviderError> {
         if self.is_chatgpt_plan() && protocol != OpenAiProtocol::Responses {
@@ -417,13 +465,16 @@ impl OpenAiProviderConfig {
         if !self.custom_capabilities {
             let official_api =
                 !self.is_chatgpt_plan() && is_official_openai_base_url(&self.base_url);
+            let mut media = *self.capabilities.media();
+            media.supports_files_api = self.files_api_enabled();
             self.capabilities = std::mem::take(&mut self.capabilities)
                 .with_reasoning_input_replay(default_replays_reasoning_input(
                     self.protocol,
                     &self.base_url,
                 ))
-                .with_structured_output(official_api)
-                .with_json_object(official_api);
+                .with_structured_output(self.structured_output_override.unwrap_or(official_api))
+                .with_json_object(official_api)
+                .with_media(media);
         }
     }
 }
@@ -459,9 +510,13 @@ impl fmt::Debug for OpenAiProviderConfig {
 }
 
 fn default_capabilities() -> Result<ModelCapabilities, OpenAiProviderError> {
-    ModelCapabilities::new(true, true, true, true, None, None).map_err(|error| {
-        OpenAiProviderError::invalid_config(format!("default capabilities are invalid: {error}"))
-    })
+    ModelCapabilities::new(true, true, true, true, None, None)
+        .map(|caps| caps.with_media(DEFAULT_MEDIA))
+        .map_err(|error| {
+            OpenAiProviderError::invalid_config(format!(
+                "default capabilities are invalid: {error}"
+            ))
+        })
 }
 
 fn validate_required_text(field: &'static str, value: &str) -> Result<(), OpenAiProviderError> {

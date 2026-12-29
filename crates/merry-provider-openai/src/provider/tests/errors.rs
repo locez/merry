@@ -82,3 +82,22 @@ fn provider_error_message_preserves_safe_server_details() {
     assert!(message.contains("Missing 'rationale'."));
     assert!(message.contains("request_id: req_abc-123"));
 }
+
+#[test]
+fn maps_413_request_too_large_and_missing_file_id_errors() {
+    use crate::siwc_error::refine_http_error;
+    assert_eq!(
+        classify_http_status_code(413),
+        ProviderErrorKind::PayloadTooLarge
+    );
+    for (status, body, expected) in [
+        (400, br#"{"error":{"code":"request_too_large","message":"too big"}}"#.as_slice(), ProviderErrorKind::PayloadTooLarge),
+        (404, br#"{"error":{"type":"invalid_request_error","message":"No such file: file-1"}}"#, ProviderErrorKind::FileNotFound),
+        (400, br#"{"error":{"param":"input.0.content.0.file_id","message":"Invalid file_id"}}"#, ProviderErrorKind::FileNotFound),
+        (404, br#"{"error":{"type":"invalid_request_error","message":"The model 'x' does not exist"}}"#, ProviderErrorKind::InvalidRequest),
+    ] {
+        let details = extract_json_error_details(body);
+        let (kind, _) = refine_http_error(status, classify_http_status_code(status), details, false);
+        assert_eq!(kind, expected, "status={status}");
+    }
+}
