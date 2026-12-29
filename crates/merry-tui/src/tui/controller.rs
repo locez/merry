@@ -32,7 +32,10 @@ pub(in crate::tui) use effects::apply_resolve_permission_effect;
 #[cfg(test)]
 pub(super) use effects::{apply_provider_tier_effect, persist_submitted_input_history};
 #[cfg(test)]
-use effects::{drain_background_tasks, spawn_background_task_read};
+use effects::{
+    drain_background_tasks, spawn_attach_file, spawn_attach_pasted_paths,
+    spawn_background_task_read,
+};
 pub(super) use input::project_local_effect;
 pub(crate) use input::{
     apply_clipboard_image_completion, handle_key_action, handle_key_event, handle_paste_event,

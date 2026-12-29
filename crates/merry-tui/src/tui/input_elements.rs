@@ -35,7 +35,7 @@ impl TextInput {
             .any(|e| matches!(e.payload, P::ShellOutput { .. }))
     }
 
-    pub(super) fn image_count(&self) -> usize {
+    pub(crate) fn image_count(&self) -> usize {
         self.elements
             .iter()
             .filter(|e| matches!(e.payload, P::Image { .. }))

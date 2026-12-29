@@ -25,10 +25,12 @@ impl DraftImage {
         bytes: impl Into<Arc<[u8]>>,
         width: u32,
         height: u32,
+        filename: Option<String>,
     ) -> Result<Self, RuntimeError> {
         let mut media = UserMediaInput::from_bytes("[Image #1]", mime_type, bytes)?;
         media.width = Some(width);
         media.height = Some(height);
+        media.filename = filename;
         Ok(Self { media })
     }
 

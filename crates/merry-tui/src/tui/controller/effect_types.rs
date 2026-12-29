@@ -34,6 +34,10 @@ pub(crate) enum ControllerEffect {
     CancelUserShell,
     PasteImage,
     AttachFile(String),
+    AttachPastedPaths {
+        raw_text: String,
+        paths: Vec<String>,
+    },
     LoadCommandOutput(merry::events::ToolCallId),
     LoadArchiveSegment(u32),
     CopyText(String),

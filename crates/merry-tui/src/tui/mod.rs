@@ -47,6 +47,7 @@ pub mod keymap;
 mod layout;
 mod links;
 mod markdown;
+mod media_paste;
 mod modal_frame;
 mod motion;
 mod output_rate;

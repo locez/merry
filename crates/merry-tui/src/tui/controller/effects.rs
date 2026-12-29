@@ -302,25 +302,22 @@ pub(super) async fn dispatch_effect(
             Ok(None)
         }
         ControllerEffect::AttachFile(raw_path) => {
-            let root = state.workspace_root().to_path_buf();
-            let sender = completion_tx.clone();
-            background_tasks.spawn(async move {
-                let res = tokio::task::spawn_blocking(move || {
-                    let p = std::path::Path::new(raw_path.trim().trim_matches(['"', '\'']));
-                    let path = if p.is_absolute() {
-                        p.to_path_buf()
-                    } else {
-                        root.join(p)
-                    };
-                    if !path.is_file() {
-                        return Err(format!("attachment file not found: {}", path.display()));
-                    }
-                    crate::tui::input::DraftImage::from_file(&path).map_err(|e| e.to_string())
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("attach file task failed: {e}")));
-                let _ = sender.send(ControllerCompletion::ClipboardImage(res)).await;
-            });
+            spawn_attach_file(
+                raw_path,
+                state.workspace_root().to_path_buf(),
+                completion_tx.clone(),
+                background_tasks,
+            );
+            Ok(None)
+        }
+        ControllerEffect::AttachPastedPaths { raw_text, paths } => {
+            spawn_attach_pasted_paths(
+                raw_text,
+                paths,
+                state.workspace_root().to_path_buf(),
+                completion_tx.clone(),
+                background_tasks,
+            );
             Ok(None)
         }
         #[cfg(feature = "web")]
@@ -792,6 +789,48 @@ pub(crate) async fn apply_provider_tier_effect(
     Ok(())
 }
 
+pub(super) fn spawn_attach_file(
+    raw_path: String,
+    root: std::path::PathBuf,
+    sender: mpsc::Sender<ControllerCompletion>,
+    background_tasks: &mut JoinSet<()>,
+) {
+    background_tasks.spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            crate::tui::media_paste::resolve_attach_command_path(&raw_path, &root)
+                .map(|media| vec![media])
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("attach file task failed: {error}")));
+        let _ = sender
+            .send(ControllerCompletion::AttachedMedia(result))
+            .await;
+    });
+}
+
+pub(super) fn spawn_attach_pasted_paths(
+    raw_text: String,
+    paths: Vec<String>,
+    root: std::path::PathBuf,
+    sender: mpsc::Sender<ControllerCompletion>,
+    background_tasks: &mut JoinSet<()>,
+) {
+    background_tasks.spawn(async move {
+        let attachments = tokio::task::spawn_blocking(move || {
+            crate::tui::media_paste::resolve_attached_media_paths(&paths, &root).ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        let _ = sender
+            .send(ControllerCompletion::PastedMediaOrFallback {
+                raw_text,
+                attachments,
+            })
+            .await;
+    });
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(super) fn start_clipboard_image_read(
     sender: mpsc::Sender<ControllerCompletion>,
@@ -799,14 +838,12 @@ pub(super) fn start_clipboard_image_read(
 ) {
     background_tasks.spawn(async move {
         let result = tokio::task::spawn_blocking(|| {
-            crate::tui::clipboard_image::read_clipboard_image()
-                .map_err(|error| error.to_string())
-                .and_then(|image| image.into_draft_image().map_err(|error| error.to_string()))
+            crate::tui::clipboard_image::read_clipboard_media().map_err(|error| error.to_string())
         })
         .await
         .unwrap_or_else(|error| Err(format!("clipboard image task failed: {error}")));
         let _ = sender
-            .send(ControllerCompletion::ClipboardImage(result))
+            .send(ControllerCompletion::AttachedMedia(result))
             .await;
     });
 }
@@ -818,7 +855,7 @@ pub(super) fn start_clipboard_image_read(
 ) {
     background_tasks.spawn(async move {
         let _ = sender
-            .send(ControllerCompletion::ClipboardImage(Err(
+            .send(ControllerCompletion::AttachedMedia(Err(
                 "clipboard image paste is currently supported only on Linux, macOS, and Windows"
                     .to_owned(),
             )))

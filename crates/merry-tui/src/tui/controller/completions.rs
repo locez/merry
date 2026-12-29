@@ -13,7 +13,11 @@ use merry::events::ToolOutputStream;
 
 /// Unified one-shot background completion delivered back to the controller loop.
 pub(in crate::tui) enum ControllerCompletion {
-    ClipboardImage(Result<DraftImage, String>),
+    AttachedMedia(Result<Vec<DraftImage>, String>),
+    PastedMediaOrFallback {
+        raw_text: String,
+        attachments: Option<Vec<DraftImage>>,
+    },
     CommandOutput {
         call_id: merry::events::ToolCallId,
         generation: u64,
@@ -55,8 +59,18 @@ pub(in crate::tui) enum ControllerCompletion {
 impl ControllerCompletion {
     pub(in crate::tui) fn apply(self, state: &mut TuiState, projector: &mut TuiProjector) -> bool {
         match self {
-            Self::ClipboardImage(result) => {
+            Self::AttachedMedia(result) => {
                 apply_clipboard_image_completion(result, state);
+                true
+            }
+            Self::PastedMediaOrFallback {
+                raw_text,
+                attachments,
+            } => {
+                match attachments {
+                    Some(media) => apply_clipboard_image_completion(Ok(media), state),
+                    None => state.insert_input_paste(&raw_text),
+                }
                 true
             }
             Self::CommandOutput {

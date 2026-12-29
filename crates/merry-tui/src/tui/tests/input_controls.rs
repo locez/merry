@@ -1,6 +1,7 @@
 use crate::tui::{
     controller::{
         ControllerEffect, apply_clipboard_image_completion, handle_key_action, handle_key_event,
+        handle_paste_event,
     },
     keymap::{KeyAction, KeyBinding, Keymap},
     state::{TimelineItem, TuiState},
@@ -79,7 +80,7 @@ fn clipboard_image_completion_updates_the_draft_or_reports_a_nonfatal_diagnostic
     );
     state.insert_input_str("before ");
 
-    apply_clipboard_image_completion(Ok(draft_image(9)), &mut state);
+    apply_clipboard_image_completion(Ok(vec![draft_image(9)]), &mut state);
     assert_eq!(state.input_text(), "before [Image #1]");
 
     apply_clipboard_image_completion(Err("clipboard has no image".to_owned()), &mut state);
@@ -89,6 +90,106 @@ fn clipboard_image_completion_updates_the_draft_or_reports_a_nonfatal_diagnostic
         Some(TimelineItem::Diagnostic { title, body })
             if title == "clipboard_image" && body == "clipboard has no image"
     ));
+
+    // Multi-attachment completion separates entries with spaces and enforces MAX_USER_IMAGES cleanly.
+    let mut multi = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    apply_clipboard_image_completion(Ok(vec![draft_image(1), draft_image(2)]), &mut multi);
+    assert_eq!(multi.input_text(), "[Image #1] [Image #2]");
+
+    let overflow: Vec<_> = (0..merry::events::MAX_USER_IMAGES)
+        .map(|_| draft_image(3))
+        .collect();
+    apply_clipboard_image_completion(Ok(overflow), &mut multi);
+    assert_eq!(multi.input_image_count(), merry::events::MAX_USER_IMAGES);
+    assert!(matches!(
+        multi.timeline().last(),
+        Some(TimelineItem::Diagnostic { title, body })
+            if title == "clipboard_image" && body.contains("at most")
+    ));
+}
+
+#[test]
+fn paste_event_only_auto_attaches_media_paths_in_active_main_composer() {
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+
+    assert_eq!(
+        handle_paste_event("/tmp/report.pdf", &mut state),
+        ControllerEffect::AttachPastedPaths {
+            raw_text: "/tmp/report.pdf".to_owned(),
+            paths: vec!["/tmp/report.pdf".to_owned()],
+        }
+    );
+    assert_eq!(state.input_text(), "");
+
+    // Non-media paths and prose fall straight through to plain paste.
+    assert_eq!(
+        handle_paste_event("/tmp/main.rs", &mut state),
+        ControllerEffect::None
+    );
+    assert_eq!(state.input_text(), "/tmp/main.rs");
+
+    // Inside `/attach `, pasting a media path stays text so Enter runs `/attach`.
+    state.clear_input();
+    state.insert_input_str("/attach ");
+    assert_eq!(
+        handle_paste_event("file:///tmp/my%20file.pdf", &mut state),
+        ControllerEffect::None
+    );
+    assert_eq!(state.input_text(), "/attach file:///tmp/my%20file.pdf");
+
+    // Shell mode does not hijack pasted media paths.
+    state.clear_input();
+    state.enter_shell_mode();
+    assert_eq!(
+        handle_paste_event("/tmp/clip.mp4", &mut state),
+        ControllerEffect::None
+    );
+    assert_eq!(state.input_text(), "/tmp/clip.mp4");
+    state.exit_shell_mode();
+
+    // Overlays, permission dock, and history search NEVER trigger auto-attach.
+    state.clear_input();
+    state.open_command_palette();
+    assert_eq!(
+        handle_paste_event("/tmp/report.pdf", &mut state),
+        ControllerEffect::None
+    );
+    assert_eq!(state.input_text(), "");
+    state.close_overlay();
+
+    state.open_permission_review_view(
+        crate::permission_prompt::PermissionReviewView::from_plain_text(
+            "req-paste".to_owned(),
+            "details".to_owned(),
+        ),
+    );
+    assert_eq!(
+        handle_paste_event("/tmp/report.pdf", &mut state),
+        ControllerEffect::None
+    );
+    assert_eq!(state.input_text(), "");
+    state.dismiss_permission_review();
+
+    state.record_input_history("earlier");
+    state.begin_or_older_history_search();
+    assert_eq!(
+        handle_paste_event("/tmp/report.pdf", &mut state),
+        ControllerEffect::None
+    );
+    assert_eq!(
+        state.history_search().map(|s| s.query()),
+        Some("/tmp/report.pdf")
+    );
 }
 
 #[test]

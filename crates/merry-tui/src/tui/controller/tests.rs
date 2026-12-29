@@ -664,3 +664,115 @@ async fn background_task_inspect_dedups_ticks_bumps_on_explicit_and_drops_stale_
         .await
         .expect("tasks drain cleanly");
 }
+
+#[tokio::test]
+async fn pasted_media_paths_attach_existing_files_fallback_on_missing_and_slash_attach_supports_file_uris()
+ {
+    use super::{
+        ControllerCompletion, ControllerEffect, apply_controller_completion, handle_key_action,
+        handle_paste_event, spawn_attach_file, spawn_attach_pasted_paths,
+    };
+    use crate::tui::{keymap::KeyAction, projector::TuiProjector};
+    use tokio::sync::mpsc;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let pdf = temp.path().join("my report.pdf");
+    let mp3 = temp.path().join("voice.mp3");
+    let mp4 = temp.path().join("clip.mp4");
+    std::fs::write(&pdf, b"%PDF-1.4\n").expect("write pdf");
+    std::fs::write(&mp3, b"ID3\x04\0\0\0\0\0\0").expect("write mp3");
+    std::fs::write(&mp4, b"\0\0\0\x18ftypmp42").expect("write mp4");
+
+    let mut state = TuiState::new(
+        temp.path().to_path_buf(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let mut projector = TuiProjector::default();
+    let mut handoff_cancel = None;
+    let (tx, mut rx) = mpsc::channel::<ControllerCompletion>(8);
+    let mut tasks = JoinSet::new();
+
+    // Drag-and-drop / paste of existing PDF, Audio, Video attaches all three chips.
+    let paste = format!("'{}' ./voice.mp3 ./clip.mp4", pdf.display());
+    let effect = handle_paste_event(&paste, &mut state);
+    let ControllerEffect::AttachPastedPaths { raw_text, paths } = effect else {
+        panic!("expected AttachPastedPaths, got {effect:?}");
+    };
+    spawn_attach_pasted_paths(
+        raw_text,
+        paths,
+        state.workspace_root().to_path_buf(),
+        tx.clone(),
+        &mut tasks,
+    );
+    let completion = rx.recv().await.expect("paste completion");
+    assert!(apply_controller_completion(
+        completion,
+        &mut state,
+        &mut projector,
+        &mut handoff_cancel,
+    ));
+    assert_eq!(
+        state.input_text(),
+        "[PDF: my report.pdf] [Audio: voice.mp3] [Video: clip.mp4]"
+    );
+    assert!(state.timeline().is_empty());
+    let submission = state
+        .take_input_for_submit()
+        .expect("media-only draft submits");
+    assert_eq!(submission.images.len(), 3);
+    assert_eq!(submission.images[0].mime_type().as_str(), "application/pdf");
+    assert_eq!(submission.images[1].mime_type().as_str(), "audio/mpeg");
+    assert_eq!(submission.images[2].mime_type().as_str(), "video/mp4");
+
+    // Pasting a non-existent `.pdf` path falls back to inserting raw text with zero diagnostic.
+    let missing_paste = "/nonexistent/merry-missing-file.pdf";
+    let ControllerEffect::AttachPastedPaths { raw_text, paths } =
+        handle_paste_event(missing_paste, &mut state)
+    else {
+        panic!("missing path should still check via AttachPastedPaths");
+    };
+    spawn_attach_pasted_paths(
+        raw_text,
+        paths,
+        state.workspace_root().to_path_buf(),
+        tx.clone(),
+        &mut tasks,
+    );
+    let fallback = rx.recv().await.expect("fallback completion");
+    assert!(apply_controller_completion(
+        fallback,
+        &mut state,
+        &mut projector,
+        &mut handoff_cancel,
+    ));
+    assert_eq!(state.input_text(), missing_paste);
+    assert!(state.timeline().is_empty());
+
+    // `/attach file:///...` with percent-encoded space resolves cleanly end-to-end.
+    state.clear_input();
+    let pdf_uri = format!(
+        "file://{}",
+        pdf.to_string_lossy().replace('\\', "/").replace(' ', "%20")
+    );
+    state.insert_input_str(&format!("/attach {pdf_uri}"));
+    let ControllerEffect::AttachFile(arg) = handle_key_action(KeyAction::Submit, &mut state) else {
+        panic!("expected AttachFile effect from /attach");
+    };
+    spawn_attach_file(arg, state.workspace_root().to_path_buf(), tx, &mut tasks);
+    let attached = rx.recv().await.expect("attach completion");
+    assert!(apply_controller_completion(
+        attached,
+        &mut state,
+        &mut projector,
+        &mut handoff_cancel,
+    ));
+    assert_eq!(state.input_text(), "[PDF: my report.pdf]");
+    assert!(state.timeline().is_empty());
+
+    drain_background_tasks(&mut tasks)
+        .await
+        .expect("tasks drain cleanly");
+}

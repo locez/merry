@@ -623,15 +623,34 @@ pub(crate) fn handle_paste_event(text: &str, state: &mut TuiState) -> Controller
     } else if let Some(dock) = state.permission_dock_mut() {
         dock.insert_paste(text);
         ControllerEffect::None
-    } else {
-        if !state.history_search_paste(text) {
-            state.unfocus_pending_dock();
-            state.insert_input_paste(text);
-        }
+    } else if state.history_search_paste(text) {
         ControllerEffect::None
+    } else {
+        state.unfocus_pending_dock();
+        if !state.is_editing_pending()
+            && !state.is_shell_mode()
+            && !state.is_commenting()
+            && !is_attach_command_draft(state)
+            && let Some(paths) = crate::tui::media_paste::parse_pasted_media_paths(text)
+        {
+            ControllerEffect::AttachPastedPaths {
+                raw_text: text.to_owned(),
+                paths,
+            }
+        } else {
+            state.insert_input_paste(text);
+            ControllerEffect::None
+        }
     };
     state.note_timeline_review_activity();
     effect
+}
+
+fn is_attach_command_draft(state: &TuiState) -> bool {
+    state.plain_input_text().is_some_and(|draft| {
+        let trimmed = draft.trim_start();
+        trimmed.starts_with("/attach ") || trimmed.starts_with("／attach ")
+    })
 }
 
 pub(super) fn pending_edit_commit_to_effect(commit: PendingEditCommit) -> ControllerEffect {
@@ -765,13 +784,19 @@ pub(in crate::tui) fn project_local_effect(effect: &ControllerEffect, state: &mu
 }
 
 pub(crate) fn apply_clipboard_image_completion(
-    result: Result<DraftImage, String>,
+    result: Result<Vec<DraftImage>, String>,
     state: &mut TuiState,
 ) {
-    let result = result.and_then(|image| {
-        state
-            .insert_input_image(image)
-            .map_err(|error| error.to_string())
+    let result = result.and_then(|images| {
+        for (index, image) in images.into_iter().enumerate() {
+            if index > 0 && state.input_image_count() < merry::events::MAX_USER_IMAGES {
+                state.insert_input_paste(" ");
+            }
+            state
+                .insert_input_image(image)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     });
     if let Err(error) = result {
         state.push_timeline_item(crate::tui::state::TimelineItem::Diagnostic {

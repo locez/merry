@@ -335,6 +335,10 @@ impl TuiState {
         self.refresh_completion_menu(false);
     }
 
+    pub(crate) fn input_image_count(&self) -> usize {
+        self.input.image_count()
+    }
+
     pub(crate) fn insert_input_image(
         &mut self,
         image: DraftImage,
