@@ -70,7 +70,9 @@ impl TuiState {
             return;
         }
         let eligibility = self.tip_eligibility();
-        self.tips.ensure_welcome_tip(&self.keymap, eligibility);
+        let has_timeline = !self.timeline.is_empty();
+        self.tips
+            .ensure_welcome_tip(&self.keymap, eligibility, has_timeline);
     }
 
     pub(crate) fn welcome_tip_resolved(&self) -> Option<ResolvedTip> {

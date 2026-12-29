@@ -97,7 +97,7 @@ fn catalog_entries_have_unique_ids_valid_markup_and_strict_width_budgets() {
         );
         let resolved =
             resolve_tip(entry, &keymap, eligibility).expect("tip should resolve with full elig");
-        let extra_macos_option = if cfg!(target_os = "macos") {
+        let alt_key_delta = if cfg!(target_os = "macos") {
             0
         } else if entry.key_action.is_some_and(|a| {
             keymap
@@ -109,16 +109,26 @@ fn catalog_entries_have_unique_ids_valid_markup_and_strict_width_budgets() {
         } else {
             0
         };
+        let full_extra = if entry.full.contains("{key}") {
+            alt_key_delta
+        } else {
+            0
+        };
+        let short_extra = if entry.short.contains("{key}") {
+            alt_key_delta
+        } else {
+            0
+        };
         assert!(
-            resolved.full.display_width + extra_macos_option <= 48,
-            "tip {} full copy too wide ({} + macOS {extra_macos_option} > 48): {:?}",
+            resolved.full.display_width + full_extra <= 48,
+            "tip {} full copy too wide ({} + macOS {full_extra} > 48): {:?}",
             entry.id,
             resolved.full.display_width,
             resolved.full.plain_text()
         );
         assert!(
-            resolved.short.display_width + extra_macos_option <= 28,
-            "tip {} short copy too wide ({} + macOS {extra_macos_option} > 28): {:?}",
+            resolved.short.display_width + short_extra <= 25,
+            "tip {} short copy too wide ({} + macOS {short_extra} > 25): {:?}",
             entry.id,
             resolved.short.display_width,
             resolved.short.plain_text()
@@ -231,6 +241,142 @@ fn deck_shuffle_visits_every_eligible_tip_once_and_avoids_boundary_repeats() {
         first_of_cycle2,
         *cycle1.last().expect("non-empty cycle"),
         "reshuffle must avoid back-to-back repeat across cycle boundary"
+    );
+
+    // Context boost must also avoid repeating `last_shown_index` across a reshuffle boundary.
+    let cmd_details_idx = TIP_CATALOG
+        .iter()
+        .position(|e| e.id == "command-details")
+        .expect("command-details tip");
+    let mut boost_sched = TipSessionState::new_seeded(99);
+    boost_sched.deck = vec![cmd_details_idx];
+    boost_sched.cycle_seen = (0..TIP_CATALOG.len())
+        .filter(|&i| i != cmd_details_idx)
+        .collect();
+    let finish_cmd_ctx = TipContext {
+        has_finished_command: true,
+        ..TipContext::default()
+    };
+    assert_eq!(
+        boost_sched.cycle_now(base, false, &keymap, elig, finish_cmd_ctx),
+        Some(cmd_details_idx),
+        "last item of cycle 1 should be command-details"
+    );
+    let next_after_reshuffle = boost_sched
+        .cycle_now(
+            base + Duration::from_secs(1),
+            false,
+            &keymap,
+            elig,
+            finish_cmd_ctx,
+        )
+        .expect("cycle 2 first tip");
+    assert_ne!(
+        next_after_reshuffle, cmd_details_idx,
+        "context boost must not immediately repeat command-details across a reshuffle boundary"
+    );
+}
+
+#[test]
+fn startup_hydration_and_mid_session_eligibility_include_gated_tips_in_cycle_one() {
+    use crate::config::{ConfiguredProviderKind, provider_tier_spec};
+    use crate::tui::preferences::{ProviderDefaults, TuiPreferences, TuiSettingsDefaults};
+    use std::collections::BTreeMap;
+
+    let mut state = state_with_seed(17);
+    state.set_completion_skills(vec![
+        SkillMetadata::new(
+            "demo-skill",
+            "Demo skill",
+            PathBuf::from("skills/demo/SKILL.md"),
+            PathBuf::from("/skills"),
+        )
+        .unwrap(),
+    ]);
+    let tier_spec = provider_tier_spec(ConfiguredProviderKind::Anthropic, None);
+    let defaults = TuiSettingsDefaults {
+        provider_aliases: vec!["claude".to_owned(), "openai".to_owned()],
+        provider: Some("claude".to_owned()),
+        providers: BTreeMap::from([(
+            "claude".to_owned(),
+            ProviderDefaults {
+                kind: Some(ConfiguredProviderKind::Anthropic),
+                tier_spec: Some(tier_spec),
+                ..ProviderDefaults::default()
+            },
+        )]),
+        ..TuiSettingsDefaults::default()
+    };
+    state.configure_preferences(TuiPreferences::default(), defaults);
+
+    let full_elig = state.tip_eligibility();
+    assert!(full_elig.has_skills && full_elig.has_service_tier && full_elig.has_multiple_providers);
+
+    // Collect the welcome tip + remaining cycle-1 draws; all 3 gated tips must appear in cycle 1.
+    let mut seen_ids = BTreeSet::new();
+    seen_ids.insert(state.welcome_tip_resolved().expect("welcome tip").id);
+    state.push_timeline_item(TimelineItem::User {
+        text: "go".to_owned(),
+    });
+    let total_eligible = (0..TIP_CATALOG.len())
+        .filter(|&i| resolve_tip_index(i, state.keymap(), full_elig).is_some())
+        .count();
+    for _ in 1..total_eligible {
+        assert!(state.cycle_tip_now());
+        seen_ids.insert(state.active_status_tip_resolved().expect("tip").id);
+    }
+    assert_eq!(seen_ids.len(), total_eligible);
+    for gated in ["skills-picker", "service-tier", "multi-provider"] {
+        assert!(
+            seen_ids.contains(gated),
+            "hydrated gated tip {gated} must appear within cycle 1"
+        );
+    }
+}
+
+#[test]
+fn acknowledged_failure_never_miscounts_as_completed_and_handoff_cancel_clears_tip() {
+    let mut state = state_with_seed(23);
+    state.push_timeline_item(TimelineItem::User {
+        text: "turn".to_owned(),
+    });
+    let base = Instant::now();
+
+    // Two completed turns (not yet 3).
+    for i in 0..2u64 {
+        state.set_run_state_at(
+            AgentRunState::RunningModel,
+            base + Duration::from_secs(i * 10),
+        );
+        state.set_run_state_at(
+            AgentRunState::WaitingForInput,
+            base + Duration::from_secs(i * 10 + 1),
+        );
+    }
+    assert!(state.active_status_tip_resolved().is_none());
+
+    // Turn 3 fails, then user activity clears `unseen_turn_outcome` BEFORE `WaitingForInput` arrives.
+    state.set_run_state_at(AgentRunState::RunningModel, base + Duration::from_secs(30));
+    state.record_run_failed("provider_error", "boom");
+    state.acknowledge_turn_outcome();
+    state.set_run_state_at(
+        AgentRunState::WaitingForInput,
+        base + Duration::from_secs(31),
+    );
+    assert!(
+        state.active_status_tip_resolved().is_none(),
+        "failed turn must not miscount as completed after acknowledge_turn_outcome()"
+    );
+
+    // Handoff distillation wait tip must clear on cancel_handoff_distillation().
+    let _gen = state.begin_handoff_distillation();
+    let after_wait = Instant::now() + LONG_WAIT_THRESHOLD + Duration::from_secs(1);
+    assert!(state.on_tip_active_tick_at(after_wait));
+    assert!(state.active_status_tip_resolved().is_some());
+    let _ = state.cancel_handoff_distillation();
+    assert!(
+        state.active_status_tip_resolved().is_none(),
+        "cancel_handoff_distillation must clear active wait tip"
     );
 }
 
@@ -403,18 +549,19 @@ fn status_bar_tips_respect_width_budgets_preserve_chips_and_never_truncate() {
             || status_100.contains(&format!("✦ Tip: {full_plain}")),
         "100-col active should fit short or full tip cleanly:\n{status_100}"
     );
-    assert!(
-        !status_100.contains("Tip:") || !status_100.ends_with('…'),
-        "100-col active must never truncate tip:\n{status_100}"
-    );
 
-    // 80 cols active & 60 cols active/idle: auto-hide cleanly, zero chip eviction.
+    // 80 cols active & 60 cols active/idle: auto-hide cleanly, zero chip eviction, no hit rect.
     for width in [80u16, 60u16] {
         let buf = render_to_buffer(&state, width, 24);
         let status = row_text(&buf, 23);
+        let rects = cockpit_rects(Size::new(width, 24), &state);
         assert!(
             !status.contains("✦ Tip:"),
             "width {width} active must auto-hide status tip:\n{status}"
+        );
+        assert!(
+            status_tip_rect(&state, rects.status).is_none(),
+            "width {width} active must have no clickable tip rect"
         );
         assert!(
             status.contains("[commands]") && status.contains("[stop]"),
@@ -564,7 +711,13 @@ fn slash_tips_commands_settings_toggle_and_click_to_cycle_work_end_to_end() {
         .unwrap(),
     ]);
 
-    // 1. `/tips next` on empty Welcome cycles the welcome tip without polluting timeline.
+    // 1. `/tips next` on empty Welcome cycles the welcome tip without polluting timeline
+    //    and leaves status_tip_rect empty.
+    let size = Size::new(120, 24);
+    assert!(
+        status_tip_rect(&state, cockpit_rects(size, &state).status).is_none(),
+        "empty welcome session must have no clickable status tip rect"
+    );
     let initial_welcome = state.welcome_tip_resolved().expect("initial welcome").id;
     state.insert_input_str("/tips next");
     assert_eq!(slash_input_effect(&mut state), Some(ControllerEffect::None));
@@ -587,12 +740,26 @@ fn slash_tips_commands_settings_toggle_and_click_to_cycle_work_end_to_end() {
     assert!(body.contains("**Navigation**") && body.contains("/skills"));
 
     // 3. `/tips next` on non-empty timeline puts a tip in the status bar, and clicking it cycles!
+    //    Verify exact hit-rect boundaries against the rendered buffer.
     state.insert_input_str("/tips next");
     assert_eq!(slash_input_effect(&mut state), Some(ControllerEffect::None));
-    let before_click = state.active_status_tip_resolved().expect("status tip").id;
-    let size = Size::new(120, 24);
+    let resolved_before = state.active_status_tip_resolved().expect("status tip");
+    let before_click = resolved_before.id;
+    let buf = render_to_buffer(&state, size.width, size.height);
     let rects = cockpit_rects(size, &state);
     let tip_rect = status_tip_rect(&state, rects.status).expect("clickable tip rect");
+    let spark_x = find_in_row(&buf, 23, "✦ Tip:").expect("rendered status tip");
+    let expected_w = u16::try_from(7 + resolved_before.full.display_width).expect("width fits u16");
+    assert_eq!(tip_rect.x, spark_x);
+    assert_eq!(tip_rect.right(), spark_x + expected_w);
+    assert_ne!(
+        pointer_target(&state, size, Position::new(tip_rect.x - 1, tip_rect.y)),
+        PointerTarget::StatusTip
+    );
+    assert_ne!(
+        pointer_target(&state, size, Position::new(tip_rect.right(), tip_rect.y)),
+        PointerTarget::StatusTip
+    );
     let click_pos = Position::new(tip_rect.x + 2, tip_rect.y);
     assert_eq!(
         pointer_target(&state, size, click_pos),
@@ -604,6 +771,11 @@ fn slash_tips_commands_settings_toggle_and_click_to_cycle_work_end_to_end() {
     );
     let after_click = state.active_status_tip_resolved().expect("cycled tip").id;
     assert_ne!(before_click, after_click);
+
+    // Non-empty composer suppresses status tip and removes its hit rect.
+    state.insert_input_str("typing");
+    assert!(status_tip_rect(&state, rects.status).is_none());
+    state.clear_input();
 
     // 4. `/tips off` persists show_tips = Some(false), hides tip, and `/tips next` guides user to `/tips on`.
     state.insert_input_str("/tips off");

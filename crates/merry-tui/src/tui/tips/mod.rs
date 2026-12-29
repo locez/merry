@@ -11,7 +11,10 @@ mod tests;
 
 use crate::tui::keymap::Keymap;
 use catalog::{TIP_CATALOG, TipContext, TipEligibility, resolve_tip_index};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 /// Minimum cooldown between two automatic in-session tips (5 minutes).
 pub(crate) const TIP_COOLDOWN: Duration = Duration::from_secs(300);
@@ -52,13 +55,16 @@ struct ActiveStatusTip {
 pub(crate) struct TipSessionState {
     rng_state: u64,
     deck: Vec<usize>,
+    cycle_seen: BTreeSet<usize>,
     last_shown_index: Option<usize>,
     welcome_tip: Option<usize>,
+    welcome_cycled_by_user: bool,
     active_tip: Option<ActiveStatusTip>,
     last_auto_shown_at: Option<Instant>,
     completed_turns_since_tip: u32,
     last_assistant_delta_at: Option<Instant>,
     wait_tip_triggered_for_run: bool,
+    run_negative_outcome: bool,
 }
 
 impl TipSessionState {
@@ -85,13 +91,16 @@ impl TipSessionState {
         Self {
             rng_state,
             deck: Vec::new(),
+            cycle_seen: BTreeSet::new(),
             last_shown_index: None,
             welcome_tip: None,
+            welcome_cycled_by_user: false,
             active_tip: None,
             last_auto_shown_at: None,
             completed_turns_since_tip: 0,
             last_assistant_delta_at: None,
             wait_tip_triggered_for_run: false,
+            run_negative_outcome: false,
         }
     }
 
@@ -103,8 +112,28 @@ impl TipSessionState {
         self.active_tip.as_ref().map(|tip| tip.tip_index)
     }
 
-    /// Ensures the Welcome screen has an eligible tip ready without touching in-session cooldown.
-    pub(crate) fn ensure_welcome_tip(&mut self, keymap: &Keymap, eligibility: TipEligibility) {
+    /// Ensures the Welcome screen has an eligible tip ready and reconciles the active deck
+    /// when startup hydration or mid-session preference changes expand eligibility/keymap.
+    pub(crate) fn ensure_welcome_tip(
+        &mut self,
+        keymap: &Keymap,
+        eligibility: TipEligibility,
+        has_timeline: bool,
+    ) {
+        let freshly_expanded = self.reconcile_deck(keymap, eligibility);
+        let untouched_welcome = !has_timeline
+            && !self.welcome_cycled_by_user
+            && self.active_tip.is_none()
+            && self.last_auto_shown_at.is_none();
+        if untouched_welcome && freshly_expanded {
+            // Startup hydration just unlocked runtime-gated tips (skills, tier, providers):
+            // reset the untouched initial deck so Welcome and cycle 1 include them cleanly.
+            self.deck.clear();
+            self.cycle_seen.clear();
+            self.last_shown_index = None;
+            self.welcome_tip = self.draw_next_eligible(keymap, eligibility, TipContext::default());
+            return;
+        }
         if self
             .welcome_tip
             .is_some_and(|idx| resolve_tip_index(idx, keymap, eligibility).is_some())
@@ -119,9 +148,30 @@ impl TipSessionState {
         self.active_tip = None;
     }
 
+    /// Marks the active run as failed or cancelled so turn settlement never counts it as completed,
+    /// even if user activity clears `unseen_turn_outcome` before `WaitingForInput` arrives.
+    pub(crate) fn on_negative_outcome(&mut self) {
+        self.run_negative_outcome = true;
+        self.active_tip = None;
+    }
+
+    /// Resets per-run flags when a new active run begins (including queued follow-up turns).
+    pub(crate) fn on_run_started(&mut self) {
+        self.run_negative_outcome = false;
+        self.wait_tip_triggered_for_run = false;
+    }
+
+    /// Clears an active wait tip and per-run wait guard when handoff distillation is cancelled.
+    pub(crate) fn on_handoff_cancelled(&mut self) {
+        self.active_tip = None;
+        self.wait_tip_triggered_for_run = false;
+        self.last_assistant_delta_at = None;
+    }
+
     /// Resets per-run wait state on user submission and clears the active tip once [`MIN_DWELL`] passes.
     pub(crate) fn on_user_submit(&mut self, now: Instant) {
         self.wait_tip_triggered_for_run = false;
+        self.run_negative_outcome = false;
         self.last_assistant_delta_at = None;
         if let Some(active) = self.active_tip.as_mut() {
             if now.saturating_duration_since(active.shown_at) >= MIN_DWELL {
@@ -198,6 +248,8 @@ impl TipSessionState {
     ) -> bool {
         self.wait_tip_triggered_for_run = false;
         self.last_assistant_delta_at = None;
+        let completed_ok = completed_ok && !self.run_negative_outcome;
+        self.run_negative_outcome = false;
         if !completed_ok {
             return self.active_tip.take().is_some();
         }
@@ -247,6 +299,7 @@ impl TipSessionState {
         let next = self.draw_next_eligible(keymap, eligibility, context)?;
         if on_welcome {
             self.welcome_tip = Some(next);
+            self.welcome_cycled_by_user = true;
         } else {
             self.active_tip = Some(ActiveStatusTip {
                 tip_index: next,
@@ -270,9 +323,7 @@ impl TipSessionState {
         eligibility: TipEligibility,
         context: TipContext,
     ) -> Option<usize> {
-        // Drop any stale deck items that became ineligible after keymap/provider changes.
-        self.deck
-            .retain(|&idx| resolve_tip_index(idx, keymap, eligibility).is_some());
+        let _ = self.reconcile_deck(keymap, eligibility);
 
         if self.deck.is_empty() {
             self.refill_deck(keymap, eligibility);
@@ -282,21 +333,43 @@ impl TipSessionState {
         }
 
         // Prefer a context-boosted tip remaining in the current deck without breaking
-        // the non-repeating cycle invariant.
-        let picked = if let Some(pos) = self
-            .deck
-            .iter()
-            .position(|&idx| TIP_CATALOG[idx].matches_context(context))
-        {
+        // the non-repeating cycle or reshuffle-boundary anti-repeat invariants.
+        let picked = if let Some(pos) = self.deck.iter().position(|&idx| {
+            Some(idx) != self.last_shown_index && TIP_CATALOG[idx].matches_context(context)
+        }) {
             self.deck.remove(pos)
         } else {
             self.deck.pop()?
         };
+        self.cycle_seen.insert(picked);
         self.last_shown_index = Some(picked);
         Some(picked)
     }
 
+    /// Prunes newly-ineligible entries and inserts newly-eligible unseen entries into
+    /// an already-started deck at random positions. Returns `true` if any entries were added.
+    fn reconcile_deck(&mut self, keymap: &Keymap, eligibility: TipEligibility) -> bool {
+        self.deck
+            .retain(|&idx| resolve_tip_index(idx, keymap, eligibility).is_some());
+        if self.deck.is_empty() && self.cycle_seen.is_empty() {
+            return false;
+        }
+        let mut added = false;
+        for idx in 0..TIP_CATALOG.len() {
+            if resolve_tip_index(idx, keymap, eligibility).is_some()
+                && !self.cycle_seen.contains(&idx)
+                && !self.deck.contains(&idx)
+            {
+                let pos = (self.next_random_u64() as usize) % (self.deck.len() + 1);
+                self.deck.insert(pos, idx);
+                added = true;
+            }
+        }
+        added
+    }
+
     fn refill_deck(&mut self, keymap: &Keymap, eligibility: TipEligibility) {
+        self.cycle_seen.clear();
         let mut eligible: Vec<usize> = (0..TIP_CATALOG.len())
             .filter(|&idx| resolve_tip_index(idx, keymap, eligibility).is_some())
             .collect();

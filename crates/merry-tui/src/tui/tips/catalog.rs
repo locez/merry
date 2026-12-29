@@ -163,7 +163,7 @@ pub(crate) const TIP_CATALOG: &[TipEntry] = &[
         "jump-latest-reply",
         TipCategory::Navigation,
         "Press `{key}` to jump to the latest reply top",
-        "`{key}` jumps to reply top",
+        "`{key}` latest reply top",
     )
     .with_key(KeyAction::JumpToLatestResponse)
     .with_boost(TipBoost::LongReply),
@@ -354,8 +354,8 @@ impl RenderedTipCopy {
 /// Fully resolved tip with live keymap labels interpolated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedTip {
+    #[cfg(test)]
     pub(crate) id: &'static str,
-    pub(crate) category: TipCategory,
     pub(crate) full: RenderedTipCopy,
     pub(crate) short: RenderedTipCopy,
 }
@@ -376,8 +376,8 @@ pub(crate) fn resolve_tip(
         None => None,
     };
     Some(ResolvedTip {
+        #[cfg(test)]
         id: entry.id,
-        category: entry.category,
         full: render_template(entry.full, key_label.as_deref()),
         short: render_template(entry.short, key_label.as_deref()),
     })
