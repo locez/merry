@@ -14,7 +14,8 @@ use crate::{
     compaction::{
         CompactionCoverageBudget, CompactionPreparation, CompactionReasoningReserve,
         CompactionRequestMode, CompactionRequestProjection, CompactionShape,
-        compaction_model_window, tightened_covered_budget, validate_compaction_model_window,
+        append_mode_compatible_with_compactor, compaction_model_window, tightened_covered_budget,
+        validate_compaction_model_window,
     },
 };
 use merry_llm::ReasoningEffort;
@@ -32,8 +33,11 @@ pub(in crate::runtime) async fn plan_compaction_attempt(
         preparation,
         budget,
         reasoning_effort,
-        CompactionReasoningReserve::INITIAL,
-        ReservePolicy::BestEffort,
+        (
+            CompactionReasoningReserve::INITIAL,
+            ReservePolicy::BestEffort,
+            None,
+        ),
         token,
     )
     .await
@@ -44,20 +48,17 @@ const MAX_COMPACTION_FIT_ATTEMPTS: usize = 3;
 /// Provider calls one truncated compaction may spend before failing: at most one
 /// degraded re-plan on top of the original attempt.
 pub(super) const MAX_COMPACTION_TRUNCATION_REFITS: usize = 1;
-/// Fits one prepared compaction under a specific reasoning reserve.
-///
-/// A request is only returned when the compaction model window can host its input
-/// and the output budget `policy` requires, so the provider is never asked for
-/// output it cannot deliver. Otherwise the covered window shrinks and the planner
-/// re-runs; when no covered window fits, the planner degrades to archiving tool
-/// results, which the caller installs or reports.
+/// Fits one prepared compaction under a specific reasoning reserve and optional forced mode.
 pub(super) async fn fit_compaction_plan(
     inner: &Arc<RuntimeInner>,
     preparation: CompactionPreparation,
     budget: &CompactionRequestBudget,
     reasoning_effort: Option<&ReasoningEffort>,
-    reserve: CompactionReasoningReserve,
-    policy: ReservePolicy,
+    (reserve, policy, initial_mode): (
+        CompactionReasoningReserve,
+        ReservePolicy,
+        Option<CompactionRequestMode>,
+    ),
     token: &CancellationToken,
 ) -> Result<CompactionAttempt, RuntimeError> {
     if token.is_cancelled() {
@@ -84,8 +85,24 @@ pub(super) async fn fit_compaction_plan(
         reasoning_tokens,
         capabilities: provider.capabilities(),
     };
-    let mut mode = CompactionRequestMode::Append;
-    let mut degradation_reason: Option<&'static str> = None;
+    let primary_name = inner
+        .model_config(RuntimeModelRole::Primary)
+        .await
+        .map(|cfg| cfg.provider().name().clone());
+    let start_payload = initial_mode == Some(CompactionRequestMode::Payload)
+        || budget.force_payload_mode
+        || !append_mode_compatible_with_compactor(
+            budget.source.request(),
+            primary_name.as_ref(),
+            provider.name(),
+            provider.capabilities(),
+        );
+    let mut mode = if start_payload {
+        CompactionRequestMode::Payload
+    } else {
+        CompactionRequestMode::Append
+    };
+    let mut degradation_reason = start_payload.then_some("compactor_media_payload_mode");
 
     let mut preparation = preparation;
     // The shape the loop is currently building, which starts at the strategy the
@@ -266,12 +283,13 @@ pub(super) async fn fit_compaction_plan(
             input: Box::new(input),
             request,
             reserve,
+            mode,
         }));
     }
 }
 
 /// Rebuilds the preparation for one shape and coverage.
-async fn rebuild_preparation(
+pub(super) async fn rebuild_preparation(
     inner: &Arc<RuntimeInner>,
     budget: &CompactionRequestBudget,
     shape: CompactionShape,

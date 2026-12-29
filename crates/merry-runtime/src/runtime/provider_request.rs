@@ -210,15 +210,30 @@ pub(super) struct CompactionFixedDynamicTokens {
     pub(super) archive_only: u64,
 }
 
+pub(super) struct FixedDynamicTokenInput<'a> {
+    pub(super) input: &'a StepInput,
+    pub(super) model: &'a ModelName,
+    pub(super) inputs: &'a StepRequestInputs,
+    pub(super) tool_specs: Vec<merry_core::ToolSpec>,
+    pub(super) generation_config: GenerationConfig,
+    pub(super) prompt_profile: &'a PromptProfile,
+    pub(super) progress_commentary: bool,
+    pub(super) resolved_media: Option<&'a ResolvedStepMedia>,
+}
+
 pub(super) fn estimate_compaction_fixed_dynamic_tokens(
-    input: &StepInput,
-    model: &ModelName,
-    inputs: &StepRequestInputs,
-    tool_specs: Vec<merry_core::ToolSpec>,
-    generation_config: GenerationConfig,
-    prompt_profile: &PromptProfile,
-    progress_commentary: bool,
+    params: FixedDynamicTokenInput<'_>,
 ) -> Result<CompactionFixedDynamicTokens, StepRequestCompileError> {
+    let FixedDynamicTokenInput {
+        input,
+        model,
+        inputs,
+        tool_specs,
+        generation_config,
+        prompt_profile,
+        progress_commentary,
+        resolved_media,
+    } = params;
     let replacement_context =
         ContextCompiler::new().compile_without_compacted_checkpoint(&inputs.snapshot)?;
     let replacement_request = compile_step_model_request(StepModelRequestParts {
@@ -230,7 +245,7 @@ pub(super) fn estimate_compaction_fixed_dynamic_tokens(
         tool_specs: tool_specs.clone(),
         generation_config: generation_config.clone(),
         response_format: None,
-        resolved_media: None,
+        resolved_media,
     })?;
     let archive_only_context = ContextCompiler::new().compile(&inputs.snapshot)?;
     let archive_only_request = compile_step_model_request(StepModelRequestParts {
@@ -242,7 +257,7 @@ pub(super) fn estimate_compaction_fixed_dynamic_tokens(
         tool_specs,
         generation_config,
         response_format: None,
-        resolved_media: None,
+        resolved_media,
     })?;
 
     Ok(CompactionFixedDynamicTokens {
@@ -416,33 +431,28 @@ mod tests {
         let input = StepInput::user_text("current input").expect("valid step input");
         let model = ModelName::new("test/model").expect("valid model name");
 
+        let estimate = |inputs: &StepRequestInputs| {
+            estimate_compaction_fixed_dynamic_tokens(FixedDynamicTokenInput {
+                input: &input,
+                model: &model,
+                inputs,
+                tool_specs: Vec::new(),
+                generation_config: GenerationConfig::default(),
+                prompt_profile: &PromptProfile::default(),
+                progress_commentary: false,
+                resolved_media: None,
+            })
+        };
+
         let without_checkpoint = StepRequestInputs::from_session(&session, Vec::new(), true);
-        let baseline = estimate_compaction_fixed_dynamic_tokens(
-            &input,
-            &model,
-            &without_checkpoint,
-            Vec::new(),
-            GenerationConfig::default(),
-            &PromptProfile::default(),
-            false,
-        )
-        .expect("baseline estimate builds");
+        let baseline = estimate(&without_checkpoint).expect("baseline estimate builds");
         assert_eq!(baseline.replacement, baseline.archive_only);
 
         session.set_compacted_checkpoint(
             CompactedCheckpoint::new("checkpoint body ".repeat(200)).expect("valid checkpoint"),
         );
         let with_checkpoint = StepRequestInputs::from_session(&session, Vec::new(), true);
-        let checkpoint_estimates = estimate_compaction_fixed_dynamic_tokens(
-            &input,
-            &model,
-            &with_checkpoint,
-            Vec::new(),
-            GenerationConfig::default(),
-            &PromptProfile::default(),
-            false,
-        )
-        .expect("checkpoint estimates build");
+        let checkpoint_estimates = estimate(&with_checkpoint).expect("checkpoint estimates build");
         assert_eq!(checkpoint_estimates.replacement, baseline.replacement);
         assert!(checkpoint_estimates.archive_only > baseline.archive_only);
 
@@ -455,16 +465,7 @@ mod tests {
             .expect("history turn completes");
         let with_history =
             StepRequestInputs::from_session(&session, session.provider_transcript_snapshot(), true);
-        let history_estimates = estimate_compaction_fixed_dynamic_tokens(
-            &input,
-            &model,
-            &with_history,
-            Vec::new(),
-            GenerationConfig::default(),
-            &PromptProfile::default(),
-            false,
-        )
-        .expect("history estimates build");
+        let history_estimates = estimate(&with_history).expect("history estimates build");
         assert_eq!(history_estimates, checkpoint_estimates);
     }
 
@@ -474,29 +475,23 @@ mod tests {
             SessionState::new(SessionId::new("memory-context-estimate").expect("valid session id"));
         let input = StepInput::user_text("current input").expect("valid step input");
         let model = ModelName::new("test/model").expect("valid model name");
+        let estimate = |inputs: &StepRequestInputs| {
+            estimate_compaction_fixed_dynamic_tokens(FixedDynamicTokenInput {
+                input: &input,
+                model: &model,
+                inputs,
+                tool_specs: Vec::new(),
+                generation_config: GenerationConfig::default(),
+                prompt_profile: &PromptProfile::default(),
+                progress_commentary: false,
+                resolved_media: None,
+            })
+        };
         let without = StepRequestInputs::from_session(&session, Vec::new(), true);
-        let baseline = estimate_compaction_fixed_dynamic_tokens(
-            &input,
-            &model,
-            &without,
-            Vec::new(),
-            GenerationConfig::default(),
-            &PromptProfile::default(),
-            false,
-        )
-        .expect("baseline estimate builds");
+        let baseline = estimate(&without).expect("baseline estimate builds");
         let with_memory = without
             .with_memory_context(Some(Arc::<str>::from("workspace memory index ".repeat(80))));
-        let raised = estimate_compaction_fixed_dynamic_tokens(
-            &input,
-            &model,
-            &with_memory,
-            Vec::new(),
-            GenerationConfig::default(),
-            &PromptProfile::default(),
-            false,
-        )
-        .expect("memory estimate builds");
+        let raised = estimate(&with_memory).expect("memory estimate builds");
 
         assert!(raised.replacement > baseline.replacement);
         assert!(raised.archive_only > baseline.archive_only);

@@ -12,9 +12,8 @@ impl SessionState {
     ) {
         for stored in media {
             let payload = RuntimeJournalPayload::AssistantMediaProduced {
-                media: stored.summary.clone(),
+                media: stored.summary,
             };
-            self.register_media_artifact(stored);
             events.push(self.record_event(payload));
         }
     }

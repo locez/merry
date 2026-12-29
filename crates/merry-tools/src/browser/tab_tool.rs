@@ -10,18 +10,21 @@ use super::{
 use crate::errors::{
     network_domain_permission_required, simple_tool_failed, simple_tool_failed_with_diagnostic,
 };
+use crate::read::image::{
+    MAX_EMBEDDED_IMAGE_DIMENSION, MAX_EMBEDDED_IMAGE_PIXELS, MAX_EMBEDDED_IMAGE_PNG_BYTES,
+    normalize_encoded_image,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use merry_core::PendingToolCall;
 use merry_runtime::{
-    MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PNG_BYTES, RegisteredTool, ToolActionKind,
-    ToolBuildError, ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
-    ToolExecutorFuture, UntrustedFence, UserMediaInput, fence_untrusted_text,
-    normalize_network_domain,
+    RegisteredTool, ToolActionKind, ToolBuildError, ToolExecutionContext, ToolExecutionError,
+    ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture, UntrustedFence, UserMediaInput,
+    fence_untrusted_text, normalize_network_domain,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{future::Future, io::Cursor, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 use url::Url;
 
 /// Registered tool name for interactive CDP browser inspection and actions.
@@ -909,24 +912,20 @@ fn decode_png_screenshot(label: &str, raw_b64: &str) -> Result<UserMediaInput, S
     let bytes = STANDARD
         .decode(raw_b64.trim())
         .map_err(|e| format!("invalid screenshot base64: {e}"))?;
-    let decoded = image::load_from_memory(&bytes)
-        .map_err(|e| format!("invalid screenshot image data: {e}"))?;
-    let w = decoded.width();
-    let h = decoded.height();
-    if w == 0 || h == 0 || w > MAX_USER_IMAGE_DIMENSION || h > MAX_USER_IMAGE_DIMENSION {
-        return Err(format!(
-            "screenshot dimensions {w}x{h} outside allowed bounds"
-        ));
-    }
-    let png_bytes =
-        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() <= MAX_USER_IMAGE_PNG_BYTES {
-            bytes
-        } else {
-            let mut out = Cursor::new(Vec::new());
-            decoded
-                .write_to(&mut out, image::ImageFormat::Png)
-                .map_err(|e| format!("failed normalizing screenshot PNG: {e}"))?;
-            out.into_inner()
-        };
-    UserMediaInput::png(label, png_bytes, w, h).map_err(|e| e.to_string())
+    let normalized = normalize_encoded_image(
+        bytes,
+        MAX_EMBEDDED_IMAGE_PNG_BYTES,
+        MAX_EMBEDDED_IMAGE_DIMENSION,
+        MAX_EMBEDDED_IMAGE_PIXELS,
+        &|| false,
+    )
+    .map_err(|e| match e {
+        crate::errors::BlockingToolError::Cancelled => "screenshot normalization cancelled".into(),
+        crate::errors::BlockingToolError::Domain(d) => d.message,
+    })?;
+    let mut input = UserMediaInput::from_bytes(label, normalized.mime_type, normalized.bytes)
+        .map_err(|e| e.to_string())?;
+    input.width = Some(normalized.width);
+    input.height = Some(normalized.height);
+    Ok(input)
 }

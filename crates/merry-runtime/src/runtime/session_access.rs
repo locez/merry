@@ -109,9 +109,21 @@ impl Runtime {
 
     pub(crate) async fn submit_tool_execution_outcomes_with_active_permit(
         &self,
-        outcomes: Vec<(ToolCallId, crate::ToolExecutionOutcome)>,
+        mut outcomes: Vec<(ToolCallId, crate::ToolExecutionOutcome)>,
         _active_permit: &ActiveStepPermit,
     ) -> Result<Vec<RuntimeJournalEvent>, RuntimeError> {
+        if outcomes.is_empty() {
+            return Err(RuntimeError::BridgeToolResultBatchEmpty {
+                session_id: self.inner.session_id.clone(),
+            });
+        }
+        {
+            let session = self.inner.session.lock().await;
+            session.validate_tool_execution_outcomes(&outcomes)?;
+        }
+        for (_, outcome) in &mut outcomes {
+            crate::media::ingest_tool_result_media(&self.inner, outcome.content_mut()).await?;
+        }
         let events = {
             let mut session = self.inner.session.lock().await;
             session.submit_tool_execution_outcomes(outcomes)?

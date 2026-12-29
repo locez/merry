@@ -527,6 +527,8 @@ impl RecordingScriptedProvider {
             supports_assistant_media: false,
             max_inline_request_bytes: None,
             max_inline_part_bytes: None,
+            max_inline_image_bytes: None,
+            max_media_items_per_request: None,
         };
         let mut capabilities = ModelCapabilities::new(true, true, true, true, None, None)
             .map_err(|e| error::config_message_to_py(e.to_string()))?

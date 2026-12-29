@@ -35,7 +35,7 @@ pub(crate) const MAX_EMBEDDED_IMAGE_DIMENSION: u32 = 2_000;
 /// Maximum total pixel area (1920x1080) for images embedded by `read_file` after downscaling.
 pub(crate) const MAX_EMBEDDED_IMAGE_PIXELS: u64 = 2_073_600;
 /// Maximum raw PNG byte size for images embedded by `read_file` (3 MiB raw ~= 4 MiB base64).
-pub(super) const MAX_EMBEDDED_IMAGE_PNG_BYTES: usize = 3 * 1024 * 1024;
+pub(crate) const MAX_EMBEDDED_IMAGE_PNG_BYTES: usize = 3 * 1024 * 1024;
 /// Floor side length when shrinking oversized PNGs to fit the byte budget.
 const MIN_EMBEDDED_IMAGE_DIMENSION: u32 = 128;
 
@@ -269,19 +269,19 @@ pub(super) fn read_resolved_image(
     .with_media_item(media_input))
 }
 
-pub(super) struct NormalizedImage {
+pub(crate) struct NormalizedImage {
     pub(super) source_format: &'static str,
-    pub(super) mime_type: MimeType,
+    pub(crate) mime_type: MimeType,
     pub(super) source_width: u32,
     pub(super) source_height: u32,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) bytes: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bytes: Vec<u8>,
 }
 
 /// Validates, decodes, and normalizes encoded PNG/JPEG/GIF/WebP bytes into a
 /// structurally complete PNG within the supplied dimension, pixel, and byte budgets.
-pub(super) fn normalize_encoded_image(
+pub(crate) fn normalize_encoded_image(
     bytes: Vec<u8>,
     max_bytes: usize,
     max_side_px: u32,

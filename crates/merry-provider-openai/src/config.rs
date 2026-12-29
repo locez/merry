@@ -27,6 +27,8 @@ const DEFAULT_MEDIA: MediaCapabilities = MediaCapabilities {
     supports_assistant_media: false,
     max_inline_request_bytes: Some(50 * 1024 * 1024),
     max_inline_part_bytes: Some(20 * 1024 * 1024),
+    max_inline_image_bytes: None,
+    max_media_items_per_request: None,
 };
 
 const RESPONSES_TIER_OPTIONS: &[&str] = &[

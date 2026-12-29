@@ -476,3 +476,159 @@ fn dream_condense_with_pruned_offset_keeps_monotonic_external_turn_numbers() {
     // Capturing already-pruned turns 1..=2 returns empty range error cleanly.
     assert!(condense_turn_range_with_offset(&surviving, pruned_external_turns, 1, 2).is_err());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn production_step_media_gc_archive_markdown_journal_delta_and_file_cache() {
+    use crate::media::{DefaultProviderFileCache, MediaBlobStore, ProviderFileCache};
+    use crate::{SessionStore, StepInput};
+    use futures_util::StreamExt;
+    use merry_core::SessionId;
+    use merry_llm::ProviderFileHandle;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = FileSessionStore::new(temp.path());
+    let id = session_id("prod-gc-archive");
+    let cfg = ArchiveConfig::new()
+        .with_max_segments(NonZeroUsize::new(1))
+        .with_export_markdown(true);
+    let comp = compactor_provider(vec![
+        "Summary one with archived media.",
+        "Summary two evicting seg.",
+    ]);
+    let rt = Runtime::builder(id.clone())
+        .session_store(store.clone())
+        .history_retention(HistoryRetention::archive_with(cfg))
+        .model_provider(
+            Arc::new(compactor_provider(vec!["t1", "t2", "t3"])),
+            model_name(),
+        )
+        .model_provider_for_role(
+            RuntimeModelRole::ContextCompaction,
+            Arc::new(comp),
+            named_model("fake/c"),
+        )
+        .open()
+        .await
+        .unwrap();
+    let m1 = UserMessageInput::new("turn 1 media", vec![test_png(0x31)]).unwrap();
+    let _: Vec<_> = rt
+        .step(
+            StepInput::from_user_messages([m1]).unwrap(),
+            StepContext::default(),
+        )
+        .unwrap()
+        .collect()
+        .await;
+    let _: Vec<_> = rt
+        .step(
+            StepInput::user_text("turn 2").unwrap(),
+            StepContext::default(),
+        )
+        .unwrap()
+        .collect()
+        .await;
+    let d1 = rt
+        .media()
+        .ingest(test_png(0x41))
+        .await
+        .unwrap()
+        .artifact_id
+        .unwrap();
+    rt.save_session().await.unwrap();
+    let d2 = rt
+        .media()
+        .ingest(test_png(0x42))
+        .await
+        .unwrap()
+        .artifact_id
+        .unwrap();
+    rt.save_session().await.unwrap();
+    let sdir = store.session_dir(&id);
+    let journal = tokio::fs::read_to_string(sdir.join("journal.jsonl"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            journal.matches(d1.as_str()).count(),
+            journal.matches(d2.as_str()).count(),
+            journal.matches("added_media_artifacts").count()
+        ),
+        (1, 1, 2)
+    );
+
+    rt.compact_context_once(compaction_policy(), StepContext::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let seg1 = tokio::fs::read_to_string(sdir.join("archive/seg_0001.md"))
+        .await
+        .unwrap();
+    assert!(seg1.contains("artifact_id=") && seg1.contains("kind=image"));
+    assert_eq!(count_png_files(&sdir.join("media")).await, 3);
+    let _: Vec<_> = rt
+        .step(
+            StepInput::user_text("turn 3").unwrap(),
+            StepContext::default(),
+        )
+        .unwrap()
+        .collect()
+        .await;
+    rt.compact_context_once(compaction_policy(), StepContext::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count_png_files(&sdir.join("media")).await, 2);
+
+    #[derive(Debug)]
+    struct PutCount(Arc<dyn MediaBlobStore>, Arc<AtomicUsize>);
+    type F<'a, T> = crate::MediaStoreFuture<'a, Result<T, crate::SessionStoreError>>;
+    impl MediaBlobStore for PutCount {
+        fn put_bytes<'a>(
+            &'a self,
+            i: &'a SessionId,
+            k: &'a crate::SessionBlobKey,
+            b: &'a [u8],
+        ) -> F<'a, ()> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.put_bytes(i, k, b)
+        }
+        fn get_bytes<'a>(
+            &'a self,
+            i: &'a SessionId,
+            k: &'a crate::SessionBlobKey,
+        ) -> F<'a, Option<Vec<u8>>> {
+            self.0.get_bytes(i, k)
+        }
+        fn delete<'a>(&'a self, i: &'a SessionId, k: &'a crate::SessionBlobKey) -> F<'a, ()> {
+            self.0.delete(i, k)
+        }
+    }
+    let puts = Arc::new(AtomicUsize::new(0));
+    let cache = DefaultProviderFileCache::new(
+        id,
+        Arc::new(PutCount(store.media_blobs().unwrap(), puts.clone())),
+    );
+    let mk = |fid: &str, exp| ProviderFileHandle {
+        provider_scope: "s".into(),
+        file_id: fid.into(),
+        file_uri: None,
+        mime_type: merry_core::MimeType::new("image/png").unwrap(),
+        byte_len: 8,
+        expires_at_epoch_ms: exp,
+    };
+    for (k, f, e) in [
+        ("exp", "f0", Some(1)),
+        ("l1", "f1", None),
+        ("l2", "f2", None),
+    ] {
+        cache.put(k, mk(f, e)).await.unwrap();
+    }
+    puts.store(0, Ordering::SeqCst);
+    cache
+        .invalidate_many(&[("s".into(), "l1".into()), ("s".into(), "l2".into())])
+        .await
+        .unwrap();
+    assert_eq!(puts.load(Ordering::SeqCst), 1);
+    assert!(cache.get("s", "exp", 2).await.is_none() && cache.get("s", "l1", 2).await.is_none());
+}

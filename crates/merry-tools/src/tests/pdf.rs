@@ -129,18 +129,19 @@ fn read_file_reads_pdf_as_rendered_page_images_and_text_with_page_ranges() {
     assert!(text_content.contains("Page Two Beta"), "{text_content}");
     assert!(!text_content.contains("Page One Alpha"), "{text_content}");
 
-    // Default >10 page PDF attaches raw; text mode still requires `pages`.
+    // Default >10 page PDF attaches raw; text mode reads all pages without an arbitrary 10-page cap.
     assert_eq!(
         read_outcome(&tools, "long.pdf").status(),
         ToolCallResultStatus::Succeeded
     );
     let long_txt = read_pdf("long.pdf", None, Some(PdfReadFormat::Text));
-    assert_failed_json(
-        &long_txt,
-        ERROR_INVALID_ARGUMENTS,
-        Some("long.pdf"),
-        temp.path(),
-    );
+    assert_eq!(long_txt.status(), ToolCallResultStatus::Succeeded);
+    let long_content = json_content(&long_txt)["content"]
+        .as_str()
+        .expect("long pdf text")
+        .to_owned();
+    assert!(long_content.contains("--- Page 1 ---"));
+    assert!(long_content.contains("--- Page 12 ---"));
     let fake = read_outcome(&tools, "fake.pdf");
     assert_failed_json(&fake, ERROR_INVALID_DOCUMENT, Some("fake.pdf"), temp.path());
     let broken = read_pdf("broken.pdf", Some("1"), None);
@@ -150,12 +151,9 @@ fn read_file_reads_pdf_as_rendered_page_images_and_text_with_page_ranges() {
         Some("broken.pdf"),
         temp.path(),
     );
-    assert_eq!(
-        crate::render_pdf_bytes_to_png_pages(&doc_bytes, 2)
-            .unwrap()
-            .len(),
-        2
-    );
+    let (rendered_pages, total_pages) =
+        crate::render_pdf_bytes_to_png_pages(&doc_bytes, 2, None).unwrap();
+    assert_eq!((rendered_pages.len(), total_pages), (2, 3));
     assert_eq!(parse_page_range("1-2,4", 5).expect("range"), vec![0, 1, 3]);
     assert!(parse_page_range("5-2", 5).is_err());
     assert!(parse_page_range("1-25", 30).is_err());

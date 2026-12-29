@@ -131,6 +131,9 @@ impl ReplayedSideState {
         if let Some(media_artifacts) = delta.media_artifacts {
             self.media_artifacts = media_artifacts;
         }
+        if !delta.added_media_artifacts.is_empty() {
+            self.media_artifacts.extend(delta.added_media_artifacts);
+        }
         Ok(())
     }
 }

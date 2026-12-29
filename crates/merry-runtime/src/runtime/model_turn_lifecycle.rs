@@ -20,22 +20,18 @@ pub(super) async fn fail_model_turn(
     turn_id: ModelTurnId,
     diagnostic: merry_core::ErrorInfo,
 ) {
-    {
-        let mut session = inner.session.lock().await;
-        let result = if session.model_turn_status(turn_id) == Some(ModelTurnStatus::InProgress) {
-            session.abort_model_turn(turn_id)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = result {
-            tracing::error!(
-                category = "model_turn_abort",
-                model_turn_id = turn_id.as_u64(),
-                error = %error,
-                "failed to abort model turn before provider failure event"
-            );
-        }
-    }
+    fail_model_turn_with_rollback(inner, sender, token, turn_id, diagnostic, false).await;
+}
+
+pub(super) async fn fail_model_turn_with_rollback(
+    inner: &RuntimeInner,
+    sender: &mpsc::Sender<RuntimeJournalEventBatch>,
+    token: &CancellationToken,
+    turn_id: ModelTurnId,
+    diagnostic: merry_core::ErrorInfo,
+    rollback: bool,
+) {
+    close_in_progress_turn(inner, turn_id, rollback).await;
     trace_provider_step_failed(&diagnostic);
     let _ = send_failed_event(inner, sender, token, diagnostic).await;
 }
@@ -45,24 +41,29 @@ pub(super) async fn cancel_model_turn(
     sender: &mpsc::Sender<RuntimeJournalEventBatch>,
     turn_id: ModelTurnId,
 ) {
-    {
-        let mut session = inner.session.lock().await;
-        let result = if session.model_turn_status(turn_id) == Some(ModelTurnStatus::InProgress) {
-            session.abort_model_turn(turn_id)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = result {
-            tracing::error!(
-                category = "model_turn_abort",
-                model_turn_id = turn_id.as_u64(),
-                error = %error,
-                "failed to abort model turn before provider cancellation event"
-            );
-        }
-    }
+    close_in_progress_turn(inner, turn_id, false).await;
     trace_provider_step_cancelled();
     let _ = send_cancelled_event(inner, sender).await;
+}
+
+async fn close_in_progress_turn(inner: &RuntimeInner, turn_id: ModelTurnId, rollback: bool) {
+    let mut session = inner.session.lock().await;
+    if session.model_turn_status(turn_id) != Some(ModelTurnStatus::InProgress) {
+        return;
+    }
+    let result = if rollback {
+        session.rollback_in_progress_model_turn(turn_id)
+    } else {
+        session.abort_model_turn(turn_id)
+    };
+    if let Err(error) = result {
+        tracing::error!(
+            category = "model_turn_abort",
+            model_turn_id = turn_id.as_u64(),
+            error = %error,
+            "failed to close model turn before terminal event"
+        );
+    }
 }
 
 /// Ensures task abortion cannot strand a turn before async cancellation code runs.

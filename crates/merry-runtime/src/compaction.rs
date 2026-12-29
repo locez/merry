@@ -95,7 +95,8 @@ pub(crate) use policy::CitationCompactionInputPolicy;
 pub use policy::{CitationCompactionPolicy, ResolvedCitationCompactionBudget};
 pub(crate) use request::{
     CompactionRequestMode, CompactionRequestProjection, CompactionRequestSource,
-    compile_citation_compaction_model_request,
+    append_mode_compatible_with_compactor, compile_citation_compaction_model_request,
+    request_has_media,
 };
 pub(crate) use summary::{
     citation_compaction_tail_directive_with_prompt, format_compact_summary, format_continuation,

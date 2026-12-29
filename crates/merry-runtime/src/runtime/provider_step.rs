@@ -8,7 +8,9 @@ use super::journal_emission::{
     trace_provider_step_cancelled, trace_provider_step_failed,
 };
 use super::model_output::{diagnostic_from_model_error, is_cancelled_model_error};
-use super::model_turn_lifecycle::{InProgressModelTurnGuard, cancel_model_turn, fail_model_turn};
+use super::model_turn_lifecycle::{
+    InProgressModelTurnGuard, cancel_model_turn, fail_model_turn, fail_model_turn_with_rollback,
+};
 use super::provider_request::{
     compile_step_request_from_inputs, estimate_first_step_ephemeral_tokens,
     request_context_budget_with_threshold, step_request_compile_diagnostic,
@@ -22,9 +24,9 @@ use super::{DIAGNOSTIC_TOOL_CALL_RESULT_REQUIRED, RuntimeInner, diagnostic_from_
 use crate::{
     CheckpointDecision, StoredMediaRef,
     events::{ActiveStepPermit, RuntimeJournalEventBatch, RuntimeRateUpdateSender},
-    media::{ingest_user_messages, resolve_step_media},
+    media::{ingest_user_messages, resolve_step_media, transcript_item_media},
     model_config::ModelProviderConfig,
-    step::StepInput,
+    step::{ResolvedStepMedia, StepInput},
 };
 use merry_llm::{GenerationConfig, ModelFileStore, ModelStreamContext, ProviderErrorKind};
 use std::sync::Arc;
@@ -205,20 +207,21 @@ pub(super) async fn run_provider_step(
         file_store: file_store.as_ref(),
         token,
     };
-    let (mut request, mut used_provider_files) = match req_ctx.compile(&request_inputs).await {
-        Ok(res) => {
-            tracing::debug!(
-                category = "model_request_compiled",
-                "runtime model request compiled"
-            );
-            res
-        }
-        Err(diagnostic) => {
-            trace_provider_step_failed(&diagnostic);
-            let _ = send_failed_event(inner, sender, token, diagnostic).await;
-            return;
-        }
-    };
+    let (mut request, mut resolved_media, mut used_provider_files) =
+        match req_ctx.compile(&request_inputs, false).await {
+            Ok(res) => {
+                tracing::debug!(
+                    category = "model_request_compiled",
+                    "runtime model request compiled"
+                );
+                res
+            }
+            Err(diagnostic) => {
+                trace_provider_step_failed(&diagnostic);
+                let _ = send_failed_event(inner, sender, token, diagnostic).await;
+                return;
+            }
+        };
 
     // Read the compaction policy once for this step instead of re-locking per
     // compaction attempt.
@@ -299,6 +302,7 @@ pub(super) async fn run_provider_step(
                     generation_config: generation_config.clone(),
                     primary_model: provider_config.model(),
                     request: &request,
+                    resolved_media: &resolved_media,
                 },
             )
             .await;
@@ -328,14 +332,15 @@ pub(super) async fn run_provider_step(
                     return;
                 }
             };
-            (request, used_provider_files) = match req_ctx.compile(&request_inputs).await {
-                Ok(res) => res,
-                Err(diagnostic) => {
-                    trace_provider_step_failed(&diagnostic);
-                    let _ = send_failed_event(inner, sender, token, diagnostic).await;
-                    return;
-                }
-            };
+            (request, resolved_media, used_provider_files) =
+                match req_ctx.compile(&request_inputs, false).await {
+                    Ok(res) => res,
+                    Err(diagnostic) => {
+                        trace_provider_step_failed(&diagnostic);
+                        let _ = send_failed_event(inner, sender, token, diagnostic).await;
+                        return;
+                    }
+                };
             token_estimate_scale = inner
                 .session
                 .lock()
@@ -462,6 +467,10 @@ pub(super) async fn run_provider_step(
         super::session_topic::schedule(inner).await;
     }
 
+    let has_historical_media = request_inputs
+        .transcript
+        .iter()
+        .any(|item| !transcript_item_media(item).is_empty());
     for attempt in 0..2 {
         let allow_404_retry = attempt == 0 && !used_provider_files.is_empty();
         let stream_context = ModelStreamContext::new(token.clone())
@@ -495,7 +504,7 @@ pub(super) async fn run_provider_step(
             return;
         };
 
-        let retry_404 = match stream_result {
+        let retry_error = match stream_result {
             Ok(stream) => {
                 consume::consume_model_stream(
                     inner,
@@ -514,33 +523,50 @@ pub(super) async fn run_provider_step(
                 )
                 .await
             }
-            Err(error) if allow_404_retry && error.kind() == ProviderErrorKind::FileNotFound => {
-                true
+            Err(error) => Some(error),
+        };
+        let Some(error) = retry_error else {
+            return;
+        };
+        let kind = error.kind();
+        let retry_demote =
+            kind == ProviderErrorKind::PayloadTooLarge && attempt == 0 && has_historical_media;
+        if (allow_404_retry && kind == ProviderErrorKind::FileNotFound) || retry_demote {
+            if !retry_demote {
+                let _ = inner
+                    .media
+                    .file_cache
+                    .invalidate_many(&used_provider_files)
+                    .await;
+                used_provider_files.clear();
             }
-            Err(error) => {
-                if is_cancelled_model_error(&error) {
-                    cancel_model_turn(inner, sender, turn_id).await;
+            match req_ctx.compile(&request_inputs, retry_demote).await {
+                Ok((req, _, used)) => {
+                    (request, used_provider_files) = (req, used);
+                    continue;
+                }
+                Err(diag) => {
+                    fail_model_turn_with_rollback(
+                        inner,
+                        sender,
+                        token,
+                        turn_id,
+                        diag,
+                        retry_demote,
+                    )
+                    .await;
                     return;
                 }
-                let diagnostic = diagnostic_from_model_error(error);
-                fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
-                return;
             }
-        };
-
-        if !retry_404 {
-            return;
         }
-        for (scope, sha) in used_provider_files.drain(..) {
-            let _ = inner.media.file_cache.invalidate(&scope, &sha).await;
+        if is_cancelled_model_error(&error) {
+            cancel_model_turn(inner, sender, turn_id).await;
+        } else {
+            let rollback = kind == ProviderErrorKind::PayloadTooLarge;
+            let diag = diagnostic_from_model_error(error);
+            fail_model_turn_with_rollback(inner, sender, token, turn_id, diag, rollback).await;
         }
-        (request, used_provider_files) = match req_ctx.compile(&request_inputs).await {
-            Ok(res) => res,
-            Err(diagnostic) => {
-                fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
-                return;
-            }
-        };
+        return;
     }
 }
 
@@ -561,7 +587,15 @@ impl StepReqCtx<'_> {
     async fn compile(
         &self,
         inputs: &super::provider_request::StepRequestInputs,
-    ) -> Result<(merry_llm::ModelRequest, Vec<(String, String)>), merry_core::ErrorInfo> {
+        demote_historical: bool,
+    ) -> Result<
+        (
+            merry_llm::ModelRequest,
+            ResolvedStepMedia,
+            Vec<(String, String)>,
+        ),
+        merry_core::ErrorInfo,
+    > {
         let (resolved, used) = resolve_step_media(
             self.inner,
             &inputs.transcript,
@@ -569,6 +603,7 @@ impl StepReqCtx<'_> {
             self.caps,
             self.file_store,
             self.token,
+            demote_historical,
         )
         .await
         .map_err(|e| diagnostic_from_text("media_resolve", e.to_string()))?;
@@ -583,6 +618,6 @@ impl StepReqCtx<'_> {
             Some(&resolved),
         )
         .map_err(|e| step_request_compile_diagnostic(&e))?;
-        Ok((request, used))
+        Ok((request, resolved, used))
     }
 }

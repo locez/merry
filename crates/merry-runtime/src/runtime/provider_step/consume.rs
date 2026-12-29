@@ -37,13 +37,14 @@ pub(super) struct ModelStreamRun {
     pub(super) allow_file_not_found_retry: bool,
 }
 
+/// Returns `Some(error)` when a retryable/rollbackable error occurred before any output streamed.
 pub(super) async fn consume_model_stream(
     inner: &RuntimeInner,
     sender: &mpsc::Sender<RuntimeJournalEventBatch>,
     rate_sender: &RuntimeRateUpdateSender,
     token: &CancellationToken,
     run: ModelStreamRun,
-) -> bool {
+) -> Option<merry_llm::ModelError> {
     let ModelStreamRun {
         mut stream,
         mut retry_event_receiver,
@@ -83,7 +84,7 @@ pub(super) async fn consume_model_stream(
             }
             ModelStreamPoll::Cancelled => {
                 cancel_model_turn(inner, sender, turn_id).await;
-                return false;
+                return None;
             }
         };
 
@@ -97,7 +98,7 @@ pub(super) async fn consume_model_stream(
                 };
                 if !send_model_output_rate_event(inner, rate_sender, token, rate, delivery).await {
                     cancel_model_turn(inner, sender, turn_id).await;
-                    return false;
+                    return None;
                 }
             }
             Some(Ok(ModelEvent::Started)) => {
@@ -123,7 +124,7 @@ pub(super) async fn consume_model_stream(
                 });
                 if !sent.await {
                     cancel_model_turn(inner, sender, turn_id).await;
-                    return false;
+                    return None;
                 }
             }
             Some(Ok(ModelEvent::OutputMedia { media })) => {
@@ -141,7 +142,7 @@ pub(super) async fn consume_model_stream(
                     .await
                 {
                     cancel_model_turn(inner, sender, turn_id).await;
-                    return false;
+                    return None;
                 }
                 tracing::debug!(
                     category = "completed",
@@ -164,11 +165,11 @@ pub(super) async fn consume_model_stream(
                         Ok(true) => {}
                         Ok(false) => {
                             cancel_model_turn(inner, sender, turn_id).await;
-                            return false;
+                            return None;
                         }
                         Err(diagnostic) => {
                             fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
-                            return false;
+                            return None;
                         }
                     }
                 }
@@ -186,7 +187,7 @@ pub(super) async fn consume_model_stream(
                                 "model requested a tool call before completing with text output",
                             );
                             fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
-                            return false;
+                            return None;
                         }
 
                         let mut non_media = response
@@ -214,7 +215,7 @@ pub(super) async fn consume_model_stream(
                                 let diagnostic =
                                     diagnostic_from_text("model_output_unsupported", message);
                                 fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
-                                return false;
+                                return None;
                             }
                         };
 
@@ -233,7 +234,7 @@ pub(super) async fn consume_model_stream(
                         {
                             cancel_model_turn(inner, sender, turn_id).await;
                         }
-                        return false;
+                        return None;
                     }
                     FinishReason::ToolCalls => {
                         match pending_tool_calls_from_outputs(
@@ -256,7 +257,7 @@ pub(super) async fn consume_model_stream(
                                     );
                                     fail_model_turn(inner, sender, token, turn_id, diagnostic)
                                         .await;
-                                    return false;
+                                    return None;
                                 }
                                 streamed_media.extend(
                                     response.output_media().skip(streamed_media.len()).cloned(),
@@ -284,7 +285,7 @@ pub(super) async fn consume_model_stream(
                                 fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
                             }
                         }
-                        return false;
+                        return None;
                     }
                     FinishReason::Length | FinishReason::Blocked | FinishReason::Error => {
                         let (code, msg) = match response.finish_reason() {
@@ -303,11 +304,11 @@ pub(super) async fn consume_model_stream(
                         };
                         let diagnostic = diagnostic_from_text(code, msg);
                         fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
-                        return false;
+                        return None;
                     }
                     FinishReason::Cancelled => {
                         cancel_model_turn(inner, sender, turn_id).await;
-                        return false;
+                        return None;
                     }
                 }
             }
@@ -322,7 +323,7 @@ pub(super) async fn consume_model_stream(
                     Ok(()) => {}
                     Err(diagnostic) => {
                         fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
-                        return false;
+                        return None;
                     }
                 }
             }
@@ -333,23 +334,25 @@ pub(super) async fn consume_model_stream(
                     error_kind = ?error_kind,
                     "runtime model stream event received"
                 );
-                if allow_file_not_found_retry
-                    && error_kind == merry_llm::ProviderErrorKind::FileNotFound
-                    && commentary_text.is_empty()
+                let no_output = commentary_text.is_empty()
                     && streamed_tool_calls.is_empty()
                     && streamed_media.is_empty()
-                    && !saw_reasoning
+                    && !saw_reasoning;
+                if no_output
+                    && (error_kind == merry_llm::ProviderErrorKind::PayloadTooLarge
+                        || (allow_file_not_found_retry
+                            && error_kind == merry_llm::ProviderErrorKind::FileNotFound))
                 {
-                    return true;
+                    return Some(error);
                 }
                 if is_cancelled_model_error(&error) {
                     cancel_model_turn(inner, sender, turn_id).await;
-                    return false;
+                    return None;
                 }
 
                 let diagnostic = diagnostic_from_model_error(error);
                 fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
-                return false;
+                return None;
             }
             None => {
                 tracing::debug!(category = "eof", "runtime model stream ended");
@@ -358,7 +361,7 @@ pub(super) async fn consume_model_stream(
                     "model stream ended before completion",
                 );
                 fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
-                return false;
+                return None;
             }
         }
     }

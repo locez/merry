@@ -3,7 +3,7 @@ use image::{
     AnimationDecoder, DynamicImage, GenericImageView, ImageFormat, ImageReader, RgbaImage,
 };
 use merry::coding::RuntimeError;
-use merry::events::{MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PIXELS, MAX_USER_IMAGE_PNG_BYTES};
+use merry::events::{MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PIXELS};
 use merry::media::MimeType;
 use std::{
     fs::File,
@@ -350,6 +350,18 @@ fn normalize_file_candidate(path: &Path) -> Result<ClipboardImage, ClipboardImag
     normalize_encoded_image(&bytes)
 }
 
+const MAX_CLIPBOARD_EMBEDDED_DIMENSION: u32 = 2_000;
+const MAX_CLIPBOARD_EMBEDDED_PIXELS: u64 = 2_073_600;
+const MAX_CLIPBOARD_EMBEDDED_BYTES: usize = 3 * 1024 * 1024;
+const MIN_CLIPBOARD_IMAGE_DIMENSION: u32 = 128;
+
+fn fits_embedded(w: u32, h: u32, len: usize) -> bool {
+    w <= MAX_CLIPBOARD_EMBEDDED_DIMENSION
+        && h <= MAX_CLIPBOARD_EMBEDDED_DIMENSION
+        && u64::from(w) * u64::from(h) <= MAX_CLIPBOARD_EMBEDDED_PIXELS
+        && len <= MAX_CLIPBOARD_EMBEDDED_BYTES
+}
+
 fn normalize_encoded_image(bytes: &[u8]) -> Result<ClipboardImage, ClipboardImageError> {
     if bytes.len() > MAX_CLIPBOARD_IMAGE_SOURCE_BYTES {
         return Err(ClipboardImageError::Limit(
@@ -369,7 +381,7 @@ fn normalize_encoded_image(bytes: &[u8]) -> Result<ClipboardImage, ClipboardImag
         .into_dimensions()
         .map_err(|error| ClipboardImageError::Decode(error.to_string()))?;
     validate_dimensions(dimensions.0, dimensions.1)?;
-
+    let within_embedded = fits_embedded(dimensions.0, dimensions.1, bytes.len());
     if format == ImageFormat::Gif {
         let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
             .map_err(|error| ClipboardImageError::Decode(error.to_string()))?;
@@ -379,11 +391,11 @@ fn normalize_encoded_image(bytes: &[u8]) -> Result<ClipboardImage, ClipboardImag
             .transpose()
             .map_err(|error| ClipboardImageError::Decode(error.to_string()))?
             .ok_or_else(|| ClipboardImageError::Decode("GIF contains no frames".to_owned()))?;
-        if frames.next().is_some() || bytes.len() > MAX_USER_IMAGE_PNG_BYTES {
+        if frames.next().is_some() || !within_embedded {
             return normalize_dynamic_image(DynamicImage::ImageRgba8(first.into_buffer()));
         }
     }
-    if bytes.len() <= MAX_USER_IMAGE_PNG_BYTES {
+    if within_embedded {
         return Ok(ClipboardImage {
             mime_type: MimeType::new(mime).expect("static mime"),
             bytes: Arc::from(bytes),
@@ -425,20 +437,41 @@ fn normalize_rgba(
 }
 
 fn normalize_dynamic_image(image: DynamicImage) -> Result<ClipboardImage, ClipboardImageError> {
-    let (width, height) = image.dimensions();
-    validate_dimensions(width, height)?;
-    let mut png_bytes = Cursor::new(Vec::new());
-    image
-        .write_to(&mut png_bytes, ImageFormat::Png)
-        .map_err(|error| ClipboardImageError::Encode(error.to_string()))?;
-    let png_bytes = png_bytes.into_inner();
-    validate_encoded_png_size(png_bytes.len())?;
-    Ok(ClipboardImage {
-        mime_type: MimeType::new("image/png").expect("static png mime"),
-        bytes: png_bytes.into(),
-        width,
-        height,
-    })
+    let (orig_w, orig_h) = image.dimensions();
+    validate_dimensions(orig_w, orig_h)?;
+    let orig_max = orig_w.max(orig_h);
+    let mut max_side = MAX_CLIPBOARD_EMBEDDED_DIMENSION.min(orig_max);
+    let orig_px = u64::from(orig_w) * u64::from(orig_h);
+    if orig_px > MAX_CLIPBOARD_EMBEDDED_PIXELS {
+        let scale = (MAX_CLIPBOARD_EMBEDDED_PIXELS as f64 / orig_px as f64).sqrt();
+        max_side = max_side.min(((f64::from(orig_max) * scale).floor() as u32).max(1));
+    }
+    loop {
+        let resized;
+        let cur = if max_side < orig_max {
+            resized = image.resize(max_side, max_side, image::imageops::FilterType::Lanczos3);
+            &resized
+        } else {
+            &image
+        };
+        let (width, height) = cur.dimensions();
+        let mut buf = Cursor::new(Vec::new());
+        cur.write_to(&mut buf, ImageFormat::Png)
+            .map_err(|error| ClipboardImageError::Encode(error.to_string()))?;
+        let png = buf.into_inner();
+        if fits_embedded(width, height, png.len()) {
+            return Ok(ClipboardImage {
+                mime_type: MimeType::new("image/png").expect("static png mime"),
+                bytes: png.into(),
+                width,
+                height,
+            });
+        }
+        if max_side <= MIN_CLIPBOARD_IMAGE_DIMENSION {
+            validate_encoded_png_size(png.len())?;
+        }
+        max_side = (max_side * 3 / 4).max(MIN_CLIPBOARD_IMAGE_DIMENSION);
+    }
 }
 
 fn validate_dimensions(width: u32, height: u32) -> Result<(), ClipboardImageError> {
@@ -463,10 +496,10 @@ fn validate_dimensions(width: u32, height: u32) -> Result<(), ClipboardImageErro
 }
 
 fn validate_encoded_png_size(size: usize) -> Result<(), ClipboardImageError> {
-    (size <= MAX_USER_IMAGE_PNG_BYTES)
+    (size <= MAX_CLIPBOARD_EMBEDDED_BYTES)
         .then_some(())
         .ok_or(ClipboardImageError::Limit(
-            "normalized PNG must be at most 10 MiB",
+            "normalized PNG must be at most 3 MiB",
         ))
 }
 
@@ -551,6 +584,13 @@ mod tests {
 
         assert_eq!(decoded.as_raw(), &rgba);
         assert!(normalize_rgba(2, 1, &rgba[..7]).is_err());
+
+        // Oversized 3000x1500 RGBA downscales within 2000px / 2.07 Mpx / 3 MiB PNG cap.
+        let large = normalize_rgba(3_000, 1_500, &vec![42u8; 3_000 * 1_500 * 4])
+            .expect("large RGBA downscales");
+        assert!(large.width() <= 2_000 && large.height() <= 2_000);
+        assert!(u64::from(large.width()) * u64::from(large.height()) <= 2_073_600);
+        assert!(large.bytes().len() <= 3 * 1024 * 1024);
     }
 
     #[test]

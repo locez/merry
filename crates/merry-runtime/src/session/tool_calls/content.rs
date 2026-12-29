@@ -15,11 +15,13 @@ impl SessionState {
         if let Some(model) = content.model() {
             self.validate_tool_output(call_id, model)?;
         }
-        let (full, model, media_inputs, artifacts) = content.into_parts();
-        let media = media_inputs
-            .iter()
-            .map(|m| StoredMediaRef::from_user_media_sync(m, &self.media_artifacts))
-            .collect::<Result<Vec<_>, _>>()?;
+        let (full, model, media_inputs, mut media, artifacts) = content.into_parts();
+        for item in &media_inputs {
+            media.push(StoredMediaRef::from_user_media_sync(
+                item,
+                &self.media_artifacts,
+            )?);
+        }
         Ok(ToolResultPayload::new(full, model, media, artifacts))
     }
 

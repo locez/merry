@@ -35,6 +35,12 @@ impl AnthropicFileStore {
         if cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
+        if req.byte_len > 500 * 1024 * 1024 {
+            return Err(ModelError::provider(
+                ProviderErrorKind::PayloadTooLarge,
+                "file exceeds 500 MiB limit",
+            ));
+        }
         let c = &self.0;
         let url = anthropic_endpoint_url(c.base_url(), "files")
             .map_err(|e| AnthropicProviderError::invalid_config(format!("files url: {e}")))?;
@@ -192,8 +198,13 @@ mod tests {
         assert!(cfg.files_api_enabled() && !m.input_modalities.pdf);
         assert!(cfg.capabilities().supports_structured_output());
         assert_eq!(
-            (m.max_inline_part_bytes, m.max_inline_request_bytes),
-            (Some(5 << 20), Some(32 << 20))
+            (
+                m.max_inline_image_bytes,
+                m.max_inline_part_bytes,
+                m.max_inline_request_bytes,
+                m.max_media_items_per_request,
+            ),
+            (Some(5 << 20), Some(32 << 20), Some(32 << 20), Some(100))
         );
         assert!(
             AnthropicProvider::new(cfg.clone().with_files_api_enabled(false))
@@ -248,6 +259,21 @@ mod tests {
         merge_anthropic_beta(&mut hdrs, "files-api-2025-04-14");
         merge_anthropic_beta(&mut hdrs, "files-api-2025-04-14");
         assert_eq!(hdrs[0].value, "files-api-2025-04-14");
+        // Client-side fail-fast rejects >500 MiB before network upload.
+        let over = store
+            .upload_file(
+                UpReq {
+                    mime_type: MimeType::new("application/pdf").unwrap(),
+                    filename: None,
+                    byte_len: 500 * 1024 * 1024 + 1,
+                    sha256: "e".repeat(64),
+                    source: Src::Bytes(std::sync::Arc::from(b"%PDF".as_slice())),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(over.kind(), ProviderErrorKind::PayloadTooLarge);
         srv.abort();
     }
 }

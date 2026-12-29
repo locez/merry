@@ -4,8 +4,8 @@ use crate::{
     permission::PermissionReviewContextEntry,
     token_estimate::{BYTES_PER_TOKEN, estimate_stored_media_tokens, estimate_text_tokens},
 };
-use merry_core::{PendingToolCall, ToolCallResult, ToolOutput, ToolOutputKind};
-use std::{borrow::Cow, collections::BTreeSet};
+use merry_core::{MediaSummary, PendingToolCall, ToolCallResult, ToolOutput, ToolOutputKind};
+use std::{borrow::Cow, collections::BTreeSet, fmt::Write};
 
 use super::transcript::{
     ToolCallPromptProjection, ToolResultPromptProjection, collapsed_tool_result_notice_json,
@@ -357,17 +357,35 @@ fn compaction_tool_result_text<'a>(
     }
 }
 
+pub(crate) fn format_media_descriptor(s: &MediaSummary) -> String {
+    let mut out = String::new();
+    if let Some(id) = &s.artifact_id {
+        let _ = write!(out, "artifact_id={id} ");
+    }
+    let _ = write!(out, "kind={} label={}", s.kind.as_str(), s.label);
+    if let Some(f) = s.filename.as_deref().filter(|f| *f != s.label) {
+        let _ = write!(out, " filename={f}");
+    }
+    let _ = write!(out, " mime={} bytes={}", s.mime_type, s.byte_len);
+    if let (Some(w), Some(h)) = (s.width, s.height) {
+        let _ = write!(out, " dims={w}x{h}");
+    }
+    if let Some(p) = s.page_count {
+        let _ = write!(out, " pages={p}");
+    }
+    if let Some(ms) = s.duration_ms {
+        let _ = write!(out, " duration_ms={ms}");
+    }
+    out
+}
+
 pub(crate) fn append_media_placeholders(text: &str, media: &[StoredMediaRef]) -> String {
     if media.is_empty() {
         return text.to_owned();
     }
     let mut out = text.to_owned();
     for m in media {
-        let s = &m.summary;
-        out.push_str(&format!(
-            "\n[attached media: {} ({}, {} bytes)]",
-            s.label, s.mime_type, s.byte_len
-        ));
+        let _ = write!(out, "\n[media {}]", format_media_descriptor(&m.summary));
     }
     out
 }

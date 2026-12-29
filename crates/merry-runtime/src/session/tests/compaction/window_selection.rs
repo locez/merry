@@ -421,7 +421,7 @@ fn assistant_media_contributes_to_compaction_tokens_and_payload() {
     let tokens = item.projected_token_estimate(&Default::default()).unwrap();
     assert!(tokens > 0 && tokens == crate::token_estimate::estimate_stored_media_tokens(&media));
     let turn = serde_json::to_string(&item.to_compaction_turn_item("a1").unwrap()).unwrap();
-    assert!(turn.contains("[attached media: gen.png"));
+    assert!(turn.contains("[media ") && turn.contains("label=gen.png"));
     let t_with = item.compaction_payload_token_estimate().unwrap();
     let t_empty = empty.compaction_payload_token_estimate().unwrap();
     assert!(t_with > t_empty);

@@ -10,8 +10,8 @@ use merry_core::{
     media::{is_valid_sha256, validate_media_magic_bytes},
 };
 use merry_llm::{
-    MediaCapabilities, ModelFileStore, ModelMedia, ModelMediaSource, ProviderFileHandle,
-    ProviderFileUploadRequest, ProviderFileUploadSource, sha256_hex,
+    MediaCapabilities, ModelError, ModelFileStore, ModelMedia, ModelMediaSource, ProviderErrorKind,
+    ProviderFileHandle, ProviderFileUploadRequest, ProviderFileUploadSource, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -215,13 +215,25 @@ pub(crate) fn default_media_blob_store(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdaptedMedia {
     Deliver(Vec<ModelMedia>),
-    DemoteToArtifact { note: String },
+    DeliverWithNote {
+        media: Vec<ModelMedia>,
+        note: String,
+    },
+    DemoteToArtifact {
+        note: String,
+    },
 }
 
 /// On-demand byte/path loader passed into [`MediaProcessor::adapt_for_model`].
 pub trait MediaBytesLoader: Send + Sync {
     fn load_bytes<'a>(&'a self, m: &'a StoredMediaRef) -> Fut<'a, MRes<Arc<[u8]>>>;
     fn local_path(&self, m: &StoredMediaRef) -> Option<PathBuf>;
+    fn get_cache_bytes<'a>(&'a self, _key: &'a str) -> Fut<'a, MRes<Option<Vec<u8>>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn put_cache_bytes<'a>(&'a self, _key: &'a str, _bytes: &'a [u8]) -> Fut<'a, MRes> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Trait 3: Pluggable media validation and model-capability adaptation hook.
@@ -250,17 +262,9 @@ fn is_native(m: &StoredMediaRef, caps: &MediaCapabilities) -> bool {
         || (caps.input_modalities.is_empty() && m.summary.kind == MediaKind::Image)
 }
 
-fn demote_note(m: &StoredMediaRef) -> AdaptedMedia {
-    let s = &m.summary;
-    let id = s
-        .artifact_id
-        .as_ref()
-        .map_or(s.label.as_str(), ArtifactId::as_str);
-    let note = format!(
-        "[Media artifact {id} ({}, {} bytes) not directly supported by model]",
-        s.mime_type, s.byte_len
-    );
-    AdaptedMedia::DemoteToArtifact { note }
+fn media_note(m: &StoredMediaRef, reason: &str) -> String {
+    let desc = crate::session::format_media_descriptor(&m.summary);
+    format!("[media {desc}: {reason}; inspect via artifact_id or read_file]")
 }
 
 /// Default [`MediaProcessor`] delivering natively supported media and auto-demoting unsupported media.
@@ -277,12 +281,15 @@ impl MediaProcessor for DefaultMediaProcessor {
     ) -> Fut<'a, MRes<AdaptedMedia>> {
         Box::pin(async move {
             let native = is_native(m, caps);
+            let demote = || AdaptedMedia::DemoteToArtifact {
+                note: media_note(m, "not directly supported by model"),
+            };
             let src = match &m.remote_url {
                 Some(url) if native && caps.supports_remote_urls => {
                     ModelMediaSource::RemoteUrl { url: url.clone() }
                 }
-                Some(_) => return Ok(demote_note(m)),
-                None if !native => return Ok(demote_note(m)),
+                Some(_) => return Ok(demote()),
+                None if !native => return Ok(demote()),
                 None => ModelMediaSource::InlineBytes {
                     bytes: l.load_bytes(m).await?,
                 },
@@ -303,6 +310,20 @@ pub trait ProviderFileCache: Send + Sync {
     ) -> Fut<'a, Option<ProviderFileHandle>>;
     fn put<'a>(&'a self, sha: &'a str, handle: ProviderFileHandle) -> Fut<'a, MRes>;
     fn invalidate<'a>(&'a self, scope: &'a str, sha: &'a str) -> Fut<'a, MRes>;
+    fn invalidate_many<'a>(&'a self, entries: &'a [(String, String)]) -> Fut<'a, MRes> {
+        Box::pin(async move {
+            for (scope, sha) in entries {
+                self.invalidate(scope, sha).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Default [`ProviderFileCache`] backed by in-memory map + session sidecar `cache/provider_files.json`.
@@ -326,14 +347,16 @@ impl DefaultProviderFileCache {
             st.0 = true;
             let k = SessionBlobKey::new(CACHE_KEY).expect("static key");
             if let Ok(Some(b)) = self.blobs.get_bytes(&self.session_id, &k).await
-                && let Ok(map) = serde_json::from_slice(&b)
+                && let Ok(mut map) = serde_json::from_slice::<CacheMap>(&b)
             {
+                map.retain(|_, h| !h.is_expired_at(now_epoch_ms()));
                 st.1 = map;
             }
         }
         st
     }
-    async fn save(&self, map: &CacheMap) -> MRes {
+    async fn save(&self, map: &mut CacheMap) -> MRes {
+        map.retain(|_, h| !h.is_expired_at(now_epoch_ms()));
         let k = SessionBlobKey::new(CACHE_KEY).expect("static key");
         let b = serde_json::to_vec(map).map_err(|e| merr(e.to_string()))?;
         let _ = self.blobs.put_bytes(&self.session_id, &k, &b).await;
@@ -359,14 +382,24 @@ impl ProviderFileCache for DefaultProviderFileCache {
         Box::pin(async move {
             let mut st = self.lock_loaded().await;
             st.1.insert(format!("{}\0{sha}", h.provider_scope), h);
-            self.save(&st.1).await
+            self.save(&mut st.1).await
         })
     }
     fn invalidate<'a>(&'a self, scope: &'a str, sha: &'a str) -> Fut<'a, MRes> {
         Box::pin(async move {
+            self.invalidate_many(&[(scope.to_owned(), sha.to_owned())])
+                .await
+        })
+    }
+    fn invalidate_many<'a>(&'a self, entries: &'a [(String, String)]) -> Fut<'a, MRes> {
+        Box::pin(async move {
             let mut st = self.lock_loaded().await;
-            if st.1.remove(&format!("{scope}\0{sha}")).is_some() {
-                self.save(&st.1).await?;
+            let mut changed = false;
+            for (scope, sha) in entries {
+                changed |= st.1.remove(&format!("{scope}\0{sha}")).is_some();
+            }
+            if changed {
+                self.save(&mut st.1).await?;
             }
             Ok(())
         })
@@ -491,19 +524,37 @@ pub(crate) async fn stage_model_output_media(
     Ok(staged)
 }
 
+async fn ingest_slice(inner: &RuntimeInner, items: &[UserMediaInput]) -> MRes<Vec<StoredMediaRef>> {
+    let mut stored = Vec::with_capacity(items.len());
+    for item in items {
+        stored.push(ingest_media_into_runtime(inner, item.clone(), false).await?);
+    }
+    Ok(stored)
+}
+
 pub(crate) async fn ingest_user_messages(
     inner: &RuntimeInner,
     msgs: &[UserMessageInput],
 ) -> MRes<Vec<(String, Vec<StoredMediaRef>)>> {
     let mut out = Vec::with_capacity(msgs.len());
     for msg in msgs {
-        let mut stored = Vec::with_capacity(msg.media().len());
-        for m in msg.media() {
-            stored.push(ingest_media_into_runtime(inner, m.clone(), true).await?);
-        }
-        out.push((msg.text().to_owned(), stored));
+        out.push((
+            msg.text().to_owned(),
+            ingest_slice(inner, msg.media()).await?,
+        ));
     }
     Ok(out)
+}
+
+pub(crate) async fn ingest_tool_result_media(
+    inner: &RuntimeInner,
+    content: &mut crate::tool::ToolResultContent,
+) -> MRes {
+    if !content.media().is_empty() {
+        let ingested = ingest_slice(inner, content.media()).await?;
+        content.set_ingested_media(ingested);
+    }
+    Ok(())
 }
 
 async fn hash_file_streaming(path: &Path) -> MRes<(String, u64, Vec<u8>)> {
@@ -512,7 +563,9 @@ async fn hash_file_streaming(path: &Path) -> MRes<(String, u64, Vec<u8>)> {
         source,
     };
     let mut file = tokio::fs::File::open(path).await.map_err(io)?;
-    let (mut h, mut buf, mut hdr, mut total) = (Sha256::new(), [0u8; 64 * 1024], Vec::new(), 0u64);
+    // Keep the 64 KiB read buffer on the heap so async call chains stay small on worker stacks.
+    let (mut hasher, mut buf, mut hdr, mut total) =
+        (Sha256::new(), vec![0u8; 64 * 1024], Vec::new(), 0u64);
     loop {
         let n = file.read(&mut buf).await.map_err(io)?;
         if n == 0 {
@@ -521,11 +574,11 @@ async fn hash_file_streaming(path: &Path) -> MRes<(String, u64, Vec<u8>)> {
         if hdr.len() < 64 {
             hdr.extend_from_slice(&buf[..(64 - hdr.len()).min(n)]);
         }
-        h.update(&buf[..n]);
+        hasher.update(&buf[..n]);
         total += n as u64;
     }
     let mut hex = String::with_capacity(64);
-    for b in h.finalize() {
+    for b in hasher.finalize() {
         let _ = write!(hex, "{b:02x}");
     }
     Ok((hex, total, hdr))
@@ -562,6 +615,18 @@ impl MediaBytesLoader for Loader {
         self.1
             .local_path(&self.0, &m.blob_key_parsed().ok().flatten()?)
     }
+    fn get_cache_bytes<'a>(&'a self, key: &'a str) -> Fut<'a, MRes<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            let key = SessionBlobKey::new(key)?;
+            Ok(self.1.get_bytes(&self.0, &key).await?)
+        })
+    }
+    fn put_cache_bytes<'a>(&'a self, key: &'a str, bytes: &'a [u8]) -> Fut<'a, MRes> {
+        Box::pin(async move {
+            let key = SessionBlobKey::new(key)?;
+            Ok(self.1.put_bytes(&self.0, &key, bytes).await?)
+        })
+    }
 }
 
 /// Pre-resolved multimodal payload ready for synchronous `ModelRequest` compilation.
@@ -569,6 +634,17 @@ impl MediaBytesLoader for Loader {
 pub(crate) struct ResolvedMediaItem {
     pub(crate) media: Vec<ModelMedia>,
     pub(crate) notes: Vec<String>,
+}
+
+enum Reject {
+    Demote(String),
+    Err(RuntimeError),
+}
+
+impl From<RuntimeError> for Reject {
+    fn from(err: RuntimeError) -> Self {
+        Self::Err(err)
+    }
 }
 
 struct ResolveCtx<'a> {
@@ -579,15 +655,45 @@ struct ResolveCtx<'a> {
     cancel: &'a CancellationToken,
     now_ms: u64,
     inline_b64: u64,
+    media_items: u32,
     used_files: Vec<(String, String)>,
 }
 
 impl ResolveCtx<'_> {
+    fn charge(&mut self, kind: MediaKind, len: Option<u64>, commit: bool) -> Result<(), Reject> {
+        let caps = self.caps;
+        let next = self.media_items.saturating_add(1);
+        if caps.max_media_items_per_request.is_some_and(|n| next > n) {
+            return Err(Reject::Demote(format!(
+                "media item count exceeds limit ({next})"
+            )));
+        }
+        let mut total = self.inline_b64;
+        if let Some(raw) = len {
+            let b64 = raw.div_ceil(3).saturating_mul(4);
+            if caps.inline_part_limit(kind).is_some_and(|n| b64 > n) {
+                return Err(Reject::Demote(format!(
+                    "inline media part exceeds limit ({b64} b64 bytes)"
+                )));
+            }
+            total = total.saturating_add(b64);
+            if caps.max_inline_request_bytes.is_some_and(|n| total > n) {
+                return Err(Reject::Demote(format!(
+                    "inline media total exceeds limit ({total} b64 bytes)"
+                )));
+            }
+        }
+        if commit {
+            (self.media_items, self.inline_b64) = (next, total);
+        }
+        Ok(())
+    }
+
     async fn upload(
         &mut self,
         fs: &Arc<dyn ModelFileStore>,
         req: ProviderFileUploadRequest,
-    ) -> MRes<ModelMediaSource> {
+    ) -> Result<ModelMediaSource, Reject> {
         let sha = req.sha256.clone();
         let cache = &self.inner.media.file_cache;
         let h = match cache.get(&fs.provider_scope(), &sha, self.now_ms).await {
@@ -596,7 +702,20 @@ impl ResolveCtx<'_> {
                 let h = fs
                     .upload_file(req, self.cancel.clone())
                     .await
-                    .map_err(|e| merr(format!("provider file upload failed: {e}")))?;
+                    .map_err(|e| {
+                        let msg = format!("provider file upload failed: {e}");
+                        let demotable = !matches!(e, ModelError::Cancelled)
+                            && matches!(
+                                e.kind(),
+                                ProviderErrorKind::PayloadTooLarge
+                                    | ProviderErrorKind::InvalidRequest
+                            );
+                        if demotable {
+                            Reject::Demote(msg)
+                        } else {
+                            merr(msg).into()
+                        }
+                    })?;
                 cache.put(&sha, h.clone()).await?;
                 h
             }
@@ -609,95 +728,156 @@ impl ResolveCtx<'_> {
         })
     }
 
-    fn charge_inline(&mut self, len: usize) -> MRes {
-        let b64 = (len as u64).div_ceil(3).saturating_mul(4);
-        if self.caps.max_inline_part_bytes.is_some_and(|lim| b64 > lim) {
-            return Err(merr(format!(
-                "inline media part exceeds limit ({b64} b64 bytes)"
-            )));
-        }
-        self.inline_b64 = self.inline_b64.saturating_add(b64);
-        if self
-            .caps
-            .max_inline_request_bytes
-            .is_some_and(|lim| self.inline_b64 > lim)
+    async fn resolve_one(
+        &mut self,
+        item: &StoredMediaRef,
+        is_historical: bool,
+    ) -> Result<(Vec<ModelMedia>, Vec<String>), Reject> {
+        let s = &item.summary;
+        let native = is_native(item, self.caps);
+        if let Some(fs) = self.file_store
+            && item.remote_url.is_none()
+            && native
+            && fs.supports_media(s.kind, &s.mime_type)
         {
-            return Err(merr(format!(
-                "inline media total exceeds limit ({} b64 bytes)",
-                self.inline_b64
-            )));
+            self.charge(s.kind, None, true)?;
+            let source = match self.loader.local_path(item) {
+                Some(p) => ProviderFileUploadSource::FilePath(p),
+                None => ProviderFileUploadSource::Bytes(self.loader.load_bytes(item).await?),
+            };
+            let req = upload_req(&s.mime_type, &s.filename, s.byte_len, &s.sha256, source);
+            let pf = self.upload(fs, req).await?;
+            let m = ModelMedia::from_summary(s, pf).map_err(|e| merr(e.to_string()))?;
+            return Ok((vec![m], Vec::new()));
         }
-        Ok(())
+        let fast_inline =
+            is_historical && item.remote_url.is_none() && self.file_store.is_none() && native;
+        if fast_inline && s.byte_len > 0 {
+            self.charge(s.kind, Some(s.byte_len), false)?;
+        }
+        let proc = &self.inner.media.processor;
+        let (delivered, extra) = match proc
+            .adapt_for_model(item, &self.loader, self.caps, self.cancel.clone())
+            .await?
+        {
+            AdaptedMedia::DemoteToArtifact { note } => return Ok((Vec::new(), vec![note])),
+            AdaptedMedia::Deliver(media) => (media, None),
+            AdaptedMedia::DeliverWithNote { media, note } => (media, Some(note)),
+        };
+        let mut out = Vec::with_capacity(delivered.len());
+        for mut m in delivered {
+            match &m.source {
+                ModelMediaSource::InlineBytes { bytes } => {
+                    if let Some(fs) = self
+                        .file_store
+                        .filter(|fs| fs.supports_media(m.kind, &m.mime_type))
+                    {
+                        self.charge(m.kind, None, true)?;
+                        let src = ProviderFileUploadSource::Bytes(Arc::clone(bytes));
+                        let req = upload_req(&m.mime_type, &m.filename, m.byte_len, &m.sha256, src);
+                        m.source = self.upload(fs, req).await?;
+                    } else {
+                        self.charge(m.kind, Some(bytes.len() as u64), true)?;
+                    }
+                }
+                _ => self.charge(m.kind, None, true)?,
+            }
+            out.push(m);
+        }
+        Ok((out, extra.into_iter().collect()))
     }
 
     async fn resolve_slice(
         &mut self,
         items: &[StoredMediaRef],
         demote_slot: bool,
+        is_historical: bool,
     ) -> MRes<ResolvedMediaItem> {
+        let mut groups = Vec::with_capacity(items.len());
+        for step in 0..items.len() {
+            let idx = if is_historical {
+                items.len() - 1 - step
+            } else {
+                step
+            };
+            let item = &items[idx];
+            let saved = (self.inline_b64, self.media_items, self.used_files.len());
+            let res = if demote_slot {
+                Ok((
+                    Vec::new(),
+                    vec![media_note(item, "not directly supported by model")],
+                ))
+            } else {
+                self.resolve_one(item, is_historical).await
+            };
+            match res {
+                Ok(group) => groups.push(group),
+                Err(Reject::Demote(why)) if is_historical => {
+                    (self.inline_b64, self.media_items) = (saved.0, saved.1);
+                    self.used_files.truncate(saved.2);
+                    let why = format!("omitted from active request ({why})");
+                    groups.push((Vec::new(), vec![media_note(item, &why)]));
+                }
+                Err(Reject::Demote(msg)) => return Err(merr(msg)),
+                Err(Reject::Err(err)) => return Err(err),
+            }
+        }
+        if is_historical {
+            groups.reverse();
+        }
         let mut out = ResolvedMediaItem::default();
-        for item in items {
-            if demote_slot {
-                if let AdaptedMedia::DemoteToArtifact { note } = demote_note(item) {
-                    out.notes.push(note);
-                }
-                continue;
-            }
-            let s = &item.summary;
-            if let Some(fs) = self.file_store
-                && item.remote_url.is_none()
-                && is_native(item, self.caps)
-                && fs.supports_media(s.kind, &s.mime_type)
-            {
-                let source = match self.loader.local_path(item) {
-                    Some(p) => ProviderFileUploadSource::FilePath(p),
-                    None => ProviderFileUploadSource::Bytes(self.loader.load_bytes(item).await?),
-                };
-                let req = ProviderFileUploadRequest {
-                    mime_type: s.mime_type.clone(),
-                    filename: s.filename.clone(),
-                    byte_len: s.byte_len,
-                    sha256: s.sha256.clone(),
-                    source,
-                };
-                let pf = self.upload(fs, req).await?;
-                out.media
-                    .push(ModelMedia::from_summary(s, pf).map_err(|e| merr(e.to_string()))?);
-                continue;
-            }
-            match self
-                .inner
-                .media
-                .processor
-                .adapt_for_model(item, &self.loader, self.caps, self.cancel.clone())
-                .await?
-            {
-                AdaptedMedia::DemoteToArtifact { note } => out.notes.push(note),
-                AdaptedMedia::Deliver(delivered) => {
-                    for mut m in delivered {
-                        if let ModelMediaSource::InlineBytes { bytes } = &m.source {
-                            if let Some(fs) = self.file_store
-                                && fs.supports_media(m.kind, &m.mime_type)
-                            {
-                                let req = ProviderFileUploadRequest {
-                                    mime_type: m.mime_type.clone(),
-                                    filename: m.filename.clone(),
-                                    byte_len: m.byte_len,
-                                    sha256: m.sha256.clone(),
-                                    source: ProviderFileUploadSource::Bytes(Arc::clone(bytes)),
-                                };
-                                m.source = self.upload(fs, req).await?;
-                            } else {
-                                self.charge_inline(bytes.len())?;
-                            }
-                        }
-                        out.media.push(m);
-                    }
-                }
-            }
+        for (media, notes) in groups {
+            out.media.extend(media);
+            out.notes.extend(notes);
         }
         Ok(out)
     }
+}
+
+fn upload_req(
+    mime: &merry_core::MimeType,
+    filename: &Option<String>,
+    byte_len: u64,
+    sha: &str,
+    source: ProviderFileUploadSource,
+) -> ProviderFileUploadRequest {
+    ProviderFileUploadRequest {
+        mime_type: mime.clone(),
+        filename: filename.clone(),
+        byte_len,
+        sha256: sha.to_owned(),
+        source,
+    }
+}
+
+pub(crate) fn transcript_item_media(item: &TranscriptItemSnapshot) -> &[StoredMediaRef] {
+    match item {
+        TranscriptItemSnapshot::UserMessage { media, .. }
+        | TranscriptItemSnapshot::AssistantText { media, .. }
+        | TranscriptItemSnapshot::ToolResult { media, .. } => media,
+        _ => &[],
+    }
+}
+
+pub(crate) fn demote_transcript_media(transcript: &[TranscriptItemSnapshot]) -> ResolvedStepMedia {
+    let mut resolved = ResolvedStepMedia::default();
+    for (idx, item) in transcript.iter().enumerate() {
+        let slice = transcript_item_media(item);
+        if !slice.is_empty() {
+            let notes = slice
+                .iter()
+                .map(|m| media_note(m, "omitted from active request (media budget)"))
+                .collect();
+            resolved.transcript.insert(
+                idx,
+                ResolvedMediaItem {
+                    media: Vec::new(),
+                    notes,
+                },
+            );
+        }
+    }
+    resolved
 }
 
 pub(crate) async fn resolve_step_media(
@@ -707,51 +887,54 @@ pub(crate) async fn resolve_step_media(
     caps: &MediaCapabilities,
     file_store: Option<&Arc<dyn ModelFileStore>>,
     cancel: &CancellationToken,
+    demote_historical: bool,
 ) -> MRes<(ResolvedStepMedia, Vec<(String, String)>)> {
     let loader = Loader(
         inner.session_id.clone(),
         Arc::clone(&inner.media.blob_store),
     );
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
     let mut ctx = ResolveCtx {
         inner,
         loader,
         caps,
         file_store,
         cancel,
-        now_ms,
+        now_ms: now_epoch_ms(),
         inline_b64: 0,
+        media_items: 0,
         used_files: Vec::new(),
     };
-    let mut resolved = ResolvedStepMedia::default();
-    let has_mods = !caps.input_modalities.is_empty();
-    for (idx, item) in transcript.iter().enumerate() {
-        let (slice, demote) = match item {
-            TranscriptItemSnapshot::UserMessage { media, .. } if !media.is_empty() => {
-                (media.as_slice(), false)
-            }
-            TranscriptItemSnapshot::AssistantText { media, .. } if !media.is_empty() => {
-                (media.as_slice(), has_mods && !caps.supports_assistant_media)
-            }
-            TranscriptItemSnapshot::ToolResult { media, .. } if !media.is_empty() => (
-                media.as_slice(),
-                has_mods && !caps.supports_tool_result_media,
-            ),
-            _ => continue,
-        };
-        resolved
-            .transcript
-            .insert(idx, ctx.resolve_slice(slice, demote).await?);
-    }
+    let mut resolved = if demote_historical {
+        demote_transcript_media(transcript)
+    } else {
+        ResolvedStepMedia::default()
+    };
+    // Resolve current user messages first so active turn media always gets budget priority.
     for (text, media) in current {
         let item = if media.is_empty() {
             ResolvedMediaItem::default()
         } else {
-            ctx.resolve_slice(media, false).await?
+            ctx.resolve_slice(media, false, false).await?
         };
         resolved.current_messages.push((text.clone(), item));
+    }
+    if !demote_historical {
+        let has_mods = !caps.input_modalities.is_empty();
+        // Resolve historical transcript newest-first; oldest over-budget items demote gracefully.
+        for (idx, item) in transcript.iter().enumerate().rev() {
+            let slice = transcript_item_media(item);
+            if slice.is_empty() {
+                continue;
+            }
+            let demote_slot = has_mods
+                && match item {
+                    TranscriptItemSnapshot::AssistantText { .. } => !caps.supports_assistant_media,
+                    TranscriptItemSnapshot::ToolResult { .. } => !caps.supports_tool_result_media,
+                    _ => false,
+                };
+            let entry = ctx.resolve_slice(slice, demote_slot, true).await?;
+            resolved.transcript.insert(idx, entry);
+        }
     }
     Ok((resolved, ctx.used_files))
 }

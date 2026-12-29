@@ -245,6 +245,39 @@ impl Transcript {
         Ok(())
     }
 
+    pub(crate) fn rollback_in_progress_model_turn(
+        &mut self,
+        turn_id: ModelTurnId,
+    ) -> Result<(), RuntimeError> {
+        if self.status(turn_id) != Some(ModelTurnStatus::InProgress) {
+            return Err(invalid_turn_transition(turn_id, "rollback model turn"));
+        }
+        let is_latest = turn_id.as_u64().checked_add(1) == Some(self.next_model_turn_id.as_u64());
+        let has_tools = self.items.iter().any(|it| {
+            it.model_turn_id() == turn_id
+                && matches!(
+                    it,
+                    TranscriptItem::ToolCall { .. } | TranscriptItem::ToolResult { .. }
+                )
+        });
+        if !is_latest || has_tools {
+            return self.abort_model_turn(turn_id);
+        }
+        if let Some(pos) = self
+            .items
+            .iter()
+            .position(|it| it.model_turn_id() == turn_id)
+        {
+            self.next_id = self.items[pos].id();
+            self.items.truncate(pos);
+        }
+        self.model_turns.remove(&turn_id);
+        self.model_turn_sequences.remove(&turn_id);
+        self.model_turn_timestamps.remove(&turn_id);
+        self.next_model_turn_id = turn_id;
+        Ok(())
+    }
+
     #[must_use]
     pub(crate) fn status(&self, turn_id: ModelTurnId) -> Option<ModelTurnStatus> {
         self.model_turns.get(&turn_id).copied()
@@ -504,6 +537,13 @@ impl SessionState {
 
     pub(crate) fn abort_model_turn(&mut self, turn_id: ModelTurnId) -> Result<(), RuntimeError> {
         self.transcript.abort_model_turn(turn_id)
+    }
+
+    pub(crate) fn rollback_in_progress_model_turn(
+        &mut self,
+        turn_id: ModelTurnId,
+    ) -> Result<(), RuntimeError> {
+        self.transcript.rollback_in_progress_model_turn(turn_id)
     }
 
     #[must_use]

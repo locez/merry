@@ -1,4 +1,4 @@
-use crate::{UserMediaInput, tool::proposal::ActionExecutionEvidence};
+use crate::{StoredMediaRef, UserMediaInput, tool::proposal::ActionExecutionEvidence};
 use merry_core::{ArtifactId, ErrorInfo, ToolCallResultStatus, ToolOutput};
 
 /// Domain-level result from a tool execution.
@@ -20,6 +20,7 @@ pub(crate) struct ToolResultContent {
     full: ToolOutput,
     model: Option<Box<ToolOutput>>,
     media: Vec<UserMediaInput>,
+    ingested_media: Vec<StoredMediaRef>,
     artifacts: Vec<ArtifactId>,
 }
 
@@ -29,6 +30,7 @@ impl From<ToolOutput> for ToolResultContent {
             full,
             model: None,
             media: Vec::new(),
+            ingested_media: Vec::new(),
             artifacts: Vec::new(),
         }
     }
@@ -56,8 +58,9 @@ impl ToolResultContent {
         self.model = None;
     }
 
-    pub(crate) fn replace_media(&mut self, media: Vec<UserMediaInput>) {
-        self.media = media;
+    pub(crate) fn set_ingested_media(&mut self, media: Vec<StoredMediaRef>) {
+        self.media.clear();
+        self.ingested_media = media;
     }
 
     pub(crate) fn with_model(mut self, model: ToolOutput) -> Self {
@@ -94,12 +97,14 @@ impl ToolResultContent {
         ToolOutput,
         Option<ToolOutput>,
         Vec<UserMediaInput>,
+        Vec<StoredMediaRef>,
         Vec<ArtifactId>,
     ) {
         (
             self.full,
             self.model.map(|content| *content),
             self.media,
+            self.ingested_media,
             self.artifacts,
         )
     }
@@ -140,6 +145,10 @@ impl ToolExecutionOutcome {
     #[must_use]
     pub fn status(&self) -> ToolCallResultStatus {
         self.status
+    }
+
+    pub(crate) fn content_mut(&mut self) -> &mut ToolResultContent {
+        &mut self.content
     }
 
     pub(crate) fn replace_output(&mut self, output: ToolOutput) {

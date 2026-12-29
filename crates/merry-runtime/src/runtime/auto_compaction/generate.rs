@@ -2,7 +2,7 @@
 
 use super::fit::ReservePolicy;
 use super::install::install_summary_compaction_transactionally;
-use super::plan::{MAX_COMPACTION_TRUNCATION_REFITS, fit_compaction_plan};
+use super::plan::{MAX_COMPACTION_TRUNCATION_REFITS, fit_compaction_plan, rebuild_preparation};
 use super::{
     CompactionAttempt, CompactionPlan, CompactionRequestBudget, RuntimeInner,
     compaction_cancelled_before_request,
@@ -10,12 +10,12 @@ use super::{
 use crate::{
     CompactionOutcome, RuntimeError, RuntimeModelRole,
     compaction::{
-        CompactionCandidateCall, CompactionCoverageBudget, format_continuation,
-        generate_validated_compaction_candidate,
+        CompactionCandidateCall, CompactionCoverageBudget, CompactionRequestMode,
+        format_continuation, generate_validated_compaction_candidate, request_has_media,
     },
     events::ActiveStepPermit,
 };
-use merry_llm::{ModelRetryEvent, ModelStreamContext, ReasoningEffort};
+use merry_llm::{ModelRetryEvent, ModelStreamContext, ProviderErrorKind, ReasoningEffort};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -37,9 +37,9 @@ pub(in crate::runtime) async fn generate_and_install_compaction(
     let provider = provider_config.provider();
     let retry_policy = provider_config.retry_policy();
     let mut plan = plan;
-    let mut attempt = 0;
+    let mut truncation_refits = 0;
+    let mut used_payload_fallback = false;
     loop {
-        attempt += 1;
         if token.is_cancelled() {
             return Err(compaction_cancelled_before_request());
         }
@@ -93,10 +93,30 @@ pub(in crate::runtime) async fn generate_and_install_compaction(
                 )
                 .await;
             }
-            Err(RuntimeError::CompactionModelTruncated { message }) => {
+            Err((error, kind))
+                if plan.mode == CompactionRequestMode::Append
+                    && !used_payload_fallback
+                    && can_fallback_to_payload(kind, &plan.request) =>
+            {
+                used_payload_fallback = true;
+                let opts = (
+                    plan.reserve,
+                    ReservePolicy::BestEffort,
+                    Some(CompactionRequestMode::Payload),
+                );
+                let Some(next_plan) =
+                    refit_plan(inner, budget, reasoning_effort, opts, &token).await?
+                else {
+                    return Err(error);
+                };
+                tracing::debug!(event = "runtime.compaction.payload_fallback", session_id = inner.session_id.as_str(), %error, "compaction append failed; retrying in payload mode");
+                plan = next_plan;
+            }
+            Err((RuntimeError::CompactionModelTruncated { message }, _)) => {
+                truncation_refits += 1;
                 let previous_output_tokens =
                     plan.request.generation().max_output_tokens().unwrap_or(0);
-                if attempt > MAX_COMPACTION_TRUNCATION_REFITS
+                if truncation_refits > MAX_COMPACTION_TRUNCATION_REFITS
                     || provider
                         .capabilities()
                         .max_output_tokens()
@@ -108,37 +128,10 @@ pub(in crate::runtime) async fn generate_and_install_compaction(
                 if next_reserve == plan.reserve {
                     return Err(RuntimeError::CompactionModelTruncated { message });
                 }
-                // The reserve grew, so the covered window has to shrink for the
-                // window to host it. Re-planning from the untightened budget lets
-                // the fit loop find that covered window.
-                let rebuilt = {
-                    let session = inner.session.lock().await;
-                    super::build_preparation_for_shape(
-                        &session,
-                        budget.policy,
-                        budget.resolved_budget,
-                        budget.window_budget,
-                        budget.shape,
-                        CompactionCoverageBudget::unbounded(),
-                    )?
-                };
-                let Some(rebuilt) = rebuilt else {
-                    return Err(RuntimeError::CompactionModelTruncated { message });
-                };
-                let CompactionAttempt::Generate(next_plan) = fit_compaction_plan(
-                    inner,
-                    rebuilt,
-                    budget,
-                    reasoning_effort,
-                    next_reserve,
-                    ReservePolicy::Required,
-                    &token,
-                )
-                .await?
+                let opts = (next_reserve, ReservePolicy::Required, Some(plan.mode));
+                let Some(next_plan) =
+                    refit_plan(inner, budget, reasoning_effort, opts, &token).await?
                 else {
-                    // Archiving tool results cannot fix a truncated checkpoint, and
-                    // installing it here would silently change the reduction the
-                    // caller announced.
                     return Err(RuntimeError::CompactionModelTruncated { message });
                 };
                 if next_plan
@@ -153,14 +146,43 @@ pub(in crate::runtime) async fn generate_and_install_compaction(
                 tracing::debug!(
                     event = "runtime.compaction.truncation_refit",
                     session_id = inner.session_id.as_str(),
-                    attempt,
+                    attempt = truncation_refits,
                     reserve_percent = next_reserve.percent(),
                     message,
                     "compaction output was truncated; retrying with a larger reasoning reserve and a smaller covered window"
                 );
                 plan = next_plan;
             }
-            Err(error) => return Err(error),
+            Err((error, _)) => return Err(error),
         }
+    }
+}
+
+fn can_fallback_to_payload(kind: Option<ProviderErrorKind>, req: &merry_llm::ModelRequest) -> bool {
+    kind == Some(ProviderErrorKind::PayloadTooLarge)
+        || (matches!(
+            kind,
+            Some(ProviderErrorKind::InvalidRequest | ProviderErrorKind::FileNotFound)
+        ) && request_has_media(req))
+}
+
+async fn refit_plan(
+    inner: &Arc<RuntimeInner>,
+    budget: &CompactionRequestBudget,
+    effort: Option<&ReasoningEffort>,
+    opts: (
+        crate::compaction::CompactionReasoningReserve,
+        ReservePolicy,
+        Option<CompactionRequestMode>,
+    ),
+    token: &CancellationToken,
+) -> Result<Option<CompactionPlan>, RuntimeError> {
+    let cov = CompactionCoverageBudget::unbounded();
+    let Some(rebuilt) = rebuild_preparation(inner, budget, budget.shape, cov).await? else {
+        return Ok(None);
+    };
+    match fit_compaction_plan(inner, rebuilt, budget, effort, opts, token).await? {
+        CompactionAttempt::Generate(plan) => Ok(Some(plan)),
+        CompactionAttempt::ArchiveOnly { .. } => Ok(None),
     }
 }

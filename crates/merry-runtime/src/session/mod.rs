@@ -27,7 +27,7 @@ mod transcript;
 mod usage;
 
 pub(crate) use self::checkpoint_window::PreparedCompactionInstall;
-pub(crate) use self::history::append_media_placeholders;
+pub(crate) use self::history::{append_media_placeholders, format_media_descriptor};
 pub(crate) use self::journal::{
     JournalCursor, JournalMediaFile, PreparedArchiveCommit, PrunedCompactionSegment,
     civil_utc_from_epoch_secs, extract_search_snapshot, extract_session_preview,

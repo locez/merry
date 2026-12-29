@@ -21,7 +21,7 @@ use crate::{
     todo::TodoListState,
     token_estimate::RequestTokenCalibration,
 };
-use merry_core::{SessionId, SessionUsage, TodoItem, ToolCallId, ToolOutput};
+use merry_core::{ArtifactId, SessionId, SessionUsage, TodoItem, ToolCallId, ToolOutput};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +55,7 @@ pub(crate) struct JournalCursor {
     flushed_user_message_count: usize,
     flushed_pruned_through: Option<ModelTurnId>,
     flushed_pruned_external_turns: u32,
-    flushed_media_artifacts: Vec<StoredMediaRef>,
+    flushed_media_artifact_ids: BTreeSet<ArtifactId>,
 }
 
 impl JournalCursor {
@@ -137,9 +137,8 @@ impl JournalCursor {
         self.flushed_pruned_external_turns = self
             .flushed_pruned_external_turns
             .max(committed.flushed_pruned_external_turns);
-        if !committed.flushed_media_artifacts.is_empty() {
-            self.flushed_media_artifacts = committed.flushed_media_artifacts;
-        }
+        self.flushed_media_artifact_ids
+            .extend(committed.flushed_media_artifact_ids);
     }
 }
 
@@ -268,8 +267,13 @@ pub(super) fn cursor_after_load(session: &SessionState) -> JournalCursor {
         }
         flushed_image_ids.extend(item_media(item).iter().filter_map(|m| m.blob_key.clone()));
     }
-    let media_artifacts: Vec<StoredMediaRef> = session.media_artifacts.values().cloned().collect();
-    flushed_image_ids.extend(media_artifacts.iter().filter_map(|m| m.blob_key.clone()));
+    let flushed_media_artifact_ids: BTreeSet<ArtifactId> =
+        session.media_artifacts.keys().cloned().collect();
+    let art_blobs = session
+        .media_artifacts
+        .values()
+        .filter_map(|m| m.blob_key.clone());
+    flushed_image_ids.extend(art_blobs);
     JournalCursor {
         committed_any: true,
         flushed_item_ids,
@@ -300,7 +304,7 @@ pub(super) fn cursor_after_load(session: &SessionState) -> JournalCursor {
         flushed_user_message_count: user_message_count,
         flushed_pruned_through: session.transcript.pruned_through(),
         flushed_pruned_external_turns: session.transcript.pruned_external_turns(),
-        flushed_media_artifacts: media_artifacts,
+        flushed_media_artifact_ids,
     }
 }
 
@@ -406,9 +410,18 @@ fn build_state_delta(
         != cursor.flushed_pruned_external_turns)
         .then_some(pruned_external_turns_current);
 
-    let media_artifacts_current = input.media_artifacts.to_vec();
-    let media_artifacts = (cursor.flushed_media_artifacts != media_artifacts_current)
-        .then(|| media_artifacts_current.clone());
+    let mut flushed_media_artifact_ids = cursor.flushed_media_artifact_ids.clone();
+    let added_media_artifacts = input
+        .media_artifacts
+        .iter()
+        .filter(|m| {
+            m.summary
+                .artifact_id
+                .as_ref()
+                .is_some_and(|id| flushed_media_artifact_ids.insert(id.clone()))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
 
     let delta = JournalStateDelta {
         next_sequence,
@@ -426,7 +439,8 @@ fn build_state_delta(
         subagents,
         pruned_through,
         pruned_external_turns,
-        media_artifacts,
+        media_artifacts: None,
+        added_media_artifacts,
     };
 
     let next_cursor = JournalCursor {
@@ -452,7 +466,7 @@ fn build_state_delta(
         flushed_user_message_count: user_message_count,
         flushed_pruned_through: pruned_through_current,
         flushed_pruned_external_turns: pruned_external_turns_current,
-        flushed_media_artifacts: media_artifacts_current,
+        flushed_media_artifact_ids,
     };
 
     (delta, next_cursor)

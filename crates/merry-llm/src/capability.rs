@@ -22,12 +22,26 @@ pub struct MediaCapabilities {
     pub max_inline_request_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_inline_part_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inline_image_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_media_items_per_request: Option<u32>,
 }
 
 impl MediaCapabilities {
     #[must_use]
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Per-item inline base64 byte ceiling for `kind` (prefers `max_inline_image_bytes` for images).
+    #[must_use]
+    pub const fn inline_part_limit(&self, kind: merry_core::MediaKind) -> Option<u64> {
+        if matches!(kind, merry_core::MediaKind::Image) && self.max_inline_image_bytes.is_some() {
+            self.max_inline_image_bytes
+        } else {
+            self.max_inline_part_bytes
+        }
     }
 }
 

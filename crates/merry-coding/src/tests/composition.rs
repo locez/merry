@@ -248,3 +248,117 @@ async fn coding_runtime_wires_pdf_rasterizing_media_processor() {
         assert_eq!(media.next().unwrap().mime_type.as_str(), expect);
     }
 }
+
+#[cfg(feature = "pdf")]
+#[tokio::test(flavor = "current_thread")]
+async fn pdf_rasterizing_processor_caches_pages_and_surfaces_truncation_note() {
+    use merry_core::{ArtifactId, MediaKind, MediaSummary, MimeType};
+    use merry_llm::{MediaCapabilities, ModelModalities};
+    use merry_runtime::{
+        AdaptedMedia, MediaBytesLoader, MediaProcessor, MediaStoreFuture, RuntimeError,
+        StoredMediaRef,
+    };
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, atomic::AtomicUsize, atomic::Ordering};
+    use tokio_util::sync::CancellationToken;
+
+    type Res<'a, T> = MediaStoreFuture<'a, Result<T, RuntimeError>>;
+    struct MemLoader(Arc<[u8]>, AtomicUsize, Mutex<HashMap<String, Vec<u8>>>);
+    impl MediaBytesLoader for MemLoader {
+        fn load_bytes<'a>(&'a self, _: &'a StoredMediaRef) -> Res<'a, Arc<[u8]>> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Arc::clone(&self.0)) })
+        }
+        fn local_path(&self, _: &StoredMediaRef) -> Option<PathBuf> {
+            None
+        }
+        fn get_cache_bytes<'a>(&'a self, k: &'a str) -> Res<'a, Option<Vec<u8>>> {
+            let v = self.2.lock().unwrap().get(k).cloned();
+            Box::pin(async move { Ok(v) })
+        }
+        fn put_cache_bytes<'a>(&'a self, k: &'a str, b: &'a [u8]) -> Res<'a, ()> {
+            self.2.lock().unwrap().insert(k.to_owned(), b.to_vec());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offs = vec![pdf.len()];
+    pdf.extend_from_slice(b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n");
+    let kids: String = (0..22).map(|i| format!("{} 0 R ", i + 3)).collect();
+    offs.push(pdf.len());
+    pdf.extend_from_slice(
+        format!("2 0 obj<</Type/Pages/Kids[{kids}]/Count 22>>endobj\n").as_bytes(),
+    );
+    for i in 0..22 {
+        offs.push(pdf.len());
+        let p = format!(
+            "{} 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 20 20]>>endobj\n",
+            i + 3
+        );
+        pdf.extend_from_slice(p.as_bytes());
+    }
+    let xref = pdf.len();
+    let total = offs.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {total}\n0000000000 65535 f \n").as_bytes());
+    for o in &offs {
+        pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    let tail = format!("trailer<</Size {total}/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n");
+    pdf.extend_from_slice(tail.as_bytes());
+
+    let summary = MediaSummary {
+        artifact_id: Some(ArtifactId::random()),
+        kind: MediaKind::Document,
+        mime_type: MimeType::new("application/pdf").unwrap(),
+        label: "big.pdf".into(),
+        byte_len: pdf.len() as u64,
+        sha256: "a".repeat(64),
+        filename: None,
+        width: None,
+        height: None,
+        duration_ms: None,
+        page_count: Some(22),
+    };
+    let stored = StoredMediaRef {
+        summary,
+        blob_key: Some("media/a.pdf".into()),
+        remote_url: None,
+        inline_bytes: None,
+    };
+    let loader = MemLoader(pdf.into(), AtomicUsize::new(0), Mutex::default());
+    let caps = MediaCapabilities {
+        input_modalities: ModelModalities {
+            text: true,
+            image: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let proc = crate::PdfRasterizingMediaProcessor;
+    for _ in 0..2 {
+        let adapted = proc
+            .adapt_for_model(&stored, &loader, &caps, CancellationToken::new())
+            .await
+            .unwrap();
+        let AdaptedMedia::DeliverWithNote { media, note } = adapted else {
+            panic!("{adapted:?}")
+        };
+        assert_eq!(media.len(), 20);
+        assert!(note.contains("rendered pages 1-20 of 22") && note.contains("artifact_id="));
+    }
+    assert_eq!(
+        loader.1.load(Ordering::SeqCst),
+        1,
+        "second call must hit page cache"
+    );
+    assert!(
+        loader
+            .2
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k.starts_with("cache/pdf_pages/"))
+    );
+}

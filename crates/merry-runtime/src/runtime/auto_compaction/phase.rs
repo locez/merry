@@ -11,8 +11,8 @@ use super::super::journal_emission::{
     trace_provider_step_cancelled, trace_provider_step_failed,
 };
 use super::super::provider_request::{
-    RequestContextBudget, StepRequestInputs, estimate_compaction_fixed_dynamic_tokens,
-    step_request_compile_diagnostic,
+    FixedDynamicTokenInput, RequestContextBudget, StepRequestInputs,
+    estimate_compaction_fixed_dynamic_tokens, step_request_compile_diagnostic,
 };
 use super::super::provider_stream::send_model_retry_event;
 use super::super::{RuntimeInner, diagnostic_from_text, runtime_error_message};
@@ -56,6 +56,8 @@ pub(in crate::runtime) struct CompactionPhase<'a> {
     /// Primary model, used to estimate the replacement request.
     pub(crate) primary_model: &'a ModelName,
     pub(crate) request: &'a merry_llm::ModelRequest,
+    /// Already-resolved step media (covers `FilePath`/`Artifact` user inputs).
+    pub(crate) resolved_media: &'a crate::step::ResolvedStepMedia,
 }
 
 /// Result of the automatic compaction phase for one step.
@@ -93,28 +95,31 @@ pub(in crate::runtime) async fn reduce_context_over_threshold(
         generation_config,
         primary_model,
         request,
+        resolved_media,
     } = parts;
 
-    let fixed_dynamic_body_tokens = match estimate_compaction_fixed_dynamic_tokens(
-        input,
-        primary_model,
-        request_inputs,
-        tool_specs,
-        generation_config,
-        &inner.models.prompt_profile,
-        inner.models.progress_commentary,
-    ) {
-        Ok(tokens) => tokens,
-        Err(error) => {
-            return abort_with_diagnostic(
-                inner,
-                sender,
-                token,
-                step_request_compile_diagnostic(&error),
-            )
-            .await;
-        }
-    };
+    let fixed_dynamic_body_tokens =
+        match estimate_compaction_fixed_dynamic_tokens(FixedDynamicTokenInput {
+            input,
+            model: primary_model,
+            inputs: request_inputs,
+            tool_specs,
+            generation_config,
+            prompt_profile: &inner.models.prompt_profile,
+            progress_commentary: inner.models.progress_commentary,
+            resolved_media: Some(resolved_media),
+        }) {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                return abort_with_diagnostic(
+                    inner,
+                    sender,
+                    token,
+                    step_request_compile_diagnostic(&error),
+                )
+                .await;
+            }
+        };
     let history_ids = inner.session.lock().await.provider_transcript_history_ids();
     let source = match crate::compaction::CompactionRequestSource::new(
         request.clone(),

@@ -4,7 +4,10 @@
 //! `archive/INDEX.md` with zero LLM calls, reusing the compaction summary and
 //! formatting the pruned transcript items deterministically with UTC time ranges.
 
-use crate::session::transcript::TranscriptItem;
+use crate::{
+    StoredMediaRef,
+    session::{format_media_descriptor, transcript::TranscriptItem},
+};
 use merry_core::{SessionId, ToolCallResultStatus};
 use std::{
     collections::BTreeMap,
@@ -143,16 +146,18 @@ impl PreparedSegmentMarkdown {
                     let _ = writeln!(body, "### Turn {turn_id} — User\n");
                     body.push_str(text.trim());
                     body.push('\n');
-                    if !media.is_empty() {
-                        let _ = writeln!(body, "\n_({} attached image(s))_", media.len());
-                    }
+                    write_archive_media_list(&mut body, media);
                     body.push('\n');
                 }
-                TranscriptItem::AssistantText { text, .. } => {
+                TranscriptItem::AssistantText { text, media, .. } => {
                     stats.assistant_messages += 1;
                     let _ = writeln!(body, "### Turn {turn_id} — Assistant\n");
-                    body.push_str(text.trim());
-                    body.push_str("\n\n");
+                    if !text.trim().is_empty() {
+                        body.push_str(text.trim());
+                        body.push('\n');
+                    }
+                    write_archive_media_list(&mut body, media);
+                    body.push('\n');
                 }
                 TranscriptItem::AssistantReasoning { .. } => {}
                 TranscriptItem::ToolCall { call, .. } => {
@@ -206,6 +211,7 @@ impl PreparedSegmentMarkdown {
                             full_text.len()
                         );
                     }
+                    write_archive_media_list(&mut body, payload.media());
                     body.push('\n');
                 }
             }
@@ -429,6 +435,16 @@ fn one_line_excerpt(text: &str, max_chars: usize) -> String {
         "-".to_owned()
     } else {
         excerpt
+    }
+}
+
+fn write_archive_media_list(body: &mut String, media: &[StoredMediaRef]) {
+    if media.is_empty() {
+        return;
+    }
+    let _ = writeln!(body, "\n**Media ({}):**", media.len());
+    for item in media {
+        let _ = writeln!(body, "- `{}`", format_media_descriptor(&item.summary));
     }
 }
 

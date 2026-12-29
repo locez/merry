@@ -3,9 +3,11 @@
 use super::{
     CitationCompactionInput, CompactionPrompt, citation_compaction_tail_directive_with_prompt,
 };
+use merry_core::ProviderName;
 use merry_llm::{
-    GenerationConfig, ModelCapabilities, ModelContent, ModelError, ModelInputItem, ModelMessage,
-    ModelMessageRole, ModelName, ModelRequest, ParallelToolCalls, ReasoningEffort, ToolChoice,
+    GenerationConfig, ModelCapabilities, ModelContent, ModelError, ModelInputItem, ModelMedia,
+    ModelMediaSource, ModelMessage, ModelMessageRole, ModelName, ModelRequest, ParallelToolCalls,
+    ReasoningEffort, ToolChoice,
 };
 /// Immutable session request used as the compaction prefix.
 pub(crate) struct CompactionRequestSource {
@@ -56,6 +58,61 @@ impl CompactionRequestMode {
             Self::Payload => "payload",
         }
     }
+}
+
+fn check_prefix_media(
+    request: &ModelRequest,
+    mut check: impl FnMut(Option<ModelMessageRole>, &ModelMedia) -> bool,
+) -> bool {
+    let prefix = &request.input()[..request.turn_volatile_start()];
+    prefix.iter().all(|item| match item {
+        ModelInputItem::Message(msg) => msg.content().media().all(|m| check(Some(msg.role()), m)),
+        ModelInputItem::ToolResult(res) => res.media().iter().all(|m| check(None, m)),
+        _ => true,
+    })
+}
+
+/// Returns true when the visible prefix of `request` carries any multimodal payload.
+pub(crate) fn request_has_media(request: &ModelRequest) -> bool {
+    !check_prefix_media(request, |_, _| false)
+}
+
+/// Checks whether `Append` mode (reusing primary `ModelMedia`) is compatible with `compactor`.
+pub(crate) fn append_mode_compatible_with_compactor(
+    source: &ModelRequest,
+    primary: Option<&ProviderName>,
+    compactor: &ProviderName,
+    compactor_caps: &ModelCapabilities,
+) -> bool {
+    let caps = compactor_caps.media();
+    let has_mods = !caps.input_modalities.is_empty();
+    let same_provider = primary.is_none_or(|p| p == compactor);
+    let (mut count, mut inline_b64) = (0_u32, 0_u64);
+    check_prefix_media(source, |role, m| {
+        count = count.saturating_add(1);
+        let slot_ok = match role {
+            None => !has_mods || caps.supports_tool_result_media,
+            Some(ModelMessageRole::Assistant) => !has_mods || caps.supports_assistant_media,
+            Some(_) => true,
+        };
+        let src_ok = match &m.source {
+            ModelMediaSource::ProviderFile { .. } => caps.supports_files_api,
+            ModelMediaSource::RemoteUrl { .. } => caps.supports_remote_urls,
+            ModelMediaSource::InlineBytes { bytes } => {
+                let b64 = (bytes.len() as u64).div_ceil(3).saturating_mul(4);
+                inline_b64 = inline_b64.saturating_add(b64);
+                caps.inline_part_limit(m.kind).is_none_or(|n| b64 <= n)
+                    && caps
+                        .max_inline_request_bytes
+                        .is_none_or(|n| inline_b64 <= n)
+            }
+        };
+        same_provider
+            && slot_ok
+            && caps.max_media_items_per_request.is_none_or(|n| count <= n)
+            && (!has_mods || caps.input_modalities.supports_mime_type(&m.mime_type))
+            && src_ok
+    })
 }
 
 /// Source request plus the reuse mode for one fitted attempt.

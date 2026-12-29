@@ -112,7 +112,7 @@ pub(crate) struct CompactionCandidateCall<'a> {
 
 pub(crate) async fn generate_validated_compaction_candidate(
     call: CompactionCandidateCall<'_>,
-) -> Result<String, RuntimeError> {
+) -> Result<String, (RuntimeError, Option<ProviderErrorKind>)> {
     let CompactionCandidateCall {
         provider,
         retry_policy,
@@ -126,7 +126,7 @@ pub(crate) async fn generate_validated_compaction_candidate(
     } = call;
     for attempt in 1..=MAX_COMPACTION_PROVIDER_ATTEMPTS {
         if token.is_cancelled() {
-            return Err(cancelled_setup_error("before compaction model setup"));
+            return Err((cancelled_setup_error("before compaction model setup"), None));
         }
         tracing::debug!(
             event = "runtime.compaction.attempt_started",
@@ -164,7 +164,7 @@ pub(crate) async fn generate_validated_compaction_candidate(
                     || !failure.retryable
                     || attempt == MAX_COMPACTION_PROVIDER_ATTEMPTS
                 {
-                    return Err(failure.error);
+                    return Err((failure.error, failure.provider_error_kind));
                 }
                 if failure.tool_call_requested
                     && request.generation().tool_choice() != ToolChoice::None
@@ -182,7 +182,9 @@ pub(crate) async fn generate_validated_compaction_candidate(
                     );
                 }
                 trace_retry(attempt, &failure.error);
-                wait_before_compaction_retry(token).await?;
+                wait_before_compaction_retry(token)
+                    .await
+                    .map_err(|err| (err, None))?;
                 continue;
             }
         };
@@ -207,10 +209,12 @@ pub(crate) async fn generate_validated_compaction_candidate(
             },
         };
         if attempt == MAX_COMPACTION_PROVIDER_ATTEMPTS {
-            return Err(error);
+            return Err((error, None));
         }
         trace_retry(attempt, &error);
-        wait_before_compaction_retry(token).await?;
+        wait_before_compaction_retry(token)
+            .await
+            .map_err(|err| (err, None))?;
     }
     unreachable!("compaction attempt loop always returns on its final attempt")
 }
@@ -255,6 +259,7 @@ fn completion_failure(
             cancelled: false,
             retryable: !provider_handled_kind(*kind) && is_retryable_provider_error(*kind),
             tool_call_requested: false,
+            provider_error_kind: Some(*kind),
         },
         ModelCompletionError::Stream { kind, message } => AttemptFailure {
             error: RuntimeError::CompactionModelStream {
@@ -263,6 +268,7 @@ fn completion_failure(
             cancelled: false,
             retryable: !provider_handled_kind(*kind) && is_retryable_provider_error(*kind),
             tool_call_requested: false,
+            provider_error_kind: Some(*kind),
         },
         ModelCompletionError::ToolCallRequested => AttemptFailure {
             error: RuntimeError::CompactionModelStream {
@@ -271,6 +277,7 @@ fn completion_failure(
             cancelled: false,
             retryable: true,
             tool_call_requested: true,
+            provider_error_kind: None,
         },
         ModelCompletionError::NonStopFinish {
             finish_reason,
@@ -288,6 +295,7 @@ fn completion_failure(
                     cancelled: false,
                     retryable: false,
                     tool_call_requested: false,
+                    provider_error_kind: None,
                 }
             } else {
                 AttemptFailure::retryable(RuntimeError::CompactionModelStream { message })
@@ -305,6 +313,7 @@ fn completion_failure(
             cancelled: false,
             retryable: !provider_retry_active,
             tool_call_requested: false,
+            provider_error_kind: None,
         },
     }
 }
@@ -390,6 +399,7 @@ struct AttemptFailure {
     cancelled: bool,
     retryable: bool,
     tool_call_requested: bool,
+    provider_error_kind: Option<ProviderErrorKind>,
 }
 
 impl AttemptFailure {
@@ -399,6 +409,7 @@ impl AttemptFailure {
             cancelled: false,
             retryable: true,
             tool_call_requested: false,
+            provider_error_kind: None,
         }
     }
 
@@ -408,6 +419,7 @@ impl AttemptFailure {
             cancelled: true,
             retryable: false,
             tool_call_requested: false,
+            provider_error_kind: None,
         }
     }
 }

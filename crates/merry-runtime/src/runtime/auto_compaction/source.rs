@@ -5,8 +5,9 @@ use crate::{
     CitationCompactionPolicy, RuntimeError, RuntimeModelRole, StepInput,
     compaction::CompactionRequestSource,
     runtime::provider_request::{
-        compile_step_request_from_inputs, estimate_compaction_fixed_dynamic_tokens,
-        request_context_budget_with_threshold, step_request_inputs_from_session,
+        FixedDynamicTokenInput, compile_step_request_from_inputs,
+        estimate_compaction_fixed_dynamic_tokens, request_context_budget_with_threshold,
+        step_request_inputs_from_session,
     },
 };
 use merry_llm::GenerationConfig;
@@ -39,18 +40,26 @@ pub(super) async fn manual_compaction_budget(
     let provider = config.provider();
     let file_store = provider.file_store();
     let cancel = tokio_util::sync::CancellationToken::new();
-    let (resolved_media, _) = crate::media::resolve_step_media(
+    let (resolved_media, force_payload_mode) = match crate::media::resolve_step_media(
         inner,
         &inputs.transcript,
         &[],
         provider.capabilities().media(),
         file_store.as_ref(),
         &cancel,
+        false,
     )
     .await
-    .map_err(|error| RuntimeError::CompactionModelRequest {
-        message: error.to_string(),
-    })?;
+    {
+        Ok((resolved, _)) => (resolved, false),
+        Err(error) => {
+            tracing::warn!(session_id = %inner.session_id, %error, "manual compaction media fallback");
+            (
+                crate::media::demote_transcript_media(&inputs.transcript),
+                true,
+            )
+        }
+    };
     let request = compile_step_request_from_inputs(
         &input,
         config.model(),
@@ -64,15 +73,16 @@ pub(super) async fn manual_compaction_budget(
     .map_err(|error| RuntimeError::CompactionModelRequest {
         message: error.to_string(),
     })?;
-    let fixed_tokens = estimate_compaction_fixed_dynamic_tokens(
-        &input,
-        config.model(),
-        &inputs,
-        tools,
-        generation,
-        &inner.models.prompt_profile,
-        inner.models.progress_commentary,
-    )
+    let fixed_tokens = estimate_compaction_fixed_dynamic_tokens(FixedDynamicTokenInput {
+        input: &input,
+        model: config.model(),
+        inputs: &inputs,
+        tool_specs: tools,
+        generation_config: generation,
+        prompt_profile: &inner.models.prompt_profile,
+        progress_commentary: inner.models.progress_commentary,
+        resolved_media: Some(&resolved_media),
+    })
     .map_err(|error| RuntimeError::CompactionModelRequest {
         message: error.to_string(),
     })?;
@@ -106,6 +116,7 @@ pub(super) async fn manual_compaction_budget(
             message: error.to_string(),
         }
     })?;
-    CompactionRequestBudget::new(source, policy, &request_budget, fixed_tokens)
-        .map_err(RuntimeError::from)
+    let mut budget = CompactionRequestBudget::new(source, policy, &request_budget, fixed_tokens)?;
+    budget.force_payload_mode = force_payload_mode;
+    Ok(budget)
 }

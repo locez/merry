@@ -471,8 +471,10 @@ async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() 
         .unwrap()
         .unwrap()
         .render_covered_segment();
-    assert!(seg.contains("[attached media: clip.wav (audio/wav,"));
-    assert!(seg.contains("[attached media: browser-snapshot.png (image/png,"));
+    assert!(
+        seg.contains("[media ") && seg.contains("label=clip.wav") && seg.contains("mime=audio/wav")
+    );
+    assert!(seg.contains("label=browser-snapshot.png") && seg.contains("mime=image/png"));
     let prov = merry_core::ProviderName::new("test").unwrap();
     let req_media = compile(&ms.provider_transcript_snapshot());
     let text_req = compile(&[]);

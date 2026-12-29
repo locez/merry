@@ -224,6 +224,8 @@ pub(super) struct JournalStateDelta {
     pub(super) pruned_external_turns: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) media_artifacts: Option<Vec<StoredMediaRef>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) added_media_artifacts: Vec<StoredMediaRef>,
 }
 
 impl JournalStateDelta {
@@ -244,6 +246,7 @@ impl JournalStateDelta {
             && self.pruned_through.is_none()
             && self.pruned_external_turns.is_none()
             && self.media_artifacts.is_none()
+            && self.added_media_artifacts.is_empty()
     }
 }
 
@@ -293,11 +296,14 @@ pub(super) fn collect_journal_media_keys(bytes: &[u8]) -> std::collections::BTre
         else {
             continue;
         };
-        if let Some(artifacts) = state.media_artifacts {
-            for a in artifacts {
-                if let Some(k) = a.blob_key {
-                    keys.insert(k);
-                }
+        for a in state
+            .media_artifacts
+            .into_iter()
+            .flatten()
+            .chain(state.added_media_artifacts)
+        {
+            if let Some(k) = a.blob_key {
+                keys.insert(k);
             }
         }
         for item in items {

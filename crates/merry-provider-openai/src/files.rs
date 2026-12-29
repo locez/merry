@@ -35,6 +35,12 @@ impl OpenAiFileStore {
         if cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
+        if req.byte_len > 512 * 1024 * 1024 {
+            return Err(ModelError::provider(
+                ProviderErrorKind::PayloadTooLarge,
+                "file exceeds 512 MiB limit",
+            ));
+        }
         let c = &self.0;
         let tok = resolve_bearer_token(c.auth(), BearerTokenRefresh::IfNeeded, &cancel)
             .await

@@ -45,6 +45,9 @@ impl GeminiFileStore {
         if cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
+        if req.byte_len > 2 * 1024 * 1024 * 1024 {
+            return Err(pe(Kind::PayloadTooLarge, "file exceeds 2 GiB limit"));
+        }
         let io = |e: std::io::Error| ModelError::invalid_request(e.to_string());
         let (body, byte_len) = match req.source {
             ProviderFileUploadSource::FilePath(p) => {

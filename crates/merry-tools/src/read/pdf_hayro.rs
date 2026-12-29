@@ -12,9 +12,7 @@ use hayro::{
     kurbo::{BezPath, Rect},
     vello_cpu::color::palette::css::WHITE,
 };
-use merry_runtime::{
-    MAX_USER_IMAGE_TOTAL_PNG_BYTES, MAX_USER_IMAGES, ToolExecutionOutcome, UserMediaInput,
-};
+use merry_runtime::{ToolExecutionOutcome, UserMediaInput};
 
 use crate::{
     READ_FILE_TOOL,
@@ -37,14 +35,12 @@ use crate::{
     },
 };
 
-/// Maximum page count automatically read when `pages` is omitted.
-const PDF_AUTO_READ_THRESHOLD: usize = 10;
-/// Maximum number of PDF pages returned by one `read_file` call.
-const PDF_MAX_PAGES_PER_READ: usize = MAX_USER_IMAGES;
+/// Maximum number of PDF pages rendered as images by one `read_file` call.
+const PDF_MAX_PAGES_PER_READ: usize = 20;
 /// Target rendering DPI for PDF pages (72 pt/in -> ~2.08x scale at 150 DPI).
 const PDF_RENDER_DPI: f32 = 150.0;
 /// Maximum PNG byte budget per rendered PDF page (1 MiB so 20 pages <= 20 MiB total).
-const MAX_PDF_PAGE_PNG_BYTES: usize = MAX_USER_IMAGE_TOTAL_PNG_BYTES / PDF_MAX_PAGES_PER_READ;
+const MAX_PDF_PAGE_PNG_BYTES: usize = 1024 * 1024;
 /// Maximum pixel area per rendered PDF page (~1.5 Mpx for sharp text + bounded vision tokens).
 const MAX_PDF_PAGE_PIXELS: u64 = 1_572_864;
 
@@ -97,11 +93,12 @@ pub(super) fn read_resolved_pdf(
         return Err(DomainError::new(ERROR_INVALID_DOCUMENT, "PDF document has no pages").into());
     }
 
-    let page_indices = resolve_page_indices(request.pages, total_pages)?;
+    let page_indices = resolve_page_indices(request.pages, total_pages, request.format)?;
 
     match request.format {
         PdfReadFormat::Image => {
-            let attached = render_pages(&relative.display, pages, &page_indices, is_cancelled)?;
+            let attached =
+                render_pages(&relative.display, pages, &page_indices, None, is_cancelled)?;
             let total_png_bytes = attached
                 .iter()
                 .filter_map(|m| m.inline_bytes().map(<[u8]>::len))
@@ -138,26 +135,25 @@ pub(super) fn read_resolved_pdf(
 fn resolve_page_indices(
     pages_spec: Option<&str>,
     total_pages: usize,
+    format: PdfReadFormat,
 ) -> Result<Vec<usize>, DomainError> {
+    let limit = (format == PdfReadFormat::Image).then_some(PDF_MAX_PAGES_PER_READ);
     match pages_spec {
-        Some(spec) => parse_page_range(spec, total_pages),
-        None => {
-            if total_pages > PDF_AUTO_READ_THRESHOLD {
-                return Err(DomainError::new(
-                    ERROR_INVALID_ARGUMENTS,
-                    format!(
-                        "PDF has {total_pages} pages, exceeding the {PDF_AUTO_READ_THRESHOLD}-page auto-read limit; specify `pages` (e.g. `\"1-5\"`, max {PDF_MAX_PAGES_PER_READ} pages per call)"
-                    ),
-                ));
-            }
-            Ok((0..total_pages).collect())
-        }
+        Some(spec) => parse_page_range_inner(spec, total_pages, limit),
+        None => Ok((0..limit.map_or(total_pages, |cap| total_pages.min(cap))).collect()),
     }
 }
 
-/// Parses a one-based page range specification (e.g. `"1-5"`, `"3"`, `"10-"`, `"1,3-5"`)
-/// into sorted, deduplicated zero-based page indices.
+#[cfg(test)]
 pub(crate) fn parse_page_range(spec: &str, page_count: usize) -> Result<Vec<usize>, DomainError> {
+    parse_page_range_inner(spec, page_count, Some(PDF_MAX_PAGES_PER_READ))
+}
+
+fn parse_page_range_inner(
+    spec: &str,
+    page_count: usize,
+    max_pages: Option<usize>,
+) -> Result<Vec<usize>, DomainError> {
     let mut pages = Vec::new();
     for part in spec.split(',') {
         let part = part.trim();
@@ -221,11 +217,13 @@ pub(crate) fn parse_page_range(spec: &str, page_count: usize) -> Result<Vec<usiz
             "PDF `pages` parameter did not specify any pages",
         ));
     }
-    if pages.len() > PDF_MAX_PAGES_PER_READ {
+    if let Some(limit) = max_pages
+        && pages.len() > limit
+    {
         return Err(DomainError::new(
             ERROR_INVALID_ARGUMENTS,
             format!(
-                "requested {} PDF pages, maximum is {PDF_MAX_PAGES_PER_READ} pages per call",
+                "requested {} PDF pages, maximum is {limit} pages per call",
                 pages.len()
             ),
         ));
@@ -233,38 +231,50 @@ pub(crate) fn parse_page_range(spec: &str, page_count: usize) -> Result<Vec<usiz
     Ok(pages)
 }
 
-/// Renders up to `max_pages` (capped at [`MAX_USER_IMAGES`]) of raw PDF bytes into PNG page inputs.
+/// Renders up to `max_pages` (capped at 20) of raw PDF bytes into PNG page inputs,
+/// returning `(rendered_pages, total_page_count)`.
 pub fn render_pdf_bytes_to_png_pages(
     pdf_bytes: &[u8],
     max_pages: usize,
-) -> Result<Vec<UserMediaInput>, String> {
+    max_page_png_bytes: Option<usize>,
+) -> Result<(Vec<UserMediaInput>, usize), String> {
     if pdf_bytes.len() > MAX_PDF_BYTES {
         return Err("PDF file exceeds the 50 MiB limit".to_owned());
     }
     let pdf = Pdf::new(Arc::new(pdf_bytes.to_vec()))
         .map_err(|e| format!("could not open PDF document: {e:?}"))?;
-    if pdf.pages().is_empty() {
+    let total = pdf.pages().len();
+    if total == 0 {
         return Err("PDF document has no pages".to_owned());
     }
-    let indices: Vec<usize> =
-        (0..max_pages.min(PDF_MAX_PAGES_PER_READ).min(pdf.pages().len())).collect();
-    render_pages("document.pdf", pdf.pages(), &indices, &|| false).map_err(|e| match e {
+    let indices: Vec<usize> = (0..max_pages.min(PDF_MAX_PAGES_PER_READ).min(total)).collect();
+    let pages = render_pages(
+        "document.pdf",
+        pdf.pages(),
+        &indices,
+        max_page_png_bytes,
+        &|| false,
+    )
+    .map_err(|e| match e {
         BlockingToolError::Cancelled => "PDF rendering cancelled".to_owned(),
         BlockingToolError::Domain(d) => d.message,
-    })
+    })?;
+    Ok((pages, total))
 }
 
 fn render_pages<'a>(
     label_prefix: &str,
     pages: &'a [hayro::hayro_syntax::page::Page<'a>],
     page_indices: &[usize],
+    max_page_png_bytes: Option<usize>,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<UserMediaInput>, BlockingToolError> {
     let cache = RenderCache::new();
     let interpreter_settings = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
-    let per_page_max_bytes =
-        (MAX_USER_IMAGE_TOTAL_PNG_BYTES / page_indices.len().max(1)).min(MAX_PDF_PAGE_PNG_BYTES);
+    let per_page_max_bytes = max_page_png_bytes
+        .unwrap_or(MAX_PDF_PAGE_PNG_BYTES)
+        .clamp(1024, MAX_PDF_PAGE_PNG_BYTES);
 
     let mut attached_images = Vec::with_capacity(page_indices.len());
 
@@ -372,6 +382,9 @@ fn extract_pdf_pages_text<'a>(
     for (index, &page_idx) in page_indices.iter().enumerate() {
         if is_cancelled() {
             return Err(BlockingToolError::Cancelled);
+        }
+        if output.len() >= MAX_EXTRACTED_TEXT_BYTES {
+            break;
         }
         if index > 0 {
             output.push('\n');

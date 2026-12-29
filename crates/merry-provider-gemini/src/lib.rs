@@ -109,6 +109,8 @@ impl GeminiProviderConfig {
             supports_assistant_media: true,
             max_inline_request_bytes: Some(MAX_INLINE_BYTES),
             max_inline_part_bytes: Some(MAX_INLINE_BYTES),
+            max_inline_image_bytes: None,
+            max_media_items_per_request: None,
         };
         let capabilities = ModelCapabilities::new(true, true, true, true, None, None)
             .expect("static valid")

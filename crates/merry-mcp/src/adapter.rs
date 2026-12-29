@@ -8,9 +8,8 @@ use merry_core::{
     ErrorInfo, MediaKind, MimeType, PendingToolCall, ToolInputSchema, ToolName, ToolSpec,
 };
 use merry_runtime::{
-    MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PIXELS, MAX_USER_IMAGE_PNG_BYTES,
-    MAX_USER_IMAGE_TOTAL_PNG_BYTES, MAX_USER_IMAGES, RegisteredTool, ToolActionKind,
-    ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
+    MAX_USER_IMAGE_PNG_BYTES, MAX_USER_IMAGE_TOTAL_PNG_BYTES, MAX_USER_IMAGES, RegisteredTool,
+    ToolActionKind, ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
     ToolExecutorFuture, UserMediaInput, user_image_label,
 };
 use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
@@ -208,10 +207,19 @@ pub(crate) fn mcp_call_result_to_outcome(
     raw_tool_name: &str,
     result: CallToolResult,
 ) -> ToolExecutionOutcome {
-    let media = extract_mcp_media(&result.content);
-    let is_error = result.is_error.unwrap_or(false);
-    if is_error {
-        return failed_outcome(server_id, raw_tool_name, result).with_media(media);
+    let (media, omitted) = extract_mcp_media(&result.content);
+    let note = (omitted > 0).then(|| format!("[{omitted} media item(s) omitted due to limit]"));
+    let append = |mut s: String| {
+        if let Some(n) = &note {
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            s.push_str(n);
+        }
+        s
+    };
+    if result.is_error.unwrap_or(false) {
+        return failed_outcome(server_id, raw_tool_name, result, note.as_deref()).with_media(media);
     }
 
     let source = format!("mcp_call:{server_id}/{raw_tool_name}");
@@ -223,16 +231,16 @@ pub(crate) fn mcp_call_result_to_outcome(
         })
         .to_string();
         return ToolExecutionOutcome::succeeded_json(raw.clone())
-            .with_untrusted_model_text(&source, &raw)
+            .with_untrusted_model_text(&source, &append(raw))
             .with_media(media);
     }
 
     let text = joined_mcp_text(&result.content);
     if text.trim().is_empty() && !media.is_empty() {
-        let placeholder = format!("[MCP tool returned {} media item(s)]", media.len());
+        let placeholder = append(format!("[MCP tool returned {} media item(s)]", media.len()));
         return ToolExecutionOutcome::succeeded_text(placeholder).with_media(media);
     }
-    let body = if text.trim().is_empty() {
+    let body = append(if text.trim().is_empty() {
         json!({
             "server": server_id,
             "tool": raw_tool_name,
@@ -241,7 +249,7 @@ pub(crate) fn mcp_call_result_to_outcome(
         .to_string()
     } else {
         text
-    };
+    });
     ToolExecutionOutcome::succeeded_text(body.clone())
         .with_untrusted_model_text(&source, &body)
         .with_media(media)
@@ -251,9 +259,10 @@ fn failed_outcome(
     server_id: &str,
     raw_tool_name: &str,
     result: CallToolResult,
+    omission_note: Option<&str>,
 ) -> ToolExecutionOutcome {
     let text = joined_mcp_text(&result.content);
-    let content = if text.trim().is_empty() {
+    let mut content = if text.trim().is_empty() {
         json!({
             "server": server_id,
             "tool": raw_tool_name,
@@ -264,6 +273,10 @@ fn failed_outcome(
     } else {
         text
     };
+    if let Some(note) = omission_note {
+        content.push('\n');
+        content.push_str(note);
+    }
     let diagnostic = ErrorInfo::new(
         "mcp_tool_failed",
         &format!("MCP tool `{raw_tool_name}` on server `{server_id}` returned isError=true"),
@@ -360,15 +373,16 @@ fn strip_inline_data_image_uris(input: &str) -> String {
     output
 }
 
-fn extract_mcp_media(content: &[ContentBlock]) -> Vec<UserMediaInput> {
+const MAX_MCP_MEDIA_ITEMS: usize = 20;
+const MAX_MCP_IMAGE_BYTES: usize = 3 * 1024 * 1024;
+const MAX_MCP_IMAGE_DIMENSION: u32 = 2_000;
+const MAX_MCP_IMAGE_PIXELS: u64 = 2_073_600;
+
+fn extract_mcp_media(content: &[ContentBlock]) -> (Vec<UserMediaInput>, usize) {
     let mut media = Vec::new();
     let mut total_bytes = 0usize;
+    let mut omitted = 0usize;
     for item in content {
-        if media.len() >= MAX_USER_IMAGES || total_bytes >= MAX_USER_IMAGE_TOTAL_PNG_BYTES {
-            break;
-        }
-        let max_bytes = MAX_USER_IMAGE_PNG_BYTES
-            .min(MAX_USER_IMAGE_TOTAL_PNG_BYTES.saturating_sub(total_bytes));
         let (is_img, mime, b64) = match item {
             ContentBlock::Image(i) => (true, "", i.data.as_str()),
             ContentBlock::Audio(a) => (false, a.mime_type.as_str(), a.data.as_str()),
@@ -384,6 +398,18 @@ fn extract_mcp_media(content: &[ContentBlock]) -> Vec<UserMediaInput> {
             },
             _ => continue,
         };
+        if media.len() >= MAX_MCP_MEDIA_ITEMS.min(MAX_USER_IMAGES)
+            || total_bytes >= MAX_USER_IMAGE_TOTAL_PNG_BYTES
+        {
+            omitted += 1;
+            continue;
+        }
+        let remaining = MAX_USER_IMAGE_TOTAL_PNG_BYTES.saturating_sub(total_bytes);
+        let max_bytes = if is_img {
+            MAX_MCP_IMAGE_BYTES.min(remaining)
+        } else {
+            MAX_USER_IMAGE_PNG_BYTES.min(remaining)
+        };
         let idx = media.len() + 1;
         let extracted = if is_img {
             let lbl = user_image_label(idx).expect("bounded 1-based image index");
@@ -396,7 +422,7 @@ fn extract_mcp_media(content: &[ContentBlock]) -> Vec<UserMediaInput> {
             media.push(item);
         }
     }
-    media
+    (media, omitted)
 }
 
 fn decode_bounded_base64(raw_b64: &str, max_decoded: usize) -> Option<Vec<u8>> {
@@ -441,9 +467,9 @@ fn decode_and_normalize_mcp_image(
         return None;
     }
 
-    let fits_caps = orig_w <= MAX_USER_IMAGE_DIMENSION
-        && orig_h <= MAX_USER_IMAGE_DIMENSION
-        && u64::from(orig_w) * u64::from(orig_h) <= MAX_USER_IMAGE_PIXELS;
+    let fits_caps = orig_w <= MAX_MCP_IMAGE_DIMENSION
+        && orig_h <= MAX_MCP_IMAGE_DIMENSION
+        && u64::from(orig_w) * u64::from(orig_h) <= MAX_MCP_IMAGE_PIXELS;
 
     let native_mime = guessed_format
         .filter(|f| {
@@ -463,10 +489,10 @@ fn decode_and_normalize_mcp_image(
     }
 
     let original_max_side = orig_w.max(orig_h);
-    let mut max_side = MAX_USER_IMAGE_DIMENSION.min(original_max_side);
-    if u64::from(orig_w) * u64::from(orig_h) > MAX_USER_IMAGE_PIXELS {
+    let mut max_side = MAX_MCP_IMAGE_DIMENSION.min(original_max_side);
+    if u64::from(orig_w) * u64::from(orig_h) > MAX_MCP_IMAGE_PIXELS {
         let scale =
-            (MAX_USER_IMAGE_PIXELS as f64 / (u64::from(orig_w) * u64::from(orig_h)) as f64).sqrt();
+            (MAX_MCP_IMAGE_PIXELS as f64 / (u64::from(orig_w) * u64::from(orig_h)) as f64).sqrt();
         max_side = max_side.min(((f64::from(original_max_side) * scale).floor() as u32).max(1));
     }
 
@@ -481,9 +507,9 @@ fn decode_and_normalize_mcp_image(
         scaled.write_to(&mut cursor, ImageFormat::Png).ok()?;
         let png_bytes = cursor.into_inner();
         if png_bytes.len() <= max_bytes
-            && width <= MAX_USER_IMAGE_DIMENSION
-            && height <= MAX_USER_IMAGE_DIMENSION
-            && u64::from(width) * u64::from(height) <= MAX_USER_IMAGE_PIXELS
+            && width <= MAX_MCP_IMAGE_DIMENSION
+            && height <= MAX_MCP_IMAGE_DIMENSION
+            && u64::from(width) * u64::from(height) <= MAX_MCP_IMAGE_PIXELS
         {
             return UserMediaInput::png(label, png_bytes, width, height).ok();
         }
@@ -602,8 +628,24 @@ mod tests {
         );
         let attached = &outcome.media()[0];
         let (w, h) = (attached.width.expect("w"), attached.height.expect("h"));
-        assert!(w <= MAX_USER_IMAGE_DIMENSION && h <= MAX_USER_IMAGE_DIMENSION);
-        assert!(u64::from(w) * u64::from(h) <= MAX_USER_IMAGE_PIXELS);
+        assert!(w <= MAX_MCP_IMAGE_DIMENSION && h <= MAX_MCP_IMAGE_DIMENSION);
+        assert!(u64::from(w) * u64::from(h) <= MAX_MCP_IMAGE_PIXELS);
+
+        let tiny = png_base64(2, 2, [1, 2, 3, 255]);
+        let mut res = CallToolResult::structured(json!({"ok": true}));
+        res.content = (0..22)
+            .map(|_| ContentBlock::image(tiny.clone(), "image/png"))
+            .collect();
+        let capped = mcp_call_result_to_outcome("pw", "many", res);
+        assert_eq!(capped.media().len(), MAX_MCP_MEDIA_ITEMS);
+        assert!(serde_json::from_str::<Value>(capped.content().as_str()).is_ok());
+        assert!(
+            capped
+                .model_content()
+                .unwrap()
+                .as_str()
+                .contains("[2 media item(s) omitted due to limit]")
+        );
     }
 
     #[test]

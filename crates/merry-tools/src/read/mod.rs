@@ -39,7 +39,7 @@ use crate::{
 mod bounded;
 mod doc;
 mod docx;
-mod image;
+pub(crate) mod image;
 mod input;
 mod notebook;
 mod ooxml;

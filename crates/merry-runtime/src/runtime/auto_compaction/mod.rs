@@ -140,6 +140,8 @@ pub(super) struct CompactionRequestBudget {
     pub(super) prompt: crate::CompactionPrompt,
     /// Optional caller-supplied focus instruction for manual compaction.
     pub(super) user_context: Option<String>,
+    /// Start compaction in text-only `Payload` mode when source media could not be resolved.
+    pub(super) force_payload_mode: bool,
 }
 
 impl CompactionRequestBudget {
@@ -178,6 +180,7 @@ impl CompactionRequestBudget {
             shape: CompactionShape::SinglePass,
             prompt: crate::CompactionPrompt::default(),
             user_context: None,
+            force_payload_mode: false,
         })
     }
 
@@ -208,6 +211,8 @@ pub(super) struct CompactionPlan {
     pub(super) request: Box<merry_llm::ModelRequest>,
     /// Reasoning allowance this request was sized with.
     pub(super) reserve: crate::compaction::CompactionReasoningReserve,
+    /// Compaction projection mode used to compile `request`.
+    pub(super) mode: crate::compaction::CompactionRequestMode,
 }
 
 /// Why one prepared compaction will not replace the checkpoint.

@@ -25,7 +25,9 @@ const DEFAULT_MEDIA: MediaCapabilities = MediaCapabilities {
     supports_tool_result_media: true,
     supports_assistant_media: false,
     max_inline_request_bytes: Some(32 * 1024 * 1024),
-    max_inline_part_bytes: Some(5 * 1024 * 1024),
+    max_inline_part_bytes: Some(32 * 1024 * 1024),
+    max_inline_image_bytes: Some(5 * 1024 * 1024),
+    max_media_items_per_request: Some(100),
 };
 const ANTHROPIC_SPEED_OPTIONS: &[&str] = &["fast", "standard"];
 

@@ -68,31 +68,33 @@ fn user_message_input_enforces_image_count_limit() {
         .join(" ");
 
     let error = UserMessageInput::new(&text, images).expect_err("count over limit must reject");
-    assert!(error.to_string().contains("at most 20"));
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("at most {MAX_USER_IMAGES}"))
+    );
+    let many_ok = (1..=25).map(image).collect::<Vec<_>>();
+    assert!(UserMessageInput::new("25 images", many_ok).is_ok());
 }
 
 #[test]
-fn user_image_input_enforces_single_and_total_png_byte_limits() {
+fn user_image_input_enforces_single_png_and_allows_large_non_png_bytes() {
     let single_error =
         UserMediaInput::png("[Image #1]", png_bytes(MAX_USER_IMAGE_PNG_BYTES + 1), 1, 1)
             .expect_err("single encoded PNG over limit must reject");
     assert!(single_error.to_string().contains("10 MiB"));
 
-    let shared = png_bytes(MAX_USER_IMAGE_TOTAL_PNG_BYTES / 3 + 1);
-    let images = (1..=3)
-        .map(|index| {
-            UserMediaInput::png(
-                &user_image_label(index).expect("positive image index"),
-                Arc::clone(&shared),
-                1,
-                1,
-            )
-            .expect("each image remains below the single-image limit")
-        })
-        .collect::<Vec<_>>();
-    let error = UserMessageInput::new("[Image #1] [Image #2] [Image #3]", images)
-        .expect_err("combined encoded PNG bytes over limit must reject");
-    assert!(error.to_string().contains("20 MiB"));
+    // >20 MiB audio in-memory Bytes is accepted (delivery enforces provider limits, not UserMessageInput).
+    let mut wav = vec![0u8; MAX_USER_IMAGE_TOTAL_PNG_BYTES + 5 * 1024 * 1024];
+    wav[..4].copy_from_slice(b"RIFF");
+    wav[8..12].copy_from_slice(b"WAVE");
+    let audio = UserMediaInput::from_bytes(
+        "long.wav",
+        merry_core::MimeType::new("audio/wav").expect("valid mime"),
+        wav,
+    )
+    .expect("large wav accepted");
+    assert!(UserMessageInput::new("transcribe", vec![audio]).is_ok());
 }
 
 #[test]

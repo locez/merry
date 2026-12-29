@@ -293,7 +293,9 @@ impl TextInput {
     pub(crate) fn insert_image(&mut self, image: DraftImage) -> Result<(), RuntimeError> {
         if self.image_count() >= MAX_USER_IMAGES {
             return Err(RuntimeError::InvalidUserImageInput {
-                reason: "one user message may contain at most 20 media attachments".to_owned(),
+                reason: format!(
+                    "one user message may contain at most {MAX_USER_IMAGES} media attachments"
+                ),
             });
         }
         let placeholder = if image.is_image() {

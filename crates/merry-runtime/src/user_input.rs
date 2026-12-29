@@ -12,11 +12,13 @@ use merry_llm::{ModelContent, ModelMedia};
 use std::{borrow::Cow, path::PathBuf, sync::Arc};
 
 /// Maximum number of media attachments accepted in one user message.
-pub const MAX_USER_IMAGES: usize = 20;
+pub const MAX_USER_IMAGES: usize = 100;
 /// Maximum encoded PNG size accepted for one image.
 pub const MAX_USER_IMAGE_PNG_BYTES: usize = 10 * 1024 * 1024;
-/// Maximum combined inline media size accepted for one user message.
+/// Legacy 20 MiB inline-budget constant retained for tool/adapter callers.
 pub const MAX_USER_IMAGE_TOTAL_PNG_BYTES: usize = 20 * 1024 * 1024;
+/// In-memory OOM cap for raw `UserMediaSource::Bytes` in one user message (256 MiB).
+const MAX_USER_MESSAGE_IN_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum width or height accepted for one image.
 pub const MAX_USER_IMAGE_DIMENSION: u32 = 8_000;
 /// Maximum decoded pixel count accepted for one image.
@@ -224,9 +226,9 @@ impl UserMessageInput {
             validate_user_text(text)?;
         }
         if media.len() > MAX_USER_IMAGES {
-            return Err(invalid_image(
-                "one user message may contain at most 20 media attachments",
-            ));
+            return Err(invalid_image(format!(
+                "one user message may contain at most {MAX_USER_IMAGES} media attachments"
+            )));
         }
         let mut total_inline_bytes = 0_usize;
         for item in &media {
@@ -236,9 +238,9 @@ impl UserMessageInput {
                     .ok_or_else(|| invalid_image("user media total byte count overflowed"))?;
             }
         }
-        if total_inline_bytes > MAX_USER_IMAGE_TOTAL_PNG_BYTES {
+        if total_inline_bytes > MAX_USER_MESSAGE_IN_MEMORY_BYTES {
             return Err(invalid_image(
-                "one user message inline media data must total at most 20 MiB",
+                "one user message in-memory media data must total at most 256 MiB",
             ));
         }
         let final_text = if text.trim().is_empty() {
