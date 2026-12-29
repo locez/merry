@@ -278,6 +278,7 @@ fn status_background_style(state: &TuiState) -> Style {
 }
 
 fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
+    state.record_status_bar_width(region.width);
     if region.is_empty() {
         return;
     }
@@ -324,7 +325,6 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
                 left_used,
                 chip_start_offset,
                 bg_style,
-                now,
             )
         {
             spans.extend(tip.spans);
@@ -352,15 +352,41 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
     }
 }
 
-/// Returns the clickable screen rectangle of the rendered status-bar `✦ Tip: ...`, if visible.
+/// Computes the unused middle columns between status-bar left spans and right-aligned chips
+/// for the current state at `width` and timestamp `now`.
+pub(crate) fn status_middle_free_at(state: &TuiState, width: u16, now: Instant) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    let region = Rect::new(0, 0, width, STATUS_HEIGHT);
+    let bg_style = status_background_style(state);
+    let chips = status_chips(state, region, &status_actions(state));
+    let right_pad = usize::from(width >= 40);
+    let chip_start_offset = chips
+        .first()
+        .map_or(usize::from(width).saturating_sub(right_pad), |(_, chip)| {
+            usize::from(chip.x.saturating_sub(region.x))
+        });
+    let text_limit = chips.first().map_or(usize::from(width), |(_, chip)| {
+        usize::from(chip.x.saturating_sub(region.x).saturating_sub(1))
+    });
+    if text_limit == 0 {
+        return 0;
+    }
+    let left_spans = build_status_left_spans(state, width, bg_style, now, MotionClock::now());
+    let left_used: usize = left_spans.iter().map(Span::width).sum();
+    if left_used > text_limit {
+        return 0;
+    }
+    chip_start_offset.saturating_sub(left_used)
+}
+
+/// Returns the clickable screen rectangle of the rendered status-bar tip, if visible.
 pub(crate) fn status_tip_rect(state: &TuiState, region: Rect) -> Option<Rect> {
-    if region.is_empty() || state.clipboard_feedback().is_some() {
+    if region.is_empty() || state.clipboard_feedback().is_some() || !state.can_render_status_tip() {
         return None;
     }
     let now = Instant::now();
-    if !state.can_render_status_tip_at(now) {
-        return None;
-    }
     let bg_style = status_background_style(state);
     let chips = status_chips(state, region, &status_actions(state));
     let right_pad = usize::from(region.width >= 40);
@@ -377,7 +403,6 @@ pub(crate) fn status_tip_rect(state: &TuiState, region: Rect) -> Option<Rect> {
         left_used,
         chip_start_offset,
         bg_style,
-        now,
     )
     .map(|layout| layout.hit_rect)
 }

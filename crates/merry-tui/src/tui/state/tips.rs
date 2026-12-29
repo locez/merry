@@ -95,8 +95,25 @@ impl TuiState {
         format_tips_reference(&self.keymap, self.tip_eligibility(), self.show_tips)
     }
 
-    /// Returns `true` when any higher-priority interaction or surface suppresses tips.
-    pub(crate) fn is_tip_suppressed_at(&self, now: Instant) -> bool {
+    /// Records the latest rendered status-bar width so tip scheduling stays visibility-aware.
+    pub(crate) fn record_status_bar_width(&self, width: u16) {
+        self.last_status_bar_width.set(width);
+    }
+
+    fn status_tip_body_budget_at(&self, now: Instant) -> Option<usize> {
+        let width = self.last_status_bar_width.get()?;
+        let middle_free = crate::tui::render::status_middle_free_at(self, width, now);
+        Some(crate::tui::tips::render::status_tip_body_budget(
+            middle_free,
+        ))
+    }
+
+    /// Returns `true` when any higher-priority interaction or surface suppresses status-bar tips.
+    ///
+    /// Stream activity (`is_stream_recently_active`) is intentionally excluded here so an
+    /// already-displayed wait tip remains calm and readable once tokens begin streaming;
+    /// new wait-tip triggers are still gated on quiet streams in `on_active_tick`.
+    pub(crate) fn is_tip_render_suppressed(&self) -> bool {
         !self.show_tips
             || self.plain_input_text() != Some("")
             || self.is_shell_mode()
@@ -112,12 +129,11 @@ impl TuiState {
             || self.active_model_retry().is_some()
             || self.is_interrupting()
             || self.is_running_user_shell()
-            || (self.is_active_run() && self.tips.is_stream_recently_active(now))
     }
 
     /// Returns `true` when the bottom status bar is eligible to render an active tip.
-    pub(crate) fn can_render_status_tip_at(&self, now: Instant) -> bool {
-        !self.timeline.is_empty() && !self.is_tip_suppressed_at(now)
+    pub(crate) fn can_render_status_tip(&self) -> bool {
+        !self.timeline.is_empty() && !self.is_tip_render_suppressed()
     }
 
     pub(crate) fn on_tip_user_submit(&mut self) {
@@ -153,7 +169,8 @@ impl TuiState {
         };
         let show_tips = self.show_tips;
         let has_timeline = !self.timeline.is_empty();
-        let suppressed = self.is_tip_suppressed_at(now);
+        let suppressed = self.is_tip_render_suppressed();
+        let max_body_width = self.status_tip_body_budget_at(now);
         let eligibility = self.tip_eligibility();
         let context = self.tip_context();
         let input = TipScheduleInput {
@@ -161,6 +178,7 @@ impl TuiState {
             show_tips,
             has_timeline,
             suppressed,
+            max_body_width,
             keymap: &self.keymap,
             eligibility,
             context,
@@ -172,7 +190,8 @@ impl TuiState {
         let completed_ok = matches!(self.unseen_turn_outcome(), Some(TurnOutcome::Completed));
         let show_tips = self.show_tips;
         let has_timeline = !self.timeline.is_empty();
-        let suppressed = self.is_tip_suppressed_at(now);
+        let suppressed = self.is_tip_render_suppressed();
+        let max_body_width = self.status_tip_body_budget_at(now);
         let eligibility = self.tip_eligibility();
         let context = self.tip_context();
         let input = TipScheduleInput {
@@ -180,6 +199,7 @@ impl TuiState {
             show_tips,
             has_timeline,
             suppressed,
+            max_body_width,
             keymap: &self.keymap,
             eligibility,
             context,
@@ -198,8 +218,17 @@ impl TuiState {
         let on_welcome = self.timeline.is_empty();
         let eligibility = self.tip_eligibility();
         let context = self.tip_context();
+        if !on_welcome
+            && let Some(budget) = self.status_tip_body_budget_at(now).filter(|&b| b > 0)
+            && self
+                .tips
+                .cycle_now(now, false, &self.keymap, eligibility, context, Some(budget))
+                .is_some()
+        {
+            return true;
+        }
         self.tips
-            .cycle_now(now, on_welcome, &self.keymap, eligibility, context)
+            .cycle_now(now, on_welcome, &self.keymap, eligibility, context, None)
             .is_some()
     }
 }

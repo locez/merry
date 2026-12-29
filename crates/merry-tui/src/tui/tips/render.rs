@@ -14,12 +14,13 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
 /// Minimum empty middle gap (`W - 2 - left_w - chips_w`) required to show a status-bar tip.
-pub(crate) const MIN_MIDDLE_FREE: usize = 36;
-/// Threshold switching from compact (`"  "`) to airy (`"   "`) left lead before `✦ Tip: `.
+pub(crate) const MIN_MIDDLE_FREE: usize = 26;
+/// Threshold switching from compact (`"  ✦ "`) to medium (`"  ✦ Tip: "`) status-bar tip chrome.
+const MEDIUM_MIDDLE_THRESHOLD: usize = 36;
+/// Threshold switching from medium (`"  ✦ Tip: "`) to wide (`"   ✦ Tip: "`) status-bar tip chrome.
 const WIDE_MIDDLE_THRESHOLD: usize = 48;
 /// Mandatory trailing whitespace separating tip text from the first right-aligned chip.
 const RIGHT_GUARD_COLS: usize = 2;
@@ -29,7 +30,40 @@ const SPARK_GLYPH: &str = "✦ ";
 const STATUS_TIP_PREFIX: &str = "Tip: ";
 const WELCOME_TIP_INDENT: usize = 9; // "  " (2) + "✦ " (2) + "Tip  " (5)
 
-/// Laid-out status-bar `✦ Tip: ...` spans paired with its clickable screen rect.
+#[derive(Debug, Clone, Copy)]
+struct StatusTipChrome {
+    lead: &'static str,
+    prefix: &'static str,
+    body_budget: usize,
+}
+
+fn status_tip_chrome(middle_free: usize) -> Option<StatusTipChrome> {
+    if middle_free < MIN_MIDDLE_FREE {
+        return None;
+    }
+    let (lead, prefix) = if middle_free >= WIDE_MIDDLE_THRESHOLD {
+        (WIDE_LEAD, STATUS_TIP_PREFIX)
+    } else if middle_free >= MEDIUM_MIDDLE_THRESHOLD {
+        (MEDIUM_LEAD, STATUS_TIP_PREFIX)
+    } else {
+        (MEDIUM_LEAD, "")
+    };
+    let chrome_w =
+        lead.len() + UnicodeWidthStr::width(SPARK_GLYPH) + prefix.len() + RIGHT_GUARD_COLS;
+    let body_budget = middle_free.checked_sub(chrome_w)?;
+    Some(StatusTipChrome {
+        lead,
+        prefix,
+        body_budget,
+    })
+}
+
+/// Returns the maximum tip body width that fits inside `middle_free`, or `0` when below [`MIN_MIDDLE_FREE`].
+pub(crate) fn status_tip_body_budget(middle_free: usize) -> usize {
+    status_tip_chrome(middle_free).map_or(0, |chrome| chrome.body_budget)
+}
+
+/// Laid-out status-bar `✦ Tip: ...` / `✦ ...` spans paired with its clickable screen rect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StatusTipLayout {
     pub(crate) spans: Vec<Span<'static>>,
@@ -47,26 +81,14 @@ pub(crate) fn layout_status_tip(
     left_used: usize,
     chip_start_offset: usize,
     bg_style: Style,
-    now: Instant,
 ) -> Option<StatusTipLayout> {
-    if status_region.is_empty() || !state.can_render_status_tip_at(now) {
+    if status_region.is_empty() || !state.can_render_status_tip() {
         return None;
     }
     let resolved = state.active_status_tip_resolved()?;
     let middle_free = chip_start_offset.saturating_sub(left_used);
-    if middle_free < MIN_MIDDLE_FREE {
-        return None;
-    }
-    let lead = if middle_free >= WIDE_MIDDLE_THRESHOLD {
-        WIDE_LEAD
-    } else {
-        MEDIUM_LEAD
-    };
-    let lead_w = lead.len();
-    let label_w = UnicodeWidthStr::width(SPARK_GLYPH) + STATUS_TIP_PREFIX.len();
-    let chrome_w = lead_w + label_w + RIGHT_GUARD_COLS;
-    let body_budget = middle_free.checked_sub(chrome_w)?;
-    let chosen = pick_fitting_copy(&resolved, body_budget)?;
+    let chrome = status_tip_chrome(middle_free)?;
+    let chosen = pick_fitting_copy(&resolved, chrome.body_budget)?;
 
     let spark_style = semantic_style(state, SemanticColor::ToolKeyword).patch(bg_style);
     let muted_style = semantic_style(state, SemanticColor::Muted).patch(bg_style);
@@ -75,9 +97,11 @@ pub(crate) fn layout_status_tip(
         .patch(bg_style);
 
     let mut spans = Vec::with_capacity(chosen.segments.len() + 3);
-    spans.push(Span::styled(lead, bg_style));
+    spans.push(Span::styled(chrome.lead, bg_style));
     spans.push(Span::styled(SPARK_GLYPH, spark_style));
-    spans.push(Span::styled(STATUS_TIP_PREFIX, muted_style));
+    if !chrome.prefix.is_empty() {
+        spans.push(Span::styled(chrome.prefix, muted_style));
+    }
     for segment in &chosen.segments {
         match segment {
             TipSegment::Plain(text) => spans.push(Span::styled(text.clone(), muted_style)),
@@ -85,7 +109,8 @@ pub(crate) fn layout_status_tip(
         }
     }
 
-    let hit_offset = u16::try_from(left_used.saturating_add(lead_w)).ok()?;
+    let label_w = UnicodeWidthStr::width(SPARK_GLYPH) + chrome.prefix.len();
+    let hit_offset = u16::try_from(left_used.saturating_add(chrome.lead.len())).ok()?;
     let hit_width = u16::try_from(label_w.saturating_add(chosen.display_width)).ok()?;
     let hit_rect = Rect::new(
         status_region.x.saturating_add(hit_offset),

@@ -67,7 +67,7 @@ pub(crate) struct TipContext {
     pub(crate) has_long_reply: bool,
 }
 
-/// One static tip definition with dual copy (`full` <= 48 cols, `short` <= 28 cols).
+/// One static tip definition with dual copy (`full` <= 48 cols, `short` <= 25 cols).
 ///
 /// Backtick-delimited tokens (for example `` `{key}` `` or `` `/handoff` ``) are
 /// highlighted as inline commands/shortcuts without emitting literal backticks.

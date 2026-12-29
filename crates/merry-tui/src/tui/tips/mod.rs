@@ -26,7 +26,7 @@ pub(crate) const LONG_WAIT_THRESHOLD: Duration = Duration::from_secs(6);
 pub(crate) const QUIET_STREAM_THRESHOLD: Duration = Duration::from_secs(3);
 
 /// Completed turns between post-turn idle tip triggers (subject to [`TIP_COOLDOWN`]).
-pub(crate) const POST_TURN_INTERVAL: u32 = 3;
+pub(crate) const POST_TURN_INTERVAL: u32 = 1;
 
 /// Minimum display dwell once an in-session tip appears (prevents flash-and-vanish).
 pub(crate) const MIN_DWELL: Duration = Duration::from_secs(15);
@@ -38,6 +38,7 @@ pub(crate) struct TipScheduleInput<'a> {
     pub(crate) show_tips: bool,
     pub(crate) has_timeline: bool,
     pub(crate) suppressed: bool,
+    pub(crate) max_body_width: Option<usize>,
     pub(crate) keymap: &'a Keymap,
     pub(crate) eligibility: TipEligibility,
     pub(crate) context: TipContext,
@@ -131,7 +132,8 @@ impl TipSessionState {
             self.deck.clear();
             self.cycle_seen.clear();
             self.last_shown_index = None;
-            self.welcome_tip = self.draw_next_eligible(keymap, eligibility, TipContext::default());
+            self.welcome_tip =
+                self.draw_next_eligible(keymap, eligibility, TipContext::default(), None);
             return;
         }
         if self
@@ -140,7 +142,8 @@ impl TipSessionState {
         {
             return;
         }
-        self.welcome_tip = self.draw_next_eligible(keymap, eligibility, TipContext::default());
+        self.welcome_tip =
+            self.draw_next_eligible(keymap, eligibility, TipContext::default(), None);
     }
 
     /// Clears the active in-session status tip immediately (for example on `/tips off`).
@@ -224,8 +227,12 @@ impl TipSessionState {
         if elapsed < LONG_WAIT_THRESHOLD || !self.cooldown_elapsed(input.now) {
             return changed;
         }
-        if let Some(index) = self.draw_next_eligible(input.keymap, input.eligibility, input.context)
-        {
+        if let Some(index) = self.draw_next_eligible(
+            input.keymap,
+            input.eligibility,
+            input.context,
+            input.max_body_width,
+        ) {
             self.active_tip = Some(ActiveStatusTip {
                 tip_index: index,
                 shown_at: input.now,
@@ -273,8 +280,12 @@ impl TipSessionState {
         {
             return false;
         }
-        let Some(index) = self.draw_next_eligible(input.keymap, input.eligibility, input.context)
-        else {
+        let Some(index) = self.draw_next_eligible(
+            input.keymap,
+            input.eligibility,
+            input.context,
+            input.max_body_width,
+        ) else {
             return false;
         };
         self.active_tip = Some(ActiveStatusTip {
@@ -295,8 +306,9 @@ impl TipSessionState {
         keymap: &Keymap,
         eligibility: TipEligibility,
         context: TipContext,
+        max_body_width: Option<usize>,
     ) -> Option<usize> {
-        let next = self.draw_next_eligible(keymap, eligibility, context)?;
+        let next = self.draw_next_eligible(keymap, eligibility, context, max_body_width)?;
         if on_welcome {
             self.welcome_tip = Some(next);
             self.welcome_cycled_by_user = true;
@@ -322,24 +334,44 @@ impl TipSessionState {
         keymap: &Keymap,
         eligibility: TipEligibility,
         context: TipContext,
+        max_body_width: Option<usize>,
     ) -> Option<usize> {
-        let _ = self.reconcile_deck(keymap, eligibility);
-
-        if self.deck.is_empty() {
-            self.refill_deck(keymap, eligibility);
-        }
-        if self.deck.is_empty() {
+        if max_body_width == Some(0)
+            || !(0..TIP_CATALOG.len())
+                .any(|idx| tip_fits_budget(idx, keymap, eligibility, max_body_width))
+        {
             return None;
         }
 
-        // Prefer a context-boosted tip remaining in the current deck without breaking
+        let _ = self.reconcile_deck(keymap, eligibility);
+
+        if !self
+            .deck
+            .iter()
+            .any(|&idx| tip_fits_budget(idx, keymap, eligibility, max_body_width))
+        {
+            self.refill_deck(keymap, eligibility);
+        }
+
+        // Prefer a context-boosted fitting tip remaining in the current deck without breaking
         // the non-repeating cycle or reshuffle-boundary anti-repeat invariants.
-        let picked = if let Some(pos) = self.deck.iter().position(|&idx| {
-            Some(idx) != self.last_shown_index && TIP_CATALOG[idx].matches_context(context)
+        let picked = if let Some(pos) = self.deck.iter().rposition(|&idx| {
+            Some(idx) != self.last_shown_index
+                && TIP_CATALOG[idx].matches_context(context)
+                && tip_fits_budget(idx, keymap, eligibility, max_body_width)
+        }) {
+            self.deck.remove(pos)
+        } else if let Some(pos) = self.deck.iter().rposition(|&idx| {
+            Some(idx) != self.last_shown_index
+                && tip_fits_budget(idx, keymap, eligibility, max_body_width)
         }) {
             self.deck.remove(pos)
         } else {
-            self.deck.pop()?
+            let pos = self
+                .deck
+                .iter()
+                .rposition(|&idx| tip_fits_budget(idx, keymap, eligibility, max_body_width))?;
+            self.deck.remove(pos)
         };
         self.cycle_seen.insert(picked);
         self.last_shown_index = Some(picked);
@@ -400,4 +432,18 @@ impl TipSessionState {
         self.rng_state = x;
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
+}
+
+fn tip_fits_budget(
+    index: usize,
+    keymap: &Keymap,
+    eligibility: TipEligibility,
+    max_body_width: Option<usize>,
+) -> bool {
+    let Some(resolved) = resolve_tip_index(index, keymap, eligibility) else {
+        return false;
+    };
+    max_body_width.is_none_or(|budget| {
+        resolved.full.display_width <= budget || resolved.short.display_width <= budget
+    })
 }

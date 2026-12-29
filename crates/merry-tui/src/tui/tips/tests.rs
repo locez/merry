@@ -12,7 +12,9 @@ use crate::{
         controller::{ControllerEffect, handle_key_event, handle_mouse_input},
         keymap::{KeyAction, Keymap},
         overlay::SettingItem,
-        render::{cockpit_rects, render_to_buffer, render_to_text, status_tip_rect},
+        render::{
+            cockpit_rects, render_to_buffer, render_to_text, status_middle_free_at, status_tip_rect,
+        },
         settings_overlay::SettingsCategory,
         state::{TimelineItem, TuiState},
         text_interaction::MouseInput,
@@ -20,8 +22,14 @@ use crate::{
     },
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use merry::events::{
-    AgentRunState, ContextWindowSource, ModelUsage, SessionUsage, SkillMetadata, UsageContextWindow,
+use merry::{
+    events::{
+        AgentRunState, ContextWindowSource, ModelUsage, SessionUsage, SkillMetadata,
+        UsageContextWindow,
+    },
+    permissions::{
+        ActivePermissionGrants, SessionGrantId, SessionPermissionGrant, SessionPermissionGrantKind,
+    },
 };
 use ratatui::{
     buffer::Buffer,
@@ -221,6 +229,7 @@ fn deck_shuffle_visits_every_eligible_tip_once_and_avoids_boundary_repeats() {
                 &keymap,
                 elig,
                 TipContext::default(),
+                None,
             )
             .expect("tip index");
         cycle1.push(idx);
@@ -235,6 +244,7 @@ fn deck_shuffle_visits_every_eligible_tip_once_and_avoids_boundary_repeats() {
             &keymap,
             elig,
             TipContext::default(),
+            None,
         )
         .expect("second cycle tip");
     assert_ne!(
@@ -258,7 +268,7 @@ fn deck_shuffle_visits_every_eligible_tip_once_and_avoids_boundary_repeats() {
         ..TipContext::default()
     };
     assert_eq!(
-        boost_sched.cycle_now(base, false, &keymap, elig, finish_cmd_ctx),
+        boost_sched.cycle_now(base, false, &keymap, elig, finish_cmd_ctx, None),
         Some(cmd_details_idx),
         "last item of cycle 1 should be command-details"
     );
@@ -269,6 +279,7 @@ fn deck_shuffle_visits_every_eligible_tip_once_and_avoids_boundary_repeats() {
             &keymap,
             elig,
             finish_cmd_ctx,
+            None,
         )
         .expect("cycle 2 first tip");
     assert_ne!(
@@ -342,26 +353,14 @@ fn acknowledged_failure_never_miscounts_as_completed_and_handoff_cancel_clears_t
     });
     let base = Instant::now();
 
-    // Two completed turns (not yet 3).
-    for i in 0..2u64 {
-        state.set_run_state_at(
-            AgentRunState::RunningModel,
-            base + Duration::from_secs(i * 10),
-        );
-        state.set_run_state_at(
-            AgentRunState::WaitingForInput,
-            base + Duration::from_secs(i * 10 + 1),
-        );
-    }
-    assert!(state.active_status_tip_resolved().is_none());
-
-    // Turn 3 fails, then user activity clears `unseen_turn_outcome` BEFORE `WaitingForInput` arrives.
-    state.set_run_state_at(AgentRunState::RunningModel, base + Duration::from_secs(30));
+    // Turn 1 fails, then user activity clears `unseen_turn_outcome` BEFORE `WaitingForInput` arrives.
+    // Even with POST_TURN_INTERVAL == 1, a failed turn must never trigger a post-turn tip.
+    state.set_run_state_at(AgentRunState::RunningModel, base);
     state.record_run_failed("provider_error", "boom");
     state.acknowledge_turn_outcome();
     state.set_run_state_at(
         AgentRunState::WaitingForInput,
-        base + Duration::from_secs(31),
+        base + Duration::from_secs(1),
     );
     assert!(
         state.active_status_tip_resolved().is_none(),
@@ -382,6 +381,7 @@ fn acknowledged_failure_never_miscounts_as_completed_and_handoff_cancel_clears_t
 
 #[test]
 fn scheduler_enforces_wait_stream_quiet_cooldown_post_turn_dwell_and_context_boost() {
+    assert_eq!(POST_TURN_INTERVAL, 1);
     let keymap = Keymap::default();
     let elig = TipEligibility::default();
     let mut scheduler = TipSessionState::new_seeded(7);
@@ -391,6 +391,7 @@ fn scheduler_enforces_wait_stream_quiet_cooldown_post_turn_dwell_and_context_boo
         show_tips: true,
         has_timeline: true,
         suppressed,
+        max_body_width: None,
         keymap: &keymap,
         eligibility: elig,
         context,
@@ -465,8 +466,9 @@ fn scheduler_enforces_wait_stream_quiet_cooldown_post_turn_dwell_and_context_boo
         "deferred clear must fire once 15s MIN_DWELL elapses"
     );
 
-    // 5. Cooldown (300s) blocks post-turn triggers until 5 minutes pass; errors never trigger.
-    for turn in 1..=POST_TURN_INTERVAL {
+    // 5. Cooldown (300s) blocks post-turn triggers inside 5-min window even with POST_TURN_INTERVAL == 1;
+    //    errors never trigger, and the first completed turn after cooldown triggers immediately.
+    for turn in 1..=2u32 {
         let now = t_wait + Duration::from_secs(30 + u64::from(turn) * 10);
         assert!(
             !scheduler.on_turn_settled(input_at(now, false, TipContext::default()), true),
@@ -480,7 +482,6 @@ fn scheduler_enforces_wait_stream_quiet_cooldown_post_turn_dwell_and_context_boo
     ));
     assert!(scheduler.active_tip_index().is_none());
 
-    // Next completed turn after cooldown fires immediately because >= 3 turns already accrued.
     assert!(scheduler.on_turn_settled(
         input_at(
             after_cooldown + Duration::from_secs(5),
@@ -844,4 +845,136 @@ fn slash_tips_commands_settings_toggle_and_click_to_cycle_work_end_to_end() {
         subagent_total: None,
     });
     assert!(state.tip_context().high_context);
+}
+
+#[test]
+fn compact_ipad_tier_renders_without_tip_prefix_and_keeps_exact_hit_rect() {
+    let mut state = state_with_seed(13);
+    state.push_timeline_item(TimelineItem::User {
+        text: "run sleep 120".to_owned(),
+    });
+    state.sync_active_permission_grants(ActivePermissionGrants::new(
+        vec![SessionPermissionGrant::new(
+            SessionGrantId::from_u64(1),
+            SessionPermissionGrantKind::Network,
+        )],
+        Vec::new(),
+    ));
+    let now = Instant::now();
+    state.set_run_state_at(AgentRunState::RunningTool, now - Duration::from_secs(9));
+
+    // Find the crowded active iPad width where middle_free == 30 (compact tier: 26..36, budget 24).
+    let compact_w = (80..=120u16)
+        .find(|&w| status_middle_free_at(&state, w, now) == 30)
+        .expect("crowded active bar should hit compact tier middle_free == 30");
+    let _ = render_to_buffer(&state, compact_w, 24);
+    assert!(
+        state.on_tip_active_tick_at(now),
+        "long-wait tip should trigger in compact tier (budget 24)"
+    );
+
+    let resolved = state.active_status_tip_resolved().expect("compact tip");
+    assert!(resolved.short.display_width <= 24);
+    let buf = render_to_buffer(&state, compact_w, 24);
+    let status = row_text(&buf, 23);
+    let short_plain = resolved.short.plain_text();
+    assert!(
+        status.contains(&format!("  ✦ {short_plain}")) && !status.contains("✦ Tip:"),
+        "compact tier must render `  ✦ <short>` without `Tip: `:\n{status}"
+    );
+    assert!(
+        status.contains("[commands]")
+            && status.contains("[perms: net]")
+            && status.contains("[stop]"),
+        "compact tier must preserve all right-side chips:\n{status}"
+    );
+    let size = Size::new(compact_w, 24);
+    let rects = cockpit_rects(size, &state);
+    let tip_rect = status_tip_rect(&state, rects.status).expect("compact hit rect");
+    let spark_x = find_in_row(&buf, 23, "✦ ").expect("compact spark");
+    let expected_w = u16::try_from(2 + resolved.short.display_width).expect("fits u16");
+    assert_eq!(tip_rect.x, spark_x);
+    assert_eq!(tip_rect.right(), spark_x + expected_w);
+    let hit_text: String = (tip_rect.x..tip_rect.right())
+        .map(|x| buf[(x, tip_rect.y)].symbol())
+        .collect();
+    assert_eq!(hit_text, format!("✦ {short_plain}"));
+    assert_ne!(
+        pointer_target(&state, size, Position::new(tip_rect.x - 1, tip_rect.y)),
+        PointerTarget::StatusTip
+    );
+    assert_ne!(
+        pointer_target(&state, size, Position::new(tip_rect.right(), tip_rect.y)),
+        PointerTarget::StatusTip
+    );
+
+    // Clicking a compact-tier tip cycles to another tip that still fits and stays visible.
+    let before = resolved.id;
+    assert_eq!(
+        handle_mouse_input(
+            MouseInput::Down(Position::new(tip_rect.x + 2, tip_rect.y)),
+            size,
+            &mut state,
+        ),
+        ControllerEffect::None
+    );
+    let after = state.active_status_tip_resolved().expect("cycled compact");
+    assert_ne!(after.id, before);
+    assert!(status_tip_rect(&state, rects.status).is_some());
+}
+
+#[test]
+fn narrow_active_run_never_burns_cooldown_and_streaming_keeps_shown_tip_visible() {
+    let mut state = state_with_seed(29);
+    state.push_timeline_item(TimelineItem::User {
+        text: "sleep 120".to_owned(),
+    });
+    state.sync_active_permission_grants(ActivePermissionGrants::new(
+        vec![SessionPermissionGrant::new(
+            SessionGrantId::from_u64(1),
+            SessionPermissionGrantKind::Network,
+        )],
+        Vec::new(),
+    ));
+    let now = Instant::now();
+    state.set_run_state_at(AgentRunState::RunningTool, now - Duration::from_secs(9));
+
+    // Crowded active bar with middle_free == 24 (< 26): must NOT trigger and must NOT burn cooldown.
+    let tight_w = (70..=115u16)
+        .find(|&w| status_middle_free_at(&state, w, now) == 24)
+        .expect("crowded bar width with middle_free == 24");
+    let _ = render_to_buffer(&state, tight_w, 24);
+    assert!(!state.on_tip_active_tick_at(now));
+    assert!(state.active_status_tip_resolved().is_none());
+
+    // Once the turn finishes and `[stop]` disappears on `Merry Ready`, space opens up
+    // and the unburned post-turn tip triggers immediately on Turn 1!
+    state.set_run_state_at(AgentRunState::WaitingForInput, now + Duration::from_secs(1));
+    assert!(
+        state.active_status_tip_resolved().is_some(),
+        "post-turn tip must trigger on Ready when active wait could not fit"
+    );
+    let ready_status = row_text(&render_to_buffer(&state, tight_w, 24), 23);
+    assert!(
+        ready_status.contains("✦ "),
+        "Ready status bar should render the tip:\n{ready_status}"
+    );
+
+    // Already-displayed wait tip stays visible after streaming AssistantMessageDelta arrives,
+    // while a fresh active stream still prevents a NEW wait tip from popping up.
+    let mut stream_state = state_with_seed(31);
+    stream_state.push_timeline_item(TimelineItem::User {
+        text: "stream".to_owned(),
+    });
+    let t0 = Instant::now();
+    stream_state.set_run_state_at(AgentRunState::RunningModel, t0 - Duration::from_secs(9));
+    let _ = render_to_buffer(&stream_state, 120, 24);
+    assert!(stream_state.on_tip_active_tick_at(t0));
+    stream_state.on_tip_assistant_delta_at(t0);
+    assert!(stream_state.can_render_status_tip());
+    let streaming_status = row_text(&render_to_buffer(&stream_state, 120, 24), 23);
+    assert!(
+        streaming_status.contains("✦ Tip:"),
+        "already-shown wait tip must stay visible during streaming:\n{streaming_status}"
+    );
 }
