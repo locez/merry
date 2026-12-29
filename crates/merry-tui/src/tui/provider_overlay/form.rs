@@ -13,6 +13,7 @@ use std::{collections::BTreeSet, fmt};
 
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProviderFormField {
@@ -301,7 +302,9 @@ impl ProviderFormOverlay {
     pub(crate) fn protocol(&self) -> Option<OpenAiProtocol> {
         match self.kind {
             ConfiguredProviderKind::OpenAiCompatible => Some(self.openai_protocol),
-            ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan => None,
+            ConfiguredProviderKind::Anthropic
+            | ConfiguredProviderKind::Gemini
+            | ConfiguredProviderKind::ChatGptPlan => None,
         }
     }
 
@@ -311,10 +314,17 @@ impl ProviderFormOverlay {
                 self.openai_service_tier.map(OpenAiServiceTier::as_str)
             }
             ConfiguredProviderKind::Anthropic => self.anthropic_speed.map(AnthropicSpeed::as_str),
+            ConfiguredProviderKind::Gemini => None,
         }
     }
 
     pub(crate) fn tier_label(&self) -> &'static str {
+        if provider_tier_spec(self.kind, self.protocol())
+            .options
+            .is_empty()
+        {
+            return "N/A";
+        }
         self.tier().unwrap_or("Unset")
     }
 
@@ -453,6 +463,7 @@ impl ProviderFormOverlay {
                     ConfiguredProviderKind::OpenAiCompatible
                     | ConfiguredProviderKind::ChatGptPlan => self.openai_service_tier = None,
                     ConfiguredProviderKind::Anthropic => self.anthropic_speed = None,
+                    ConfiguredProviderKind::Gemini => {}
                 }
                 ProviderOverlayAction::Consumed
             }
@@ -504,9 +515,12 @@ impl ProviderFormOverlay {
         let old_default = default_base_url(self.kind);
         self.kind = match self.kind {
             ConfiguredProviderKind::OpenAiCompatible => ConfiguredProviderKind::Anthropic,
-            ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan => {
-                ConfiguredProviderKind::OpenAiCompatible
+            ConfiguredProviderKind::Anthropic if cfg!(feature = "gemini") => {
+                ConfiguredProviderKind::Gemini
             }
+            ConfiguredProviderKind::Anthropic
+            | ConfiguredProviderKind::Gemini
+            | ConfiguredProviderKind::ChatGptPlan => ConfiguredProviderKind::OpenAiCompatible,
         };
         let current_url = self.fields[2].text().trim();
         if current_url.is_empty() || current_url == old_default {
@@ -532,6 +546,9 @@ impl ProviderFormOverlay {
 
     fn cycle_service_tier(&mut self, delta: isize) {
         let spec = provider_tier_spec(self.kind, self.protocol());
+        if spec.options.is_empty() {
+            return;
+        }
         let next_value = super::cycle_optional_str(spec.options, self.tier(), delta);
         match self.kind {
             ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan => {
@@ -541,6 +558,7 @@ impl ProviderFormOverlay {
             ConfiguredProviderKind::Anthropic => {
                 self.anthropic_speed = next_value.and_then(|value| AnthropicSpeed::new(value).ok());
             }
+            ConfiguredProviderKind::Gemini => {}
         }
     }
 
@@ -584,6 +602,7 @@ fn default_base_url(kind: ConfiguredProviderKind) -> &'static str {
             DEFAULT_OPENAI_BASE_URL
         }
         ConfiguredProviderKind::Anthropic => DEFAULT_ANTHROPIC_BASE_URL,
+        ConfiguredProviderKind::Gemini => DEFAULT_GEMINI_BASE_URL,
     }
 }
 

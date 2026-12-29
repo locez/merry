@@ -115,6 +115,17 @@ mod errors;
 pub mod events;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod media {
+    //! Multimodal media types, scoped session handle, and pluggable storage/processing traits.
+
+    pub use merry_core::{ArtifactId, MediaKind, MediaSummary, MimeType};
+    pub use merry_llm::MediaCapabilities;
+    pub use merry_runtime::{
+        AdaptedMedia, DefaultMediaProcessor, DefaultProviderFileCache, MediaBlobStore,
+        MediaBytesLoader, MediaHandle, MediaProcessor, ProviderFileCache, StoredMediaRef,
+        UserMediaInput, UserMediaSource, UserMessageInput,
+    };
+}
 pub mod observability;
 pub mod paths;
 pub mod permissions;
@@ -162,7 +173,7 @@ mod run_result;
 mod stream;
 pub mod tools;
 
-pub use agent::{Agent, AgentBuilder, RunResult};
+pub use agent::{Agent, AgentBuilder, RunResult, TaskInput};
 pub use errors::{AgentBuildError, AgentError, AgentProfileError};
 pub use merry_core::{
     ContextWindowSource, HttpProxyPolicy, ProxyUrl, ProxyUrlError, RuntimeEvent, SessionId,

@@ -149,6 +149,7 @@ pub(super) fn protocol_display_label(
             None => "OpenAI-compatible",
         },
         ConfiguredProviderKind::Anthropic => "Anthropic",
+        ConfiguredProviderKind::Gemini => "Gemini",
         ConfiguredProviderKind::ChatGptPlan => "ChatGPT",
     }
 }

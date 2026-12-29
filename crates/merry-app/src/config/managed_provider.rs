@@ -179,6 +179,25 @@ impl ManagedProviderDefinition {
                     "Anthropic managed providers use the Messages protocol".to_owned(),
                 ));
             }
+            (ConfiguredProviderKind::Gemini, None) => {
+                #[cfg(feature = "gemini")]
+                {
+                    merry::providers::GeminiProviderConfig::new("managed-provider-validation-key")
+                        .map_err(|error| ConfigError::Invalid(error.to_string()))?
+                        .with_base_url(base_url)
+                        .map_err(|error| ConfigError::Invalid(error.to_string()))?;
+                    None
+                }
+                #[cfg(not(feature = "gemini"))]
+                return Err(ConfigError::Invalid(
+                    "Gemini provider requires building Merry with the `gemini` feature".to_owned(),
+                ));
+            }
+            (ConfiguredProviderKind::Gemini, Some(_)) => {
+                return Err(ConfigError::Invalid(
+                    "Gemini managed providers use the GenerateContent protocol".to_owned(),
+                ));
+            }
             (ConfiguredProviderKind::ChatGptPlan, _) => {
                 return Err(ConfigError::Invalid(
                     "ChatGPT plan providers are not configured as API-key managed providers"
@@ -223,6 +242,7 @@ impl ManagedProviderDefinition {
             (ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan, t) => {
                 (t.map(str::to_owned), None)
             }
+            (ConfiguredProviderKind::Gemini, _) => (None, None),
         };
         NamedProviderToml {
             display_name: Some(self.display_name),
@@ -236,6 +256,7 @@ impl ManagedProviderDefinition {
                 match self.kind {
                     ConfiguredProviderKind::OpenAiCompatible => "openai-compatible",
                     ConfiguredProviderKind::Anthropic => "anthropic",
+                    ConfiguredProviderKind::Gemini => "gemini",
                     ConfiguredProviderKind::ChatGptPlan => "chatgpt-plan",
                 }
                 .to_owned(),
@@ -244,6 +265,8 @@ impl ManagedProviderDefinition {
             base_url: Some(self.base_url),
             api_version: preserved.api_version,
             default_max_output_tokens: preserved.default_max_output_tokens,
+            thinking_budget: preserved.thinking_budget,
+            files_api_enabled: preserved.files_api_enabled,
             api_key_file: Some(api_key_file),
             headers: preserved.headers,
             extra_body: preserved.extra_body,
@@ -255,6 +278,8 @@ impl ManagedProviderDefinition {
 struct PreservedProviderFields {
     api_version: Option<String>,
     default_max_output_tokens: Option<u64>,
+    thinking_budget: Option<u32>,
+    files_api_enabled: Option<bool>,
     headers: BTreeMap<String, String>,
     extra_body: BTreeMap<String, toml::Value>,
 }
@@ -395,6 +420,8 @@ impl ManagedProviderStore {
                 PreservedProviderFields {
                     api_version: existing.api_version,
                     default_max_output_tokens: existing.default_max_output_tokens,
+                    thinking_budget: existing.thinking_budget,
+                    files_api_enabled: existing.files_api_enabled,
                     headers: existing.headers,
                     extra_body: existing.extra_body,
                 },
@@ -485,6 +512,8 @@ impl ManagedProviderStore {
             base_url: prev.and_then(|p| p.base_url.clone()),
             api_version: None,
             default_max_output_tokens: None,
+            thinking_budget: None,
+            files_api_enabled: None,
             api_key_file: None,
             headers: BTreeMap::new(),
             extra_body: BTreeMap::new(),

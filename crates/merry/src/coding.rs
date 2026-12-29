@@ -33,7 +33,7 @@ use merry_core::{
 use merry_llm::GenerationConfig;
 use merry_runtime::{
     Agent as RuntimeAgent, IntoSessionStore, LoadedSession, Runtime, SessionReservation,
-    SessionStore, StepContext, StepInput,
+    SessionStore, StepContext,
 };
 pub use merry_runtime::{
     AgentConfig, AgentControl, AgentError as RuntimeAgentError, AgentEventStream, AgentInput,
@@ -462,7 +462,7 @@ impl CodingSession {
     /// non-interactive Web/SDK tasks).
     pub fn start_turn(
         &self,
-        task: &str,
+        task: impl Into<crate::TaskInput>,
         generation: GenerationConfig,
     ) -> Result<AgentRun, RuntimeAgentError> {
         self.handle()
@@ -766,11 +766,11 @@ impl CodingSessionHandle {
     /// generation settings on the unified [`RuntimeAgent`].
     pub fn start_turn(
         &self,
-        task: &str,
+        task: impl Into<crate::TaskInput>,
         generation: GenerationConfig,
         loop_config: AgentLoopConfig,
     ) -> Result<AgentRun, RuntimeAgentError> {
-        let input = StepInput::user_text(task)?;
+        let input = task.into().into_step_input()?;
         let context = StepContext::default().with_generation_config(generation);
         RuntimeAgent::new(
             self.runtime.clone(),

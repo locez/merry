@@ -447,8 +447,19 @@ wait_on_quota_exhausted = false
 # model = "gpt-4.1-mini"
 
 # Provider definitions and credentials are not placed in config.toml.
-# Add OpenAI-compatible or Anthropic providers through Merry Settings
+# Add OpenAI-compatible, Anthropic, or Gemini providers through Merry Settings
 # (Alt+X -> Settings -> Providers), sign in with ChatGPT via `merry auth login
 # chatgpt` (writes a `type = "chatgpt-plan"` entry without storing raw tokens in
 # providers.toml), or edit `$XDG_DATA_HOME/merry/providers/providers.toml`
 # directly so secrets stay isolated from the sandbox.
+#
+# Example Gemini entry in providers.toml (optional `thinking_budget` and
+# `files_api_enabled` supported; `files_api_enabled` also applies to
+# `openai-compatible` and `anthropic` entries):
+#   [providers.gemini]
+#   type = "gemini"
+#   default_model = "gemini-2.5-pro"
+#   base_url = "https://generativelanguage.googleapis.com"
+#   api_key_file = "secrets/gemini.key"
+#   # thinking_budget = 8192
+#   # files_api_enabled = true

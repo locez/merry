@@ -515,6 +515,7 @@ pub(super) async fn provider_list_items(
                                 cfg.base_url
                             }
                             crate::config::EffectiveProviderConfig::Anthropic(cfg) => cfg.base_url,
+                            crate::config::EffectiveProviderConfig::Gemini(cfg) => cfg.base_url,
                             crate::config::EffectiveProviderConfig::ChatGptPlan(cfg) => {
                                 cfg.base_url
                             }

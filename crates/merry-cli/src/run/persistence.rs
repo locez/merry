@@ -38,7 +38,7 @@ pub(super) struct HeadlessRunPersistence<'a> {
 
 pub(super) async fn run_agent_loop_with_persistence<W, F>(
     session: &CodingSessionHandle,
-    task: &str,
+    task: impl Into<merry::TaskInput>,
     writer: W,
     review_result: F,
     persistence: HeadlessRunPersistence<'_>,

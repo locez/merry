@@ -244,9 +244,16 @@ fn provider_form_kind_and_protocol_toggle_preserves_independent_slots_and_clears
     let _ = form.handle_key(right);
     assert_eq!(form.tier(), Some("fast"));
 
-    // Toggle back to OpenAI-compatible: preserves ultrafast slot; ChatCompletions clears ultrafast to None.
+    // Toggle past Gemini (when enabled) back to OpenAI-compatible: preserves ultrafast slot; ChatCompletions clears ultrafast to None.
     form.select_field(ProviderFormField::Kind);
     let _ = form.handle_key(right);
+    if cfg!(feature = "gemini") {
+        assert_eq!(
+            (form.kind(), form.tier(), form.tier_label()),
+            (ConfiguredProviderKind::Gemini, None, "N/A")
+        );
+        let _ = form.handle_key(right);
+    }
     assert_eq!(
         (form.kind(), form.tier()),
         (ConfiguredProviderKind::OpenAiCompatible, Some("ultrafast"))
@@ -291,6 +298,13 @@ fn provider_form_kind_toggle_updates_builtin_default_base_url_only() {
     );
 
     let _ = form.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    if cfg!(feature = "gemini") {
+        assert_eq!(
+            form.field(ProviderFormField::BaseUrl),
+            "https://generativelanguage.googleapis.com"
+        );
+        let _ = form.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    }
     assert_eq!(
         form.field(ProviderFormField::BaseUrl),
         "https://api.openai.com/v1"

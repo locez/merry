@@ -17,7 +17,10 @@ default = [
     "sandbox",
     "bundled-sqlite",
     "bash-ast",
+    "gemini",
 ]
+# Google Gemini GenerateContent and Files API provider adapter.
+gemini = ["merry/gemini"]
 # Pure-Rust PDF rendering and text extraction in `read_file` (`hayro`).
 pdf = ["merry/pdf"]
 # OS-level workspace sandbox confinement (Landlock/seccomp on Linux, Seatbelt on macOS).

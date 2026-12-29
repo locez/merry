@@ -170,15 +170,8 @@ pub fn resolve_runtime_selection(
             let catalog_context_window = resolved_card
                 .as_ref()
                 .and_then(|resolved| resolved.catalog_window_hint());
-            let structured_output_override = resolved_card
-                .as_ref()
-                .and_then(|resolved| resolved.card.supports_structured_output);
-            let provider = model_provider(
-                effective_provider,
-                structured_output_override,
-                &siwc_pool,
-                map_usage_error,
-            )?;
+            let card = resolved_card.as_ref().map(|resolved| &resolved.card);
+            let provider = model_provider(effective_provider, card, &siwc_pool, map_usage_error)?;
             let generation = GenerationConfig::default().with_reasoning_effort(reasoning_effort);
             let automatic_compaction =
                 automatic_compaction_with_preferences(merry_config, preferences)?;
@@ -355,22 +348,12 @@ pub fn resolve_config_provider_selection(
     let effective_provider = effective_provider
         .with_tier(tier_loc, effective_tier)
         .map_err(|error| map_usage_error(error.to_string()))?;
-    let structured_output_override = window_meta
+    let card = window_meta
         .resolved_card
         .as_ref()
-        .and_then(|resolved| resolved.card.supports_structured_output)
-        .or_else(|| {
-            window_meta
-                .provider_card
-                .as_ref()
-                .and_then(|card| card.supports_structured_output)
-        });
-    let primary_provider = model_provider(
-        effective_provider,
-        structured_output_override,
-        siwc_pool,
-        map_usage_error,
-    )?;
+        .map(|resolved| &resolved.card)
+        .or(window_meta.provider_card.as_ref());
+    let primary_provider = model_provider(effective_provider, card, siwc_pool, map_usage_error)?;
     let primary = RuntimePrimaryProviderConfig {
         provider: Arc::clone(&primary_provider),
         model: model.clone(),

@@ -138,20 +138,20 @@ pub(super) fn render_form_detail_pane(
 
         match field {
             ProviderFormField::Kind => {
-                spans.extend(radio_pills(
-                    state,
-                    &[
-                        (
-                            "OpenAI-compatible",
-                            form.kind() == ConfiguredProviderKind::OpenAiCompatible,
-                        ),
-                        (
-                            "Anthropic",
-                            form.kind() == ConfiguredProviderKind::Anthropic,
-                        ),
-                    ],
-                    base,
-                ));
+                let mut pills = vec![
+                    (
+                        "OpenAI-compatible",
+                        form.kind() == ConfiguredProviderKind::OpenAiCompatible,
+                    ),
+                    (
+                        "Anthropic",
+                        form.kind() == ConfiguredProviderKind::Anthropic,
+                    ),
+                ];
+                if cfg!(feature = "gemini") {
+                    pills.push(("Gemini", form.kind() == ConfiguredProviderKind::Gemini));
+                }
+                spans.extend(radio_pills(state, &pills, base));
             }
             ProviderFormField::Protocol => match form.protocol() {
                 Some(protocol) => {
@@ -168,8 +168,13 @@ pub(super) fn render_form_detail_pane(
                     ));
                 }
                 None => {
+                    let label = if form.kind() == ConfiguredProviderKind::Gemini {
+                        "GenerateContent"
+                    } else {
+                        "Messages"
+                    };
                     spans.push(Span::styled(
-                        "Messages",
+                        label,
                         semantic_style(state, SemanticColor::ToolKeyword).patch(base),
                     ));
                 }

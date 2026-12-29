@@ -603,6 +603,7 @@ fn infer_provider_key(
     match kind {
         Some(ConfiguredProviderKind::ChatGptPlan) => Some("openai"),
         Some(ConfiguredProviderKind::Anthropic) if base_url.is_none() => Some("anthropic"),
+        Some(ConfiguredProviderKind::Gemini) if base_url.is_none() => Some("google"),
         _ => None,
     }
 }

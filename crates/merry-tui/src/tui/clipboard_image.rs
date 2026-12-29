@@ -4,6 +4,7 @@ use image::{
 };
 use merry::coding::RuntimeError;
 use merry::events::{MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PIXELS, MAX_USER_IMAGE_PNG_BYTES};
+use merry::media::MimeType;
 use std::{
     fs::File,
     io::{Cursor, Read},
@@ -16,7 +17,8 @@ pub(crate) const MAX_CLIPBOARD_IMAGE_SOURCE_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClipboardImage {
-    png_bytes: Arc<[u8]>,
+    mime_type: MimeType,
+    bytes: Arc<[u8]>,
     width: u32,
     height: u32,
 }
@@ -24,8 +26,14 @@ pub(crate) struct ClipboardImage {
 impl ClipboardImage {
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn png_bytes(&self) -> &[u8] {
-        &self.png_bytes
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn mime_type(&self) -> &MimeType {
+        &self.mime_type
     }
 
     #[cfg(test)]
@@ -41,7 +49,7 @@ impl ClipboardImage {
     }
 
     pub(crate) fn into_draft_image(self) -> Result<DraftImage, RuntimeError> {
-        DraftImage::new(self.png_bytes, self.width, self.height)
+        DraftImage::from_encoded(self.mime_type, self.bytes, self.width, self.height)
     }
 }
 
@@ -350,31 +358,41 @@ fn normalize_encoded_image(bytes: &[u8]) -> Result<ClipboardImage, ClipboardImag
     }
     let format = image::guess_format(bytes)
         .map_err(|error| ClipboardImageError::Decode(error.to_string()))?;
-    if !matches!(
-        format,
-        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
-    ) {
-        return Err(ClipboardImageError::UnsupportedFormat);
-    }
+    let mime = match format {
+        ImageFormat::Png => "image/png",
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::Gif => "image/gif",
+        ImageFormat::WebP => "image/webp",
+        _ => return Err(ClipboardImageError::UnsupportedFormat),
+    };
     let dimensions = ImageReader::with_format(Cursor::new(bytes), format)
         .into_dimensions()
         .map_err(|error| ClipboardImageError::Decode(error.to_string()))?;
     validate_dimensions(dimensions.0, dimensions.1)?;
 
-    let image = if format == ImageFormat::Gif {
+    if format == ImageFormat::Gif {
         let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
             .map_err(|error| ClipboardImageError::Decode(error.to_string()))?;
-        let frame = decoder
-            .into_frames()
+        let mut frames = decoder.into_frames();
+        let first = frames
             .next()
             .transpose()
             .map_err(|error| ClipboardImageError::Decode(error.to_string()))?
             .ok_or_else(|| ClipboardImageError::Decode("GIF contains no frames".to_owned()))?;
-        DynamicImage::ImageRgba8(frame.into_buffer())
-    } else {
-        image::load_from_memory_with_format(bytes, format)
-            .map_err(|error| ClipboardImageError::Decode(error.to_string()))?
-    };
+        if frames.next().is_some() || bytes.len() > MAX_USER_IMAGE_PNG_BYTES {
+            return normalize_dynamic_image(DynamicImage::ImageRgba8(first.into_buffer()));
+        }
+    }
+    if bytes.len() <= MAX_USER_IMAGE_PNG_BYTES {
+        return Ok(ClipboardImage {
+            mime_type: MimeType::new(mime).expect("static mime"),
+            bytes: Arc::from(bytes),
+            width: dimensions.0,
+            height: dimensions.1,
+        });
+    }
+    let image = image::load_from_memory_with_format(bytes, format)
+        .map_err(|error| ClipboardImageError::Decode(error.to_string()))?;
     normalize_dynamic_image(image)
 }
 
@@ -416,41 +434,40 @@ fn normalize_dynamic_image(image: DynamicImage) -> Result<ClipboardImage, Clipbo
     let png_bytes = png_bytes.into_inner();
     validate_encoded_png_size(png_bytes.len())?;
     Ok(ClipboardImage {
-        png_bytes: png_bytes.into(),
+        mime_type: MimeType::new("image/png").expect("static png mime"),
+        bytes: png_bytes.into(),
         width,
         height,
     })
 }
 
 fn validate_dimensions(width: u32, height: u32) -> Result<(), ClipboardImageError> {
-    if width == 0 || height == 0 {
-        return Err(ClipboardImageError::Limit(
-            "image dimensions must be greater than zero",
-        ));
-    }
-    if width > MAX_USER_IMAGE_DIMENSION || height > MAX_USER_IMAGE_DIMENSION {
-        return Err(ClipboardImageError::Limit(
-            "image dimensions must not exceed 8000 pixels",
-        ));
-    }
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or(ClipboardImageError::Limit("image pixel count overflowed"))?;
-    if pixels > MAX_USER_IMAGE_PIXELS {
-        return Err(ClipboardImageError::Limit(
+    if width == 0 || height == 0 {
+        Err(ClipboardImageError::Limit(
+            "image dimensions must be greater than zero",
+        ))
+    } else if width > MAX_USER_IMAGE_DIMENSION || height > MAX_USER_IMAGE_DIMENSION {
+        Err(ClipboardImageError::Limit(
+            "image dimensions must not exceed 8000 pixels",
+        ))
+    } else if pixels > MAX_USER_IMAGE_PIXELS {
+        Err(ClipboardImageError::Limit(
             "image must not exceed 32 million pixels",
-        ));
+        ))
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 fn validate_encoded_png_size(size: usize) -> Result<(), ClipboardImageError> {
-    if size > MAX_USER_IMAGE_PNG_BYTES {
-        return Err(ClipboardImageError::Limit(
+    (size <= MAX_USER_IMAGE_PNG_BYTES)
+        .then_some(())
+        .ok_or(ClipboardImageError::Limit(
             "normalized PNG must be at most 10 MiB",
-        ));
-    }
-    Ok(())
+        ))
 }
 
 #[cfg(test)]
@@ -489,22 +506,23 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_png_jpeg_gif_and_webp_to_png() {
-        for format in [
-            ImageFormat::Png,
-            ImageFormat::Jpeg,
-            ImageFormat::Gif,
-            ImageFormat::WebP,
+    fn preserves_native_png_jpeg_static_gif_and_webp_without_reencoding() {
+        for (format, expected_mime) in [
+            (ImageFormat::Png, "image/png"),
+            (ImageFormat::Jpeg, "image/jpeg"),
+            (ImageFormat::Gif, "image/gif"),
+            (ImageFormat::WebP, "image/webp"),
         ] {
+            let raw = encoded_fixture(format, Rgba([10, 20, 30, 255]));
             let normalized =
-                normalize_encoded_image(&encoded_fixture(format, Rgba([10, 20, 30, 255])))
-                    .expect("supported fixture should normalize");
+                normalize_encoded_image(&raw).expect("supported fixture should normalize");
 
             assert_eq!((normalized.width(), normalized.height()), (2, 3));
-            assert!(normalized.png_bytes().starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(normalized.mime_type().as_str(), expected_mime);
+            assert_eq!(normalized.bytes(), raw.as_slice());
             assert_eq!(
-                image::load_from_memory(normalized.png_bytes())
-                    .expect("normalized PNG should decode")
+                image::load_from_memory(normalized.bytes())
+                    .expect("preserved image should decode")
                     .dimensions(),
                 (2, 3)
             );
@@ -515,7 +533,8 @@ mod tests {
     fn animated_gif_normalization_uses_the_first_frame() {
         let normalized =
             normalize_encoded_image(&animated_gif_fixture()).expect("GIF should normalize");
-        let decoded = image::load_from_memory(normalized.png_bytes())
+        assert_eq!(normalized.mime_type().as_str(), "image/png");
+        let decoded = image::load_from_memory(normalized.bytes())
             .expect("normalized PNG should decode")
             .to_rgba8();
 
@@ -526,7 +545,7 @@ mod tests {
     fn raw_rgba_normalization_validates_layout_and_preserves_pixels() {
         let rgba = [255, 0, 0, 255, 0, 255, 0, 128];
         let normalized = normalize_rgba(2, 1, &rgba).expect("valid RGBA should normalize");
-        let decoded = image::load_from_memory(normalized.png_bytes())
+        let decoded = image::load_from_memory(normalized.bytes())
             .expect("normalized PNG should decode")
             .to_rgba8();
 

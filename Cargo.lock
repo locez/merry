@@ -2284,6 +2284,7 @@ dependencies = [
  "merry-mcp",
  "merry-process",
  "merry-provider-anthropic",
+ "merry-provider-gemini",
  "merry-provider-openai",
  "merry-runtime",
  "merry-tools",

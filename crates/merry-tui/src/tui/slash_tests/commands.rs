@@ -217,12 +217,12 @@ fn slash_completion_renders_all_commands_at_compact_and_standard_sizes() {
             .map(|cell| cell.symbol())
             .collect::<String>();
         for command in [
+            "/attach",
             "/code-review",
             "/compact",
             "/exit",
             "/handoff",
             "/help",
-            "/model",
         ] {
             assert!(
                 text.contains(command),
@@ -571,21 +571,22 @@ fn slash_completion_aligns_description_column_across_commands() {
             })
             .unwrap_or_else(|| panic!("{needle:?} not found in rendered completion:\n{rendered}"))
     };
+    let attach_col = col_of("Attach an image, audio, video, or PDF file");
     let review_col = col_of("Review recent changes");
     let compact_col = col_of("Compact conversation history");
     let quit_col = col_of("Quit Merry");
     let handoff_col = col_of("Distill this session");
     let help_col = col_of("List slash commands");
-    let model_col = col_of("Switch model or provider");
 
-    assert_eq!(col_of("❯ /code-review"), 1);
+    assert_eq!(col_of("❯ /attach"), 1);
+    assert_eq!(col_of("/attach"), 3);
     assert_eq!(col_of("/code-review"), 3);
     assert_eq!(col_of("/compact"), 3);
-    assert_eq!(compact_col, review_col);
-    assert_eq!(quit_col, review_col);
-    assert_eq!(handoff_col, review_col);
-    assert_eq!(help_col, review_col);
-    assert_eq!(model_col, review_col);
+    assert_eq!(review_col, attach_col);
+    assert_eq!(compact_col, attach_col);
+    assert_eq!(quit_col, attach_col);
+    assert_eq!(handoff_col, attach_col);
+    assert_eq!(help_col, attach_col);
 }
 
 #[test]

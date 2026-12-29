@@ -291,13 +291,16 @@ impl TextInput {
     }
 
     pub(crate) fn insert_image(&mut self, image: DraftImage) -> Result<(), RuntimeError> {
-        let image_count = self.image_count();
-        if image_count >= MAX_USER_IMAGES {
+        if self.image_count() >= MAX_USER_IMAGES {
             return Err(RuntimeError::InvalidUserImageInput {
-                reason: "one user message may contain at most 20 images".to_owned(),
+                reason: "one user message may contain at most 20 media attachments".to_owned(),
             });
         }
-        let placeholder = user_image_label(image_count + 1)?;
+        let placeholder = if image.is_image() {
+            user_image_label(self.image_only_count() + 1)?
+        } else {
+            image.file_placeholder()
+        };
         self.insert_element(placeholder, InputElementPayload::Image { image });
         Ok(())
     }

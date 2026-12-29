@@ -19,7 +19,10 @@ default = [
     "bundled-sqlite",
     "bash-ast",
     "chatgpt-siwc",
+    "gemini",
 ]
+# Google Gemini GenerateContent and Files API provider adapter.
+gemini = ["merry/gemini", "merry-app/gemini", "merry-tui/gemini"]
 # Pure-Rust PDF rendering and text extraction in `read_file` (`hayro`).
 pdf = ["merry/pdf", "merry-app/pdf", "merry-tui/pdf"]
 # TextMate syntax highlighting for TUI code blocks and command output (`syntect`/`two-face`).

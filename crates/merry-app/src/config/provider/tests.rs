@@ -300,6 +300,7 @@ fn redacted_provider_debug_does_not_include_api_key_contents() {
         alias: "openai-compatible".to_owned(),
         protocol: OpenAiProtocol::Responses,
         base_url: Some("https://api.example.test/v1".to_owned()),
+        files_api_enabled: None,
         headers: merry::providers::ProviderHeaders::default(),
         extra_body: merry::providers::ProviderExtraBody::default(),
         api_key: ApiKeySource::File(PathBuf::from(

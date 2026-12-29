@@ -301,6 +301,28 @@ pub(super) async fn dispatch_effect(
             start_clipboard_image_read(completion_tx.clone(), background_tasks);
             Ok(None)
         }
+        ControllerEffect::AttachFile(raw_path) => {
+            let root = state.workspace_root().to_path_buf();
+            let sender = completion_tx.clone();
+            background_tasks.spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    let p = std::path::Path::new(raw_path.trim().trim_matches(['"', '\'']));
+                    let path = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        root.join(p)
+                    };
+                    if !path.is_file() {
+                        return Err(format!("attachment file not found: {}", path.display()));
+                    }
+                    crate::tui::input::DraftImage::from_file(&path).map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("attach file task failed: {e}")));
+                let _ = sender.send(ControllerCompletion::ClipboardImage(res)).await;
+            });
+            Ok(None)
+        }
         #[cfg(feature = "web")]
         ControllerEffect::OpenSessionInBrowser => {
             let url = match web_service.session_url(&session.metadata.session_id).await {

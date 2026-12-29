@@ -12,7 +12,7 @@ use merry::profiles::{
     load_workspace_prompt_file,
 };
 use merry::providers::{
-    AnthropicProvider, AnthropicProviderConfig, ModelCatalogProvider, OpenAiProvider,
+    AnthropicProvider, AnthropicProviderConfig, ModelCard, ModelCatalogProvider, OpenAiProvider,
     OpenAiProviderConfig,
 };
 use merry::providers::{ModelName, ModelProvider, ModelRetryPolicy};
@@ -62,17 +62,12 @@ impl SiwcStorePool {
 
 pub fn model_provider(
     provider: EffectiveProviderConfig,
-    structured_output_override: Option<bool>,
+    model_card: Option<&ModelCard>,
     siwc_pool: &SiwcStorePool,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<Arc<dyn ModelProvider>, CliError> {
-    provider_handles(
-        provider,
-        structured_output_override,
-        siwc_pool,
-        map_usage_error,
-    )
-    .map(|handles| handles.inference)
+    provider_handles(provider, model_card, siwc_pool, map_usage_error)
+        .map(|handles| handles.inference)
 }
 
 pub fn materialized_provider_from_config(
@@ -95,65 +90,74 @@ pub fn materialized_provider_from_config(
     })
 }
 
+fn wrap_handles<P: ModelProvider + ModelCatalogProvider + 'static>(p: P) -> ProviderHandles {
+    let provider = Arc::new(p);
+    ProviderHandles {
+        inference: provider.clone(),
+        model_catalog: provider,
+    }
+}
+
+macro_rules! apply_common_app_provider {
+    ($provider:expr, $base_url:expr, $files_api:expr, $card:expr, $err:expr) => {{
+        let mut p = $provider;
+        if let Some(base_url) = $base_url {
+            p = p.with_base_url(base_url).map_err(|e| $err(&e))?;
+        }
+        if let Some(enabled) = $files_api {
+            p = p.with_files_api_enabled(enabled);
+        }
+        if let Some(card) = $card {
+            p = p.with_model_card(card);
+        }
+        p
+    }};
+}
+
 fn build_openai_provider_config(
     config: crate::config::EffectiveOpenAiProviderConfig,
-    structured_output_override: Option<bool>,
+    model_card: Option<&ModelCard>,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<OpenAiProviderConfig, CliError> {
-    let api_key = config
-        .resolve_api_key()
-        .map_err(|error| map_usage_error(error.to_string()))?;
-    let mut provider = OpenAiProviderConfig::new(&api_key)
-        .map_err(|error| map_usage_error(error.to_string()))?
+    let err = |e: &dyn std::fmt::Display| map_usage_error(e.to_string());
+    let api_key = config.resolve_api_key().map_err(|e| err(&e))?;
+    let provider = OpenAiProviderConfig::new(&api_key)
+        .map_err(|e| err(&e))?
         .with_protocol(config.protocol)
-        .map_err(|error| map_usage_error(error.to_string()))?
+        .map_err(|e| err(&e))?
         .with_service_tier(config.service_tier)
-        .map_err(|error| map_usage_error(error.to_string()))?
+        .map_err(|e| err(&e))?
         .with_headers(config.headers)
-        .map_err(|error| map_usage_error(error.to_string()))?
+        .map_err(|e| err(&e))?
         .with_extra_body(config.extra_body)
-        .map_err(|error| map_usage_error(error.to_string()))?
+        .map_err(|e| err(&e))?
         .with_provider_name(&config.alias)
-        .map_err(|error| map_usage_error(error.to_string()))?;
-    if let Some(base_url) = config.base_url.as_deref() {
-        provider = provider
-            .with_base_url(base_url)
-            .map_err(|error| map_usage_error(error.to_string()))?;
-    }
-    if let Some(supported) = structured_output_override {
-        let caps = provider
-            .capabilities()
-            .clone()
-            .with_structured_output(supported);
-        provider = provider.with_capabilities(caps);
-    }
-    Ok(provider)
+        .map_err(|e| err(&e))?;
+    Ok(apply_common_app_provider!(
+        provider,
+        config.base_url.as_deref(),
+        config.files_api_enabled,
+        model_card,
+        err
+    ))
 }
 
 fn build_anthropic_provider_config(
     config: crate::config::EffectiveAnthropicProviderConfig,
-    structured_output_override: Option<bool>,
+    model_card: Option<&ModelCard>,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<AnthropicProviderConfig, CliError> {
-    let api_key = config
-        .resolve_api_key()
-        .map_err(|error| map_usage_error(error.to_string()))?;
+    let err = |e: &dyn std::fmt::Display| map_usage_error(e.to_string());
+    let api_key = config.resolve_api_key().map_err(|e| err(&e))?;
     let mut provider = AnthropicProviderConfig::new(&api_key)
-        .map_err(|error| map_usage_error(error.to_string()))?
+        .map_err(|e| err(&e))?
         .with_speed(config.speed)
         .with_headers(config.headers)
         .with_extra_body(config.extra_body)
         .with_provider_name(&config.alias)
-        .map_err(|error| map_usage_error(error.to_string()))?;
-    if let Some(base_url) = config.base_url.as_deref() {
-        provider = provider
-            .with_base_url(base_url)
-            .map_err(|error| map_usage_error(error.to_string()))?;
-    }
+        .map_err(|e| err(&e))?;
     if let Some(version) = config.api_version.as_deref() {
-        provider = provider
-            .with_api_version(version)
-            .map_err(|error| map_usage_error(error.to_string()))?;
+        provider = provider.with_api_version(version).map_err(|e| err(&e))?;
     }
     if let Some(limit) = config.default_max_output_tokens {
         let limit = NonZeroU64::new(limit).ok_or_else(|| {
@@ -164,92 +168,96 @@ fn build_anthropic_provider_config(
         })?;
         provider = provider.with_default_max_output_tokens(limit);
     }
-    if let Some(supported) = structured_output_override {
-        let caps = provider
-            .capabilities()
-            .clone()
-            .with_structured_output(supported);
-        provider = provider.with_capabilities(caps);
-    }
-    Ok(provider)
+    Ok(apply_common_app_provider!(
+        provider,
+        config.base_url.as_deref(),
+        config.files_api_enabled,
+        model_card,
+        err
+    ))
+}
+
+#[cfg(feature = "gemini")]
+fn build_gemini_provider_config(
+    config: crate::config::EffectiveGeminiProviderConfig,
+    model_card: Option<&ModelCard>,
+    map_usage_error: fn(String) -> CliError,
+) -> Result<merry::providers::GeminiProviderConfig, CliError> {
+    let err = |e: &dyn std::fmt::Display| map_usage_error(e.to_string());
+    let api_key = config.resolve_api_key().map_err(|e| err(&e))?;
+    let provider = merry::providers::GeminiProviderConfig::new(&api_key)
+        .map_err(|e| err(&e))?
+        .with_thinking_budget(config.thinking_budget)
+        .with_headers(config.headers)
+        .with_extra_body(config.extra_body)
+        .with_provider_name(&config.alias)
+        .map_err(|e| err(&e))?;
+    Ok(apply_common_app_provider!(
+        provider,
+        config.base_url.as_deref(),
+        config.files_api_enabled,
+        model_card,
+        err
+    ))
 }
 
 fn provider_handles(
     provider: EffectiveProviderConfig,
-    structured_output_override: Option<bool>,
+    model_card: Option<&ModelCard>,
     siwc_pool: &SiwcStorePool,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<ProviderHandles, CliError> {
+    let err = |e: &dyn std::fmt::Display| map_usage_error(e.to_string());
     match provider {
         EffectiveProviderConfig::OpenAiCompatible(config) => {
-            let provider =
-                build_openai_provider_config(config, structured_output_override, map_usage_error)?;
-            let provider = Arc::new(
-                OpenAiProvider::new(provider)
-                    .map_err(|error| map_usage_error(error.to_string()))?,
-            );
-            let inference: Arc<dyn ModelProvider> = provider.clone();
-            let model_catalog: Arc<dyn ModelCatalogProvider> = provider;
-            Ok(ProviderHandles {
-                inference,
-                model_catalog,
-            })
+            let cfg = build_openai_provider_config(config, model_card, map_usage_error)?;
+            Ok(wrap_handles(OpenAiProvider::new(cfg).map_err(|e| err(&e))?))
         }
         EffectiveProviderConfig::Anthropic(config) => {
-            let provider = build_anthropic_provider_config(
-                config,
-                structured_output_override,
-                map_usage_error,
-            )?;
-            let provider = Arc::new(
-                AnthropicProvider::new(provider)
-                    .map_err(|error| map_usage_error(error.to_string()))?,
-            );
-            let inference: Arc<dyn ModelProvider> = provider.clone();
-            let model_catalog: Arc<dyn ModelCatalogProvider> = provider;
-            Ok(ProviderHandles {
-                inference,
-                model_catalog,
-            })
+            let cfg = build_anthropic_provider_config(config, model_card, map_usage_error)?;
+            Ok(wrap_handles(
+                AnthropicProvider::new(cfg).map_err(|e| err(&e))?,
+            ))
+        }
+        EffectiveProviderConfig::Gemini(config) => {
+            #[cfg(feature = "gemini")]
+            {
+                let cfg = build_gemini_provider_config(config, model_card, map_usage_error)?;
+                Ok(wrap_handles(
+                    merry::providers::GeminiProvider::new(cfg).map_err(|e| err(&e))?,
+                ))
+            }
+            #[cfg(not(feature = "gemini"))]
+            {
+                let _ = (config, model_card);
+                Err(map_usage_error(
+                    "Gemini provider requires building Merry with the `gemini` feature".to_owned(),
+                ))
+            }
         }
         EffectiveProviderConfig::ChatGptPlan(config) => {
             #[cfg(feature = "chatgpt-siwc")]
             {
                 let store = siwc_pool
                     .get_or_create(&config.providers_dir)
-                    .map_err(|error| map_usage_error(error.to_string()))?;
-                let mut provider = OpenAiProviderConfig::chatgpt_plan(store)
-                    .map_err(|error| map_usage_error(error.to_string()))?
+                    .map_err(|e| err(&e))?;
+                let mut cfg = OpenAiProviderConfig::chatgpt_plan(store)
+                    .map_err(|e| err(&e))?
                     .with_service_tier(config.service_tier)
-                    .map_err(|error| map_usage_error(error.to_string()))?
+                    .map_err(|e| err(&e))?
                     .with_provider_name(&config.alias)
-                    .map_err(|error| map_usage_error(error.to_string()))?;
+                    .map_err(|e| err(&e))?;
                 if let Some(base_url) = config.base_url.as_deref() {
-                    provider = provider
-                        .with_base_url(base_url)
-                        .map_err(|error| map_usage_error(error.to_string()))?;
+                    cfg = cfg.with_base_url(base_url).map_err(|e| err(&e))?;
                 }
-                if let Some(supported) = structured_output_override {
-                    let caps = provider
-                        .capabilities()
-                        .clone()
-                        .with_structured_output(supported);
-                    provider = provider.with_capabilities(caps);
+                if let Some(card) = model_card {
+                    cfg = cfg.with_model_card(card);
                 }
-                let provider = Arc::new(
-                    OpenAiProvider::new(provider)
-                        .map_err(|error| map_usage_error(error.to_string()))?,
-                );
-                let inference: Arc<dyn ModelProvider> = provider.clone();
-                let model_catalog: Arc<dyn ModelCatalogProvider> = provider;
-                Ok(ProviderHandles {
-                    inference,
-                    model_catalog,
-                })
+                Ok(wrap_handles(OpenAiProvider::new(cfg).map_err(|e| err(&e))?))
             }
             #[cfg(not(feature = "chatgpt-siwc"))]
             {
-                let _ = (config, structured_output_override, siwc_pool);
+                let _ = (config, model_card, siwc_pool);
                 Err(map_usage_error(
                     "ChatGPT plan provider requires building Merry with the `chatgpt-siwc` feature"
                         .to_owned(),
@@ -295,8 +303,10 @@ pub fn build_coding_subagents_config(
         paths,
         siwc_pool,
     } = ctx;
-    let mut provider_cache: BTreeMap<(String, Option<&'static str>), Arc<dyn ModelProvider>> =
-        BTreeMap::new();
+    let mut provider_cache: BTreeMap<
+        (String, String, Option<&'static str>),
+        Arc<dyn ModelProvider>,
+    > = BTreeMap::new();
 
     let mut overlay_ctx = SubagentOverlayContext {
         merry_config,
@@ -382,7 +392,8 @@ struct SubagentOverlayContext<'a> {
     preferences: Option<&'a TuiPreferences>,
     model_cards: Option<&'a ModelCardRegistry>,
     paths: Option<&'a XdgPaths>,
-    provider_cache: &'a mut BTreeMap<(String, Option<&'static str>), Arc<dyn ModelProvider>>,
+    provider_cache:
+        &'a mut BTreeMap<(String, String, Option<&'static str>), Arc<dyn ModelProvider>>,
     siwc_pool: &'a SiwcStorePool,
     map_usage_error: fn(String) -> CliError,
 }
@@ -465,6 +476,7 @@ fn resolve_subagent_model_override(
             let alias = match &default.provider {
                 EffectiveProviderConfig::OpenAiCompatible(cfg) => cfg.alias.clone(),
                 EffectiveProviderConfig::Anthropic(cfg) => cfg.alias.clone(),
+                EffectiveProviderConfig::Gemini(cfg) => cfg.alias.clone(),
                 EffectiveProviderConfig::ChatGptPlan(cfg) => cfg.alias.clone(),
             };
             (alias, default.provider)
@@ -478,12 +490,17 @@ fn resolve_subagent_model_override(
         ctx.model_cards,
         ctx.paths,
     );
-    let cache_key = (alias, effective_provider.tier());
+    let cache_key = (alias, model.to_owned(), effective_provider.tier());
     let provider = if let Some(cached) = ctx.provider_cache.get(&cache_key) {
         Arc::clone(cached)
     } else {
+        let card = window_meta
+            .resolved_card
+            .as_ref()
+            .map(|r| &r.card)
+            .or(window_meta.provider_card.as_ref());
         let materialized =
-            model_provider(effective_provider, None, ctx.siwc_pool, map_usage_error)?;
+            model_provider(effective_provider, card, ctx.siwc_pool, map_usage_error)?;
         ctx.provider_cache
             .insert(cache_key, Arc::clone(&materialized));
         materialized

@@ -387,9 +387,16 @@ metadata = { tenant = "acme" }
     assert_eq!(built_gw.headers().resolve(Some(&sid)).len(), 1);
     assert!(!built_gw.extra_body().is_empty());
     assert!(built_gw.capabilities().supports_structured_output());
-    let built_gw_override =
-        super::build_openai_provider_config(gw, Some(false), crate::cli_error::usage_error)
-            .unwrap();
+    let no_structured = merry::providers::ModelCard {
+        supports_structured_output: Some(false),
+        ..merry::providers::ModelCard::default()
+    };
+    let built_gw_override = super::build_openai_provider_config(
+        gw,
+        Some(&no_structured),
+        crate::cli_error::usage_error,
+    )
+    .unwrap();
     assert!(
         !built_gw_override
             .capabilities()
@@ -408,9 +415,16 @@ metadata = { tenant = "acme" }
     assert!(!built_cl.extra_body().is_empty());
     assert!(!built_cl.capabilities().supports_structured_output());
     assert!(!built_cl.capabilities().supports_json_object());
-    let built_cl_override =
-        super::build_anthropic_provider_config(cl, Some(true), crate::cli_error::usage_error)
-            .unwrap();
+    let with_structured = merry::providers::ModelCard {
+        supports_structured_output: Some(true),
+        ..merry::providers::ModelCard::default()
+    };
+    let built_cl_override = super::build_anthropic_provider_config(
+        cl,
+        Some(&with_structured),
+        crate::cli_error::usage_error,
+    )
+    .unwrap();
     assert!(
         built_cl_override
             .capabilities()

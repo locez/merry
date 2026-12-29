@@ -6,8 +6,10 @@
 
 use crate::{AgentLoopConfig, AgentProfileError, IntoSessionStore, Tool};
 use merry_coding::CodingAgentProfile;
-use merry_runtime::{RuntimeBuilder, RuntimeProfile};
-use std::num::NonZeroUsize;
+use merry_runtime::{
+    MediaBlobStore, MediaProcessor, ProviderFileCache, RuntimeBuilder, RuntimeProfile,
+};
+use std::{num::NonZeroUsize, sync::Arc};
 
 /// Mutable SDK-owned construction context supplied to an [`AgentProfile`].
 ///
@@ -28,31 +30,55 @@ impl AgentProfileContext {
         }
     }
 
+    fn map_builder(
+        &mut self,
+        f: impl FnOnce(RuntimeBuilder) -> RuntimeBuilder,
+    ) -> Result<(), AgentProfileError> {
+        let builder = self
+            .runtime_builder
+            .take()
+            .ok_or(AgentProfileError::ContextUnavailable)?;
+        self.runtime_builder = Some(f(builder));
+        Ok(())
+    }
+
     /// Registers one trusted in-process application tool for this profile.
     pub fn tool(&mut self, tool: Tool) -> Result<(), AgentProfileError> {
-        let Some(builder) = self.runtime_builder.take() else {
-            return Err(AgentProfileError::ContextUnavailable);
-        };
-        self.runtime_builder = Some(builder.register_tool(tool.into_registered_tool()));
-        Ok(())
+        self.map_builder(|b| b.register_tool(tool.into_registered_tool()))
     }
 
     /// Sets the session store used by this agent profile.
     pub fn session_store(&mut self, store: impl IntoSessionStore) -> Result<(), AgentProfileError> {
-        let Some(builder) = self.runtime_builder.take() else {
-            return Err(AgentProfileError::ContextUnavailable);
-        };
-        self.runtime_builder = Some(builder.session_store(store));
-        Ok(())
+        self.map_builder(|b| b.session_store(store))
     }
 
     /// Sets the bounded event buffer used by this agent profile.
     pub fn event_buffer_size(&mut self, size: NonZeroUsize) -> Result<(), AgentProfileError> {
-        let Some(builder) = self.runtime_builder.take() else {
-            return Err(AgentProfileError::ContextUnavailable);
-        };
-        self.runtime_builder = Some(builder.event_buffer_size(size));
-        Ok(())
+        self.map_builder(|b| b.event_buffer_size(size))
+    }
+
+    /// Sets the binary media blob store contributed by this profile.
+    pub fn media_blob_store(
+        &mut self,
+        store: Arc<dyn MediaBlobStore>,
+    ) -> Result<(), AgentProfileError> {
+        self.map_builder(|b| b.media_blob_store(store))
+    }
+
+    /// Sets the media processor contributed by this profile.
+    pub fn media_processor(
+        &mut self,
+        processor: Arc<dyn MediaProcessor>,
+    ) -> Result<(), AgentProfileError> {
+        self.map_builder(|b| b.media_processor(processor))
+    }
+
+    /// Sets the provider file cache contributed by this profile.
+    pub fn provider_file_cache(
+        &mut self,
+        cache: Arc<dyn ProviderFileCache>,
+    ) -> Result<(), AgentProfileError> {
+        self.map_builder(|b| b.provider_file_cache(cache))
     }
 
     /// Sets the model-loop policy contributed by this profile.

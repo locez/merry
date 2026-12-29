@@ -67,7 +67,7 @@ fn controller_submit_carries_images_and_records_text_only_history() {
     assert_eq!(submission.history_text, "inspect ");
     assert_eq!(submission.images.len(), 1);
     assert_eq!(submission.images[0].label(), "[Image #1]");
-    assert_eq!(submission.images[0].png_bytes()[8], 7);
+    assert_eq!(submission.images[0].inline_bytes().expect("inline")[8], 7);
     assert!(state.input_text().is_empty());
     state.record_input_history(&submission.history_text);
 

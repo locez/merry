@@ -28,7 +28,8 @@ use crate::{
 };
 use merry::coding::{AgentTurnResult, CodingSessionOpenError, CodingSessionOpenMode};
 use merry::events::{SessionId, ToolInputSchema};
-use merry::{AgentLoopConfig, AgentLoopStatus, FileSessionStore};
+use merry::media::{UserMediaInput, UserMessageInput};
+use merry::{AgentLoopConfig, AgentLoopStatus, FileSessionStore, TaskInput};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
@@ -112,12 +113,19 @@ pub(crate) struct Args {
     pub(crate) provider_overrides: CliProviderOverrideArgs,
 
     #[arg(
-        required = true,
+        long = "attach",
+        value_name = "PATH",
+        help = "Attach an image, audio, video, or PDF file to the task (repeatable)"
+    )]
+    pub(crate) attach: Vec<PathBuf>,
+
+    #[arg(
+        required_unless_present = "attach",
         allow_hyphen_values = true,
         value_name = "TASK",
-        help = "Task text, or `-` to read the task from stdin"
+        help = "Task text, or `-` to read the task from stdin (optional when --attach is provided)"
     )]
-    pub(crate) task: String,
+    pub(crate) task: Option<String>,
 }
 
 /// Session a run writes to, and whether it continues state saved by an
@@ -200,6 +208,39 @@ where
         return Err(usage_error("the task read from stdin is empty"));
     }
     Ok(text)
+}
+
+async fn build_run_task_input<R>(
+    task: Option<&str>,
+    attach: &[PathBuf],
+    reader: R,
+) -> Result<TaskInput, CliError>
+where
+    R: AsyncRead + Unpin,
+{
+    let text = match task {
+        Some(raw) => resolve_task(raw, reader).await?,
+        None => String::new(),
+    };
+    if attach.is_empty() {
+        return Ok(TaskInput::Text(text));
+    }
+    let mut media = Vec::with_capacity(attach.len());
+    for (idx, path) in attach.iter().enumerate() {
+        if !path.is_file() {
+            return Err(usage_error(format!(
+                "--attach `{}` is not a readable regular file",
+                path.display()
+            )));
+        }
+        let label = format!("[Attachment #{}]", idx + 1);
+        let item = UserMediaInput::from_file_path(&label, path, None)
+            .map_err(|e| usage_error(format!("--attach `{}`: {e}", path.display())))?;
+        media.push(item);
+    }
+    let message =
+        UserMessageInput::new(&text, media).map_err(|e| usage_error(format!("--attach: {e}")))?;
+    Ok(TaskInput::Message(message))
 }
 
 /// Chooses the channel that answers permission review for a run.
@@ -468,7 +509,7 @@ async fn run_with_status(
         usage_error,
     )?;
 
-    let task = resolve_task(&args.task, tokio::io::stdin()).await?;
+    let task = build_run_task_input(args.task.as_deref(), &args.attach, tokio::io::stdin()).await?;
     let _admission = coding_agent_process_admission(effective_sandbox);
     let RuntimePrimaryProviderConfig { provider, model } = primary;
     let model_label = model.as_str().to_owned();
@@ -587,12 +628,14 @@ async fn run_with_status(
     )?;
     let session_handle = coding_session.handle();
     program_status.report(ProgramStatusReport::working());
-    let review_task = headless_reviewer.start(review_input_channel_for_task(&args.task));
+    let review_task = headless_reviewer.start(review_input_channel_for_task(
+        args.task.as_deref().unwrap_or(""),
+    ));
     let run_cancellation = CancellationToken::new();
     let signal_guard = ShutdownSignalGuard::spawn(run_cancellation.clone());
     let result = run_agent_loop_with_persistence(
         &session_handle,
-        &task,
+        task,
         tokio::io::stdout(),
         async { review_task.finish().await.map_err(unexpected) },
         HeadlessRunPersistence {

@@ -150,7 +150,8 @@ impl TuiSettingsDefaults {
             let mut defaults = ProviderDefaults::default();
             if let Ok(profile) = config.provider_profile(alias) {
                 defaults.kind = Some(profile.kind());
-                defaults.tier_spec = Some(profile.tier_spec());
+                let spec = profile.tier_spec();
+                defaults.tier_spec = (!spec.options.is_empty()).then_some(spec);
                 defaults.protocol = profile.protocol();
                 defaults.default_model = profile.default_model().map(|m| m.as_str().to_owned());
             }

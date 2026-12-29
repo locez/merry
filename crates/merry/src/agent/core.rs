@@ -16,16 +16,55 @@ use merry_llm::{GenerationConfig, ModelName, ModelProvider};
 use merry_runtime::{
     Agent as RuntimeAgent, AgentConfig, AgentLoopConfig, CitationCompactionPolicy,
     CompactionConfig, CompactionOutcome, EphemeralTurnContext, FinalOutputContract,
-    HistoryRetention, IntoSessionStore, Runtime, RuntimeBuilder, RuntimeModelRole, RuntimeProfile,
-    StepContext, StepInput, StructuredOutputConfig, StructuredOutputRetryPolicy, TurnBudget,
-    TurnRequest,
+    HistoryRetention, IntoSessionStore, MediaBlobStore, MediaHandle, MediaProcessor,
+    ProviderFileCache, Runtime, RuntimeBuilder, RuntimeModelRole, RuntimeProfile, StepContext,
+    StepInput, StructuredOutputConfig, StructuredOutputRetryPolicy, TurnBudget, TurnRequest,
+    UserMessageInput,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use std::{
+    borrow::Cow,
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
 };
+
+/// Text or multimodal user input accepted by [`Agent`] execution methods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskInput {
+    /// Plain user text.
+    Text(String),
+    /// Validated multimodal user message.
+    Message(UserMessageInput),
+}
+
+impl TaskInput {
+    pub(crate) fn into_user_message(self) -> Result<UserMessageInput, merry_runtime::RuntimeError> {
+        match self {
+            Self::Text(text) => UserMessageInput::text_only(&text),
+            Self::Message(message) => Ok(message),
+        }
+    }
+
+    pub(crate) fn into_step_input(self) -> Result<StepInput, merry_runtime::RuntimeError> {
+        StepInput::from_user_messages([self.into_user_message()?])
+    }
+}
+
+macro_rules! impl_text_task_input {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl From<$ty> for TaskInput {
+            fn from(text: $ty) -> Self { Self::Text(text.into()) }
+        })+
+    };
+}
+impl_text_task_input!(&str, String, &String, Cow<'_, str>);
+
+impl From<UserMessageInput> for TaskInput {
+    fn from(message: UserMessageInput) -> Self {
+        Self::Message(message)
+    }
+}
 
 /// Builder for a high-level semantic Merry agent.
 ///
@@ -307,8 +346,30 @@ impl AgentBuilder {
         self
     }
 
-    /// Builds a new agent with the configured runtime state.
-    pub fn build(self) -> Result<Agent, AgentBuildError> {
+    /// Overrides the binary blob store used for session media artifacts.
+    #[must_use]
+    pub fn media_blob_store(mut self, store: Arc<dyn MediaBlobStore>) -> Self {
+        self.runtime_builder = self.runtime_builder.media_blob_store(store);
+        self
+    }
+
+    /// Overrides the media ingestion and delivery adaptation processor.
+    #[must_use]
+    pub fn media_processor(mut self, processor: Arc<dyn MediaProcessor>) -> Self {
+        self.runtime_builder = self.runtime_builder.media_processor(processor);
+        self
+    }
+
+    /// Overrides the provider Files API upload handle cache.
+    #[must_use]
+    pub fn provider_file_cache(mut self, cache: Arc<dyn ProviderFileCache>) -> Self {
+        self.runtime_builder = self.runtime_builder.provider_file_cache(cache);
+        self
+    }
+
+    fn prepare_build(
+        self,
+    ) -> Result<(RuntimeBuilder, impl FnOnce(Runtime) -> Agent), AgentBuildError> {
         if !self.has_primary_provider {
             return Err(AgentBuildError::MissingPrimaryProvider);
         }
@@ -319,26 +380,24 @@ impl AgentBuilder {
             profile,
             ..
         } = self;
-        let runtime = runtime_builder.build()?;
-        Ok(Agent {
+        Ok((runtime_builder, move |runtime| Agent {
             runtime,
             loop_config,
             generation_config,
             profile,
-        })
+        }))
+    }
+
+    /// Builds a new agent with the configured runtime state.
+    pub fn build(self) -> Result<Agent, AgentBuildError> {
+        let (builder, finish) = self.prepare_build()?;
+        Ok(finish(builder.build()?))
     }
 
     /// Asynchronously opens a new agent session, acquiring an async exclusive lock if enabled.
     pub async fn open(self) -> Result<Agent, AgentBuildError> {
-        if !self.has_primary_provider {
-            return Err(AgentBuildError::MissingPrimaryProvider);
-        }
-        Ok(Agent {
-            runtime: self.runtime_builder.open().await?,
-            loop_config: self.loop_config,
-            generation_config: self.generation_config,
-            profile: self.profile,
-        })
+        let (builder, finish) = self.prepare_build()?;
+        Ok(finish(builder.open().await?))
     }
 
     /// Resumes this agent's session from a configured or explicit session store.
@@ -346,23 +405,8 @@ impl AgentBuilder {
         self,
         store: impl IntoSessionStore,
     ) -> Result<Agent, AgentBuildError> {
-        if !self.has_primary_provider {
-            return Err(AgentBuildError::MissingPrimaryProvider);
-        }
-        let Self {
-            runtime_builder,
-            loop_config,
-            generation_config,
-            profile,
-            ..
-        } = self;
-        let runtime = runtime_builder.resume_from_store(store).await?;
-        Ok(Agent {
-            runtime,
-            loop_config,
-            generation_config,
-            profile,
-        })
+        let (builder, finish) = self.prepare_build()?;
+        Ok(finish(builder.resume_from_store(store).await?))
     }
 }
 
@@ -405,6 +449,12 @@ impl Agent {
     #[must_use]
     pub fn session_handle(&self) -> crate::coding::CodingSessionHandle {
         crate::coding::CodingSessionHandle::from_runtime(self.runtime.clone())
+    }
+
+    /// Returns a scoped handle for ingesting, listing, reading, and exporting session media.
+    #[must_use]
+    pub fn media(&self) -> MediaHandle {
+        self.runtime.media()
     }
 
     /// Returns a point-in-time snapshot of active session-scoped permission
@@ -452,19 +502,23 @@ impl Agent {
     }
 
     /// Runs one task to a terminal, blocked, failed, or cancelled result.
-    pub async fn run(&self, task: &str) -> Result<RunResult, AgentError> {
-        self.run_with_config(task, None, self.loop_config.clone())
+    pub async fn run(&self, task: impl Into<TaskInput>) -> Result<RunResult, AgentError> {
+        self.run_with_config(task.into(), None, self.loop_config.clone())
             .await
     }
 
     /// Runs one task with turn-scoped non-persisted ephemeral context blocks.
     pub async fn run_with_ephemeral_context(
         &self,
-        task: &str,
+        task: impl Into<TaskInput>,
         ephemeral_context: EphemeralTurnContext,
     ) -> Result<RunResult, AgentError> {
-        self.run_with_config(task, Some(ephemeral_context), self.loop_config.clone())
-            .await
+        self.run_with_config(
+            task.into(),
+            Some(ephemeral_context),
+            self.loop_config.clone(),
+        )
+        .await
     }
 
     /// Runs one task and decodes its runtime-recorded final output as `T`.
@@ -472,7 +526,10 @@ impl Agent {
     /// `T` must produce an object-shaped JSON Schema. Merry validates that
     /// contract before starting the model loop; scalar and array output types
     /// return [`AgentError::FinalOutputContract`] immediately.
-    pub async fn run_structured<T>(&self, task: &str) -> Result<StructuredRunResult<T>, AgentError>
+    pub async fn run_structured<T>(
+        &self,
+        task: impl Into<TaskInput>,
+    ) -> Result<StructuredRunResult<T>, AgentError>
     where
         T: DeserializeOwned + JsonSchema,
     {
@@ -484,14 +541,14 @@ impl Agent {
     /// its runtime-recorded final output as `T`.
     pub async fn run_structured_with_config<T>(
         &self,
-        task: &str,
+        task: impl Into<TaskInput>,
         structured_output: StructuredOutputConfig,
     ) -> Result<StructuredRunResult<T>, AgentError>
     where
         T: DeserializeOwned + JsonSchema,
     {
         let config = self.structured_loop_config::<T>(structured_output)?;
-        let result = self.run_with_config(task, None, config).await?;
+        let result = self.run_with_config(task.into(), None, config).await?;
         StructuredRunResult::from_run(result)
     }
 
@@ -500,8 +557,8 @@ impl Agent {
     /// Registered Rust tools are executed by runtime and are therefore not
     /// exposed as invocation messages. A host that deliberately owns tool
     /// callables can use [`Self::stream_with_tool_handoff`] instead.
-    pub fn stream(&self, task: &str) -> Result<AgentEventStream, AgentError> {
-        let run = self.stream_with_config(task, None, self.loop_config.clone())?;
+    pub fn stream(&self, task: impl Into<TaskInput>) -> Result<AgentEventStream, AgentError> {
+        let run = self.stream_with_config(task.into(), None, self.loop_config.clone())?;
         Ok(AgentEventStream::new(run))
     }
 
@@ -509,11 +566,14 @@ impl Agent {
     /// ephemeral context blocks.
     pub fn stream_with_ephemeral_context(
         &self,
-        task: &str,
+        task: impl Into<TaskInput>,
         ephemeral_context: EphemeralTurnContext,
     ) -> Result<AgentEventStream, AgentError> {
-        let run =
-            self.stream_with_config(task, Some(ephemeral_context), self.loop_config.clone())?;
+        let run = self.stream_with_config(
+            task.into(),
+            Some(ephemeral_context),
+            self.loop_config.clone(),
+        )?;
         Ok(AgentEventStream::new(run))
     }
 
@@ -523,8 +583,11 @@ impl Agent {
     /// low-level bridge tools. The caller must submit a complete invocation
     /// batch before requesting the next message.
     #[doc(hidden)]
-    pub fn stream_with_tool_handoff(&self, task: &str) -> Result<AgentRun, AgentError> {
-        self.stream_with_config(task, None, self.loop_config.clone())
+    pub fn stream_with_tool_handoff(
+        &self,
+        task: impl Into<TaskInput>,
+    ) -> Result<AgentRun, AgentError> {
+        self.stream_with_config(task.into(), None, self.loop_config.clone())
     }
 
     /// Starts an owned host-tool handoff stream for a foreign-language binding,
@@ -535,7 +598,7 @@ impl Agent {
     /// borrow lifetimes to the binding layer.
     pub fn stream_with_owned_tool_handoff(
         &self,
-        task: &str,
+        task: impl Into<TaskInput>,
         final_output: Option<FinalOutputContract>,
         ephemeral_context: Option<EphemeralTurnContext>,
     ) -> Result<crate::binding::OwnedAgentRun, AgentError> {
@@ -546,7 +609,7 @@ impl Agent {
                 .with_final_output_contract(contract),
             None => self.loop_config.clone(),
         };
-        let run = self.start_turn_runtime(task, ephemeral_context, config)?;
+        let run = self.start_turn_runtime(task.into(), ephemeral_context, config)?;
         Ok(crate::binding::OwnedAgentRun::from_runtime_run(
             self.runtime.clone(),
             run,
@@ -560,7 +623,7 @@ impl Agent {
     /// stream construction time.
     pub fn stream_structured<T>(
         &self,
-        task: &str,
+        task: impl Into<TaskInput>,
     ) -> Result<StructuredAgentEventStream<T>, AgentError>
     where
         T: DeserializeOwned + JsonSchema,
@@ -572,7 +635,7 @@ impl Agent {
     /// whose terminal result is decoded as `T`.
     pub fn stream_structured_with_config<T>(
         &self,
-        task: &str,
+        task: impl Into<TaskInput>,
         structured_output: StructuredOutputConfig,
     ) -> Result<StructuredAgentEventStream<T>, AgentError>
     where
@@ -580,7 +643,7 @@ impl Agent {
     {
         let config = self.structured_loop_config::<T>(structured_output)?;
         Ok(StructuredAgentEventStream::new(AgentEventStream::new(
-            self.stream_with_config(task, None, config)?,
+            self.stream_with_config(task.into(), None, config)?,
         )))
     }
 
@@ -588,15 +651,17 @@ impl Agent {
     #[doc(hidden)]
     pub fn stream_structured_with_tool_handoff<T>(
         &self,
-        task: &str,
+        task: impl Into<TaskInput>,
     ) -> Result<StructuredAgentRun<T>, AgentError>
     where
         T: DeserializeOwned + JsonSchema,
     {
         let config = self.structured_loop_config::<T>(StructuredOutputConfig::default())?;
-        Ok(StructuredAgentRun::new(
-            self.stream_with_config(task, None, config)?,
-        ))
+        Ok(StructuredAgentRun::new(self.stream_with_config(
+            task.into(),
+            None,
+            config,
+        )?))
     }
 
     /// Starts a long-lived session run (`WaitForInput`) on the unified runtime [`RuntimeAgent`].
@@ -668,20 +733,30 @@ impl Agent {
         self.runtime.close().await.map_err(AgentError::from)
     }
 
-    async fn run_with_config(
+    fn prepare_turn(
         &self,
-        task: &str,
+        task: TaskInput,
         ephemeral_context: Option<EphemeralTurnContext>,
         config: AgentLoopConfig,
-    ) -> Result<RunResult, AgentError> {
-        let mut input = StepInput::user_text(task).map_err(AgentError::from)?;
+    ) -> Result<(RuntimeAgent, TurnRequest), AgentError> {
+        let mut input = task.into_step_input().map_err(AgentError::from)?;
         if let Some(ephemeral_context) = ephemeral_context {
             input = input.with_ephemeral_context(ephemeral_context);
         }
         let runtime_agent =
             RuntimeAgent::new(self.runtime.clone(), AgentConfig::from_loop_config(config));
+        Ok((runtime_agent, TurnRequest::new(input, self.step_context())))
+    }
+
+    async fn run_with_config(
+        &self,
+        task: TaskInput,
+        ephemeral_context: Option<EphemeralTurnContext>,
+        config: AgentLoopConfig,
+    ) -> Result<RunResult, AgentError> {
+        let (runtime_agent, request) = self.prepare_turn(task, ephemeral_context, config)?;
         let result = runtime_agent
-            .run_turn(TurnRequest::new(input, self.step_context()))
+            .run_turn(request)
             .await
             .map_err(AgentError::from)?;
         RunResult::from_runtime(&self.runtime, &result).await
@@ -689,24 +764,17 @@ impl Agent {
 
     fn start_turn_runtime(
         &self,
-        task: &str,
+        task: TaskInput,
         ephemeral_context: Option<EphemeralTurnContext>,
         config: AgentLoopConfig,
     ) -> Result<merry_runtime::AgentRun, AgentError> {
-        let mut input = StepInput::user_text(task).map_err(AgentError::from)?;
-        if let Some(ephemeral_context) = ephemeral_context {
-            input = input.with_ephemeral_context(ephemeral_context);
-        }
-        let runtime_agent =
-            RuntimeAgent::new(self.runtime.clone(), AgentConfig::from_loop_config(config));
-        runtime_agent
-            .start_turn(TurnRequest::new(input, self.step_context()))
-            .map_err(AgentError::from)
+        let (runtime_agent, request) = self.prepare_turn(task, ephemeral_context, config)?;
+        runtime_agent.start_turn(request).map_err(AgentError::from)
     }
 
     fn stream_with_config(
         &self,
-        task: &str,
+        task: TaskInput,
         ephemeral_context: Option<EphemeralTurnContext>,
         config: AgentLoopConfig,
     ) -> Result<AgentRun, AgentError> {

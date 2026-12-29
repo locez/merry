@@ -33,6 +33,7 @@ pub(crate) enum ControllerEffect {
     RunUserShell(String),
     CancelUserShell,
     PasteImage,
+    AttachFile(String),
     LoadCommandOutput(merry::events::ToolCallId),
     LoadArchiveSegment(u32),
     CopyText(String),

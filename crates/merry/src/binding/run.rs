@@ -11,7 +11,8 @@ use super::{
 use crate::{
     AgentControl, AgentError, AgentInput, AgentInputItem, AgentInputSnapshot, AgentSettingsUpdate,
     CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext, FileSessionStore,
-    HookDecision, HookInvocationId, InterruptReason, QueuedInputId, RunResult, SessionStore,
+    HookDecision, HookInvocationId, InputDelivery, InterruptReason, QueuedInputId, RunResult,
+    SessionStore, TaskInput,
 };
 use std::{future::Future, pin::Pin, sync::Arc};
 use thiserror::Error;
@@ -158,37 +159,47 @@ impl BindingAgentRun {
         Ok(result)
     }
 
+    async fn send_input(
+        &self,
+        input: TaskInput,
+        ephemeral_context: Option<EphemeralTurnContext>,
+        delivery: InputDelivery,
+    ) -> Result<AgentInputItem, BindingRunError> {
+        let message = input
+            .into_user_message()
+            .map_err(|err| BindingRunError::Agent(AgentError::from(err)))?;
+        self.input
+            .submit_message(message, ephemeral_context, delivery)
+            .await
+            .map_err(|err| BindingRunError::Agent(AgentError::from(err)))
+    }
+
     /// Enqueues one user message into the run's input queue.
     pub async fn submit_input(
         &self,
-        text: &str,
+        input: impl Into<TaskInput>,
         ephemeral_context: Option<EphemeralTurnContext>,
     ) -> Result<AgentInputItem, BindingRunError> {
-        match ephemeral_context {
-            Some(context) => {
-                self.input
-                    .submit_with_ephemeral_context(text, context)
-                    .await
-            }
-            None => self.input.submit(text).await,
-        }
-        .map_err(|err| BindingRunError::Agent(AgentError::from(err)))
+        self.send_input(input.into(), ephemeral_context, InputDelivery::AfterTurn)
+            .await
     }
 
     /// Submits a steering message injected at the next safe step boundary.
-    pub async fn steer_input(&self, text: &str) -> Result<AgentInputItem, BindingRunError> {
-        self.input
-            .steer(text)
+    pub async fn steer_input(
+        &self,
+        input: impl Into<TaskInput>,
+    ) -> Result<AgentInputItem, BindingRunError> {
+        self.send_input(input.into(), None, InputDelivery::NextBoundary)
             .await
-            .map_err(|err| BindingRunError::Agent(AgentError::from(err)))
     }
 
     /// Queues a follow-up message to run after the active turn completes.
-    pub async fn queue_input(&self, text: &str) -> Result<AgentInputItem, BindingRunError> {
-        self.input
-            .queue(text)
+    pub async fn queue_input(
+        &self,
+        input: impl Into<TaskInput>,
+    ) -> Result<AgentInputItem, BindingRunError> {
+        self.send_input(input.into(), None, InputDelivery::AfterTurn)
             .await
-            .map_err(|err| BindingRunError::Agent(AgentError::from(err)))
     }
 
     /// Updates a queued input item in place before it is dispatched.

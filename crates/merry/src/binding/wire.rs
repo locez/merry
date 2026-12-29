@@ -5,9 +5,10 @@ mod providers;
 
 pub(crate) use providers::build_compaction_policy;
 pub use providers::{
-    BindingProviderBuildError, build_anthropic_provider, build_chatgpt_plan_provider,
-    build_openai_compatible_provider, parse_compaction_config, parse_compaction_policy,
-    parse_interactive_settings_update, parse_provider_extra_body_json, parse_provider_headers_json,
+    BindingProviderBuildError, GeminiProviderInput, build_anthropic_provider,
+    build_chatgpt_plan_provider, build_gemini_provider, build_openai_compatible_provider,
+    parse_compaction_config, parse_compaction_policy, parse_interactive_settings_update,
+    parse_provider_extra_body_json, parse_provider_headers_json,
 };
 
 use crate::{
@@ -463,6 +464,20 @@ pub fn parse_hook_subscriptions(payload: &str) -> Result<HookSubscriptions, Stri
 /// Parses a [`HookInvocationId`] from FFI input.
 pub fn parse_hook_invocation_id(value: &str) -> Result<HookInvocationId, String> {
     HookInvocationId::new(value).map_err(|error| error.to_string())
+}
+
+/// Serializes one [`crate::media::MediaSummary`] into JSON.
+pub fn media_summary_to_json(
+    summary: &crate::media::MediaSummary,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(summary)
+}
+
+/// Serializes a slice of [`crate::media::MediaSummary`] records into JSON.
+pub fn media_summaries_to_json(
+    summaries: &[crate::media::MediaSummary],
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(summaries)
 }
 
 /// Parses and validates a JSON [`HookDecision`] payload.

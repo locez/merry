@@ -39,6 +39,7 @@ let
         type = types.enum [
           "openai-compatible"
           "anthropic"
+          "gemini"
           "chatgpt-plan"
         ];
         default = "openai-compatible";
@@ -72,6 +73,18 @@ let
         type = types.nullOr types.ints.positive;
         default = null;
         description = "Anthropic default maximum output token count.";
+      };
+
+      thinkingBudget = mkOption {
+        type = types.nullOr types.ints.unsigned;
+        default = null;
+        description = "Optional Gemini thinking token budget.";
+      };
+
+      filesApiEnabled = mkOption {
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Optional Files API toggle for openai-compatible, anthropic, and gemini providers.";
       };
 
       reasoningEffort = mkOption {
@@ -158,6 +171,8 @@ let
         base_url = provider.baseUrl;
         api_version = provider.apiVersion;
         default_max_output_tokens = provider.defaultMaxOutputTokens;
+        thinking_budget = provider.thinkingBudget;
+        files_api_enabled = provider.filesApiEnabled;
         api_key_file = provider.apiKeyFile;
         headers = if provider.headers == { } then null else provider.headers;
         extra_body = if provider.extraBody == { } then null else provider.extraBody;
@@ -225,6 +240,14 @@ let
       {
         assertion = provider.defaultMaxOutputTokens == null || provider.type == "anthropic";
         message = "programs.merry.providers.${alias}.defaultMaxOutputTokens is only valid for anthropic providers.";
+      }
+      {
+        assertion = provider.thinkingBudget == null || provider.type == "gemini";
+        message = "programs.merry.providers.${alias}.thinkingBudget is only valid for gemini providers.";
+      }
+      {
+        assertion = provider.filesApiEnabled == null || provider.type != "chatgpt-plan";
+        message = "programs.merry.providers.${alias}.filesApiEnabled is not supported for chatgpt-plan providers.";
       }
       {
         assertion = provider.type != "chatgpt-plan" || provider.apiKeyFile == null;

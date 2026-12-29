@@ -118,7 +118,7 @@ impl RunOutput {
 
 pub(super) async fn settle_agent_loop_output<W>(
     session: &CodingSessionHandle,
-    task: &str,
+    task: impl Into<merry::TaskInput>,
     config: AgentLoopConfig,
     generation: GenerationConfig,
     writer: W,

@@ -192,7 +192,7 @@ fn parses_run_task() {
 
     match cli.command.expect("command should be present") {
         CliCommand::Run(args) => {
-            assert_eq!(args.task, "fix the failing test");
+            assert_eq!(args.task.as_deref(), Some("fix the failing test"));
             assert!(!args.events_jsonl);
         }
         _ => panic!("expected run command"),
@@ -206,8 +206,21 @@ fn parses_run_events_jsonl() {
 
     match cli.command.expect("command should be present") {
         CliCommand::Run(args) => {
-            assert_eq!(args.task, "fix the failing test");
+            assert_eq!(args.task.as_deref(), Some("fix the failing test"));
             assert!(args.events_jsonl);
+        }
+        _ => panic!("expected run command"),
+    }
+}
+
+#[test]
+fn parses_run_attach_without_task() {
+    let cli = Cli::try_parse_from(["merry", "run", "--attach", "a.png", "--attach", "b.pdf"])
+        .expect("run --attach without task should parse");
+    match cli.command.expect("command should be present") {
+        CliCommand::Run(args) => {
+            assert_eq!(args.task, None);
+            assert_eq!(args.attach.len(), 2);
         }
         _ => panic!("expected run command"),
     }

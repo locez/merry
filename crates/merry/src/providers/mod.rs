@@ -1,7 +1,99 @@
 //! Provider components for Merry runtime construction.
 
+#[cfg(any(
+    feature = "openai-compatible",
+    feature = "anthropic",
+    feature = "gemini"
+))]
+macro_rules! define_provider_builder {
+    (
+        $(#[$builder_doc:meta])*
+        builder: $builder:ident,
+        error: $error:ident,
+        missing_config: $missing_config:literal,
+        missing_model: $missing_model:literal,
+        config: $config:ty,
+        provider: $provider:ty,
+        provider_error: $provider_error:ty
+    ) => {
+        $(#[$builder_doc])*
+        #[derive(Clone, Default)]
+        pub struct $builder {
+            config: Option<$config>,
+            model: Option<merry_llm::ModelName>,
+            retry_policy: Option<merry_llm::ModelRetryPolicy>,
+            context_window_tokens: Option<std::num::NonZeroU64>,
+            proxy_policy: Option<merry_llm::HttpProxyPolicy>,
+            files_api_enabled: Option<bool>,
+        }
+        impl $builder {
+            #[must_use]
+            pub fn new() -> Self { Self::default() }
+            #[must_use]
+            pub fn provider_config(mut self, config: $config) -> Self { self.config = Some(config); self }
+            pub fn api_key(mut self, api_key: &str) -> Result<Self, $error> {
+                self.config = Some(<$config>::new(api_key)?);
+                Ok(self)
+            }
+            pub fn base_url(mut self, base_url: &str) -> Result<Self, $error> {
+                let config = self.config.ok_or($error::MissingProviderConfig)?;
+                self.config = Some(config.with_base_url(base_url)?);
+                Ok(self)
+            }
+            #[must_use]
+            pub fn model(mut self, model: merry_llm::ModelName) -> Self { self.model = Some(model); self }
+            pub fn model_name(mut self, model: &str) -> Result<Self, $error> {
+                self.model = Some(merry_llm::ModelName::new(model)?);
+                Ok(self)
+            }
+            #[must_use]
+            pub fn retry_policy(mut self, retry_policy: merry_llm::ModelRetryPolicy) -> Self {
+                self.retry_policy = Some(retry_policy);
+                self
+            }
+            #[must_use]
+            pub fn context_window_tokens(mut self, tokens: std::num::NonZeroU64) -> Self {
+                self.context_window_tokens = Some(tokens);
+                self
+            }
+            #[must_use]
+            pub fn proxy_policy(mut self, proxy_policy: merry_llm::HttpProxyPolicy) -> Self {
+                self.proxy_policy = Some(proxy_policy);
+                self
+            }
+            #[must_use]
+            pub fn files_api_enabled(mut self, enabled: bool) -> Self {
+                self.files_api_enabled = Some(enabled);
+                self
+            }
+            pub fn build(self) -> Result<ConfiguredModelProvider, $error> {
+                let mut config = self.config.ok_or($error::MissingProviderConfig)?;
+                if let Some(tokens) = self.context_window_tokens { config = config.with_context_window_tokens(tokens); }
+                if let Some(policy) = self.proxy_policy { config = config.with_proxy_policy(policy); }
+                if let Some(enabled) = self.files_api_enabled { config = config.with_files_api_enabled(enabled); }
+                let model = self.model.ok_or($error::MissingModel)?;
+                let provider = ConfiguredModelProvider::primary(std::sync::Arc::new(<$provider>::new(config)?), model);
+                Ok(match self.retry_policy { Some(p) => provider.with_retry_policy(p), None => provider })
+            }
+        }
+        #[derive(Debug, thiserror::Error)]
+        pub enum $error {
+            #[error($missing_config)]
+            MissingProviderConfig,
+            #[error($missing_model)]
+            MissingModel,
+            #[error(transparent)]
+            Provider(#[from] $provider_error),
+            #[error(transparent)]
+            Model(#[from] merry_llm::ModelError),
+        }
+    };
+}
+
 #[cfg(feature = "anthropic")]
 mod anthropic;
+#[cfg(feature = "gemini")]
+mod gemini;
 #[cfg(feature = "openai-compatible")]
 mod openai_compatible;
 
@@ -10,6 +102,8 @@ use std::sync::Arc;
 
 #[cfg(feature = "anthropic")]
 pub use anthropic::{AnthropicProviderBuildError, AnthropicProviderBuilder, anthropic};
+#[cfg(feature = "gemini")]
+pub use gemini::{GeminiProviderBuildError, GeminiProviderBuilder, gemini};
 pub use merry_llm::{
     AuthTokenError, BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh, FinishReason,
     GenerationConfig, HttpProxyPolicy, MAX_EXTRA_BODY_DEPTH, ModelCapabilities, ModelCard,
@@ -25,6 +119,8 @@ pub use merry_llm::{
 pub use merry_provider_anthropic::{
     AnthropicProvider, AnthropicProviderConfig, AnthropicProviderError, AnthropicSpeed,
 };
+#[cfg(feature = "gemini")]
+pub use merry_provider_gemini::{GeminiProvider, GeminiProviderConfig, GeminiProviderError};
 #[cfg(feature = "chatgpt-siwc-oauth")]
 pub use merry_provider_openai::siwc;
 #[cfg(feature = "openai-compatible")]

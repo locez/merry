@@ -29,6 +29,7 @@ pub(crate) enum PaletteCommand {
     Handoff,
     CopyLastResponse,
     SaveSession,
+    Attach,
     Quit,
     TogglePlanMode,
     ViewPlans,
@@ -316,6 +317,12 @@ const COMMANDS: &[CommandSpec] = &[
         .with_slash("tasks", "Processes and subagents"),
     CommandSpec::new(PaletteCommand::SaveSession, "Session", "Save session", None)
         .with_slash("save", "Save the session at a stable boundary"),
+    CommandSpec::new(PaletteCommand::Attach, "Session", "Attach media file", None)
+        .with_slash_required_args(
+            "attach",
+            "<path>",
+            "Attach an image, audio, video, or PDF file",
+        ),
     CommandSpec::new(
         PaletteCommand::Quit,
         "Session",

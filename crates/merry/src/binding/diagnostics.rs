@@ -61,9 +61,26 @@ pub fn classify_agent_error(error: &AgentError) -> MerryErrorInfo {
     | AgentError::Run {
         source: merry_runtime::AgentError::Runtime { source },
     } = error
-        && let Some(info) = store_info(source, error.diagnostic_code(), &error.to_string(), false)
     {
-        return info;
+        if let Some(info) = store_info(source, error.diagnostic_code(), &error.to_string(), false) {
+            return info;
+        }
+        if matches!(
+            source,
+            RuntimeError::InvalidUserImageInput { .. }
+                | RuntimeError::Core {
+                    source: merry_core::CoreError::InvalidMedia { .. },
+                }
+        ) {
+            return build_error_info(
+                error.diagnostic_code(),
+                MerryErrorDomain::Config,
+                MerryRetryability::UserActionRequired,
+                &error.to_string(),
+                Some("Review the attached media MIME type, dimensions, size, or source."),
+                None,
+            );
+        }
     }
 
     let (domain, retryability, hint) = match error {

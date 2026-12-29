@@ -37,6 +37,8 @@ pub use mcp::{
     McpServerSource,
 };
 use mcp::{McpServerToml, McpToml};
+#[cfg(feature = "gemini")]
+pub(crate) use provider::EffectiveGeminiProviderConfig;
 pub use provider::{
     ConfiguredProviderKind, ConfiguredProviderProfile, EffectiveChatGptPlanProviderConfig,
     EffectiveProviderConfig, SecretString, provider_tier_spec,

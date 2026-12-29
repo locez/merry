@@ -177,6 +177,7 @@ impl ProviderListItem {
                 "https://api.openai.com/v1"
             }
             ConfiguredProviderKind::Anthropic => "https://api.anthropic.com",
+            ConfiguredProviderKind::Gemini => "https://generativelanguage.googleapis.com",
         };
         let reasoning_effort = self
             .reasoning_effort

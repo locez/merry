@@ -3,22 +3,21 @@
 use super::run::AgentRun;
 use crate::{errors::AgentError, run_result::RunResult};
 use merry_core::{
-    ErrorInfo, PendingToolCall, ToolCallArguments, ToolCallBatchId, ToolCallId, ToolName,
+    ArtifactId, ErrorInfo, PendingToolCall, ToolCallArguments, ToolCallBatchId, ToolCallId,
+    ToolName,
 };
-use merry_runtime::ToolExecutionOutcome;
+use merry_runtime::{ToolExecutionOutcome, UserMediaInput};
 use std::{collections::BTreeMap, fmt};
 use thiserror::Error;
 
-/// Content returned by an externally executed tool invocation.
-///
-/// Tool result content is deliberately limited to the content kinds currently
-/// accepted by the runtime continuation contract. Binary and image results
-/// can be added here only when the runtime can persist and project them as
-/// tool results as well.
+/// Content returned by an externally executed tool invocation, optionally
+/// accompanied by multimodal media or session artifact references.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolInvocationContent {
     kind: ToolInvocationContentKind,
     value: String,
+    media: Vec<UserMediaInput>,
+    artifacts: Vec<ArtifactId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,14 +26,40 @@ enum ToolInvocationContentKind {
     Json,
 }
 
+macro_rules! impl_media_attachments {
+    ($self:ident => $target:expr) => {
+        /// Attaches one multimodal media item.
+        #[must_use]
+        pub fn with_media_item(mut $self, media: UserMediaInput) -> Self {
+            $target.media.push(media);
+            $self
+        }
+        /// Attaches ordered multimodal media items.
+        #[must_use]
+        pub fn with_media<I: IntoIterator<Item = UserMediaInput>>(mut $self, media: I) -> Self {
+            $target.media.extend(media);
+            $self
+        }
+        /// Attaches one session media artifact ID.
+        #[must_use]
+        pub fn with_artifact(mut $self, artifact: ArtifactId) -> Self {
+            $target.artifacts.push(artifact);
+            $self
+        }
+        /// Attaches session media artifact IDs.
+        #[must_use]
+        pub fn with_artifacts<I: IntoIterator<Item = ArtifactId>>(mut $self, artifacts: I) -> Self {
+            $target.artifacts.extend(artifacts);
+            $self
+        }
+    };
+}
+
 impl ToolInvocationContent {
     /// Creates a text result.
     #[must_use]
     pub fn text(content: impl Into<String>) -> Self {
-        Self {
-            kind: ToolInvocationContentKind::Text,
-            value: content.into(),
-        }
+        Self::new(ToolInvocationContentKind::Text, content.into())
     }
 
     /// Creates a JSON result after validating the serialized payload.
@@ -42,11 +67,19 @@ impl ToolInvocationContent {
         let content = content.into();
         let _: serde_json::Value = serde_json::from_str(&content)
             .map_err(|source| ToolInvocationContentError::InvalidJson { source })?;
-        Ok(Self {
-            kind: ToolInvocationContentKind::Json,
-            value: content,
-        })
+        Ok(Self::new(ToolInvocationContentKind::Json, content))
     }
+
+    fn new(kind: ToolInvocationContentKind, value: String) -> Self {
+        Self {
+            kind,
+            value,
+            media: Vec::new(),
+            artifacts: Vec::new(),
+        }
+    }
+
+    impl_media_attachments!(self => self);
 }
 
 /// Failure while validating tool invocation result content.
@@ -122,6 +155,14 @@ impl ToolInvocationResult {
         }
     }
 
+    impl_media_attachments!(self => self.content_mut());
+
+    fn content_mut(&mut self) -> &mut ToolInvocationContent {
+        match self {
+            Self::Succeeded { content, .. } | Self::Failed { content, .. } => content,
+        }
+    }
+
     /// Returns the provider/model-originated call identifier being resolved.
     #[must_use]
     pub fn call_id(&self) -> &ToolCallId {
@@ -132,33 +173,35 @@ impl ToolInvocationResult {
 
     pub(crate) fn into_runtime(self) -> (ToolCallId, ToolExecutionOutcome) {
         match self {
-            Self::Succeeded { call_id, content } => (call_id, content.into_success_outcome()),
+            Self::Succeeded { call_id, content } => (call_id, content.into_outcome(None)),
             Self::Failed {
                 call_id,
                 content,
                 diagnostic,
-            } => (call_id, content.into_failure_outcome(diagnostic)),
+            } => (call_id, content.into_outcome(Some(diagnostic))),
         }
     }
 }
 
 impl ToolInvocationContent {
-    fn into_success_outcome(self) -> ToolExecutionOutcome {
-        match self.kind {
-            ToolInvocationContentKind::Text => ToolExecutionOutcome::succeeded_text(self.value),
-            ToolInvocationContentKind::Json => ToolExecutionOutcome::succeeded_json(self.value),
-        }
-    }
-
-    fn into_failure_outcome(self, diagnostic: ErrorInfo) -> ToolExecutionOutcome {
-        match self.kind {
-            ToolInvocationContentKind::Text => {
-                ToolExecutionOutcome::failed_text(self.value, diagnostic)
+    fn into_outcome(self, diagnostic: Option<ErrorInfo>) -> ToolExecutionOutcome {
+        let outcome = match (self.kind, diagnostic) {
+            (ToolInvocationContentKind::Text, None) => {
+                ToolExecutionOutcome::succeeded_text(self.value)
             }
-            ToolInvocationContentKind::Json => {
-                ToolExecutionOutcome::failed_json(self.value, diagnostic)
+            (ToolInvocationContentKind::Json, None) => {
+                ToolExecutionOutcome::succeeded_json(self.value)
             }
-        }
+            (ToolInvocationContentKind::Text, Some(diag)) => {
+                ToolExecutionOutcome::failed_text(self.value, diag)
+            }
+            (ToolInvocationContentKind::Json, Some(diag)) => {
+                ToolExecutionOutcome::failed_json(self.value, diag)
+            }
+        };
+        outcome
+            .with_media(self.media)
+            .with_artifacts(self.artifacts)
     }
 }
 

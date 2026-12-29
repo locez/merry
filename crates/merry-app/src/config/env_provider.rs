@@ -10,7 +10,8 @@ use super::{
     paths::resolve_user_path,
     provider::{
         ApiKeySource, ConfiguredProviderKind, EffectiveAnthropicProviderConfig,
-        EffectiveOpenAiProviderConfig, EffectiveProviderConfig, SecretString, parse_provider_tier,
+        EffectiveGeminiProviderConfig, EffectiveOpenAiProviderConfig, EffectiveProviderConfig,
+        SecretString, parse_provider_tier,
     },
 };
 use merry::paths::normalize_path_lexically;
@@ -36,6 +37,7 @@ pub(crate) const ENV_SERVICE_TIER: &str = "MERRY_SERVICE_TIER";
 pub(crate) const ENV_CONTEXT_WINDOW_TOKENS: &str = "MERRY_CONTEXT_WINDOW_TOKENS";
 pub(crate) const ENV_ANTHROPIC_API_VERSION: &str = "MERRY_ANTHROPIC_API_VERSION";
 pub(crate) const ENV_ANTHROPIC_MAX_OUTPUT_TOKENS: &str = "MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS";
+pub(crate) const ENV_GEMINI_API_KEY: &str = "GEMINI_API_KEY";
 
 const INLINE_ENV_PROVIDER_ALIAS: &str = "env";
 
@@ -53,6 +55,7 @@ impl EnvInlineProvider {
         let source = match &self.0 {
             EffectiveProviderConfig::OpenAiCompatible(cfg) => &cfg.api_key,
             EffectiveProviderConfig::Anthropic(cfg) => &cfg.api_key,
+            EffectiveProviderConfig::Gemini(cfg) => &cfg.api_key,
             EffectiveProviderConfig::ChatGptPlan(_) => return None,
         };
         match source {
@@ -128,6 +131,11 @@ impl EnvProviderConfig {
         let raw_context_window = lookup(ENV_CONTEXT_WINDOW_TOKENS)?;
         let raw_anthropic_version = lookup(ENV_ANTHROPIC_API_VERSION)?;
         let raw_anthropic_max_tokens = lookup(ENV_ANTHROPIC_MAX_OUTPUT_TOKENS)?;
+        let raw_gemini_api_key = if raw_type.as_deref() == Some("gemini") {
+            lookup(ENV_GEMINI_API_KEY)?
+        } else {
+            None
+        };
 
         let raw_inline = RawInlineEnv {
             provider_type: raw_type.as_deref(),
@@ -135,6 +143,7 @@ impl EnvProviderConfig {
             base_url: raw_base_url.as_deref(),
             api_key: raw_api_key.as_deref(),
             api_key_file: raw_api_key_file.as_deref(),
+            gemini_api_key: raw_gemini_api_key.as_deref(),
             anthropic_version: raw_anthropic_version.as_deref(),
             anthropic_max_tokens: raw_anthropic_max_tokens.as_deref(),
         };
@@ -257,6 +266,7 @@ struct RawInlineEnv<'a> {
     base_url: Option<&'a str>,
     api_key: Option<&'a str>,
     api_key_file: Option<&'a str>,
+    gemini_api_key: Option<&'a str>,
     anthropic_version: Option<&'a str>,
     anthropic_max_tokens: Option<&'a str>,
 }
@@ -280,6 +290,17 @@ fn parse_inline_provider(
     reasoning_effort: Option<ReasoningEffort>,
     service_tier: Option<&str>,
 ) -> Result<EnvInlineProvider, ConfigError> {
+    let kind = match raw.provider_type.unwrap_or("openai-compatible") {
+        "openai-compatible" => ConfiguredProviderKind::OpenAiCompatible,
+        "anthropic" => ConfiguredProviderKind::Anthropic,
+        "gemini" => ConfiguredProviderKind::Gemini,
+        other => {
+            return Err(ConfigError::Invalid(format!(
+                "{ENV_PROVIDER_TYPE} has unsupported value {other:?}; expected \"openai-compatible\", \"anthropic\", or \"gemini\""
+            )));
+        }
+    };
+
     let api_key = match (raw.api_key, raw.api_key_file) {
         (Some(_), Some(_)) => {
             return Err(ConfigError::Invalid(format!(
@@ -290,19 +311,17 @@ fn parse_inline_provider(
         (None, Some(path_text)) => {
             ApiKeySource::File(resolve_env_secret_file(path_text, home, cwd)?)
         }
+        (None, None) if kind == ConfiguredProviderKind::Gemini => {
+            let key = raw.gemini_api_key.ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "inline gemini provider requires {ENV_API_KEY}, {ENV_API_KEY_FILE}, or {ENV_GEMINI_API_KEY}"
+                ))
+            })?;
+            ApiKeySource::Inline(SecretString::new(ENV_GEMINI_API_KEY, key)?)
+        }
         (None, None) => {
             return Err(ConfigError::Invalid(format!(
                 "inline environment provider requires {ENV_API_KEY} or {ENV_API_KEY_FILE}"
-            )));
-        }
-    };
-
-    let kind = match raw.provider_type.unwrap_or("openai-compatible") {
-        "openai-compatible" => ConfiguredProviderKind::OpenAiCompatible,
-        "anthropic" => ConfiguredProviderKind::Anthropic,
-        other => {
-            return Err(ConfigError::Invalid(format!(
-                "{ENV_PROVIDER_TYPE} has unsupported value {other:?}; expected \"openai-compatible\" or \"anthropic\""
             )));
         }
     };
@@ -359,6 +378,7 @@ fn parse_inline_provider(
                     alias: INLINE_ENV_PROVIDER_ALIAS.to_owned(),
                     protocol,
                     base_url,
+                    files_api_enabled: None,
                     headers: ProviderHeaders::default(),
                     extra_body: ProviderExtraBody::default(),
                     api_key,
@@ -410,6 +430,39 @@ fn parse_inline_provider(
                     base_url,
                     api_version,
                     default_max_output_tokens,
+                    files_api_enabled: None,
+                    headers: ProviderHeaders::default(),
+                    extra_body: ProviderExtraBody::default(),
+                    api_key,
+                },
+            )))
+        }
+        ConfiguredProviderKind::Gemini => {
+            if raw.protocol.is_some()
+                || raw.anthropic_version.is_some()
+                || raw.anthropic_max_tokens.is_some()
+                || service_tier.is_some()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "{ENV_PROVIDER_PROTOCOL}, {ENV_ANTHROPIC_API_VERSION}, {ENV_ANTHROPIC_MAX_OUTPUT_TOKENS}, and {ENV_SERVICE_TIER} are not supported when {ENV_PROVIDER_TYPE}=\"gemini\""
+                )));
+            }
+            #[cfg(feature = "gemini")]
+            if let Some(url) = base_url.as_deref() {
+                merry::providers::GeminiProviderConfig::new("env-provider-validation-key")
+                    .map_err(|error| ConfigError::Invalid(error.to_string()))?
+                    .with_base_url(url)
+                    .map_err(|error| {
+                        ConfigError::Invalid(format!("{ENV_BASE_URL} is invalid: {error}"))
+                    })?;
+            }
+            Ok(EnvInlineProvider(EffectiveProviderConfig::Gemini(
+                EffectiveGeminiProviderConfig {
+                    alias: INLINE_ENV_PROVIDER_ALIAS.to_owned(),
+                    reasoning_effort,
+                    base_url,
+                    thinking_budget: None,
+                    files_api_enabled: None,
                     headers: ProviderHeaders::default(),
                     extra_body: ProviderExtraBody::default(),
                     api_key,

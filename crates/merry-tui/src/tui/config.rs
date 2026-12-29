@@ -36,6 +36,8 @@ const DEFAULT_PROVIDER_ALIAS: &str = "primary";
 const DEFAULT_OPENAI_PROVIDER_ALIAS: &str = "openai";
 const DEFAULT_CHATGPT_PROVIDER_ALIAS: &str = "chatgpt";
 const DEFAULT_ANTHROPIC_PROVIDER_ALIAS: &str = "anthropic";
+#[cfg(feature = "gemini")]
+const DEFAULT_GEMINI_PROVIDER_ALIAS: &str = "gemini";
 
 pub use merry_app::coding::TuiFlagOverrides;
 
@@ -243,6 +245,8 @@ enum TuiPrimaryProviderSpec {
     Custom(Arc<dyn ModelProvider>),
     OpenAi(OpenAiProviderConfig),
     Anthropic(AnthropicProviderConfig),
+    #[cfg(feature = "gemini")]
+    Gemini(merry::providers::GeminiProviderConfig),
 }
 
 /// In-memory model provider bundle injected directly into [`TuiConfig`].
@@ -260,21 +264,53 @@ pub struct TuiProviderConfig {
     approval_review: Option<RuntimeRoleProviderConfig>,
 }
 
+fn to_usage(error: impl std::fmt::Display) -> CliError {
+    usage_error(error.to_string())
+}
+
+fn build_pair<P: ModelProvider + ModelCatalogProvider + 'static>(p: P) -> BuiltTuiProviders {
+    let provider = Arc::new(p);
+    (Arc::clone(&provider) as _, Some(provider))
+}
+
+macro_rules! map_builtin_spec {
+    ($spec:expr, $c:ident => $body:expr) => {
+        match $spec {
+            TuiPrimaryProviderSpec::Custom(_) => {}
+            TuiPrimaryProviderSpec::OpenAi($c) => $body,
+            TuiPrimaryProviderSpec::Anthropic($c) => $body,
+            #[cfg(feature = "gemini")]
+            TuiPrimaryProviderSpec::Gemini($c) => $body,
+        }
+    };
+}
+
 impl TuiProviderConfig {
-    /// Creates an in-memory provider configuration from a pre-built
-    /// [`ModelProvider`] and validated [`ModelName`].
-    #[must_use]
-    pub fn from_provider(provider: Arc<dyn ModelProvider>, model: ModelName) -> Self {
+    fn from_spec(
+        alias: &str,
+        primary_spec: TuiPrimaryProviderSpec,
+        primary_model: ModelName,
+    ) -> Self {
         Self {
-            alias: ProviderAlias::new(DEFAULT_PROVIDER_ALIAS)
-                .expect("static default provider alias is valid"),
-            primary_spec: TuiPrimaryProviderSpec::Custom(provider),
-            primary_model: model,
+            alias: ProviderAlias::new(alias).expect("static default provider alias is valid"),
+            primary_spec,
+            primary_model,
             generation: GenerationConfig::default(),
             retry_policy: None,
             context_compaction: None,
             approval_review: None,
         }
+    }
+
+    /// Creates an in-memory provider configuration from a pre-built
+    /// [`ModelProvider`] and validated [`ModelName`].
+    #[must_use]
+    pub fn from_provider(provider: Arc<dyn ModelProvider>, model: ModelName) -> Self {
+        Self::from_spec(
+            DEFAULT_PROVIDER_ALIAS,
+            TuiPrimaryProviderSpec::Custom(provider),
+            model,
+        )
     }
 
     /// Builds an in-memory OpenAI-compatible provider configuration directly
@@ -290,27 +326,19 @@ impl TuiProviderConfig {
         model: &str,
     ) -> Result<Self, CliError> {
         let mut config = OpenAiProviderConfig::new(api_key)
-            .map_err(|error| usage_error(error.to_string()))?
+            .map_err(to_usage)?
             .with_protocol(protocol)
-            .map_err(|error| usage_error(error.to_string()))?
+            .map_err(to_usage)?
             .with_provider_name(DEFAULT_OPENAI_PROVIDER_ALIAS)
-            .map_err(|error| usage_error(error.to_string()))?;
+            .map_err(to_usage)?;
         if let Some(url) = base_url {
-            config = config
-                .with_base_url(url)
-                .map_err(|error| usage_error(error.to_string()))?;
+            config = config.with_base_url(url).map_err(to_usage)?;
         }
-        let model = ModelName::new(model).map_err(|error| usage_error(error.to_string()))?;
-        Ok(Self {
-            alias: ProviderAlias::new(DEFAULT_OPENAI_PROVIDER_ALIAS)
-                .expect("static default openai provider alias is valid"),
-            primary_spec: TuiPrimaryProviderSpec::OpenAi(config),
-            primary_model: model,
-            generation: GenerationConfig::default(),
-            retry_policy: None,
-            context_compaction: None,
-            approval_review: None,
-        })
+        Ok(Self::from_spec(
+            DEFAULT_OPENAI_PROVIDER_ALIAS,
+            TuiPrimaryProviderSpec::OpenAi(config),
+            ModelName::new(model).map_err(to_usage)?,
+        ))
     }
 
     /// Builds an in-memory Sign in with ChatGPT (SIWC) plan-usage provider
@@ -323,19 +351,12 @@ impl TuiProviderConfig {
         token_provider: Arc<dyn BearerTokenProvider>,
         model: &str,
     ) -> Result<Self, CliError> {
-        let config = OpenAiProviderConfig::chatgpt_plan(token_provider)
-            .map_err(|error| usage_error(error.to_string()))?;
-        let model = ModelName::new(model).map_err(|error| usage_error(error.to_string()))?;
-        Ok(Self {
-            alias: ProviderAlias::new(DEFAULT_CHATGPT_PROVIDER_ALIAS)
-                .expect("static default chatgpt provider alias is valid"),
-            primary_spec: TuiPrimaryProviderSpec::OpenAi(config),
-            primary_model: model,
-            generation: GenerationConfig::default(),
-            retry_policy: None,
-            context_compaction: None,
-            approval_review: None,
-        })
+        let config = OpenAiProviderConfig::chatgpt_plan(token_provider).map_err(to_usage)?;
+        Ok(Self::from_spec(
+            DEFAULT_CHATGPT_PROVIDER_ALIAS,
+            TuiPrimaryProviderSpec::OpenAi(config),
+            ModelName::new(model).map_err(to_usage)?,
+        ))
     }
 
     /// Builds an in-memory Anthropic provider configuration directly from
@@ -346,142 +367,104 @@ impl TuiProviderConfig {
     /// Returns [`CliError::Usage`] if `api_key`, `base_url`, or `model` is invalid.
     pub fn anthropic(api_key: &str, base_url: Option<&str>, model: &str) -> Result<Self, CliError> {
         let mut config = AnthropicProviderConfig::new(api_key)
-            .map_err(|error| usage_error(error.to_string()))?
+            .map_err(to_usage)?
             .with_provider_name(DEFAULT_ANTHROPIC_PROVIDER_ALIAS)
-            .map_err(|error| usage_error(error.to_string()))?;
+            .map_err(to_usage)?;
         if let Some(url) = base_url {
-            config = config
-                .with_base_url(url)
-                .map_err(|error| usage_error(error.to_string()))?;
+            config = config.with_base_url(url).map_err(to_usage)?;
         }
-        let model = ModelName::new(model).map_err(|error| usage_error(error.to_string()))?;
-        Ok(Self {
-            alias: ProviderAlias::new(DEFAULT_ANTHROPIC_PROVIDER_ALIAS)
-                .expect("static default anthropic provider alias is valid"),
-            primary_spec: TuiPrimaryProviderSpec::Anthropic(config),
-            primary_model: model,
-            generation: GenerationConfig::default(),
-            retry_policy: None,
-            context_compaction: None,
-            approval_review: None,
-        })
+        Ok(Self::from_spec(
+            DEFAULT_ANTHROPIC_PROVIDER_ALIAS,
+            TuiPrimaryProviderSpec::Anthropic(config),
+            ModelName::new(model).map_err(to_usage)?,
+        ))
+    }
+
+    /// Builds an in-memory Google Gemini provider configuration directly from
+    /// caller-owned credentials without touching disk or environment variables.
+    #[cfg(feature = "gemini")]
+    pub fn gemini(api_key: &str, base_url: Option<&str>, model: &str) -> Result<Self, CliError> {
+        let mut config = merry::providers::GeminiProviderConfig::new(api_key)
+            .map_err(to_usage)?
+            .with_provider_name(DEFAULT_GEMINI_PROVIDER_ALIAS)
+            .map_err(to_usage)?;
+        if let Some(url) = base_url {
+            config = config.with_base_url(url).map_err(to_usage)?;
+        }
+        Ok(Self::from_spec(
+            DEFAULT_GEMINI_PROVIDER_ALIAS,
+            TuiPrimaryProviderSpec::Gemini(config),
+            ModelName::new(model).map_err(to_usage)?,
+        ))
     }
 
     /// Validates and sets the [`ProviderAlias`] associated with this provider,
-    /// propagating it to built-in OpenAI/Anthropic provider configs as well.
+    /// propagating it to built-in OpenAI/Anthropic/Gemini provider configs as well.
     ///
     /// # Errors
     ///
     /// Returns [`CliError::Usage`] if `alias` is blank, reserved, or contains
     /// unsupported characters.
     pub fn with_alias(mut self, alias: &str) -> Result<Self, CliError> {
-        let alias = ProviderAlias::new(alias).map_err(|error| usage_error(error.to_string()))?;
-        match &mut self.primary_spec {
-            TuiPrimaryProviderSpec::Custom(_) => {}
-            TuiPrimaryProviderSpec::OpenAi(config) => {
-                *config = config
-                    .clone()
-                    .with_provider_name(alias.as_str())
-                    .map_err(|error| usage_error(error.to_string()))?;
-            }
-            TuiPrimaryProviderSpec::Anthropic(config) => {
-                *config = config
-                    .clone()
-                    .with_provider_name(alias.as_str())
-                    .map_err(|error| usage_error(error.to_string()))?;
-            }
-        }
+        let alias = ProviderAlias::new(alias).map_err(to_usage)?;
+        map_builtin_spec!(&mut self.primary_spec, c => {
+            *c = c.clone().with_provider_name(alias.as_str()).map_err(to_usage)?;
+        });
         self.alias = alias;
         Ok(self)
     }
 
-    /// Overrides the base URL on built-in OpenAI/ChatGPT/Anthropic primary providers.
+    /// Overrides the base URL on built-in OpenAI/ChatGPT/Anthropic/Gemini primary providers.
     ///
     /// # Errors
     ///
     /// Returns [`CliError::Usage`] if `base_url` is invalid.
     pub fn with_base_url(mut self, base_url: &str) -> Result<Self, CliError> {
-        match &mut self.primary_spec {
-            TuiPrimaryProviderSpec::Custom(_) => {}
-            TuiPrimaryProviderSpec::OpenAi(config) => {
-                *config = config
-                    .clone()
-                    .with_base_url(base_url)
-                    .map_err(|error| usage_error(error.to_string()))?;
-            }
-            TuiPrimaryProviderSpec::Anthropic(config) => {
-                *config = config
-                    .clone()
-                    .with_base_url(base_url)
-                    .map_err(|error| usage_error(error.to_string()))?;
-            }
-        }
+        map_builtin_spec!(&mut self.primary_spec, c => {
+            *c = c.clone().with_base_url(base_url).map_err(to_usage)?;
+        });
         Ok(self)
     }
 
-    /// Sets an explicit outbound HTTP/SOCKS proxy policy for built-in
-    /// OpenAI/Anthropic primary providers.
+    /// Sets an explicit outbound HTTP/SOCKS proxy policy for built-in primary providers.
     #[must_use]
     pub fn with_proxy_policy(mut self, proxy_policy: HttpProxyPolicy) -> Self {
-        match &mut self.primary_spec {
-            TuiPrimaryProviderSpec::Custom(_) => {}
-            TuiPrimaryProviderSpec::OpenAi(config) => {
-                *config = config.clone().with_proxy_policy(proxy_policy);
-            }
-            TuiPrimaryProviderSpec::Anthropic(config) => {
-                *config = config.clone().with_proxy_policy(proxy_policy);
-            }
-        }
+        map_builtin_spec!(&mut self.primary_spec, c => *c = c.clone().with_proxy_policy(proxy_policy));
         self
     }
 
-    /// Attaches validated custom HTTP headers to built-in OpenAI/Anthropic primary providers.
+    /// Attaches validated custom HTTP headers to built-in primary providers.
     pub fn with_headers(mut self, headers: ProviderHeaders) -> Result<Self, CliError> {
         match &mut self.primary_spec {
             TuiPrimaryProviderSpec::Custom(_) => {}
-            TuiPrimaryProviderSpec::OpenAi(config) => {
-                *config = config
-                    .clone()
-                    .with_headers(headers)
-                    .map_err(|error| usage_error(error.to_string()))?;
+            TuiPrimaryProviderSpec::OpenAi(c) => {
+                *c = c.clone().with_headers(headers).map_err(to_usage)?;
             }
-            TuiPrimaryProviderSpec::Anthropic(config) => {
-                *config = config.clone().with_headers(headers);
-            }
+            TuiPrimaryProviderSpec::Anthropic(c) => *c = c.clone().with_headers(headers),
+            #[cfg(feature = "gemini")]
+            TuiPrimaryProviderSpec::Gemini(c) => *c = c.clone().with_headers(headers),
         }
         Ok(self)
     }
 
-    /// Attaches validated static JSON request-body extensions to built-in OpenAI/Anthropic primary providers.
+    /// Attaches validated static JSON request-body extensions to built-in primary providers.
     pub fn with_extra_body(mut self, extra_body: ProviderExtraBody) -> Result<Self, CliError> {
         match &mut self.primary_spec {
             TuiPrimaryProviderSpec::Custom(_) => {}
-            TuiPrimaryProviderSpec::OpenAi(config) => {
-                *config = config
-                    .clone()
-                    .with_extra_body(extra_body)
-                    .map_err(|error| usage_error(error.to_string()))?;
+            TuiPrimaryProviderSpec::OpenAi(c) => {
+                *c = c.clone().with_extra_body(extra_body).map_err(to_usage)?;
             }
-            TuiPrimaryProviderSpec::Anthropic(config) => {
-                *config = config.clone().with_extra_body(extra_body);
-            }
+            TuiPrimaryProviderSpec::Anthropic(c) => *c = c.clone().with_extra_body(extra_body),
+            #[cfg(feature = "gemini")]
+            TuiPrimaryProviderSpec::Gemini(c) => *c = c.clone().with_extra_body(extra_body),
         }
         Ok(self)
     }
 
-    /// Sets an explicit context-window size in tokens for built-in OpenAI/Anthropic
-    /// primary providers.
+    /// Sets an explicit context-window size in tokens for built-in primary providers.
     #[must_use]
     pub fn with_context_window_tokens(mut self, tokens: std::num::NonZeroU64) -> Self {
-        match &mut self.primary_spec {
-            TuiPrimaryProviderSpec::Custom(_) => {}
-            TuiPrimaryProviderSpec::OpenAi(config) => {
-                *config = config.clone().with_context_window_tokens(tokens);
-            }
-            TuiPrimaryProviderSpec::Anthropic(config) => {
-                *config = config.clone().with_context_window_tokens(tokens);
-            }
-        }
+        map_builtin_spec!(&mut self.primary_spec, c => *c = c.clone().with_context_window_tokens(tokens));
         self
     }
 
@@ -511,6 +494,14 @@ impl TuiProviderConfig {
                     .map_err(|x| e(&x))?;
                 *c = c.clone().with_speed(s);
             }
+            #[cfg(feature = "gemini")]
+            TuiPrimaryProviderSpec::Gemini(_) => {
+                if tier.is_some() {
+                    return Err(usage_error(
+                        "Gemini provider does not support service tier or speed",
+                    ));
+                }
+            }
         }
         Ok(self)
     }
@@ -522,6 +513,8 @@ impl TuiProviderConfig {
             TuiPrimaryProviderSpec::Custom(p) => p.tier_spec(),
             TuiPrimaryProviderSpec::OpenAi(c) => Some(c.tier_spec()),
             TuiPrimaryProviderSpec::Anthropic(_) => Some(AnthropicProviderConfig::tier_spec()),
+            #[cfg(feature = "gemini")]
+            TuiPrimaryProviderSpec::Gemini(_) => None,
         }
     }
 
@@ -532,6 +525,8 @@ impl TuiProviderConfig {
             TuiPrimaryProviderSpec::Custom(p) => p.active_tier(),
             TuiPrimaryProviderSpec::OpenAi(c) => c.service_tier().map(OpenAiServiceTier::as_str),
             TuiPrimaryProviderSpec::Anthropic(c) => c.speed().map(AnthropicSpeed::as_str),
+            #[cfg(feature = "gemini")]
+            TuiPrimaryProviderSpec::Gemini(_) => None,
         }
     }
 
@@ -570,6 +565,8 @@ impl TuiProviderConfig {
             }
             TuiPrimaryProviderSpec::OpenAi(_) => Some(ConfiguredProviderKind::OpenAiCompatible),
             TuiPrimaryProviderSpec::Anthropic(_) => Some(ConfiguredProviderKind::Anthropic),
+            #[cfg(feature = "gemini")]
+            TuiPrimaryProviderSpec::Gemini(_) => Some(ConfiguredProviderKind::Gemini),
         }
     }
 
@@ -579,6 +576,8 @@ impl TuiProviderConfig {
             TuiPrimaryProviderSpec::Custom(_) => None,
             TuiPrimaryProviderSpec::OpenAi(config) => Some(config.base_url()),
             TuiPrimaryProviderSpec::Anthropic(config) => Some(config.base_url()),
+            #[cfg(feature = "gemini")]
+            TuiPrimaryProviderSpec::Gemini(config) => Some(config.base_url()),
         }
     }
 
@@ -588,9 +587,7 @@ impl TuiProviderConfig {
             TuiPrimaryProviderSpec::OpenAi(config) if !config.is_chatgpt_plan() => {
                 Some(config.protocol())
             }
-            TuiPrimaryProviderSpec::OpenAi(_)
-            | TuiPrimaryProviderSpec::Custom(_)
-            | TuiPrimaryProviderSpec::Anthropic(_) => None,
+            _ => None,
         }
     }
 
@@ -608,24 +605,16 @@ impl TuiProviderConfig {
     pub(crate) fn build_providers(&self) -> Result<BuiltTuiProviders, CliError> {
         match &self.primary_spec {
             TuiPrimaryProviderSpec::Custom(provider) => Ok((Arc::clone(provider), None)),
-            TuiPrimaryProviderSpec::OpenAi(config) => {
-                let provider = Arc::new(
-                    OpenAiProvider::new(config.clone())
-                        .map_err(|error| usage_error(error.to_string()))?,
-                );
-                let primary: Arc<dyn ModelProvider> = Arc::clone(&provider) as _;
-                let catalog: Arc<dyn ModelCatalogProvider> = provider;
-                Ok((primary, Some(catalog)))
-            }
-            TuiPrimaryProviderSpec::Anthropic(config) => {
-                let provider = Arc::new(
-                    AnthropicProvider::new(config.clone())
-                        .map_err(|error| usage_error(error.to_string()))?,
-                );
-                let primary: Arc<dyn ModelProvider> = Arc::clone(&provider) as _;
-                let catalog: Arc<dyn ModelCatalogProvider> = provider;
-                Ok((primary, Some(catalog)))
-            }
+            TuiPrimaryProviderSpec::OpenAi(config) => Ok(build_pair(
+                OpenAiProvider::new(config.clone()).map_err(to_usage)?,
+            )),
+            TuiPrimaryProviderSpec::Anthropic(config) => Ok(build_pair(
+                AnthropicProvider::new(config.clone()).map_err(to_usage)?,
+            )),
+            #[cfg(feature = "gemini")]
+            TuiPrimaryProviderSpec::Gemini(config) => Ok(build_pair(
+                merry::providers::GeminiProvider::new(config.clone()).map_err(to_usage)?,
+            )),
         }
     }
 
@@ -633,6 +622,8 @@ impl TuiProviderConfig {
     pub(crate) fn display_name(&self) -> &str {
         match (&self.primary_spec, self.alias.as_str()) {
             (TuiPrimaryProviderSpec::Anthropic(_), DEFAULT_ANTHROPIC_PROVIDER_ALIAS) => "Anthropic",
+            #[cfg(feature = "gemini")]
+            (TuiPrimaryProviderSpec::Gemini(_), DEFAULT_GEMINI_PROVIDER_ALIAS) => "Gemini",
             (TuiPrimaryProviderSpec::OpenAi(config), DEFAULT_CHATGPT_PROVIDER_ALIAS)
                 if config.is_chatgpt_plan() =>
             {

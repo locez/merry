@@ -99,7 +99,7 @@ fn submission_expands_large_paste_keeps_images_and_builds_text_only_history() {
     assert_eq!(submission.history_text, format!("start {pasted}  end"));
     assert_eq!(submission.images.len(), 1);
     assert_eq!(submission.images[0].label(), "[Image #1]");
-    assert_eq!(submission.images[0].png_bytes()[8], 7);
+    assert_eq!(submission.images[0].inline_bytes().expect("inline")[8], 7);
     assert!(input.text().is_empty());
 
     let mut history = InputHistory::default();

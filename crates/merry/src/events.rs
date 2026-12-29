@@ -15,6 +15,6 @@ pub use merry_core::{
 pub use merry_runtime::{
     MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PIXELS, MAX_USER_IMAGE_PNG_BYTES, MAX_USER_IMAGES,
     SessionTranscriptItem, SkillMetadata, SubagentCommandSummary, SubagentStatusLabel,
-    SubagentStatusView, UserImageInput, UserMessageInput, normalize_line_endings,
+    SubagentStatusView, UserMediaInput, UserMessageInput, normalize_line_endings,
     sanitize_freeform_text, user_image_label,
 };

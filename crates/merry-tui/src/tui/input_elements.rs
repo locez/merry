@@ -3,7 +3,7 @@
 use super::{DraftImage, TextInput};
 use crate::tui::user_shell::UserShellId;
 use merry::coding::RuntimeError;
-use merry::events::{UserImageInput, user_image_label};
+use merry::events::{UserMediaInput, user_image_label};
 use std::ops::Range;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,17 +55,29 @@ impl TextInput {
         items.into_iter().map(|(_, id)| id).collect()
     }
 
-    pub(super) fn collect_submission_images(&self) -> Result<Vec<UserImageInput>, RuntimeError> {
+    pub(super) fn image_only_count(&self) -> usize {
+        self.elements
+            .iter()
+            .filter(|e| matches!(&e.payload, P::Image { image } if image.is_image()))
+            .count()
+    }
+
+    pub(super) fn collect_submission_images(&self) -> Result<Vec<UserMediaInput>, RuntimeError> {
+        let mut image_index = 0usize;
         self.elements
             .iter()
             .filter_map(|e| match &e.payload {
-                P::Image { image } => Some(image),
+                P::Image { image } => Some((e.placeholder.as_str(), image)),
                 _ => None,
             })
-            .enumerate()
-            .map(|(i, img)| {
-                let lbl = user_image_label(i + 1)?;
-                UserImageInput::png(&lbl, img.shared_png_bytes(), img.width(), img.height())
+            .map(|(placeholder, img)| {
+                if img.is_image() {
+                    image_index += 1;
+                    let lbl = user_image_label(image_index)?;
+                    Ok(img.to_labeled_media(&lbl))
+                } else {
+                    Ok(img.to_labeled_media(placeholder))
+                }
             })
             .collect()
     }
@@ -182,7 +194,9 @@ fn renumber_images(text: &mut String, elements: &mut [InputElement]) {
     let idxs: Vec<_> = elements
         .iter()
         .enumerate()
-        .filter_map(|(i, e)| matches!(e.payload, P::Image { .. }).then_some(i))
+        .filter_map(|(i, e)| {
+            matches!(&e.payload, P::Image { image } if image.is_image()).then_some(i)
+        })
         .collect();
     for (off, idx) in idxs.into_iter().enumerate() {
         let want = user_image_label(off + 1).expect("positive image label index");

@@ -97,6 +97,7 @@ enum NativeProviderConfig {
         proxy_policy: Option<NativeProxyPolicy>,
         headers: Option<BTreeMap<String, String>>,
         extra_body: Option<BTreeMap<String, serde_json::Value>>,
+        files_api_enabled: Option<bool>,
     },
     Anthropic {
         api_key: String,
@@ -107,6 +108,18 @@ enum NativeProviderConfig {
         proxy_policy: Option<NativeProxyPolicy>,
         headers: Option<BTreeMap<String, String>>,
         extra_body: Option<BTreeMap<String, serde_json::Value>>,
+        files_api_enabled: Option<bool>,
+    },
+    Gemini {
+        api_key: String,
+        model: String,
+        base_url: Option<String>,
+        thinking_budget: Option<u32>,
+        context_window_tokens: Option<u64>,
+        proxy_policy: Option<NativeProxyPolicy>,
+        headers: Option<BTreeMap<String, String>>,
+        extra_body: Option<BTreeMap<String, serde_json::Value>>,
+        files_api_enabled: Option<bool>,
     },
 }
 
@@ -213,6 +226,68 @@ pub fn parse_provider_extra_body_json(
         .map_err(|error| BindingProviderBuildError::Config(error.to_string()))
 }
 
+#[cfg(any(
+    feature = "openai-compatible",
+    feature = "anthropic",
+    feature = "gemini"
+))]
+fn parse_context_window(
+    tokens: Option<u64>,
+) -> Result<Option<NonZeroU64>, BindingProviderBuildError> {
+    tokens
+        .map(|v| {
+            NonZeroU64::new(v).ok_or_else(|| {
+                BindingProviderBuildError::Config(
+                    "context_window_tokens must be greater than zero".to_owned(),
+                )
+            })
+        })
+        .transpose()
+}
+
+#[cfg(any(
+    feature = "openai-compatible",
+    feature = "anthropic",
+    feature = "gemini"
+))]
+macro_rules! finish_wire_provider {
+    ($builder:path, $cfg:expr, $model:expr, $base_url:expr, $ctx:expr, $proxy:expr, $files_api:expr, $headers:expr, $extra_body:expr $(, $fallible:ident)?) => {{
+        let mut cfg = $cfg;
+        if let Some(url) = $base_url {
+            cfg = cfg
+                .with_base_url(url)
+                .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))?;
+        }
+        if let Some(nz) = parse_context_window($ctx)? {
+            cfg = cfg.with_context_window_tokens(nz);
+        }
+        if let Some(policy) = $proxy {
+            cfg = cfg.with_proxy_policy(policy.clone());
+        }
+        if let Some(enabled) = $files_api {
+            cfg = cfg.with_files_api_enabled(enabled);
+        }
+        if let Some(headers) = $headers {
+            cfg = finish_wire_provider!(@ext cfg.with_headers(headers.clone()) $(, $fallible)?);
+        }
+        if let Some(extra_body) = $extra_body {
+            cfg = finish_wire_provider!(@ext cfg.with_extra_body(extra_body.clone()) $(, $fallible)?);
+        }
+        $builder()
+            .provider_config(cfg)
+            .model_name($model)
+            .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))?
+            .build()
+            .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))
+    }};
+    (@ext $expr:expr, fallible_ext) => {
+        $expr.map_err(|e| BindingProviderBuildError::Config(e.to_string()))?
+    };
+    (@ext $expr:expr) => {
+        $expr
+    };
+}
+
 #[cfg(feature = "openai-compatible")]
 // Internal helper shared by OpenAI-compatible and ChatGPT plan builders; flat args avoid a wrapper struct.
 #[allow(clippy::too_many_arguments)]
@@ -225,12 +300,8 @@ fn finish_openai_provider(
     proxy_policy: Option<&HttpProxyPolicy>,
     headers: Option<&ProviderHeaders>,
     extra_body: Option<&ProviderExtraBody>,
+    files_api_enabled: Option<bool>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
-    if let Some(url) = base_url {
-        cfg = cfg
-            .with_base_url(url)
-            .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))?;
-    }
     if let Some(tier) = service_tier {
         let parsed = crate::providers::OpenAiServiceTier::new(tier)
             .map_err(|e| BindingProviderBuildError::Config(e.to_string()))?;
@@ -238,33 +309,18 @@ fn finish_openai_provider(
             .with_service_tier(Some(parsed))
             .map_err(|e| BindingProviderBuildError::Config(e.to_string()))?;
     }
-    if let Some(tokens) = context_window_tokens {
-        let nz = NonZeroU64::new(tokens).ok_or_else(|| {
-            BindingProviderBuildError::Config(
-                "context_window_tokens must be greater than zero".to_owned(),
-            )
-        })?;
-        cfg = cfg.with_context_window_tokens(nz);
-    }
-    if let Some(policy) = proxy_policy {
-        cfg = cfg.with_proxy_policy(policy.clone());
-    }
-    if let Some(headers) = headers {
-        cfg = cfg
-            .with_headers(headers.clone())
-            .map_err(|e| BindingProviderBuildError::Config(e.to_string()))?;
-    }
-    if let Some(extra_body) = extra_body {
-        cfg = cfg
-            .with_extra_body(extra_body.clone())
-            .map_err(|e| BindingProviderBuildError::Config(e.to_string()))?;
-    }
-    crate::providers::openai_compatible()
-        .provider_config(cfg)
-        .model_name(model)
-        .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))?
-        .build()
-        .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))
+    finish_wire_provider!(
+        crate::providers::openai_compatible,
+        cfg,
+        model,
+        base_url,
+        context_window_tokens,
+        proxy_policy,
+        files_api_enabled,
+        headers,
+        extra_body,
+        fallible_ext
+    )
 }
 
 /// Builds an OpenAI-compatible [`ConfiguredModelProvider`], failing closed when
@@ -282,6 +338,7 @@ pub fn build_openai_compatible_provider(
     proxy_policy: Option<&HttpProxyPolicy>,
     headers: Option<&ProviderHeaders>,
     extra_body: Option<&ProviderExtraBody>,
+    files_api_enabled: Option<bool>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     use crate::providers::{OpenAiProtocol, OpenAiProviderConfig};
 
@@ -310,6 +367,7 @@ pub fn build_openai_compatible_provider(
         proxy_policy,
         headers,
         extra_body,
+        files_api_enabled,
     )
 }
 
@@ -327,6 +385,7 @@ pub fn build_openai_compatible_provider(
     _proxy_policy: Option<&HttpProxyPolicy>,
     _headers: Option<&ProviderHeaders>,
     _extra_body: Option<&ProviderExtraBody>,
+    _files_api_enabled: Option<bool>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     Err(BindingProviderBuildError::FeatureDisabled {
         feature: "openai-compatible",
@@ -344,6 +403,7 @@ pub fn build_chatgpt_plan_provider(
     service_tier: Option<&str>,
     context_window_tokens: Option<u64>,
     proxy_policy: Option<&HttpProxyPolicy>,
+    files_api_enabled: Option<bool>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     let cfg = crate::providers::OpenAiProviderConfig::chatgpt_plan(token_provider)
         .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))?;
@@ -356,6 +416,7 @@ pub fn build_chatgpt_plan_provider(
         proxy_policy,
         None,
         None,
+        files_api_enabled,
     )
 }
 
@@ -368,6 +429,7 @@ pub fn build_chatgpt_plan_provider(
     _service_tier: Option<&str>,
     _context_window_tokens: Option<u64>,
     _proxy_policy: Option<&HttpProxyPolicy>,
+    _files_api_enabled: Option<bool>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     Err(BindingProviderBuildError::FeatureDisabled {
         feature: "openai-compatible",
@@ -389,44 +451,28 @@ pub fn build_anthropic_provider(
     proxy_policy: Option<&HttpProxyPolicy>,
     headers: Option<&ProviderHeaders>,
     extra_body: Option<&ProviderExtraBody>,
+    files_api_enabled: Option<bool>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     use crate::providers::{AnthropicProviderConfig, AnthropicSpeed};
 
-    let mut provider_config = AnthropicProviderConfig::new(api_key)
-        .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?;
-    if let Some(base_url) = base_url {
-        provider_config = provider_config
-            .with_base_url(base_url)
-            .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?;
-    }
+    let mut cfg = AnthropicProviderConfig::new(api_key)
+        .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))?;
     if let Some(speed) = speed {
         let parsed = AnthropicSpeed::new(speed)
-            .map_err(|error| BindingProviderBuildError::Config(error.to_string()))?;
-        provider_config = provider_config.with_speed(Some(parsed));
+            .map_err(|e| BindingProviderBuildError::Config(e.to_string()))?;
+        cfg = cfg.with_speed(Some(parsed));
     }
-    if let Some(tokens) = context_window_tokens {
-        let tokens = NonZeroU64::new(tokens).ok_or_else(|| {
-            BindingProviderBuildError::Config(
-                "context_window_tokens must be greater than zero".to_owned(),
-            )
-        })?;
-        provider_config = provider_config.with_context_window_tokens(tokens);
-    }
-    if let Some(proxy_policy) = proxy_policy {
-        provider_config = provider_config.with_proxy_policy(proxy_policy.clone());
-    }
-    if let Some(headers) = headers {
-        provider_config = provider_config.with_headers(headers.clone());
-    }
-    if let Some(extra_body) = extra_body {
-        provider_config = provider_config.with_extra_body(extra_body.clone());
-    }
-    crate::providers::anthropic()
-        .provider_config(provider_config)
-        .model_name(model)
-        .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?
-        .build()
-        .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))
+    finish_wire_provider!(
+        crate::providers::anthropic,
+        cfg,
+        model,
+        base_url,
+        context_window_tokens,
+        proxy_policy,
+        files_api_enabled,
+        headers,
+        extra_body
+    )
 }
 
 /// Fail-closed stub when the `anthropic` feature is disabled.
@@ -442,6 +488,7 @@ pub fn build_anthropic_provider(
     _proxy_policy: Option<&HttpProxyPolicy>,
     _headers: Option<&ProviderHeaders>,
     _extra_body: Option<&ProviderExtraBody>,
+    _files_api_enabled: Option<bool>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     Err(BindingProviderBuildError::FeatureDisabled {
         feature: "anthropic",
@@ -449,10 +496,67 @@ pub fn build_anthropic_provider(
     })
 }
 
-fn parse_wire_extensions(
+/// Borrowed inputs for constructing a Google Gemini provider across foreign bindings.
+#[derive(Debug, Clone, Copy)]
+pub struct GeminiProviderInput<'a> {
+    pub api_key: &'a str,
+    pub model: &'a str,
+    pub base_url: Option<&'a str>,
+    pub thinking_budget: Option<u32>,
+    pub context_window_tokens: Option<u64>,
+    pub proxy_policy: Option<&'a HttpProxyPolicy>,
+    pub headers: Option<&'a ProviderHeaders>,
+    pub extra_body: Option<&'a ProviderExtraBody>,
+    pub files_api_enabled: Option<bool>,
+}
+
+/// Builds a Google Gemini [`ConfiguredModelProvider`], failing closed when
+/// the `gemini` feature is disabled.
+#[cfg(feature = "gemini")]
+pub fn build_gemini_provider(
+    input: GeminiProviderInput<'_>,
+) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
+    let cfg = crate::providers::GeminiProviderConfig::new(input.api_key)
+        .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))?
+        .with_thinking_budget(input.thinking_budget);
+    finish_wire_provider!(
+        crate::providers::gemini,
+        cfg,
+        input.model,
+        input.base_url,
+        input.context_window_tokens,
+        input.proxy_policy,
+        input.files_api_enabled,
+        input.headers,
+        input.extra_body
+    )
+}
+
+/// Fail-closed stub when the `gemini` feature is disabled.
+#[cfg(not(feature = "gemini"))]
+pub fn build_gemini_provider(
+    _input: GeminiProviderInput<'_>,
+) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
+    Err(BindingProviderBuildError::FeatureDisabled {
+        feature: "gemini",
+        capability: "Gemini provider",
+    })
+}
+
+type WireCommon = (
+    Option<HttpProxyPolicy>,
+    Option<ProviderHeaders>,
+    Option<ProviderExtraBody>,
+);
+
+fn parse_wire_common(
+    proxy_policy: Option<NativeProxyPolicy>,
     headers: Option<BTreeMap<String, String>>,
     extra_body: Option<BTreeMap<String, serde_json::Value>>,
-) -> Result<(Option<ProviderHeaders>, Option<ProviderExtraBody>), BindingProviderBuildError> {
+) -> Result<WireCommon, BindingProviderBuildError> {
+    let proxy = proxy_policy
+        .map(NativeProxyPolicy::into_merry)
+        .transpose()?;
     let headers = headers
         .map(ProviderHeaders::new)
         .transpose()
@@ -461,7 +565,7 @@ fn parse_wire_extensions(
         .map(ProviderExtraBody::new)
         .transpose()
         .map_err(|error| BindingProviderBuildError::Config(error.to_string()))?;
-    Ok((headers, extra_body))
+    Ok((proxy, headers, extra_body))
 }
 
 fn build_provider_from_wire(
@@ -478,11 +582,10 @@ fn build_provider_from_wire(
             proxy_policy,
             headers,
             extra_body,
+            files_api_enabled,
         } => {
-            let proxy_policy = proxy_policy
-                .map(NativeProxyPolicy::into_merry)
-                .transpose()?;
-            let (headers, extra_body) = parse_wire_extensions(headers, extra_body)?;
+            let (proxy, headers, extra_body) =
+                parse_wire_common(proxy_policy, headers, extra_body)?;
             build_openai_compatible_provider(
                 &api_key,
                 &model,
@@ -490,9 +593,10 @@ fn build_provider_from_wire(
                 protocol.as_deref(),
                 service_tier.as_deref(),
                 context_window_tokens,
-                proxy_policy.as_ref(),
+                proxy.as_ref(),
                 headers.as_ref(),
                 extra_body.as_ref(),
+                files_api_enabled,
             )
         }
         NativeProviderConfig::Anthropic {
@@ -504,21 +608,46 @@ fn build_provider_from_wire(
             proxy_policy,
             headers,
             extra_body,
+            files_api_enabled,
         } => {
-            let proxy_policy = proxy_policy
-                .map(NativeProxyPolicy::into_merry)
-                .transpose()?;
-            let (headers, extra_body) = parse_wire_extensions(headers, extra_body)?;
+            let (proxy, headers, extra_body) =
+                parse_wire_common(proxy_policy, headers, extra_body)?;
             build_anthropic_provider(
                 &api_key,
                 &model,
                 base_url.as_deref(),
                 speed.as_deref(),
                 context_window_tokens,
-                proxy_policy.as_ref(),
+                proxy.as_ref(),
                 headers.as_ref(),
                 extra_body.as_ref(),
+                files_api_enabled,
             )
+        }
+        NativeProviderConfig::Gemini {
+            api_key,
+            model,
+            base_url,
+            thinking_budget,
+            context_window_tokens,
+            proxy_policy,
+            headers,
+            extra_body,
+            files_api_enabled,
+        } => {
+            let (proxy, headers, extra_body) =
+                parse_wire_common(proxy_policy, headers, extra_body)?;
+            build_gemini_provider(GeminiProviderInput {
+                api_key: &api_key,
+                model: &model,
+                base_url: base_url.as_deref(),
+                thinking_budget,
+                context_window_tokens,
+                proxy_policy: proxy.as_ref(),
+                headers: headers.as_ref(),
+                extra_body: extra_body.as_ref(),
+                files_api_enabled,
+            })
         }
     }
 }

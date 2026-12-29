@@ -411,6 +411,7 @@ impl TuiPreferences {
             ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan => {
                 state.service_tier.map(OpenAiServiceTier::as_str)
             }
+            ConfiguredProviderKind::Gemini => None,
         }?;
         provider_tier_spec(kind, protocol)
             .supports(value)
@@ -437,6 +438,7 @@ impl TuiPreferences {
                 .service_tier
                 .take_if(|t| !spec.supports(t.as_str()))
                 .is_some(),
+            ConfiguredProviderKind::Gemini => false,
         };
         if cleared && state.is_empty() {
             self.provider_states.remove(provider);
@@ -552,6 +554,7 @@ impl TuiPreferences {
                     .map_err(|e| err(&e))?;
                 self.update_provider_state(provider, |s| s.service_tier = tier)
             }
+            ConfiguredProviderKind::Gemini => Ok(()),
         }
     }
 

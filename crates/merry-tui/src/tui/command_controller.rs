@@ -38,6 +38,13 @@ pub(crate) fn slash_input_effect(state: &mut TuiState) -> Option<ControllerEffec
                 PaletteCommand::CompactContext => Some(compact_effect(state, owned_args)),
                 PaletteCommand::Handoff => Some(handoff_effect(state, owned_args)),
                 PaletteCommand::RenameSession => Some(rename_session_effect(state, owned_args)),
+                PaletteCommand::Attach => Some(match owned_args.filter(|p| !p.trim().is_empty()) {
+                    Some(path) => {
+                        state.close_overlay();
+                        ControllerEffect::AttachFile(path)
+                    }
+                    None => run_palette_command(PaletteCommand::Attach, state),
+                }),
                 PaletteCommand::SwitchReasoning => {
                     Some(reasoning_command_effect(state, owned_args))
                 }
@@ -232,10 +239,15 @@ pub(crate) fn run_palette_command(
             "switching sessions",
             ControllerEffect::ResumeSession,
         ),
-        PaletteCommand::RenameSession => {
+        PaletteCommand::RenameSession | PaletteCommand::Attach => {
+            let prefix = if command == PaletteCommand::Attach {
+                "/attach "
+            } else {
+                "/rename "
+            };
             state.close_overlay();
             state.clear_input();
-            state.insert_input_paste("/rename ");
+            state.insert_input_paste(prefix);
             state.close_completion_menu();
             ControllerEffect::None
         }

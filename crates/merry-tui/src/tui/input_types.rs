@@ -1,44 +1,68 @@
 use merry::coding::RuntimeError;
-use merry::events::{UserImageInput, UserMessageInput};
-use std::sync::Arc;
+use merry::media::{MediaKind, MimeType, UserMediaInput, UserMessageInput};
+use std::{path::Path, sync::Arc};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DraftImage {
-    png_bytes: Arc<[u8]>,
-    width: u32,
-    height: u32,
+    media: UserMediaInput,
 }
 
 impl DraftImage {
-    // Constructed only by desktop `clipboard_image` and unit tests; ungate once
-    // mobile host image paste is wired into `merry-tui`.
-    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[cfg(test)]
     pub(crate) fn new(
         png_bytes: impl Into<Arc<[u8]>>,
         width: u32,
         height: u32,
     ) -> Result<Self, RuntimeError> {
-        let image = UserImageInput::png("[Image #1]", png_bytes, width, height)?;
         Ok(Self {
-            png_bytes: image.shared_png_bytes(),
-            width,
-            height,
+            media: UserMediaInput::png("[Image #1]", png_bytes, width, height)?,
+        })
+    }
+
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) fn from_encoded(
+        mime_type: MimeType,
+        bytes: impl Into<Arc<[u8]>>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, RuntimeError> {
+        let mut media = UserMediaInput::from_bytes("[Image #1]", mime_type, bytes)?;
+        media.width = Some(width);
+        media.height = Some(height);
+        Ok(Self { media })
+    }
+
+    pub(crate) fn from_file(path: &Path) -> Result<Self, RuntimeError> {
+        Ok(Self {
+            media: UserMediaInput::from_file_path("[Attachment #1]", path, None)?,
         })
     }
 
     #[must_use]
-    pub(crate) fn shared_png_bytes(&self) -> Arc<[u8]> {
-        Arc::clone(&self.png_bytes)
+    pub(crate) fn is_image(&self) -> bool {
+        self.media.kind() == MediaKind::Image
     }
 
     #[must_use]
-    pub(crate) fn width(&self) -> u32 {
-        self.width
+    pub(crate) fn file_placeholder(&self) -> String {
+        let tag = match (self.media.mime_type().as_str(), self.media.kind()) {
+            ("application/pdf", _) => "PDF",
+            (_, MediaKind::Audio) => "Audio",
+            (_, MediaKind::Video) => "Video",
+            (_, MediaKind::Image) => "Image",
+            _ => "File",
+        };
+        let raw = self.media.filename.as_deref().unwrap_or("attachment");
+        let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+        let name = clean.trim();
+        let name = if name.is_empty() { "attachment" } else { name };
+        format!("[{tag}: {name}]")
     }
 
-    #[must_use]
-    pub(crate) fn height(&self) -> u32 {
-        self.height
+    pub(crate) fn to_labeled_media(&self, label: &str) -> UserMediaInput {
+        let mut media = self.media.clone();
+        media.label = label.to_owned();
+        media
     }
 }
 
@@ -46,7 +70,7 @@ impl DraftImage {
 pub(crate) struct TuiSubmission {
     pub(crate) text: String,
     pub(crate) history_text: String,
-    pub(crate) images: Vec<UserImageInput>,
+    pub(crate) images: Vec<UserMediaInput>,
 }
 
 impl TuiSubmission {

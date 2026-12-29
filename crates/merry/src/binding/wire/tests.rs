@@ -136,3 +136,36 @@ fn blocked_reason_wire_serializes_unified_agent_timeout_budget_and_interrupt_var
         assert_eq!(serialized, expected);
     }
 }
+
+#[test]
+fn gemini_wire_builder_and_media_summary_json_respect_feature_gate() {
+    let payload = r#"{"compaction_provider":{"kind":"gemini","api_key":"gm-test","model":"gemini-2.5-pro","thinking_budget":1024,"files_api_enabled":false}}"#;
+    let res = parse_interactive_settings_update(payload);
+    #[cfg(feature = "gemini")]
+    assert!(res.is_ok(), "gemini compaction provider should parse");
+    #[cfg(not(feature = "gemini"))]
+    assert!(matches!(
+        res,
+        Err(BindingProviderBuildError::FeatureDisabled {
+            feature: "gemini",
+            ..
+        })
+    ));
+
+    let summary = crate::media::MediaSummary {
+        artifact_id: Some(crate::media::ArtifactId::new("art-1").unwrap()),
+        kind: crate::media::MediaKind::Image,
+        mime_type: crate::media::MimeType::new("image/png").unwrap(),
+        label: "[Image #1]".to_owned(),
+        byte_len: 12,
+        sha256: "0".repeat(64),
+        filename: Some("demo.png".to_owned()),
+        width: Some(2),
+        height: Some(3),
+        duration_ms: None,
+        page_count: None,
+    };
+    let one = media_summary_to_json(&summary).expect("summary json");
+    let many = media_summaries_to_json(std::slice::from_ref(&summary)).expect("summaries json");
+    assert!(one.contains("\"image/png\"") && many.starts_with('['));
+}

@@ -8,7 +8,7 @@ mod invocation;
 mod run;
 
 pub use crate::run_result::RunResult;
-pub use core::{Agent, AgentBuilder};
+pub use core::{Agent, AgentBuilder, TaskInput};
 pub(crate) use invocation::order_tool_invocation_results;
 pub use invocation::{
     ToolInvocation, ToolInvocationBatch, ToolInvocationContent, ToolInvocationContentError,

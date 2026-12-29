@@ -7,9 +7,8 @@ use crate::{
     cli_error::{CliError, usage_error},
     config::{
         ChatGptPlanSettingPatch, ConfigError, ConfiguredProviderKind, ConfiguredProviderProfile,
-        EffectiveProviderConfig, ManagedProviderDefinition, ManagedProviderStore,
-        ManagedProviderStoreError, MerryConfig, ProviderAlias, SecretString, XdgPaths,
-        parse_provider_tier, provider_tier_spec,
+        ManagedProviderDefinition, ManagedProviderStore, ManagedProviderStoreError, MerryConfig,
+        ProviderAlias, SecretString, XdgPaths, parse_provider_tier, provider_tier_spec,
     },
     provider_config::{SiwcStorePool, materialized_provider_from_config},
 };
@@ -76,6 +75,22 @@ impl ProviderDiscoveryDraft {
             (ConfiguredProviderKind::Anthropic, Some(_)) => {
                 return Err(ProviderManagementError::Invalid(
                     "Anthropic providers use the Messages protocol".to_owned(),
+                ));
+            }
+            (ConfiguredProviderKind::Gemini, None) => {
+                #[cfg(feature = "gemini")]
+                merry::providers::GeminiProviderConfig::new("provider-discovery-validation-key")
+                    .map_err(provider_adapter_error)?
+                    .with_base_url(base_url)
+                    .map_err(provider_adapter_error)?;
+                #[cfg(not(feature = "gemini"))]
+                return Err(ProviderManagementError::Invalid(
+                    "Gemini provider requires building Merry with the `gemini` feature".to_owned(),
+                ));
+            }
+            (ConfiguredProviderKind::Gemini, Some(_)) => {
+                return Err(ProviderManagementError::Invalid(
+                    "Gemini providers use the GenerateContent protocol".to_owned(),
                 ));
             }
             (ConfiguredProviderKind::ChatGptPlan, _) => {
@@ -338,35 +353,12 @@ impl ProviderManagementService {
             ProviderManagementError::Invalid("no providers are configured".to_owned())
         })?;
         let profile = config.provider_profile(alias.as_str())?;
-        let (kind, protocol, base_url, allow_missing_model) =
-            match config.provider_by_alias(alias.as_str())? {
-                EffectiveProviderConfig::OpenAiCompatible(provider) => (
-                    ConfiguredProviderKind::OpenAiCompatible,
-                    Some(provider.protocol),
-                    provider.base_url.unwrap_or_else(|| {
-                        default_base_url(ConfiguredProviderKind::OpenAiCompatible).to_owned()
-                    }),
-                    false,
-                ),
-                EffectiveProviderConfig::Anthropic(provider) => (
-                    ConfiguredProviderKind::Anthropic,
-                    None,
-                    provider.base_url.unwrap_or_else(|| {
-                        default_base_url(ConfiguredProviderKind::Anthropic).to_owned()
-                    }),
-                    false,
-                ),
-                EffectiveProviderConfig::ChatGptPlan(provider) => (
-                    ConfiguredProviderKind::ChatGptPlan,
-                    None,
-                    provider
-                        .base_url
-                        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned()),
-                    true,
-                ),
-            };
+        let saved = config.provider_by_alias(alias.as_str())?;
+        let kind = saved.kind();
+        let protocol = saved.protocol();
+        let base_url = effective_base_url(kind, saved.base_url().map(str::to_owned));
         let default_model = profile.default_model().cloned();
-        if !allow_missing_model && default_model.is_none() {
+        if kind != ConfiguredProviderKind::ChatGptPlan && default_model.is_none() {
             return Err(ProviderManagementError::Invalid(format!(
                 "managed provider {:?} has no default model",
                 alias.as_str()
@@ -498,12 +490,12 @@ impl ProviderManagementService {
         let _profile = config.provider_profile(alias.as_str())?;
         #[cfg(feature = "chatgpt-siwc")]
         let siwc_cleanup_dir = match config.provider_by_alias(alias.as_str()) {
-            Ok(EffectiveProviderConfig::ChatGptPlan(target)) => {
+            Ok(crate::config::EffectiveProviderConfig::ChatGptPlan(target)) => {
                 let shared = config.provider_aliases().into_iter().any(|other| {
                     other != alias.as_str()
                         && matches!(
                             config.provider_by_alias(&other),
-                            Ok(EffectiveProviderConfig::ChatGptPlan(ref other_cfg))
+                            Ok(crate::config::EffectiveProviderConfig::ChatGptPlan(ref other_cfg))
                                 if other_cfg.providers_dir == target.providers_dir
                         )
                 });
@@ -602,6 +594,28 @@ impl ProviderManagementService {
                 }
                 Arc::new(AnthropicProvider::new(config).map_err(provider_adapter_error)?)
             }
+            ConfiguredProviderKind::Gemini => {
+                #[cfg(feature = "gemini")]
+                {
+                    let mut config = merry::providers::GeminiProviderConfig::new(&api_key)
+                        .map_err(provider_adapter_error)?
+                        .with_provider_name(draft.alias.as_str())
+                        .map_err(provider_adapter_error)?
+                        .with_base_url(&draft.base_url)
+                        .map_err(provider_adapter_error)?;
+                    if let Some(headers) = retained_headers {
+                        config = config.with_headers(headers);
+                    }
+                    Arc::new(
+                        merry::providers::GeminiProvider::new(config)
+                            .map_err(provider_adapter_error)?,
+                    )
+                }
+                #[cfg(not(feature = "gemini"))]
+                return Err(ProviderManagementError::Invalid(
+                    "Gemini provider requires building Merry with the `gemini` feature".to_owned(),
+                ));
+            }
             ConfiguredProviderKind::ChatGptPlan => {
                 return Err(ProviderManagementError::Invalid(
                     "ChatGPT plan providers do not use API-key model discovery drafts".to_owned(),
@@ -629,17 +643,15 @@ impl ProviderManagementService {
             ProviderManagementError::Invalid("no providers are configured".to_owned())
         })?;
         let _profile = config.provider_profile(original_alias.as_str())?;
-        match config.provider_by_alias(original_alias.as_str())? {
-            EffectiveProviderConfig::OpenAiCompatible(provider) => {
-                provider.resolve_api_key().map_err(Into::into)
-            }
-            EffectiveProviderConfig::Anthropic(provider) => {
-                provider.resolve_api_key().map_err(Into::into)
-            }
-            EffectiveProviderConfig::ChatGptPlan(_) => Err(ProviderManagementError::Invalid(
-                "ChatGPT plan providers do not store an API key".to_owned(),
-            )),
-        }
+        config
+            .provider_by_alias(original_alias.as_str())?
+            .resolve_api_key()
+            .ok_or_else(|| {
+                ProviderManagementError::Invalid(
+                    "ChatGPT plan providers do not store an API key".to_owned(),
+                )
+            })?
+            .map_err(Into::into)
     }
 
     fn resolve_retained_headers(
@@ -659,31 +671,17 @@ impl ProviderManagementService {
             return Ok(None);
         }
         let saved = config.provider_by_alias(original_alias.as_str())?;
-        let (saved_base_url, headers) = match (draft_kind, saved) {
-            (
-                ConfiguredProviderKind::OpenAiCompatible,
-                EffectiveProviderConfig::OpenAiCompatible(provider),
-            ) => (
-                provider.base_url.unwrap_or_else(|| {
-                    default_base_url(ConfiguredProviderKind::OpenAiCompatible).to_owned()
-                }),
-                provider.headers,
-            ),
-            (ConfiguredProviderKind::Anthropic, EffectiveProviderConfig::Anthropic(provider)) => (
-                provider.base_url.unwrap_or_else(|| {
-                    default_base_url(ConfiguredProviderKind::Anthropic).to_owned()
-                }),
-                provider.headers,
-            ),
-            _ => return Ok(None),
-        };
-        if !headers.is_empty()
-            && saved_base_url.trim_end_matches('/') == draft_base_url.trim_end_matches('/')
-        {
-            Ok(Some(headers))
-        } else {
-            Ok(None)
+        if saved.kind() != draft_kind {
+            return Ok(None);
         }
+        let Some(headers) = saved.headers().filter(|h| !h.is_empty()) else {
+            return Ok(None);
+        };
+        let saved_base_url = effective_base_url(draft_kind, saved.base_url().map(str::to_owned));
+        Ok(
+            (saved_base_url.trim_end_matches('/') == draft_base_url.trim_end_matches('/'))
+                .then(|| headers.clone()),
+        )
     }
 
     async fn discover_and_cache_with(
@@ -709,12 +707,17 @@ fn provider_adapter_error(error: impl fmt::Display) -> ProviderManagementError {
     ProviderManagementError::Invalid(error.to_string())
 }
 
+fn effective_base_url(kind: ConfiguredProviderKind, base_url: Option<String>) -> String {
+    base_url.unwrap_or_else(|| default_base_url(kind).to_owned())
+}
+
 fn default_base_url(kind: ConfiguredProviderKind) -> &'static str {
     match kind {
         ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan => {
             "https://api.openai.com/v1"
         }
         ConfiguredProviderKind::Anthropic => "https://api.anthropic.com",
+        ConfiguredProviderKind::Gemini => "https://generativelanguage.googleapis.com",
     }
 }
 

@@ -22,9 +22,10 @@ default = [
 openai-compatible = ["dep:merry-provider-openai"]
 chatgpt-siwc-oauth = ["openai-compatible", "merry-provider-openai/chatgpt-siwc-oauth"]
 anthropic = ["dep:merry-provider-anthropic"]
+gemini = ["dep:merry-provider-gemini"]
 mcp = ["dep:merry-mcp"]
 # Pure-Rust PDF rendering and text extraction in `read_file` (`hayro`).
-pdf = ["merry-tools/pdf"]
+pdf = ["merry-tools/pdf", "merry-coding/pdf"]
 # OS-level workspace sandbox confinement (Landlock/seccomp on Linux, Seatbelt on macOS).
 sandbox = ["merry-process/sandbox"]
 # Statically compiles and links SQLite (`rusqlite/bundled`); disable to link system `libsqlite3`.
@@ -34,12 +35,13 @@ bash-ast = ["merry-runtime/bash-ast"]
 
 [dependencies]
 merry-core = { path = "../merry-core", version = "0.2.1" }
-merry-coding = { path = "../merry-coding", version = "0.2.1" }
+merry-coding = { path = "../merry-coding", version = "0.2.1", default-features = false }
 merry-llm = { path = "../merry-llm", version = "0.2.1" }
 merry-mcp = { path = "../merry-mcp", version = "0.2.1", optional = true }
 merry-process = { path = "../merry-process", version = "0.2.1", default-features = false }
 merry-tools-macros = { path = "../merry-tools-macros", version = "0.2.1" }
 merry-provider-anthropic = { path = "../merry-provider-anthropic", version = "0.2.1", optional = true }
+merry-provider-gemini = { path = "../merry-provider-gemini", version = "0.2.1", optional = true }
 merry-provider-openai = { path = "../merry-provider-openai", version = "0.2.1", optional = true }
 merry-runtime = { path = "../merry-runtime", version = "0.2.1", default-features = false }
 merry-tools = { path = "../merry-tools", version = "0.2.1", default-features = false }

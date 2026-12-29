@@ -148,6 +148,7 @@ fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
         "merry-llm",
         "merry-provider-openai",
         "merry-provider-anthropic",
+        "merry-provider-gemini",
         "merry-runtime",
         "merry-process",
         "merry-tools",
@@ -168,12 +169,13 @@ fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
             .unwrap_or_else(|| panic!("workspace crate `{name}` is missing from topological_order"))
     };
 
-    let allowed_prod_deps: [(&str, &[&str]); 15] = [
+    let allowed_prod_deps: [(&str, &[&str]); 16] = [
         ("merry-core", &[]),
         ("merry-tools-macros", &[]),
         ("merry-llm", &["merry-core"]),
         ("merry-provider-openai", &["merry-core", "merry-llm"]),
         ("merry-provider-anthropic", &["merry-core", "merry-llm"]),
+        ("merry-provider-gemini", &["merry-core", "merry-llm"]),
         (
             "merry-runtime",
             &["merry-core", "merry-llm", "merry-tools-macros"],
