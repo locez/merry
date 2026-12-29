@@ -169,7 +169,7 @@ impl TuiState {
         self.handoff_distill.generation = self.handoff_distill.generation.wrapping_add(1);
         self.handoff_distill.active = false;
         self.handoff_distill.started_at = None;
-        self.tips.on_handoff_cancelled();
+        self.tips.reset_run(true, false);
         self.replace_or_push_handoff_status("cancelled");
         self.handoff_distill.generation
     }
@@ -216,7 +216,7 @@ impl TuiState {
         if is_active && !was_active {
             self.stop_feedback = StopFeedbackState::Idle;
             self.unseen_turn_outcome = None;
-            self.tips.on_run_started();
+            self.tips.reset_run(false, false);
             self.active_run_started_at = Some(now);
             if self.is_timeline_detached() {
                 self.timeline_review_last_activity = Some(tokio::time::Instant::now());
@@ -236,12 +236,12 @@ impl TuiState {
         }
         self.run_state = state;
         if was_active && state == AgentRunState::WaitingForInput {
-            self.on_tip_turn_settled_at(now);
+            self.on_tip_turn_settled(now);
         }
     }
 
     pub(crate) fn record_run_failed(&mut self, code: &str, message: &str) {
-        self.tips.on_negative_outcome();
+        self.tips.reset_run(true, true);
         self.unseen_turn_outcome = Some(if code == "model_authentication" {
             TurnOutcome::AuthBlocked(message.to_owned())
         } else {
@@ -250,7 +250,7 @@ impl TuiState {
     }
 
     pub(crate) fn record_run_cancelled(&mut self) {
-        self.tips.on_negative_outcome();
+        self.tips.reset_run(true, true);
         self.unseen_turn_outcome = Some(TurnOutcome::Cancelled);
     }
 

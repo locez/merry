@@ -390,7 +390,7 @@ fn handle_mouse_input_inner(
                 PointerTarget::Reasoning => return open_reasoning_from_header(state),
                 PointerTarget::Status(action) => return status_click(action, state),
                 PointerTarget::StatusTip => {
-                    state.cycle_tip_now();
+                    state.cycle_tip_now(std::time::Instant::now());
                     return ControllerEffect::None;
                 }
                 PointerTarget::PlanBanner => {

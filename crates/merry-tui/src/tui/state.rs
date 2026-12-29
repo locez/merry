@@ -22,10 +22,7 @@ pub(crate) use pending_queue::{
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 #[cfg(test)]
@@ -81,40 +78,6 @@ pub(crate) struct SessionModel {
     pub(crate) context_window_tokens: Option<u64>,
 }
 
-/// Lock-free, `Sync` cache of the latest rendered status-bar width (`u32::MAX` = unrendered).
-#[derive(Debug)]
-pub(super) struct LastStatusBarWidth(AtomicU32);
-
-impl LastStatusBarWidth {
-    const NONE: u32 = u32::MAX;
-
-    const fn none() -> Self {
-        Self(AtomicU32::new(Self::NONE))
-    }
-
-    pub(super) fn get(&self) -> Option<u16> {
-        u16::try_from(self.0.load(Ordering::Relaxed)).ok()
-    }
-
-    pub(super) fn set(&self, width: u16) {
-        self.0.store(u32::from(width), Ordering::Relaxed);
-    }
-}
-
-impl Clone for LastStatusBarWidth {
-    fn clone(&self) -> Self {
-        Self(AtomicU32::new(self.0.load(Ordering::Relaxed)))
-    }
-}
-
-impl PartialEq for LastStatusBarWidth {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.load(Ordering::Relaxed) == other.0.load(Ordering::Relaxed)
-    }
-}
-
-impl Eq for LastStatusBarWidth {}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TuiState {
     workspace_root: PathBuf,
@@ -150,7 +113,6 @@ pub(crate) struct TuiState {
     show_successful_command_output: bool,
     show_tips: bool,
     tips: crate::tui::tips::TipSessionState,
-    last_status_bar_width: LastStatusBarWidth,
     copy_button_position: crate::config::CopyButtonPosition,
     reply_chrome: bool,
     mouse_scroll_lines: usize,
@@ -277,7 +239,6 @@ impl TuiState {
             show_successful_command_output: true,
             show_tips: true,
             tips: crate::tui::tips::TipSessionState::from_entropy(),
-            last_status_bar_width: LastStatusBarWidth::none(),
             copy_button_position: crate::config::CopyButtonPosition::default(),
             reply_chrome: true,
             mouse_scroll_lines: crate::config::DEFAULT_MOUSE_SCROLL_LINES,
@@ -689,15 +650,11 @@ impl TuiState {
             .preferences
             .show_successful_command_output
             .unwrap_or(self.settings_defaults.show_successful_command_output);
-        self.show_tips = self
+        let show_tips = self
             .preferences
             .show_tips
             .unwrap_or(self.settings_defaults.show_tips);
-        if self.show_tips {
-            self.ensure_welcome_tip();
-        } else {
-            self.tips.clear_active();
-        }
+        self.apply_show_tips(show_tips);
         self.copy_button_position = self
             .preferences
             .copy_button_position

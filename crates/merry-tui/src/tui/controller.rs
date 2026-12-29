@@ -261,7 +261,7 @@ pub(crate) async fn run_controller(
                     if had_feedback && state.clipboard_feedback().is_none() {
                         state_changed = true;
                     }
-                    if state.on_tip_active_tick() {
+                    if state.on_tip_active_tick(std::time::Instant::now()) {
                         state_changed = true;
                     }
                     // Redraw at motion cadence when animations/autoscroll are active,

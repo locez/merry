@@ -1,449 +1,366 @@
-//! Pure in-memory Tips catalog, cadence scheduler, and welcome/status-bar renderers.
+//! Pure in-memory Tips catalog, Fisher-Yates deck shuffler, and welcome/status renderers.
 //!
 //! Zero disk persistence and zero idle timers: automatic tips piggyback on
-//! existing active-run ticks and turn-settlement boundaries.
-
-pub(crate) mod catalog;
-pub(crate) mod render;
+//! active-run ticks and turn-settlement boundaries.
 
 #[cfg(test)]
 mod tests;
 
-use crate::tui::keymap::Keymap;
-use catalog::{TIP_CATALOG, TipContext, TipEligibility, resolve_tip_index};
-use std::{
-    collections::BTreeSet,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+use crate::tui::{
+    keymap::{KeyAction as K, Keymap},
+    state::TuiState,
+    text_wrap::{
+        StyledTextPart, inline_code_style, inline_code_text, semantic_style, wrap_styled_parts,
+    },
+    theme::SemanticColor,
 };
+use ratatui::{
+    layout::Rect,
+    style::{Modifier, Style},
+    text::{Line, Span},
+};
+use std::{
+    collections::hash_map::RandomState,
+    hash::{BuildHasher, Hasher},
+    time::{Duration, Instant},
+};
+use unicode_width::UnicodeWidthStr;
 
-/// Minimum cooldown between two automatic in-session tips (5 minutes).
 pub(crate) const TIP_COOLDOWN: Duration = Duration::from_secs(300);
-
-/// Continuous active wait before a long-wait tip becomes eligible.
 pub(crate) const LONG_WAIT_THRESHOLD: Duration = Duration::from_secs(6);
-
-/// Quiet interval since the latest `AssistantMessageDelta` before a wait tip may show.
 pub(crate) const QUIET_STREAM_THRESHOLD: Duration = Duration::from_secs(3);
+const SPARK: &str = "✦ ";
+const WELCOME_INDENT: usize = 9; // "  ✦ Tip  "
+const CATEGORIES: &[&str] = &[
+    "Navigation",
+    "Input",
+    "Workflow",
+    "Session",
+    "Customization",
+];
 
-/// Completed turns between post-turn idle tip triggers (subject to [`TIP_COOLDOWN`]).
-pub(crate) const POST_TURN_INTERVAL: u32 = 1;
-
-/// Minimum display dwell once an in-session tip appears (prevents flash-and-vanish).
-pub(crate) const MIN_DWELL: Duration = Duration::from_secs(15);
-
-/// Snapshot of TUI conditions needed to evaluate tip scheduling transitions.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TipScheduleInput<'a> {
-    pub(crate) now: Instant,
-    pub(crate) show_tips: bool,
-    pub(crate) has_timeline: bool,
-    pub(crate) suppressed: bool,
-    pub(crate) max_body_width: Option<usize>,
-    pub(crate) keymap: &'a Keymap,
-    pub(crate) eligibility: TipEligibility,
-    pub(crate) context: TipContext,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TipGate {
+    Any,
+    Key(K),
+    Skills,
+    ServiceTier,
+    MultiProvider,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ActiveStatusTip {
-    tip_index: usize,
-    shown_at: Instant,
-    clear_on_dwell_expired: bool,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TipEligibility {
+    pub(crate) has_skills: bool,
+    pub(crate) has_service_tier: bool,
+    pub(crate) has_multiple_providers: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TipEntry {
+    pub(crate) category: &'static str,
+    pub(crate) gate: TipGate,
+    pub(crate) full: &'static str,
+    pub(crate) short: &'static str,
+}
+
+macro_rules! tip_entries {
+    ($( $(#[$m:meta])* $c:literal : $g:expr => $f:literal | $s:literal ; )*) => {
+        &[$( $(#[$m])* TipEntry { category: $c, gate: $g, full: $f, short: $s }, )*]
+    };
+}
+
+use TipGate as G;
+
+/// Curated pure-English tips (`full` <= 48 cols, `short` <= 25 cols, backticks mark highlights).
+pub(crate) const TIP_CATALOG: &[TipEntry] = tip_entries! {
+    "Navigation": G::Key(K::OpenCommandPanel) => "Press `{key}` to search commands & settings" | "`{key}` command palette";
+    "Navigation": G::Key(K::OpenCommandDetails) => "Press `{key}` to inspect full command output" | "`{key}` views cmd output";
+    "Navigation": G::Key(K::ReviewPreviousUserInput) => "Press `{key}` to jump to previous user prompts" | "`{key}` previous prompt";
+    "Navigation": G::Key(K::JumpToLatestResponse) => "Press `{key}` to jump to the latest reply top" | "`{key}` latest reply top";
+    #[cfg(feature = "web")]
+    "Navigation": G::Key(K::OpenSessionInBrowser) => "Press `{key}` or `/web` to view in browser" | "`/web` opens trajectory";
+    "Input": G::Any => "Type `/` to fuzzy-search commands (e.g. `/cr`)" | "Type `/` for fuzzy commands";
+    "Input": G::Any => "Type `@` to fuzzy-mention files or directories" | "Type `@` to mention files";
+    "Input": G::Any => "Prefix `!cmd` to run shell & stage its output" | "`!cmd` runs shell inline";
+    "Input": G::Key(K::InsertNewline) => "Press `Shift+Enter` or `{key}` for a newline" | "`{key}` inserts a newline";
+    "Input": G::Key(K::PasteImage) => "Press `{key}` to paste clipboard images" | "`{key}` pastes images";
+    "Input": G::Key(K::HistorySearch) => "Press `{key}` to fuzzy-search prompt history" | "`{key}` searches history";
+    "Input": G::Key(K::FocusPendingDock) => "Press `{key}` to edit or drop queued messages" | "`{key}` edits the queue";
+    "Workflow": G::Key(K::ToggleComment) => "Press `{key}` to annotate replies with notes" | "`{key}` adds reply notes";
+    "Workflow": G::Key(K::TogglePlan) => "Press `{key}` or `/plan` to toggle Plan Mode" | "`/plan` toggles Plan Mode";
+    "Workflow": G::Any => "Run `/code-review` or `/security-review` on diffs" | "`/code-review` audits diffs";
+    "Workflow": G::Any => "Run `/expand` or `/orchestrate` for big tasks" | "`/expand` sharpens prompts";
+    "Workflow": G::Skills => "Run `/skills` or type `$` to insert a skill" | "Type `$` to insert a skill";
+    "Session": G::Any => "Run `/compact [focus]` to trim older context" | "`/compact` trims context";
+    "Session": G::Any => "Run `/handoff [focus]` to continue fresh" | "`/handoff` starts fresh";
+    "Session": G::Any => "Run `/resume` to search & switch past sessions" | "`/resume` switches sessions";
+    "Session": G::Any => "Run `/rename <title>` to name this session" | "`/rename` titles session";
+    "Session": G::Any => "Run `/copy` to copy the latest assistant reply" | "`/copy` copies last reply";
+    "Customization": G::Any => "Click model in header or run `/model` to switch" | "`/model` switches models";
+    "Customization": G::Any => "Run `/reasoning [effort]` to adjust thinking" | "`/reasoning` tunes effort";
+    "Customization": G::ServiceTier => "Run `/tier` to switch provider speed or tier" | "`/tier` switches speed tier";
+    "Customization": G::MultiProvider => "Press `Tab` in `/model` to filter by provider" | "`Tab` in `/model` filters";
+    "Customization": G::Any => "Run `/settings` to customize themes & shortcuts" | "`/settings` tunes theme";
+};
+
+pub(crate) fn split_tip_tokens(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    text.split('`')
+        .enumerate()
+        .filter(|(_, p)| !p.is_empty())
+        .map(|(i, p)| (p, i % 2 == 1))
+}
+
+pub(crate) fn tip_display_width(text: &str) -> usize {
+    split_tip_tokens(text).map(|(p, _)| p.width()).sum()
+}
+
+pub(crate) fn resolve_tip(
+    e: &TipEntry,
+    km: &Keymap,
+    el: TipEligibility,
+) -> Option<(String, String)> {
+    let key = match e.gate {
+        G::Any => None,
+        G::Key(a) => Some(km.binding_label_for(a)?),
+        G::Skills if el.has_skills => None,
+        G::ServiceTier if el.has_service_tier => None,
+        G::MultiProvider if el.has_multiple_providers => None,
+        _ => return None,
+    };
+    let fill = |t: &str| {
+        key.as_deref()
+            .map_or_else(|| t.into(), |k| t.replace("{key}", k))
+    };
+    Some((fill(e.full), fill(e.short)))
+}
+
+pub(crate) fn resolve_tip_at(
+    i: usize,
+    km: &Keymap,
+    el: TipEligibility,
+) -> Option<(String, String)> {
+    resolve_tip(TIP_CATALOG.get(i)?, km, el)
+}
+
+pub(crate) fn format_tips_reference(km: &Keymap, el: TipEligibility, on: bool) -> String {
+    let mut sections = Vec::new();
+    for &cat in CATEGORIES {
+        let mut items: Vec<_> = TIP_CATALOG
+            .iter()
+            .filter(|e| e.category == cat)
+            .filter_map(|e| resolve_tip(e, km, el).map(|(f, _)| format!("- {f}")))
+            .collect();
+        if !items.is_empty() {
+            items.insert(0, format!("**{cat}**"));
+            sections.push(items.join("\n"));
+        }
+    }
+    sections.push(if on {
+        "Auto tips: on · `/tips next` to cycle · `/tips off` to hide (or Settings → Interaction → Tips)".into()
+    } else {
+        "Auto tips: off · `/tips on` to enable (or Settings → Interaction → Tips)".into()
+    });
+    sections.join("\n\n")
 }
 
 /// Pure in-memory non-repeating tip deck and cadence state for one TUI session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct TipSessionState {
     rng_state: u64,
-    deck: Vec<usize>,
-    cycle_seen: BTreeSet<usize>,
-    last_shown_index: Option<usize>,
-    welcome_tip: Option<usize>,
-    welcome_cycled_by_user: bool,
-    active_tip: Option<ActiveStatusTip>,
-    last_auto_shown_at: Option<Instant>,
-    completed_turns_since_tip: u32,
-    last_assistant_delta_at: Option<Instant>,
-    wait_tip_triggered_for_run: bool,
-    run_negative_outcome: bool,
+    pub(crate) deck: Vec<usize>,
+    pub(crate) last_eligible_count: usize,
+    pub(crate) last_shown: Option<usize>,
+    pub(crate) welcome_tip: Option<usize>,
+    pub(crate) active_tip: Option<usize>,
+    pub(crate) last_auto_shown_at: Option<Instant>,
+    pub(crate) last_assistant_delta_at: Option<Instant>,
+    pub(crate) wait_tip_triggered_for_run: bool,
+    pub(crate) run_negative_outcome: bool,
 }
 
 impl TipSessionState {
-    /// Creates a new session tip scheduler seeded from lightweight wall-clock entropy.
     pub(crate) fn from_entropy() -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let lo = nanos as u64;
-        let hi = (nanos >> 64) as u64;
-        let stack_addr = (&lo as *const u64 as usize) as u64;
-        let seed = lo ^ hi.rotate_left(17) ^ stack_addr.rotate_left(31) ^ 0x9E37_79B9_7F4A_7C15;
-        Self::new_seeded(seed)
+        Self::new_seeded(RandomState::new().build_hasher().finish())
     }
 
-    /// Creates a deterministic session tip scheduler for tests.
     pub(crate) fn new_seeded(seed: u64) -> Self {
-        let rng_state = if seed == 0 {
-            0xA076_1D64_78BD_642F
-        } else {
-            seed
-        };
         Self {
-            rng_state,
-            deck: Vec::new(),
-            cycle_seen: BTreeSet::new(),
-            last_shown_index: None,
-            welcome_tip: None,
-            welcome_cycled_by_user: false,
-            active_tip: None,
-            last_auto_shown_at: None,
-            completed_turns_since_tip: 0,
-            last_assistant_delta_at: None,
-            wait_tip_triggered_for_run: false,
-            run_negative_outcome: false,
+            rng_state: seed.max(1),
+            ..Self::default()
         }
     }
 
-    pub(crate) fn welcome_tip_index(&self) -> Option<usize> {
-        self.welcome_tip
-    }
-
-    pub(crate) fn active_tip_index(&self) -> Option<usize> {
-        self.active_tip.as_ref().map(|tip| tip.tip_index)
-    }
-
-    /// Ensures the Welcome screen has an eligible tip ready and reconciles the active deck
-    /// when startup hydration or mid-session preference changes expand eligibility/keymap.
-    pub(crate) fn ensure_welcome_tip(
-        &mut self,
-        keymap: &Keymap,
-        eligibility: TipEligibility,
-        has_timeline: bool,
-    ) {
-        let freshly_expanded = self.reconcile_deck(keymap, eligibility);
-        let untouched_welcome = !has_timeline
-            && !self.welcome_cycled_by_user
-            && self.active_tip.is_none()
-            && self.last_auto_shown_at.is_none();
-        if untouched_welcome && freshly_expanded {
-            // Startup hydration just unlocked runtime-gated tips (skills, tier, providers):
-            // reset the untouched initial deck so Welcome and cycle 1 include them cleanly.
-            self.deck.clear();
-            self.cycle_seen.clear();
-            self.last_shown_index = None;
-            self.welcome_tip =
-                self.draw_next_eligible(keymap, eligibility, TipContext::default(), None);
-            return;
-        }
-        if self
-            .welcome_tip
-            .is_some_and(|idx| resolve_tip_index(idx, keymap, eligibility).is_some())
-        {
-            return;
-        }
-        self.welcome_tip =
-            self.draw_next_eligible(keymap, eligibility, TipContext::default(), None);
-    }
-
-    /// Clears the active in-session status tip immediately (for example on `/tips off`).
-    pub(crate) fn clear_active(&mut self) {
-        self.active_tip = None;
-    }
-
-    /// Marks the active run as failed or cancelled so turn settlement never counts it as completed,
-    /// even if user activity clears `unseen_turn_outcome` before `WaitingForInput` arrives.
-    pub(crate) fn on_negative_outcome(&mut self) {
-        self.run_negative_outcome = true;
-        self.active_tip = None;
-    }
-
-    /// Resets per-run flags when a new active run begins (including queued follow-up turns).
-    pub(crate) fn on_run_started(&mut self) {
-        self.run_negative_outcome = false;
-        self.wait_tip_triggered_for_run = false;
-    }
-
-    /// Clears an active wait tip and per-run wait guard when handoff distillation is cancelled.
-    pub(crate) fn on_handoff_cancelled(&mut self) {
-        self.active_tip = None;
+    pub(crate) fn reset_run(&mut self, clear_tip: bool, negative: bool) {
+        self.run_negative_outcome = negative;
         self.wait_tip_triggered_for_run = false;
         self.last_assistant_delta_at = None;
-    }
-
-    /// Resets per-run wait state on user submission and clears the active tip once [`MIN_DWELL`] passes.
-    pub(crate) fn on_user_submit(&mut self, now: Instant) {
-        self.wait_tip_triggered_for_run = false;
-        self.run_negative_outcome = false;
-        self.last_assistant_delta_at = None;
-        if let Some(active) = self.active_tip.as_mut() {
-            if now.saturating_duration_since(active.shown_at) >= MIN_DWELL {
-                self.active_tip = None;
-            } else {
-                active.clear_on_dwell_expired = true;
-            }
-        }
-    }
-
-    /// Records a non-empty `AssistantMessageDelta` timestamp for fast-stream suppression.
-    pub(crate) fn on_assistant_delta(&mut self, now: Instant) {
-        self.last_assistant_delta_at = Some(now);
-    }
-
-    /// Returns `true` when an assistant delta arrived within [`QUIET_STREAM_THRESHOLD`].
-    pub(crate) fn is_stream_recently_active(&self, now: Instant) -> bool {
-        self.last_assistant_delta_at
-            .is_some_and(|at| now.saturating_duration_since(at) < QUIET_STREAM_THRESHOLD)
-    }
-
-    /// Advances delayed dwell cleanup and checks the `>= 6s` long-wait trigger on active ticks.
-    ///
-    /// Returns `true` when visible tip state changed and warrants a redraw.
-    pub(crate) fn on_active_tick(
-        &mut self,
-        input: TipScheduleInput<'_>,
-        wait_elapsed: Option<Duration>,
-    ) -> bool {
-        let mut changed = false;
-        if let Some(active) = &self.active_tip
-            && active.clear_on_dwell_expired
-            && input.now.saturating_duration_since(active.shown_at) >= MIN_DWELL
-        {
+        if clear_tip {
             self.active_tip = None;
-            changed = true;
         }
-        if !input.show_tips
-            || !input.has_timeline
-            || input.suppressed
-            || self.active_tip.is_some()
-            || self.wait_tip_triggered_for_run
-            || self.is_stream_recently_active(input.now)
-        {
-            return changed;
-        }
-        let Some(elapsed) = wait_elapsed else {
-            return changed;
-        };
-        if elapsed < LONG_WAIT_THRESHOLD || !self.cooldown_elapsed(input.now) {
-            return changed;
-        }
-        if let Some(index) = self.draw_next_eligible(
-            input.keymap,
-            input.eligibility,
-            input.context,
-            input.max_body_width,
-        ) {
-            self.active_tip = Some(ActiveStatusTip {
-                tip_index: index,
-                shown_at: input.now,
-                clear_on_dwell_expired: false,
-            });
-            self.last_auto_shown_at = Some(input.now);
-            self.wait_tip_triggered_for_run = true;
-            self.completed_turns_since_tip = 0;
-            changed = true;
-        }
-        changed
     }
 
-    /// Handles `active -> WaitingForInput` turn completion, firing every [`POST_TURN_INTERVAL`]
-    /// successful turns when [`TIP_COOLDOWN`] has elapsed.
-    pub(crate) fn on_turn_settled(
+    /// Draws the next non-repeating eligible tip fitting `max_w` (refilling via Fisher-Yates).
+    pub(crate) fn draw_next(
         &mut self,
-        input: TipScheduleInput<'_>,
-        completed_ok: bool,
-    ) -> bool {
-        self.wait_tip_triggered_for_run = false;
-        self.last_assistant_delta_at = None;
-        let completed_ok = completed_ok && !self.run_negative_outcome;
-        self.run_negative_outcome = false;
-        if !completed_ok {
-            return self.active_tip.take().is_some();
-        }
-        if let Some(active) = &self.active_tip {
-            if active.clear_on_dwell_expired
-                && input.now.saturating_duration_since(active.shown_at) >= MIN_DWELL
-            {
-                self.active_tip = None;
-            } else {
-                // Keep a wait tip shown during this turn calm through the idle beat.
-                self.completed_turns_since_tip = 0;
-                return false;
-            }
-        }
-        self.completed_turns_since_tip = self.completed_turns_since_tip.saturating_add(1);
-        if !input.show_tips
-            || !input.has_timeline
-            || input.suppressed
-            || self.completed_turns_since_tip < POST_TURN_INTERVAL
-            || !self.cooldown_elapsed(input.now)
-        {
-            return false;
-        }
-        let Some(index) = self.draw_next_eligible(
-            input.keymap,
-            input.eligibility,
-            input.context,
-            input.max_body_width,
-        ) else {
-            return false;
-        };
-        self.active_tip = Some(ActiveStatusTip {
-            tip_index: index,
-            shown_at: input.now,
-            clear_on_dwell_expired: false,
-        });
-        self.last_auto_shown_at = Some(input.now);
-        self.completed_turns_since_tip = 0;
-        true
-    }
-
-    /// Immediately advances to the next eligible tip (for `/tips next` or status-bar click).
-    pub(crate) fn cycle_now(
-        &mut self,
-        now: Instant,
-        on_welcome: bool,
-        keymap: &Keymap,
-        eligibility: TipEligibility,
-        context: TipContext,
-        max_body_width: Option<usize>,
+        km: &Keymap,
+        el: TipEligibility,
+        max_w: Option<usize>,
     ) -> Option<usize> {
-        let next = self.draw_next_eligible(keymap, eligibility, context, max_body_width)?;
-        if on_welcome {
-            self.welcome_tip = Some(next);
-            self.welcome_cycled_by_user = true;
-        } else {
-            self.active_tip = Some(ActiveStatusTip {
-                tip_index: next,
-                shown_at: now,
-                clear_on_dwell_expired: false,
-            });
-            self.last_auto_shown_at = Some(now);
-            self.completed_turns_since_tip = 0;
-        }
-        Some(next)
-    }
-
-    fn cooldown_elapsed(&self, now: Instant) -> bool {
-        self.last_auto_shown_at
-            .is_none_or(|last| now.saturating_duration_since(last) >= TIP_COOLDOWN)
-    }
-
-    fn draw_next_eligible(
-        &mut self,
-        keymap: &Keymap,
-        eligibility: TipEligibility,
-        context: TipContext,
-        max_body_width: Option<usize>,
-    ) -> Option<usize> {
-        if max_body_width == Some(0)
-            || !(0..TIP_CATALOG.len())
-                .any(|idx| tip_fits_budget(idx, keymap, eligibility, max_body_width))
-        {
+        if max_w == Some(0) {
             return None;
         }
-
-        let _ = self.reconcile_deck(keymap, eligibility);
-
-        if !self
-            .deck
-            .iter()
-            .any(|&idx| tip_fits_budget(idx, keymap, eligibility, max_body_width))
-        {
-            self.refill_deck(keymap, eligibility);
-        }
-
-        // Prefer a context-boosted fitting tip remaining in the current deck without breaking
-        // the non-repeating cycle or reshuffle-boundary anti-repeat invariants.
-        let picked = if let Some(pos) = self.deck.iter().rposition(|&idx| {
-            Some(idx) != self.last_shown_index
-                && TIP_CATALOG[idx].matches_context(context)
-                && tip_fits_budget(idx, keymap, eligibility, max_body_width)
-        }) {
-            self.deck.remove(pos)
-        } else if let Some(pos) = self.deck.iter().rposition(|&idx| {
-            Some(idx) != self.last_shown_index
-                && tip_fits_budget(idx, keymap, eligibility, max_body_width)
-        }) {
-            self.deck.remove(pos)
-        } else {
-            let pos = self
-                .deck
-                .iter()
-                .rposition(|&idx| tip_fits_budget(idx, keymap, eligibility, max_body_width))?;
-            self.deck.remove(pos)
+        let fits = |i| {
+            resolve_tip_at(i, km, el).is_some_and(|(f, s)| {
+                max_w.is_none_or(|b| tip_display_width(&f) <= b || tip_display_width(&s) <= b)
+            })
         };
-        self.cycle_seen.insert(picked);
-        self.last_shown_index = Some(picked);
+        let pick = |d: &[usize], prev| {
+            d.iter()
+                .rposition(|&i| Some(i) != prev && fits(i))
+                .or_else(|| d.iter().rposition(|&i| fits(i)))
+        };
+        self.deck.retain(|&i| resolve_tip_at(i, km, el).is_some());
+        let pos = match pick(&self.deck, self.last_shown) {
+            Some(p) => p,
+            None => {
+                let mut pool: Vec<_> = (0..TIP_CATALOG.len())
+                    .filter(|&i| resolve_tip_at(i, km, el).is_some())
+                    .collect();
+                if !pool.iter().copied().any(fits) {
+                    return None;
+                }
+                for i in (1..pool.len()).rev() {
+                    let mut x = self.rng_state;
+                    x ^= x >> 12;
+                    x ^= x << 25;
+                    x ^= x >> 27;
+                    self.rng_state = x;
+                    let j = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) as usize) % (i + 1);
+                    pool.swap(i, j);
+                }
+                if pool.len() > 1 && pool.last().copied() == self.last_shown {
+                    let last = pool.len() - 1;
+                    pool.swap(0, last);
+                }
+                self.deck = pool;
+                pick(&self.deck, self.last_shown)?
+            }
+        };
+        let picked = self.deck.remove(pos);
+        self.last_shown = Some(picked);
         Some(picked)
-    }
-
-    /// Prunes newly-ineligible entries and inserts newly-eligible unseen entries into
-    /// an already-started deck at random positions. Returns `true` if any entries were added.
-    fn reconcile_deck(&mut self, keymap: &Keymap, eligibility: TipEligibility) -> bool {
-        self.deck
-            .retain(|&idx| resolve_tip_index(idx, keymap, eligibility).is_some());
-        if self.deck.is_empty() && self.cycle_seen.is_empty() {
-            return false;
-        }
-        let mut added = false;
-        for idx in 0..TIP_CATALOG.len() {
-            if resolve_tip_index(idx, keymap, eligibility).is_some()
-                && !self.cycle_seen.contains(&idx)
-                && !self.deck.contains(&idx)
-            {
-                let pos = (self.next_random_u64() as usize) % (self.deck.len() + 1);
-                self.deck.insert(pos, idx);
-                added = true;
-            }
-        }
-        added
-    }
-
-    fn refill_deck(&mut self, keymap: &Keymap, eligibility: TipEligibility) {
-        self.cycle_seen.clear();
-        let mut eligible: Vec<usize> = (0..TIP_CATALOG.len())
-            .filter(|&idx| resolve_tip_index(idx, keymap, eligibility).is_some())
-            .collect();
-        if eligible.len() > 1 {
-            // Fisher-Yates shuffle over `eligible`.
-            for i in (1..eligible.len()).rev() {
-                let j = (self.next_random_u64() as usize) % (i + 1);
-                eligible.swap(i, j);
-            }
-            // `draw_next_eligible` pops from the back, so ensure the first popped
-            // item does not repeat `last_shown_index` across reshuffle boundaries.
-            if let Some(last) = self.last_shown_index
-                && eligible.last().copied() == Some(last)
-            {
-                let len = eligible.len();
-                eligible.swap(0, len - 1);
-            }
-        }
-        self.deck = eligible;
-    }
-
-    fn next_random_u64(&mut self) -> u64 {
-        // xorshift64* — compact, deterministic, zero-dependency PRNG.
-        let mut x = self.rng_state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng_state = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 }
 
-fn tip_fits_budget(
-    index: usize,
-    keymap: &Keymap,
-    eligibility: TipEligibility,
-    max_body_width: Option<usize>,
-) -> bool {
-    let Some(resolved) = resolve_tip_index(index, keymap, eligibility) else {
-        return false;
+fn chrome(free: usize) -> Option<(&'static str, &'static str, usize)> {
+    let (lead, prefix) = match free {
+        48.. => ("   ", "Tip: "),
+        36..=47 => ("  ", "Tip: "),
+        26..=35 => ("  ", ""),
+        _ => return None,
     };
-    max_body_width.is_none_or(|budget| {
-        resolved.full.display_width <= budget || resolved.short.display_width <= budget
-    })
+    let budget = free.checked_sub(lead.len() + SPARK.width() + prefix.len() + 2)?;
+    Some((lead, prefix, budget))
+}
+
+pub(crate) fn status_tip_body_budget(free: usize) -> usize {
+    chrome(free).map_or(0, |(_, _, b)| b)
+}
+
+/// Computes Style 2 status-bar tip `(spans, hit_rect)` strictly inside the middle gap.
+pub(crate) fn layout_status_tip(
+    state: &TuiState,
+    region: Rect,
+    left_used: usize,
+    chip_start: usize,
+    bg: Style,
+) -> Option<(Vec<Span<'static>>, Rect)> {
+    if region.is_empty() || !state.can_render_status_tip() {
+        return None;
+    }
+    let (full, short) = state.tip_resolved(true)?;
+    let (lead, prefix, budget) = chrome(chip_start.saturating_sub(left_used))?;
+    let (copy, copy_w) = [&full, &short]
+        .into_iter()
+        .map(|c| (c.as_str(), tip_display_width(c)))
+        .find(|&(_, w)| w <= budget)?;
+    let spark = semantic_style(state, SemanticColor::ToolKeyword).patch(bg);
+    let muted = semantic_style(state, SemanticColor::Muted).patch(bg);
+    let tok = semantic_style(state, SemanticColor::TextSecondary).add_modifier(Modifier::BOLD);
+    let token = tok.patch(bg);
+    let mut spans = vec![Span::styled(lead, bg), Span::styled(SPARK, spark)];
+    if !prefix.is_empty() {
+        spans.push(Span::styled(prefix, muted));
+    }
+    for (p, code) in split_tip_tokens(copy) {
+        spans.push(Span::styled(p.to_owned(), if code { token } else { muted }));
+    }
+    let dx = u16::try_from(left_used + lead.len()).ok()?;
+    let w = u16::try_from(SPARK.width() + prefix.len() + copy_w).ok()?;
+    Some((
+        spans,
+        Rect::new(region.x.saturating_add(dx), region.y, w, 1),
+    ))
+}
+
+/// Renders the Welcome-canvas editorial tip (`  ✦ Tip  ...   /tips`) beneath the bow divider.
+pub(crate) fn welcome_tip_lines(
+    state: &TuiState,
+    w: u16,
+    h: u16,
+    used: usize,
+) -> Vec<Line<'static>> {
+    let rem = usize::from(h).saturating_sub(used);
+    let cap = state.max_reading_width();
+    let width = usize::from(if cap == 0 { w } else { w.min(cap) });
+    let max_rows = rem.saturating_sub(usize::from(rem >= 2));
+    if !state.show_tips() || w < 24 || h <= 6 || width <= WELCOME_INDENT + 12 || max_rows == 0 {
+        return Vec::new();
+    }
+    let Some((full, short)) = state.tip_resolved(false) else {
+        return Vec::new();
+    };
+    let body = semantic_style(state, SemanticColor::TextSecondary);
+    let code = inline_code_style(state, body);
+    let hint = semantic_style(state, SemanticColor::Muted);
+    let avail = u16::try_from(width - WELCOME_INDENT).unwrap_or(1);
+    let wrap = |copy: &str, cue: &str| {
+        let mut parts = Vec::new();
+        for (p, c) in split_tip_tokens(copy) {
+            let txt = if c {
+                inline_code_text(state, p)
+            } else {
+                p.into()
+            };
+            parts.push(StyledTextPart::new(txt, if c { code } else { body }, c));
+        }
+        if !cue.is_empty() {
+            parts.push(StyledTextPart::new(cue.into(), hint, true));
+        }
+        wrap_styled_parts(parts, avail)
+    };
+    let fit = |c, q, lim| Some(wrap(c, q)).filter(|l| l.len() <= lim);
+    let Some(lines) = fit(&full, "   /tips", 1).or_else(|| match max_rows {
+        1 => fit(&short, "   /tips", 1).or_else(|| fit(&short, "", 1)),
+        n => fit(&full, "  (/tips)", n),
+    }) else {
+        return Vec::new();
+    };
+    let tip = semantic_style(state, SemanticColor::ToolKeyword).add_modifier(Modifier::BOLD);
+    let mut lead = vec![
+        Span::raw("  "),
+        Span::styled(SPARK, semantic_style(state, SemanticColor::Focus)),
+        Span::styled("Tip  ", tip),
+    ];
+    let pad = Span::raw(" ".repeat(WELCOME_INDENT));
+    let mut out = Vec::new();
+    if rem >= 2 {
+        out.push(Line::default());
+    }
+    for l in lines {
+        let mut spans = std::mem::replace(&mut lead, vec![pad.clone()]);
+        spans.extend(l.spans);
+        out.push(Line::from(spans));
+    }
+    out
 }

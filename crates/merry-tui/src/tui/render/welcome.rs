@@ -55,7 +55,7 @@ pub(super) fn render_welcome_banner(frame: &mut Frame<'_>, state: &TuiState, are
         }
         out
     };
-    lines.extend(crate::tui::tips::render::welcome_tip_lines(
+    lines.extend(crate::tui::tips::welcome_tip_lines(
         state,
         area.width,
         area.height,

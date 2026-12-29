@@ -215,7 +215,7 @@ impl TuiState {
 
     pub(crate) fn append_assistant_delta(&mut self, index: Option<usize>, delta: &str) -> usize {
         self.note_timeline_update();
-        self.on_tip_assistant_delta();
+        self.tips.last_assistant_delta_at = Some(std::time::Instant::now());
         if let Some(index) = index
             && let Some(TimelineItem::Assistant { text }) = self.timeline.get_mut(index)
         {

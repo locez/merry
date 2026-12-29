@@ -486,59 +486,49 @@ fn prepare_timeline_feedback(state: &mut TuiState) {
 }
 
 fn tips_command_effect(state: &mut TuiState, arg: Option<String>) -> ControllerEffect {
-    let raw = arg
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let Some(raw) = raw else {
+    let Some(raw) = arg.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
         prepare_timeline_feedback(state);
-        let body = state.tips_reference_body();
-        state.push_timeline_item(TimelineItem::LocalCommand {
-            title: "Tips".to_owned(),
+        let el = state.tip_eligibility();
+        let body = crate::tui::tips::format_tips_reference(state.keymap(), el, state.show_tips());
+        let item = TimelineItem::LocalCommand {
+            title: "Tips".into(),
             body,
-        });
+        };
+        state.push_timeline_item(item);
         return ControllerEffect::None;
     };
-    match raw.to_ascii_lowercase().as_str() {
-        "next" => {
-            if !state.show_tips() {
-                prepare_timeline_feedback(state);
-                state.push_timeline_item(TimelineItem::Muted {
-                    title: "Tips".to_owned(),
-                    detail: "Auto tips are off. Run /tips on (or Settings -> Interaction -> Tips) to enable them."
-                        .to_owned(),
-                });
-                return ControllerEffect::None;
-            }
+    let lower = raw.to_ascii_lowercase();
+    let off =
+        "Auto tips are off. Run /tips on (or Settings -> Interaction -> Tips) to enable them.";
+    let (title, detail, pref) = match lower.as_str() {
+        "next" if state.show_tips() => {
             state.close_overlay();
-            state.cycle_tip_now();
-            ControllerEffect::None
+            state.cycle_tip_now(std::time::Instant::now());
+            return ControllerEffect::None;
         }
-        "on" => {
-            state.set_show_tips_preference(true);
-            prepare_timeline_feedback(state);
-            state.push_timeline_item(TimelineItem::Muted {
-                title: "Tips".to_owned(),
-                detail: "Auto tips enabled.".to_owned(),
-            });
-            ControllerEffect::PersistPreferences(state.preferences().clone())
-        }
-        "off" => {
-            state.set_show_tips_preference(false);
-            prepare_timeline_feedback(state);
-            state.push_timeline_item(TimelineItem::Muted {
-                title: "Tips".to_owned(),
-                detail: "Auto tips disabled. Run /tips on to re-enable.".to_owned(),
-            });
-            ControllerEffect::PersistPreferences(state.preferences().clone())
-        }
-        _ => {
-            prepare_timeline_feedback(state);
-            state.push_timeline_item(TimelineItem::Muted {
-                title: "Invalid /tips argument".to_owned(),
-                detail: format!("Unknown option \"{raw}\". Usage: /tips [next|on|off]"),
-            });
-            ControllerEffect::None
-        }
+        "next" => ("Tips", off.into(), None),
+        "on" => ("Tips", "Auto tips enabled.".into(), Some(true)),
+        "off" => (
+            "Tips",
+            "Auto tips disabled. Run /tips on to re-enable.".into(),
+            Some(false),
+        ),
+        _ => (
+            "Invalid /tips argument",
+            format!("Unknown option \"{raw}\". Usage: /tips [next|on|off]"),
+            None,
+        ),
+    };
+    if let Some(enabled) = pref {
+        state.set_show_tips_preference(enabled);
+    }
+    prepare_timeline_feedback(state);
+    state.push_timeline_item(TimelineItem::Muted {
+        title: title.into(),
+        detail,
+    });
+    match pref {
+        Some(_) => ControllerEffect::PersistPreferences(state.preferences().clone()),
+        None => ControllerEffect::None,
     }
 }

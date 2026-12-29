@@ -278,7 +278,6 @@ fn status_background_style(state: &TuiState) -> Style {
 }
 
 fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
-    state.record_status_bar_width(region.width);
     if region.is_empty() {
         return;
     }
@@ -302,36 +301,23 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
     }
 
     let chips = status_chips(state, region, &status_actions(state));
-    let right_pad = usize::from(region.width >= 40);
-    let chip_start_offset = chips.first().map_or(
-        usize::from(region.width).saturating_sub(right_pad),
-        |(_, chip)| usize::from(chip.x.saturating_sub(region.x)),
-    );
-    let text_limit = chips
-        .first()
-        .map_or(usize::from(region.width), |(_, chip)| {
-            usize::from(chip.x.saturating_sub(region.x).saturating_sub(1))
-        });
-    let text_width = u16::try_from(text_limit).unwrap_or(0).min(region.width);
+    let (chip_start, limit) = status_chip_bounds(&chips, region);
+    let text_width = u16::try_from(limit).unwrap_or(0).min(region.width);
     if text_width > 0 {
-        let now = Instant::now();
-        let clock = MotionClock::now();
-        let mut spans = build_status_left_spans(state, region.width, bg_style, now, clock);
-        let left_used: usize = spans.iter().map(Span::width).sum();
+        let mut left = build_status_left_spans(state, region.width, bg_style, Instant::now());
+        let left_used: usize = left.iter().map(Span::width).sum();
         if left_used <= usize::from(text_width)
-            && let Some(tip) = crate::tui::tips::render::layout_status_tip(
-                state,
-                region,
-                left_used,
-                chip_start_offset,
-                bg_style,
-            )
+            && let Some((tip, _)) =
+                crate::tui::tips::layout_status_tip(state, region, left_used, chip_start, bg_style)
         {
-            spans.extend(tip.spans);
+            left.extend(tip);
         }
-        let fitted = truncate_styled_spans(spans, usize::from(text_width));
         frame.render_widget(
-            Paragraph::new(Line::from(fitted)).style(bg_style),
+            Paragraph::new(Line::from(truncate_styled_spans(
+                left,
+                usize::from(text_width),
+            )))
+            .style(bg_style),
             Rect {
                 width: text_width,
                 ..region
@@ -339,72 +325,54 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
         );
     }
     if let Some((_, first)) = chips.first() {
-        let rendered_actions = chips.iter().map(|(action, _)| *action).collect::<Vec<_>>();
+        let actions: Vec<_> = chips.iter().map(|(a, _)| *a).collect();
         frame.render_widget(
-            Paragraph::new(status_chip_line(state, &rendered_actions)).style(bg_style),
-            Rect {
-                x: first.x,
-                y: region.y,
-                width: region.right().saturating_sub(first.x),
-                height: 1,
-            },
+            Paragraph::new(status_chip_line(state, &actions)).style(bg_style),
+            Rect::new(first.x, region.y, region.right().saturating_sub(first.x), 1),
         );
     }
 }
 
-/// Computes the unused middle columns between status-bar left spans and right-aligned chips
-/// for the current state at `width` and timestamp `now`.
+fn status_chip_bounds(
+    chips: &[(crate::tui::click_target::StatusAction, Rect)],
+    r: Rect,
+) -> (usize, usize) {
+    if let Some((_, c)) = chips.first() {
+        let x = usize::from(c.x.saturating_sub(r.x));
+        return (x, x.saturating_sub(1));
+    }
+    let w = usize::from(r.width);
+    (w.saturating_sub(usize::from(r.width >= 40)), w)
+}
+
+fn status_metrics(state: &TuiState, r: Rect, bg: Style, now: Instant) -> (usize, usize, usize) {
+    let (start, limit) = status_chip_bounds(&status_chips(state, r, &status_actions(state)), r);
+    let left = build_status_left_spans(state, r.width, bg, now)
+        .iter()
+        .map(Span::width)
+        .sum();
+    (left, start, limit)
+}
+
+/// Computes unused middle columns between status-bar left spans and right chips for `width`.
 pub(crate) fn status_middle_free_at(state: &TuiState, width: u16, now: Instant) -> usize {
-    if width == 0 {
-        return 0;
+    let r = Rect::new(0, 0, width, STATUS_HEIGHT);
+    let (left, start, limit) = status_metrics(state, r, status_background_style(state), now);
+    if limit == 0 || left > limit {
+        0
+    } else {
+        start.saturating_sub(left)
     }
-    let region = Rect::new(0, 0, width, STATUS_HEIGHT);
-    let bg_style = status_background_style(state);
-    let chips = status_chips(state, region, &status_actions(state));
-    let right_pad = usize::from(width >= 40);
-    let chip_start_offset = chips
-        .first()
-        .map_or(usize::from(width).saturating_sub(right_pad), |(_, chip)| {
-            usize::from(chip.x.saturating_sub(region.x))
-        });
-    let text_limit = chips.first().map_or(usize::from(width), |(_, chip)| {
-        usize::from(chip.x.saturating_sub(region.x).saturating_sub(1))
-    });
-    if text_limit == 0 {
-        return 0;
-    }
-    let left_spans = build_status_left_spans(state, width, bg_style, now, MotionClock::now());
-    let left_used: usize = left_spans.iter().map(Span::width).sum();
-    if left_used > text_limit {
-        return 0;
-    }
-    chip_start_offset.saturating_sub(left_used)
 }
 
 /// Returns the clickable screen rectangle of the rendered status-bar tip, if visible.
 pub(crate) fn status_tip_rect(state: &TuiState, region: Rect) -> Option<Rect> {
-    if region.is_empty() || state.clipboard_feedback().is_some() || !state.can_render_status_tip() {
+    if region.is_empty() || !state.can_render_status_tip() {
         return None;
     }
-    let now = Instant::now();
-    let bg_style = status_background_style(state);
-    let chips = status_chips(state, region, &status_actions(state));
-    let right_pad = usize::from(region.width >= 40);
-    let chip_start_offset = chips.first().map_or(
-        usize::from(region.width).saturating_sub(right_pad),
-        |(_, chip)| usize::from(chip.x.saturating_sub(region.x)),
-    );
-    let left_spans =
-        build_status_left_spans(state, region.width, bg_style, now, MotionClock::now());
-    let left_used: usize = left_spans.iter().map(Span::width).sum();
-    crate::tui::tips::render::layout_status_tip(
-        state,
-        region,
-        left_used,
-        chip_start_offset,
-        bg_style,
-    )
-    .map(|layout| layout.hit_rect)
+    let bg = status_background_style(state);
+    let (left, start, _) = status_metrics(state, region, bg, Instant::now());
+    crate::tui::tips::layout_status_tip(state, region, left, start, bg).map(|(_, hit)| hit)
 }
 
 fn build_status_left_spans(
@@ -412,8 +380,8 @@ fn build_status_left_spans(
     region_width: u16,
     bg_style: Style,
     now: Instant,
-    clock: MotionClock,
 ) -> Vec<Span<'static>> {
+    let clock = MotionClock::now();
     let left_pad = if region_width >= 40 { " " } else { "" };
     let mut spans = Vec::new();
     if !left_pad.is_empty() {
