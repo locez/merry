@@ -349,15 +349,39 @@ fn solid_png(width: u32, height: u32, fill: u8) -> Vec<u8> {
     png
 }
 
+fn stored_media(
+    mime: &str,
+    label: &str,
+    bytes: &[u8],
+    dims: Option<(u32, u32)>,
+) -> merry_runtime::StoredMediaRef {
+    let mime_type = merry_core::MimeType::new(mime).unwrap();
+    let sha = merry_llm::sha256_hex(bytes);
+    merry_runtime::StoredMediaRef {
+        summary: merry_core::MediaSummary {
+            artifact_id: Some(merry_core::ArtifactId::random()),
+            kind: mime_type.media_kind(),
+            mime_type: mime_type.clone(),
+            label: label.into(),
+            byte_len: bytes.len() as u64,
+            sha256: sha.clone(),
+            filename: Some(label.into()),
+            width: dims.map(|d| d.0),
+            height: dims.map(|d| d.1),
+            duration_ms: None,
+            page_count: None,
+        },
+        blob_key: Some(format!("media/{sha}.{}", mime_type.file_extension())),
+        remote_url: None,
+        inline_bytes: None,
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn image_prep_inline_downscale_cache_passthrough_and_files_api_routing() {
-    use merry_core::{
-        ArtifactId, MediaKind, MediaSummary, MimeType, media::probe_image_dimensions,
-    };
+    use merry_core::{MediaKind, MimeType, media::probe_image_dimensions};
     use merry_llm::{testing::FakeModelProvider, *};
-    use merry_runtime::{
-        AdaptedMedia, MediaProcessor, StoredMediaRef, UserMediaInput, UserMessageInput,
-    };
+    use merry_runtime::{AdaptedMedia, MediaProcessor, UserMediaInput, UserMessageInput};
     use std::sync::{Mutex, atomic::Ordering};
     use tokio_util::sync::CancellationToken;
 
@@ -375,26 +399,10 @@ async fn image_prep_inline_downscale_cache_passthrough_and_files_api_routing() {
     // 1. Inline 3000x2000 downscales to <=2000px / <=3.5 MiB, caches in cache/images/, reuses on 2nd call.
     let img_3k = solid_png(3_000, 2_000, 0xaa);
     let sha_3k = sha256_hex(&img_3k);
-    let stored_3k = StoredMediaRef {
-        summary: MediaSummary {
-            artifact_id: Some(ArtifactId::random()),
-            kind: MediaKind::Image,
-            mime_type: png_mime.clone(),
-            label: "wide.png".into(),
-            byte_len: img_3k.len() as u64,
-            sha256: sha_3k.clone(),
-            filename: Some("wide.png".into()),
-            width: Some(3_000),
-            height: Some(2_000),
-            duration_ms: None,
-            page_count: None,
-        },
-        blob_key: Some(format!("media/{sha_3k}.png")),
-        remote_url: None,
-        inline_bytes: None,
-    };
+    let stored_3k = stored_media("image/png", "wide.png", &img_3k, Some((3_000, 2_000)));
     let loader_3k = MemMediaLoader::new(img_3k);
     let mut delivered_shas = Vec::new();
+    let mut shrunk_3k_b64 = 0_u64;
     for _ in 0..2 {
         let AdaptedMedia::Deliver(media) = proc
             .adapt_for_model(
@@ -425,6 +433,7 @@ async fn image_prep_inline_downscale_cache_passthrough_and_files_api_routing() {
             (bytes.len(), sha256_hex(bytes).as_str())
         );
         assert_ne!(m.sha256, sha_3k);
+        shrunk_3k_b64 = m.byte_len.div_ceil(3) * 4;
         delivered_shas.push(m.sha256.clone());
     }
     assert_eq!(delivered_shas[0], delivered_shas[1]);
@@ -433,36 +442,94 @@ async fn image_prep_inline_downscale_cache_passthrough_and_files_api_routing() {
         1,
         "second call must hit image cache"
     );
+    let pfx_3k = format!("cache/images/{sha_3k}_inline_2000_3500000");
     assert!(
         loader_3k
             .cache
             .lock()
             .unwrap()
             .keys()
-            .any(|k| k.starts_with(&format!("cache/images/{sha_3k}_inline_2000_3500000.")))
+            .any(|k| k.starts_with(&format!("{pfx_3k}.")))
+    );
+
+    // 1b. Corrupt/truncated PNG & JPEG cache entries are rejected and re-encoded cleanly.
+    let trunc_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10\x08\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10IDAT\x01\x02";
+    let trunc_jpg = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x10\x00\x20\x01\x01\x11\x00\xff\xda\x00\x08";
+    for (ext, bad) in [
+        ("png", b"garbage".as_slice()),
+        ("png", trunc_png.as_slice()),
+        ("jpg", trunc_jpg.as_slice()),
+    ] {
+        {
+            let mut cache = loader_3k.cache.lock().unwrap();
+            cache.clear();
+            cache.insert(format!("{pfx_3k}.{ext}"), bad.to_vec());
+        }
+        let AdaptedMedia::Deliver(rebuilt) = proc
+            .adapt_for_model(
+                &stored_3k,
+                &loader_3k,
+                &inline_caps,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("corrupt cache must fall back to re-encoding");
+        };
+        assert_eq!(rebuilt[0].sha256, delivered_shas[0]);
+        let ModelMediaSource::InlineBytes { bytes } = &rebuilt[0].source else {
+            panic!("expected inline bytes");
+        };
+        assert!(
+            merry_tools::normalize_image_for_delivery(
+                bytes.to_vec(),
+                3_500_000,
+                2_000,
+                4_000_000,
+                &|| false
+            )
+            .is_ok()
+        );
+    }
+    assert_eq!(loader_3k.loads.load(Ordering::SeqCst), 4);
+
+    // 1c. Static GIF caches under cache/images/*.gif and reuses cache on 2nd call.
+    let static_gif: Vec<u8> = vec![
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0xff, 0xff,
+        0xff, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02,
+        0x02, 0x44, 0x01, 0x00, 0x3b,
+    ];
+    let gif_sha = sha256_hex(&static_gif);
+    let stored_gif = stored_media("image/gif", "dot.gif", &static_gif, Some((1, 1)));
+    let loader_gif = MemMediaLoader::new(static_gif);
+    for _ in 0..2 {
+        let AdaptedMedia::Deliver(out) = proc
+            .adapt_for_model(
+                &stored_gif,
+                &loader_gif,
+                &inline_caps,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected delivered static gif");
+        };
+        assert_eq!(out[0].mime_type.as_str(), "image/gif");
+    }
+    assert_eq!(loader_gif.loads.load(Ordering::SeqCst), 1);
+    assert!(
+        loader_gif
+            .cache
+            .lock()
+            .unwrap()
+            .contains_key(&format!("cache/images/{gif_sha}_inline_2000_3500000.gif"))
     );
 
     // 2. Small 64x64 image passes through byte-identically without populating cache/images/.
     let img_small = solid_png(64, 64, 0x55);
-    let sha_small = sha256_hex(&img_small);
-    let stored_small = StoredMediaRef {
-        summary: MediaSummary {
-            artifact_id: Some(ArtifactId::random()),
-            kind: MediaKind::Image,
-            mime_type: png_mime.clone(),
-            label: "small.png".into(),
-            byte_len: img_small.len() as u64,
-            sha256: sha_small.clone(),
-            filename: Some("small.png".into()),
-            width: Some(64),
-            height: Some(64),
-            duration_ms: None,
-            page_count: None,
-        },
-        blob_key: Some(format!("media/{sha_small}.png")),
-        remote_url: None,
-        inline_bytes: None,
-    };
+    let stored_small = stored_media("image/png", "small.png", &img_small, Some((64, 64)));
     let loader_small = MemMediaLoader::new(img_small.clone());
     let AdaptedMedia::Deliver(small_out) = proc
         .adapt_for_model(
@@ -647,15 +714,16 @@ async fn image_prep_inline_downscale_cache_passthrough_and_files_api_routing() {
             .all(|m| matches!(m.source, ModelMediaSource::ProviderFile { .. }))
     );
 
-    // 5. Historical inline oversized image (> max_inline_image_bytes raw on disk) shrinks & replays on turn 2 without premature fast_inline demotion.
+    // 5. Historical multi-image inline budget: newest oversized image shrinks & survives, oldest demotes with rollback.
     let hist_caps = ModelCapabilities::new(true, true, true, true, None, None)
         .unwrap()
         .with_media(MediaCapabilities {
             max_inline_image_bytes: Some(256 * 1024),
+            max_inline_request_bytes: Some(shrunk_3k_b64 + shrunk_3k_b64 / 2),
             ..inline_caps
         });
     let hist_prov = Arc::new(FakeModelProvider::with_turns_and_capabilities(
-        vec![ok_turn(), ok_turn()],
+        vec![ok_turn(), ok_turn(), ok_turn()],
         hist_caps,
     ));
     let hist_inp = CodingRuntimeInput::read_only(
@@ -667,24 +735,26 @@ async fn image_prep_inline_downscale_cache_passthrough_and_files_api_routing() {
     let hist_rt = CodingRuntimeBuilder::for_command_generation(hist_inp)
         .build()
         .unwrap();
-    let raw_big = solid_png(3_000, 2_000, 0xaa);
-    assert!(raw_big.len() > 256 * 1024);
-    let big_msg = UserMessageInput::new(
-        "big",
-        vec![
-            UserMediaInput::from_bytes("big.png", MimeType::new("image/png").unwrap(), raw_big)
-                .unwrap(),
-        ],
-    )
-    .unwrap();
-    super::run_turn(
-        hist_rt.runtime(),
-        StepInput::from_user_messages([big_msg]).unwrap(),
-        StepContext::default(),
-        hist_rt.loop_config(),
-    )
-    .await
-    .unwrap();
+    for (lbl, fill) in [("img1.png", 0xaa), ("img2.png", 0x55)] {
+        let raw_big = solid_png(3_000, 2_000, fill);
+        assert!(raw_big.len() > 256 * 1024);
+        let msg = UserMessageInput::new(
+            lbl,
+            vec![
+                UserMediaInput::from_bytes(lbl, MimeType::new("image/png").unwrap(), raw_big)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        super::run_turn(
+            hist_rt.runtime(),
+            StepInput::from_user_messages([msg]).unwrap(),
+            StepContext::default(),
+            hist_rt.loop_config(),
+        )
+        .await
+        .unwrap();
+    }
     super::run_turn(
         hist_rt.runtime(),
         StepInput::user_text("replay").unwrap(),
@@ -694,15 +764,68 @@ async fn image_prep_inline_downscale_cache_passthrough_and_files_api_routing() {
     .await
     .unwrap();
     let hist_reqs = hist_prov.recorded_requests();
-    assert_eq!(
-        hist_reqs[1]
-            .messages()
-            .iter()
-            .flat_map(|m| m.content().media())
-            .count(),
-        1,
-        "historical oversized image must shrink via processor rather than demoting on raw disk size"
-    );
+    let turn3_media: Vec<_> = hist_reqs[2]
+        .messages()
+        .iter()
+        .flat_map(|m| m.content().media())
+        .collect();
+    assert_eq!(turn3_media.len(), 1);
+    assert_eq!(turn3_media[0].label, "img2.png");
+    assert!(hist_reqs[2].messages().iter().any(|m| {
+        let t = m.content().as_text();
+        t.contains("img1.png")
+            && t.contains("omitted from active request")
+            && t.contains("artifact_id=")
+    }));
+}
+
+#[cfg(not(feature = "pdf"))]
+#[tokio::test(flavor = "current_thread")]
+async fn pdf_demotes_when_pdf_feature_disabled_while_image_prep_stays_active() {
+    use merry_llm::{MediaCapabilities, ModelModalities};
+    use merry_runtime::{AdaptedMedia, MediaProcessor};
+    use tokio_util::sync::CancellationToken;
+
+    let caps = MediaCapabilities {
+        input_modalities: ModelModalities {
+            text: true,
+            image: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let proc = crate::PdfRasterizingMediaProcessor;
+    let pdf_bytes = b"%PDF-1.4\n%%EOF\n".to_vec();
+    let pdf_ref = stored_media("application/pdf", "doc.pdf", &pdf_bytes, None);
+    let AdaptedMedia::DemoteToArtifact { note } = proc
+        .adapt_for_model(
+            &pdf_ref,
+            &MemMediaLoader::new(pdf_bytes),
+            &caps,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("PDF must demote cleanly when pdf feature is disabled");
+    };
+    assert!(note.contains("not directly supported by model"));
+
+    let img = solid_png(3_000, 2_000, 0xaa);
+    let img_ref = stored_media("image/png", "big.png", &img, Some((3_000, 2_000)));
+    let AdaptedMedia::Deliver(out) = proc
+        .adapt_for_model(
+            &img_ref,
+            &MemMediaLoader::new(img),
+            &caps,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("image normalization must remain active without pdf feature");
+    };
+    assert!(out[0].width.unwrap() <= 2_000 && out[0].height.unwrap() <= 2_000);
 }
 
 #[cfg(feature = "pdf")]

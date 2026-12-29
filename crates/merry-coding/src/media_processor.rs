@@ -71,16 +71,55 @@ fn build_normalized_media(
     )
 }
 
+fn is_complete_cached_image(mime: &str, b: &[u8]) -> bool {
+    match mime {
+        "image/jpeg" => b.len() >= 4 && b.starts_with(&[0xff, 0xd8]) && b.ends_with(&[0xff, 0xd9]),
+        "image/gif" => {
+            b.len() >= 14
+                && (b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a"))
+                && b.ends_with(&[0x3b])
+        }
+        "image/png" => {
+            if !b.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return false;
+            }
+            let mut i = 8;
+            while let Some(hdr) = b.get(i..i + 8) {
+                let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                let Some(next) = (i + 12).checked_add(len) else {
+                    return false;
+                };
+                if next > b.len() {
+                    return false;
+                }
+                if &hdr[4..8] == b"IEND" {
+                    return len == 0 && next == b.len();
+                }
+                i = next;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 async fn load_cached_image(
     item: &StoredMediaRef,
     loader: &dyn MediaBytesLoader,
     pfx: &str,
     b: &ImageBudget,
 ) -> Option<ModelMedia> {
-    for (ext, mime_str) in [("jpg", "image/jpeg"), ("png", "image/png")] {
+    for (ext, mime_str) in [
+        ("jpg", "image/jpeg"),
+        ("png", "image/png"),
+        ("gif", "image/gif"),
+    ] {
         let Ok(Some(bytes)) = loader.get_cache_bytes(&format!("{pfx}.{ext}")).await else {
             continue;
         };
+        if !is_complete_cached_image(mime_str, &bytes) {
+            continue;
+        }
         let mime = MimeType::new(mime_str).ok()?;
         let Some((w, h)) = probe_image_dimensions(&mime, &bytes) else {
             continue;
@@ -148,6 +187,7 @@ async fn adapt_image(
     if let Some(ext) = match normalized.mime_type.as_str() {
         "image/jpeg" => Some("jpg"),
         "image/png" => Some("png"),
+        "image/gif" => Some("gif"),
         _ => None,
     } {
         let _ = loader

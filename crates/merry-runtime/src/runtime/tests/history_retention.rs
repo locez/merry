@@ -587,6 +587,7 @@ async fn production_step_media_gc_archive_markdown_journal_delta_and_file_cache(
     let live_img_jpg =
         crate::SessionBlobKey::new(format!("cache/images/{d1_sha}_inline_2000_3500000.jpg"))
             .unwrap();
+    let malformed_img = crate::SessionBlobKey::new(format!("cache/images/{d1_sha}.jpg")).unwrap();
     store
         .put_blob(&id, &evicted_pdf_png, b"stale-page")
         .await
@@ -606,6 +607,10 @@ async fn production_step_media_gc_archive_markdown_journal_delta_and_file_cache(
         .unwrap();
     store
         .put_blob(&id, &live_img_jpg, b"live-img-jpg")
+        .await
+        .unwrap();
+    store
+        .put_blob(&id, &malformed_img, b"malformed-no-underscore")
         .await
         .unwrap();
     let _: Vec<_> = rt
@@ -651,6 +656,7 @@ async fn production_step_media_gc_archive_markdown_journal_delta_and_file_cache(
             .is_none()
     );
     assert!(store.get_blob(&id, &live_img_jpg).await.unwrap().is_some());
+    assert!(store.get_blob(&id, &malformed_img).await.unwrap().is_none());
 
     #[derive(Debug)]
     struct PutCount(Arc<dyn MediaBlobStore>, Arc<AtomicUsize>);

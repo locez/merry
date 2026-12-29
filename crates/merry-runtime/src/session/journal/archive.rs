@@ -408,7 +408,7 @@ async fn gc_orphan_media(
                 .key
                 .as_str()
                 .strip_prefix(prefix)
-                .and_then(|name| name.split('_').next());
+                .and_then(|name| name.split_once('_').map(|(sha, _)| sha));
             if sha.is_none_or(|sha| !live_shas.contains(sha)) {
                 store.delete_blob(session_id, &blob.key).await?;
             }

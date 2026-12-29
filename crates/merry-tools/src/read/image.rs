@@ -502,20 +502,26 @@ fn decode_image(
 }
 
 fn encode_jpeg_q85(image: &DynamicImage) -> Result<Vec<u8>, image::ImageError> {
-    let rgb = if image.color().has_alpha() {
-        let rgba = image.to_rgba8();
-        image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
-            let [r, g, b, a] = rgba.get_pixel(x, y).0;
-            let (a, inv) = (u32::from(a), 255 - u32::from(a));
-            let mix = |c: u8| ((u32::from(c) * a + 255 * inv + 127) / 255) as u8;
-            image::Rgb([mix(r), mix(g), mix(b)])
-        })
+    let owned;
+    let rgb = if let Some(rgb) = image.as_rgb8() {
+        rgb
     } else {
-        image.to_rgb8()
+        owned = if image.color().has_alpha() {
+            let rgba = image.to_rgba8();
+            image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+                let [r, g, b, a] = rgba.get_pixel(x, y).0;
+                let (a, inv) = (u32::from(a), 255 - u32::from(a));
+                let mix = |c: u8| ((u32::from(c) * a + 255 * inv + 127) / 255) as u8;
+                image::Rgb([mix(r), mix(g), mix(b)])
+            })
+        } else {
+            image.to_rgb8()
+        };
+        &owned
     };
     let mut buf = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, JPEG_FALLBACK_QUALITY)
-        .encode_image(&rgb)?;
+        .encode_image(rgb)?;
     Ok(buf)
 }
 

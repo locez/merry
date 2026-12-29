@@ -762,7 +762,7 @@ impl ResolveCtx<'_> {
             is_historical && item.remote_url.is_none() && !can_upload_via_files_api && native;
         if fast_inline {
             if s.kind == MediaKind::Image {
-                self.charge(s.kind, None, false)?;
+                self.charge(s.kind, Some(1), false)?;
             } else if s.byte_len > 0 {
                 self.charge(s.kind, Some(s.byte_len), false)?;
             }
