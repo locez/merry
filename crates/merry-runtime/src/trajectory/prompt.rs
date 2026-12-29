@@ -252,6 +252,7 @@ mod tests {
             tool_specs: Vec::new(),
             generation_config: GenerationConfig::default(),
             response_format: None,
+            resolved_media: None,
         })
         .expect("request compiles");
         let compiled: Vec<String> = request

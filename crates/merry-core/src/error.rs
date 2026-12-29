@@ -45,4 +45,8 @@ pub enum CoreError {
         /// Actionable validation detail.
         reason: &'static str,
     },
+
+    /// A media descriptor, MIME type, URL, or binary signature failed validation.
+    #[error("invalid media: {reason}")]
+    InvalidMedia { reason: &'static str },
 }

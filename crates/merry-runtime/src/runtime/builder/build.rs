@@ -194,6 +194,19 @@ impl RuntimeBuilder {
             .map(|mgr| Arc::clone(mgr.tree_settle_tx()))
             .unwrap_or_else(|| Arc::new(watch::channel(0).0));
 
+        let media_blobs = self
+            .media_blob_store
+            .unwrap_or_else(|| crate::media::default_media_blob_store(self.session_store.as_ref()));
+        let media_processor = self
+            .media_processor
+            .unwrap_or_else(|| Arc::new(crate::DefaultMediaProcessor));
+        let provider_file_cache = self.provider_file_cache.unwrap_or_else(|| {
+            Arc::new(crate::DefaultProviderFileCache::new(
+                self.session_id.clone(),
+                Arc::clone(&media_blobs),
+            ))
+        });
+
         let inner = Arc::new(RuntimeInner {
             session_id: self.session_id.clone(),
             root_session_id: self
@@ -219,6 +232,11 @@ impl RuntimeBuilder {
                 history_retention_explicit: self.history_retention_explicit,
                 #[cfg(test)]
                 compaction_stage_pause: self.compaction_stage_pause,
+            },
+            media: super::super::state::MediaState {
+                blob_store: media_blobs,
+                processor: media_processor,
+                file_cache: provider_file_cache,
             },
             models: ModelContextState {
                 prompt_cache_key: self

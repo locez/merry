@@ -1,6 +1,6 @@
 //! Provider-neutral model requests.
 
-pub use crate::content::{ModelContent, ModelContentPart, ModelImage};
+pub use crate::content::{ModelContent, ModelContentPart, ModelMedia, ModelMediaSource};
 use crate::{
     ModelError,
     request::hashing::{dynamic_input_hash, stable_input_prefix_hash, tool_profile_hash},

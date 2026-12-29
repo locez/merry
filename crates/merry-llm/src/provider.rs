@@ -1,6 +1,6 @@
 //! Model provider trait and stream context.
 
-use crate::{ModelCapabilities, ModelError, ModelEvent, ModelRequest};
+use crate::{ModelCapabilities, ModelError, ModelEvent, ModelFileStore, ModelRequest};
 use futures_core::Stream;
 use merry_core::{ProviderName, SessionId};
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -106,6 +106,11 @@ pub trait ModelProvider: Send + Sync {
 
     /// Provider/model capability declaration.
     fn capabilities(&self) -> &ModelCapabilities;
+
+    /// Optional provider file store enabling upload-once media delivery.
+    fn file_store(&self) -> Option<Arc<dyn ModelFileStore>> {
+        None
+    }
 
     /// Optional service-tier / speed parameter supported by this provider instance.
     fn tier_spec(&self) -> Option<ProviderTierSpec> {

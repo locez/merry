@@ -8,6 +8,8 @@ mod continuations;
 mod diagnostics;
 #[path = "provider_boundary/model_tool_content.rs"]
 mod model_tool_content;
+#[path = "provider_boundary/multimodal.rs"]
+mod multimodal;
 #[path = "provider_boundary/progress_commentary.rs"]
 mod progress_commentary;
 #[path = "provider_boundary/request_profile.rs"]

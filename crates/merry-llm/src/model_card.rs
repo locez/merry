@@ -152,7 +152,9 @@ impl ReasoningCapability {
 }
 
 /// Supported input or output modalities for a model.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct ModelModalities {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -172,6 +174,21 @@ impl ModelModalities {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         !self.text && !self.image && !self.pdf && !self.audio && !self.video
+    }
+
+    /// Reports whether this modality set natively accepts `mime_type`.
+    #[must_use]
+    pub fn supports_mime_type(&self, mime_type: &merry_core::MimeType) -> bool {
+        match mime_type.media_kind() {
+            merry_core::MediaKind::Image => self.image,
+            merry_core::MediaKind::Audio => self.audio,
+            merry_core::MediaKind::Video => self.video,
+            merry_core::MediaKind::Document => {
+                (mime_type.as_str() == "application/pdf" && self.pdf)
+                    || (mime_type.as_str() != "application/pdf" && self.text)
+            }
+            merry_core::MediaKind::Binary => false,
+        }
     }
 
     /// Parses modality labels (e.g. `["text", "image", "pdf"]`), returning `None`

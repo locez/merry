@@ -20,12 +20,13 @@ use super::provider_stream::{stream_model_with_retry_policy, wait_for_retrying_s
 use super::{DIAGNOSTIC_TOOL_CALL_RESULT_REQUIRED, RuntimeInner, diagnostic_from_text};
 
 use crate::{
-    CheckpointDecision,
+    CheckpointDecision, StoredMediaRef,
     events::{ActiveStepPermit, RuntimeJournalEventBatch, RuntimeRateUpdateSender},
+    media::{ingest_user_messages, resolve_step_media},
     model_config::ModelProviderConfig,
     step::StepInput,
 };
-use merry_llm::{GenerationConfig, ModelStreamContext};
+use merry_llm::{GenerationConfig, ModelFileStore, ModelStreamContext, ProviderErrorKind};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -180,24 +181,39 @@ pub(super) async fn run_provider_step(
         "runtime provider request inputs counted"
     );
 
-    let mut request = match compile_step_request_from_inputs(
-        &input,
-        provider_config.model(),
-        &request_inputs,
-        tool_specs.clone(),
-        generation_config.clone(),
-        &inner.models,
-        response_format.clone(),
-    ) {
-        Ok(request) => {
+    let ingested_user_messages =
+        match ingest_user_messages(inner, input.user_messages_for_history()).await {
+            Ok(msgs) => msgs,
+            Err(error) => {
+                let diagnostic = diagnostic_from_text("media_ingest", error.to_string());
+                trace_provider_step_failed(&diagnostic);
+                let _ = send_failed_event(inner, sender, token, diagnostic).await;
+                return;
+            }
+        };
+
+    let file_store = provider.file_store();
+    let req_ctx = StepReqCtx {
+        inner,
+        input: &input,
+        model: provider_config.model(),
+        ingested: &ingested_user_messages,
+        tool_specs: &tool_specs,
+        generation_config: &generation_config,
+        response_format: &response_format,
+        caps: provider.capabilities().media(),
+        file_store: file_store.as_ref(),
+        token,
+    };
+    let (mut request, mut used_provider_files) = match req_ctx.compile(&request_inputs).await {
+        Ok(res) => {
             tracing::debug!(
                 category = "model_request_compiled",
                 "runtime model request compiled"
             );
-            request
+            res
         }
-        Err(error) => {
-            let diagnostic = step_request_compile_diagnostic(&error);
+        Err(diagnostic) => {
             trace_provider_step_failed(&diagnostic);
             let _ = send_failed_event(inner, sender, token, diagnostic).await;
             return;
@@ -312,18 +328,9 @@ pub(super) async fn run_provider_step(
                     return;
                 }
             };
-            request = match compile_step_request_from_inputs(
-                &input,
-                provider_config.model(),
-                &request_inputs,
-                tool_specs.clone(),
-                generation_config.clone(),
-                &inner.models,
-                response_format.clone(),
-            ) {
-                Ok(request) => request,
-                Err(error) => {
-                    let diagnostic = step_request_compile_diagnostic(&error);
+            (request, used_provider_files) = match req_ctx.compile(&request_inputs).await {
+                Ok(res) => res,
+                Err(diagnostic) => {
                     trace_provider_step_failed(&diagnostic);
                     let _ = send_failed_event(inner, sender, token, diagnostic).await;
                     return;
@@ -441,10 +448,9 @@ pub(super) async fn run_provider_step(
             return;
         }
         let first_user_turn = session.user_message_count() == 0;
-        let recorded = input
-            .user_messages_for_history()
-            .iter()
-            .try_for_each(|message| session.record_user_message(turn_id, message));
+        let recorded = ingested_user_messages.iter().try_for_each(|(text, media)| {
+            session.record_user_message_stored(turn_id, text, media.clone())
+        });
         (first_user_turn, recorded)
     };
     if let Err(error) = user_record_result {
@@ -456,83 +462,127 @@ pub(super) async fn run_provider_step(
         super::session_topic::schedule(inner).await;
     }
 
-    let stream_context = ModelStreamContext::new(token.clone())
-        .with_session_id(inner.session_id.clone())
-        .with_prompt_cache_key(inner.models.prompt_cache_key.clone());
-    let (retry_event_sender, mut retry_event_receiver) = mpsc::channel(8);
-    trace_provider_request(
-        inner.session_id.as_str(),
-        provider.name().as_str(),
-        &request,
-        sent_continuation_count,
-        request_budget.as_ref().ok(),
-    );
-    tracing::debug!(
-        category = "provider_setup_start",
-        "runtime provider stream setup started"
-    );
-    let stream_result = wait_for_retrying_stream_setup(
-        inner,
-        sender,
-        token,
-        stream_model_with_retry_policy(
-            provider,
-            provider_config.retry_policy(),
-            request,
-            stream_context,
-            Some(retry_event_sender),
-        ),
-        &mut retry_event_receiver,
-    )
-    .await;
+    for attempt in 0..2 {
+        let allow_404_retry = attempt == 0 && !used_provider_files.is_empty();
+        let stream_context = ModelStreamContext::new(token.clone())
+            .with_session_id(inner.session_id.clone())
+            .with_prompt_cache_key(inner.models.prompt_cache_key.clone());
+        let (retry_event_sender, mut retry_event_receiver) = mpsc::channel(8);
+        trace_provider_request(
+            inner.session_id.as_str(),
+            provider.name().as_str(),
+            &request,
+            sent_continuation_count,
+            request_budget.as_ref().ok(),
+        );
+        let stream_result = wait_for_retrying_stream_setup(
+            inner,
+            sender,
+            token,
+            stream_model_with_retry_policy(
+                Arc::clone(&provider),
+                provider_config.retry_policy(),
+                request.clone(),
+                stream_context,
+                Some(retry_event_sender),
+            ),
+            &mut retry_event_receiver,
+        )
+        .await;
 
-    let stream_result = match stream_result {
-        Some(result) => result,
-        None => {
+        let Some(stream_result) = stream_result else {
             cancel_model_turn(inner, sender, turn_id).await;
             return;
-        }
-    };
+        };
 
-    let stream = match stream_result {
-        Ok(stream) => {
-            tracing::debug!(
-                category = "provider_setup_success",
-                "runtime provider stream setup succeeded"
-            );
-            stream
-        }
-        Err(error) => {
-            let error_kind = error.kind();
-            tracing::debug!(
-                category = "provider_setup_error",
-                error_kind = ?error_kind,
-                "runtime provider stream setup failed"
-            );
-            if is_cancelled_model_error(&error) {
-                cancel_model_turn(inner, sender, turn_id).await;
+        let retry_404 = match stream_result {
+            Ok(stream) => {
+                consume::consume_model_stream(
+                    inner,
+                    sender,
+                    rate_sender,
+                    token,
+                    consume::ModelStreamRun {
+                        stream,
+                        retry_event_receiver,
+                        turn_id,
+                        usage_context_snapshot: usage_context_snapshot.clone(),
+                        request_token_observation: request_token_observation.clone(),
+                        resolved_final_output: resolved_final_output.clone(),
+                        allow_file_not_found_retry: allow_404_retry,
+                    },
+                )
+                .await
+            }
+            Err(error) if allow_404_retry && error.kind() == ProviderErrorKind::FileNotFound => {
+                true
+            }
+            Err(error) => {
+                if is_cancelled_model_error(&error) {
+                    cancel_model_turn(inner, sender, turn_id).await;
+                    return;
+                }
+                let diagnostic = diagnostic_from_model_error(error);
+                fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
                 return;
             }
+        };
 
-            let diagnostic = diagnostic_from_model_error(error);
-            fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
+        if !retry_404 {
             return;
         }
-    };
+        for (scope, sha) in used_provider_files.drain(..) {
+            let _ = inner.media.file_cache.invalidate(&scope, &sha).await;
+        }
+        (request, used_provider_files) = match req_ctx.compile(&request_inputs).await {
+            Ok(res) => res,
+            Err(diagnostic) => {
+                fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
+                return;
+            }
+        };
+    }
+}
 
-    consume::consume_model_stream(
-        inner,
-        sender,
-        rate_sender,
-        token,
-        consume::ModelStreamRun {
-            stream,
-            retry_event_receiver,
-            turn_id,
-            usage_context_snapshot,
-            request_token_observation,
-            resolved_final_output,
-        },
-    )
-    .await;
+struct StepReqCtx<'a> {
+    inner: &'a RuntimeInner,
+    input: &'a StepInput,
+    model: &'a merry_llm::ModelName,
+    ingested: &'a [(String, Vec<StoredMediaRef>)],
+    tool_specs: &'a [merry_core::ToolSpec],
+    generation_config: &'a GenerationConfig,
+    response_format: &'a Option<merry_llm::ModelResponseFormat>,
+    caps: &'a merry_llm::MediaCapabilities,
+    file_store: Option<&'a Arc<dyn ModelFileStore>>,
+    token: &'a CancellationToken,
+}
+
+impl StepReqCtx<'_> {
+    async fn compile(
+        &self,
+        inputs: &super::provider_request::StepRequestInputs,
+    ) -> Result<(merry_llm::ModelRequest, Vec<(String, String)>), merry_core::ErrorInfo> {
+        let (resolved, used) = resolve_step_media(
+            self.inner,
+            &inputs.transcript,
+            self.ingested,
+            self.caps,
+            self.file_store,
+            self.token,
+        )
+        .await
+        .map_err(|e| diagnostic_from_text("media_resolve", e.to_string()))?;
+        let request = compile_step_request_from_inputs(
+            self.input,
+            self.model,
+            inputs,
+            self.tool_specs.to_vec(),
+            self.generation_config.clone(),
+            &self.inner.models,
+            self.response_format.clone(),
+            Some(&resolved),
+        )
+        .map_err(|e| step_request_compile_diagnostic(&e))?;
+        Ok((request, used))
+    }
 }

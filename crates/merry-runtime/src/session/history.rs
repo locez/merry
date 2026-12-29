@@ -1,8 +1,8 @@
 use crate::{
-    RuntimeError,
+    RuntimeError, StoredMediaRef,
     compaction::{CitationCompactionToolResult, CitationCompactionTurnItem, CompactionError},
     permission::PermissionReviewContextEntry,
-    token_estimate::{BYTES_PER_TOKEN, estimate_text_tokens},
+    token_estimate::{BYTES_PER_TOKEN, estimate_stored_media_tokens, estimate_text_tokens},
 };
 use merry_core::{PendingToolCall, ToolCallResult, ToolOutput, ToolOutputKind};
 use std::{borrow::Cow, collections::BTreeSet};
@@ -36,6 +36,7 @@ pub(super) struct CompactionHistoryItem<'a> {
 pub(super) enum CompactionHistoryItemKind<'a> {
     User {
         text: &'a str,
+        media: &'a [StoredMediaRef],
     },
     Assistant {
         text: &'a str,
@@ -45,6 +46,7 @@ pub(super) enum CompactionHistoryItemKind<'a> {
         result: &'a ToolCallResult,
         content: &'a ToolOutput,
         model_content: &'a ToolOutput,
+        media: &'a [StoredMediaRef],
         call_prompt_projection: ToolCallPromptProjection,
         prompt_projection: ToolResultPromptProjection,
     },
@@ -61,10 +63,10 @@ impl<'a> CompactionHistoryItem<'a> {
         matches!(self.kind, CompactionHistoryItemKind::ToolExchange { .. })
     }
 
-    pub(super) fn user(history_id: u64, text: &'a str) -> Self {
+    pub(super) fn user(history_id: u64, text: &'a str, media: &'a [StoredMediaRef]) -> Self {
         Self {
             history_id,
-            kind: CompactionHistoryItemKind::User { text },
+            kind: CompactionHistoryItemKind::User { text, media },
         }
     }
 
@@ -79,18 +81,18 @@ impl<'a> CompactionHistoryItem<'a> {
         history_id: u64,
         call: &'a PendingToolCall,
         result: &'a ToolCallResult,
-        content: &'a ToolOutput,
+        payload: &'a crate::session::transcript::ToolResultPayload,
         call_prompt_projection: ToolCallPromptProjection,
         prompt_projection: ToolResultPromptProjection,
-        model_content: Option<&'a ToolOutput>,
     ) -> Self {
         Self {
             history_id,
             kind: CompactionHistoryItemKind::ToolExchange {
                 call,
                 result,
-                content,
-                model_content: model_content.unwrap_or(content),
+                content: payload.full(),
+                model_content: payload.model().unwrap_or_else(|| payload.full()),
+                media: payload.media(),
                 call_prompt_projection,
                 prompt_projection,
             },
@@ -102,10 +104,10 @@ impl<'a> CompactionHistoryItem<'a> {
         ref_id: &str,
     ) -> Result<CitationCompactionTurnItem, RuntimeError> {
         let item = match &self.kind {
-            CompactionHistoryItemKind::User { text } => CitationCompactionTurnItem::user(
+            CompactionHistoryItemKind::User { text, media } => CitationCompactionTurnItem::user(
                 self.history_id,
                 ref_id.to_owned(),
-                (*text).to_owned(),
+                append_media_placeholders(text, media),
             ),
             CompactionHistoryItemKind::Assistant { text } => CitationCompactionTurnItem::assistant(
                 self.history_id,
@@ -116,6 +118,7 @@ impl<'a> CompactionHistoryItem<'a> {
                 call,
                 result,
                 model_content,
+                media,
                 prompt_projection,
                 ..
             } => {
@@ -124,17 +127,18 @@ impl<'a> CompactionHistoryItem<'a> {
                 let use_notice = *prompt_projection == ToolResultPromptProjection::Collapsed;
                 let (content_kind, content) =
                     compaction_tool_result_text(result, model_content, use_notice);
+                let body = if use_notice {
+                    content.into_owned()
+                } else {
+                    append_media_placeholders(&content, media)
+                };
                 CitationCompactionTurnItem::tool_exchange(
                     self.history_id,
                     ref_id.to_owned(),
                     call.id(),
                     call.name().as_str().to_owned(),
                     serde_json::Value::Object(call.arguments().as_object().clone()),
-                    CitationCompactionToolResult::new(
-                        result.status(),
-                        content_kind,
-                        content.into_owned(),
-                    ),
+                    CitationCompactionToolResult::new(result.status(), content_kind, body),
                 )
             }
         };
@@ -147,12 +151,15 @@ impl<'a> CompactionHistoryItem<'a> {
         archived_tool_call_ids: &BTreeSet<merry_core::ToolCallId>,
     ) -> Result<u64, RuntimeError> {
         match &self.kind {
-            CompactionHistoryItemKind::User { text }
-            | CompactionHistoryItemKind::Assistant { text } => Ok(estimate_text_tokens(text)),
+            CompactionHistoryItemKind::User { text, media } => {
+                Ok(estimate_text_tokens(text).saturating_add(estimate_stored_media_tokens(media)))
+            }
+            CompactionHistoryItemKind::Assistant { text } => Ok(estimate_text_tokens(text)),
             CompactionHistoryItemKind::ToolExchange {
                 call,
                 result,
                 model_content,
+                media,
                 call_prompt_projection,
                 prompt_projection,
                 ..
@@ -174,15 +181,19 @@ impl<'a> CompactionHistoryItem<'a> {
                             message: error.to_string(),
                         }
                     })?;
-                let (_, result_text) = compaction_tool_result_text(
-                    result,
-                    model_content,
-                    *prompt_projection == ToolResultPromptProjection::Collapsed
-                        || archived_tool_call_ids.contains(call.id()),
-                );
+                let collapsed = *prompt_projection == ToolResultPromptProjection::Collapsed
+                    || archived_tool_call_ids.contains(call.id());
+                let (_, result_text) =
+                    compaction_tool_result_text(result, model_content, collapsed);
+                let media_tokens = if collapsed {
+                    0
+                } else {
+                    estimate_stored_media_tokens(media)
+                };
                 Ok(estimate_text_tokens(call.name().as_str())
-                    + estimate_text_tokens(&arguments)
-                    + estimate_text_tokens(&result_text))
+                    .saturating_add(estimate_text_tokens(&arguments))
+                    .saturating_add(estimate_text_tokens(&result_text))
+                    .saturating_add(media_tokens))
             }
         }
     }
@@ -203,8 +214,11 @@ impl<'a> CompactionHistoryItem<'a> {
     /// value and re-plans when this estimate was too optimistic.
     pub(super) fn compaction_payload_token_estimate(&self) -> Result<u64, RuntimeError> {
         let (content_tokens, envelope_bytes) = match &self.kind {
-            CompactionHistoryItemKind::User { text }
-            | CompactionHistoryItemKind::Assistant { text } => (
+            CompactionHistoryItemKind::User { text, media } => (
+                estimate_text_tokens(&append_media_placeholders(text, media)),
+                COMPACTION_PAYLOAD_ITEM_ENVELOPE_BYTES,
+            ),
+            CompactionHistoryItemKind::Assistant { text } => (
                 estimate_text_tokens(text),
                 COMPACTION_PAYLOAD_ITEM_ENVELOPE_BYTES,
             ),
@@ -212,15 +226,17 @@ impl<'a> CompactionHistoryItem<'a> {
                 call,
                 result,
                 model_content,
+                media,
                 prompt_projection,
                 ..
             } => {
-                let result_text = compaction_tool_result_text(
-                    result,
-                    model_content,
-                    *prompt_projection == ToolResultPromptProjection::Collapsed,
-                )
-                .1;
+                let collapsed = *prompt_projection == ToolResultPromptProjection::Collapsed;
+                let result_text = compaction_tool_result_text(result, model_content, collapsed).1;
+                let result_body = if collapsed {
+                    result_text.into_owned()
+                } else {
+                    append_media_placeholders(&result_text, media)
+                };
                 let arguments =
                     serde_json::to_string(call.arguments().as_object()).map_err(|error| {
                         RuntimeError::from(CompactionError::PayloadSerialization {
@@ -230,7 +246,7 @@ impl<'a> CompactionHistoryItem<'a> {
                 (
                     estimate_text_tokens(call.name().as_str())
                         .saturating_add(estimate_text_tokens(&arguments))
-                        .saturating_add(estimate_text_tokens(&result_text)),
+                        .saturating_add(estimate_text_tokens(&result_body)),
                     COMPACTION_PAYLOAD_TOOL_ITEM_ENVELOPE_BYTES,
                 )
             }
@@ -275,7 +291,7 @@ pub(super) fn permission_review_context_entry(
     item: &CompactionHistoryItem<'_>,
 ) -> PermissionReviewContextEntry {
     match &item.kind {
-        CompactionHistoryItemKind::User { text } => PermissionReviewContextEntry::new(
+        CompactionHistoryItemKind::User { text, .. } => PermissionReviewContextEntry::new(
             "user",
             crate::compaction::bounded_excerpt(text, PERMISSION_REVIEW_ENTRY_MAX_BYTES),
         ),
@@ -339,6 +355,21 @@ fn compaction_tool_result_text<'a>(
         };
         (content_kind, Cow::Borrowed(content.as_str()))
     }
+}
+
+fn append_media_placeholders(text: &str, media: &[StoredMediaRef]) -> String {
+    if media.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    for m in media {
+        let s = &m.summary;
+        out.push_str(&format!(
+            "\n[attached media: {} ({}, {} bytes)]",
+            s.label, s.mime_type, s.byte_len
+        ));
+    }
+    out
 }
 
 fn tool_call_result_status_label(status: merry_core::ToolCallResultStatus) -> &'static str {

@@ -1,15 +1,15 @@
 //! Runtime session state and state-before-event helpers.
 
 use crate::{
-    SessionStore,
+    SessionStore, StoredMediaRef,
     context::{CompactedCheckpoint, ContextEntry, GlobalInstructions, ProjectRules, TaskAnchor},
     plan::PlanSessionState,
     skill::SkillCatalog,
     todo::TodoListState,
 };
-use merry_core::{PendingToolCall, SessionId, ToolCallId};
+use merry_core::{ArtifactId, MediaSummary, PendingToolCall, SessionId, ToolCallId};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
 };
 
@@ -28,10 +28,10 @@ mod usage;
 
 pub(crate) use self::checkpoint_window::PreparedCompactionInstall;
 pub(crate) use self::journal::{
-    JournalCursor, JournalImageFile, PreparedArchiveCommit, PrunedCompactionSegment,
+    JournalCursor, JournalMediaFile, PreparedArchiveCommit, PrunedCompactionSegment,
     civil_utc_from_epoch_secs, extract_search_snapshot, extract_session_preview,
     list_archived_segment_numbers, read_archived_segment_transcript, read_archived_tool_output,
-    run_post_commit_rotation_cleanup, upload_journal_images, write_pre_commit_archive_segment,
+    run_post_commit_rotation_cleanup, upload_journal_media, write_pre_commit_archive_segment,
 };
 pub use self::journal::{SessionPreview, SessionPreviewMessage, SessionPreviewRole};
 pub(crate) use self::{
@@ -132,6 +132,8 @@ pub(crate) struct SessionState {
     topic_task: Option<crate::runtime::TopicTask>,
     /// Durable subagent summaries persisted alongside the parent journal.
     persisted_subagents: Vec<crate::subagent::PersistedSubagentRecord>,
+    /// Session-scoped media artifact registry (`MediaHandle::ingest` + transcript refs).
+    media_artifacts: BTreeMap<ArtifactId, StoredMediaRef>,
     /// Backing store that `journal_cursor` is currently tracking incrementally.
     tracked_store: Option<TrackedStoreKey>,
     journal_cursor: journal::JournalCursor,
@@ -171,6 +173,7 @@ impl SessionState {
             topic: None,
             topic_task: None,
             persisted_subagents: Vec::new(),
+            media_artifacts: BTreeMap::new(),
             tracked_store: None,
             journal_cursor: journal::JournalCursor::default(),
         }
@@ -257,6 +260,47 @@ impl SessionState {
 
     pub(crate) const fn pruned_external_turns(&self) -> u32 {
         self.transcript.pruned_external_turns()
+    }
+
+    pub(crate) fn register_media_artifact(&mut self, media: StoredMediaRef) {
+        if let Some(id) = media.summary.artifact_id.clone() {
+            self.media_artifacts.insert(id, media);
+        }
+    }
+
+    fn transcript_media(&self) -> impl Iterator<Item = &StoredMediaRef> {
+        self.transcript.items().iter().flat_map(|item| match item {
+            TranscriptItem::UserMessage { media, .. } => media.as_slice(),
+            TranscriptItem::ToolResult { payload, .. } => payload.media(),
+            _ => &[],
+        })
+    }
+
+    pub(crate) fn find_media_artifact(&self, id: &ArtifactId) -> Option<StoredMediaRef> {
+        self.media_artifacts.get(id).cloned().or_else(|| {
+            self.transcript_media()
+                .find(|m| m.summary.artifact_id.as_ref() == Some(id))
+                .cloned()
+        })
+    }
+
+    pub(crate) fn list_media_summaries(&self) -> Vec<MediaSummary> {
+        let mut out: Vec<_> = self
+            .media_artifacts
+            .values()
+            .map(StoredMediaRef::summary)
+            .collect();
+        for m in self.transcript_media() {
+            if !m
+                .summary
+                .artifact_id
+                .as_ref()
+                .is_some_and(|id| self.media_artifacts.contains_key(id))
+            {
+                out.push(m.summary());
+            }
+        }
+        out
     }
 
     pub(crate) fn external_tool_catalog(&self) -> &merry_core::SessionToolCatalog {

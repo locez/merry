@@ -6,8 +6,8 @@ use crate::{
     decide_checkpoint,
     session::{SessionState, TranscriptItemSnapshot},
     step::{
-        DynamicContextSlots, StablePrefixParts, StepInput, StepModelRequestParts,
-        compile_step_model_request,
+        DynamicContextSlots, ResolvedStepMedia, StablePrefixParts, StepInput,
+        StepModelRequestParts, compile_step_model_request,
     },
     token_estimate::{
         ReasoningTokenAccounting, TokenEstimateScale, estimate_model_input_tokens,
@@ -177,6 +177,7 @@ pub(super) fn step_request_inputs_from_session(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compile_step_request_from_inputs(
     input: &StepInput,
     model: &ModelName,
@@ -185,6 +186,7 @@ pub(super) fn compile_step_request_from_inputs(
     generation_config: GenerationConfig,
     models: &super::state::ModelContextState,
     response_format: Option<merry_llm::ModelResponseFormat>,
+    resolved_media: Option<&ResolvedStepMedia>,
 ) -> Result<merry_llm::ModelRequest, StepRequestCompileError> {
     let compiled_context = ContextCompiler::new().compile(&inputs.snapshot)?;
     compile_step_model_request(StepModelRequestParts {
@@ -197,6 +199,7 @@ pub(super) fn compile_step_request_from_inputs(
         tool_specs,
         generation_config,
         response_format,
+        resolved_media,
     })
     .map_err(StepRequestCompileError::from)
 }
@@ -227,6 +230,7 @@ pub(super) fn estimate_compaction_fixed_dynamic_tokens(
         tool_specs: tool_specs.clone(),
         generation_config: generation_config.clone(),
         response_format: None,
+        resolved_media: None,
     })?;
     let archive_only_context = ContextCompiler::new().compile(&inputs.snapshot)?;
     let archive_only_request = compile_step_model_request(StepModelRequestParts {
@@ -238,6 +242,7 @@ pub(super) fn estimate_compaction_fixed_dynamic_tokens(
         tool_specs,
         generation_config,
         response_format: None,
+        resolved_media: None,
     })?;
 
     Ok(CompactionFixedDynamicTokens {

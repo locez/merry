@@ -2,8 +2,8 @@ use super::{
     SessionState,
     model_turns::{ModelTurnId, ModelTurnStatus, invalid_turn_transition},
 };
-use crate::{RuntimeError, UserImageInput, compaction::CompactionError};
-use merry_core::{PendingToolCall, ToolCallId, ToolCallResult, ToolOutput};
+use crate::{RuntimeError, StoredMediaRef, compaction::CompactionError};
+use merry_core::{ArtifactId, PendingToolCall, ToolCallId, ToolCallResult, ToolOutput};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -45,25 +45,28 @@ pub(super) fn collapsed_tool_result_notice_json(
     .to_string()
 }
 
-/// Shared dual-view tool output and optional normalized images owned by one transcript item.
+/// Shared dual-view tool output, lazy media refs, and artifact ids owned by one transcript item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolResultPayload {
     full: Arc<ToolOutput>,
     model: Option<Arc<ToolOutput>>,
-    images: Vec<UserImageInput>,
+    media: Vec<StoredMediaRef>,
+    artifacts: Vec<ArtifactId>,
 }
 
 impl ToolResultPayload {
     pub(crate) fn new(
         full: ToolOutput,
         model: Option<ToolOutput>,
-        images: Vec<UserImageInput>,
+        media: Vec<StoredMediaRef>,
+        artifacts: Vec<ArtifactId>,
     ) -> Self {
         let model = model.filter(|candidate| candidate != &full).map(Arc::new);
         Self {
             full: Arc::new(full),
             model,
-            images,
+            media,
+            artifacts,
         }
     }
 
@@ -83,8 +86,13 @@ impl ToolResultPayload {
     }
 
     #[must_use]
-    pub(crate) fn images(&self) -> &[UserImageInput] {
-        &self.images
+    pub(crate) fn media(&self) -> &[StoredMediaRef] {
+        &self.media
+    }
+
+    #[must_use]
+    pub(crate) fn artifacts(&self) -> &[ArtifactId] {
+        &self.artifacts
     }
 }
 
@@ -123,7 +131,7 @@ pub(crate) enum TranscriptItem {
         id: TranscriptItemId,
         model_turn_id: ModelTurnId,
         text: Arc<str>,
-        images: Vec<UserImageInput>,
+        media: Vec<StoredMediaRef>,
         origin: UserInputOrigin,
     },
     AssistantText {
@@ -180,7 +188,7 @@ impl TranscriptItem {
 pub(crate) enum TranscriptItemSnapshot {
     UserMessage {
         text: String,
-        images: Vec<UserImageInput>,
+        media: Vec<StoredMediaRef>,
         origin: UserInputOrigin,
     },
     AssistantText {
@@ -196,7 +204,7 @@ pub(crate) enum TranscriptItemSnapshot {
         call_id: ToolCallId,
         result: ToolCallResult,
         output: ToolOutput,
-        images: Vec<UserImageInput>,
+        media: Vec<StoredMediaRef>,
     },
 }
 
@@ -242,12 +250,12 @@ impl TranscriptItem {
         match self {
             Self::UserMessage {
                 text,
-                images,
+                media,
                 origin,
                 ..
             } => TranscriptItemSnapshot::UserMessage {
                 text: text.to_string(),
-                images: images.clone(),
+                media: media.clone(),
                 origin: *origin,
             },
             Self::AssistantText { text, .. } => TranscriptItemSnapshot::AssistantText {
@@ -266,7 +274,7 @@ impl TranscriptItem {
                 call_id: call_id.clone(),
                 result: result.clone(),
                 output: payload.full().clone(),
-                images: payload.images().to_vec(),
+                media: payload.media().to_vec(),
             },
         }
     }
@@ -372,14 +380,14 @@ impl Transcript {
         text: impl Into<Arc<str>>,
         origin: UserInputOrigin,
     ) -> Result<TranscriptItemId, RuntimeError> {
-        self.push_user_message_with_images(model_turn_id, text.into(), Vec::new(), origin)
+        self.push_user_message_with_media(model_turn_id, text.into(), Vec::new(), origin)
     }
 
-    pub(crate) fn push_user_message_with_images(
+    pub(crate) fn push_user_message_with_media(
         &mut self,
         model_turn_id: ModelTurnId,
         text: Arc<str>,
-        images: Vec<UserImageInput>,
+        media: Vec<StoredMediaRef>,
         origin: UserInputOrigin,
     ) -> Result<TranscriptItemId, RuntimeError> {
         self.ensure_model_turn_in_progress(model_turn_id)?;
@@ -388,7 +396,7 @@ impl Transcript {
             id,
             model_turn_id,
             text,
-            images,
+            media,
             origin,
         });
         Ok(id)
@@ -778,8 +786,8 @@ impl SessionState {
                             "hidden tool results are filtered before snapshot construction"
                         ),
                     };
-                    let images = if *prompt_projection == ToolResultPromptProjection::Full {
-                        payload.images().to_vec()
+                    let media = if *prompt_projection == ToolResultPromptProjection::Full {
+                        payload.media().to_vec()
                     } else {
                         Vec::new()
                     };
@@ -787,7 +795,7 @@ impl SessionState {
                         call_id: call_id.clone(),
                         result: result.clone(),
                         output,
-                        images,
+                        media,
                     }
                 }
                 other => other.to_full_snapshot(),

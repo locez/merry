@@ -31,10 +31,12 @@ pub struct ModelMessage {
 impl ModelMessage {
     /// Creates a validated model message.
     pub fn new(role: ModelMessageRole, content: ModelContent) -> Result<Self, ModelError> {
-        validate_text("ModelMessage content", content.as_text())?;
-        if role != ModelMessageRole::User && content.has_images() {
+        if !content.has_media() {
+            validate_text("ModelMessage content", content.as_text())?;
+        }
+        if role != ModelMessageRole::User && content.has_media() {
             return Err(ModelError::invalid_request(
-                "ModelMessage image content is allowed only for the user role",
+                "ModelMessage media content is allowed only for the user role",
             ));
         }
         Ok(Self { role, content })

@@ -5,38 +5,11 @@ use super::{
     TranscriptItemId, UserInputOrigin,
 };
 use crate::{
-    RuntimeError, UserImageInput,
+    RuntimeError, StoredMediaRef,
     session::model_turns::{ModelTurnId, ModelTurnStatus},
 };
-use merry_core::{PendingToolCall, ToolCallId, ToolCallResult, ToolOutput};
-use std::{collections::BTreeMap, sync::Arc};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PersistedUserImage {
-    pub(crate) label: String,
-    pub(crate) png_bytes: Arc<[u8]>,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-}
-
-impl From<&UserImageInput> for PersistedUserImage {
-    fn from(image: &UserImageInput) -> Self {
-        Self {
-            label: image.label().to_owned(),
-            png_bytes: image.shared_png_bytes(),
-            width: image.width(),
-            height: image.height(),
-        }
-    }
-}
-
-impl TryFrom<PersistedUserImage> for UserImageInput {
-    type Error = RuntimeError;
-
-    fn try_from(image: PersistedUserImage) -> Result<Self, Self::Error> {
-        Self::png(&image.label, image.png_bytes, image.width, image.height)
-    }
-}
+use merry_core::{ArtifactId, PendingToolCall, ToolCallId, ToolCallResult, ToolOutput};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PersistedTranscript {
@@ -56,7 +29,7 @@ pub(crate) enum PersistedTranscriptItem {
         id: u64,
         model_turn_id: ModelTurnId,
         text: String,
-        images: Vec<PersistedUserImage>,
+        media: Vec<StoredMediaRef>,
         origin: PersistedUserInputOrigin,
     },
     AssistantText {
@@ -82,7 +55,8 @@ pub(crate) enum PersistedTranscriptItem {
         result: ToolCallResult,
         full_output: ToolOutput,
         model_output: Option<ToolOutput>,
-        images: Vec<PersistedUserImage>,
+        media: Vec<StoredMediaRef>,
+        artifacts: Vec<ArtifactId>,
         prompt_projection: ToolResultPromptProjection,
     },
 }
@@ -118,13 +92,13 @@ impl From<&TranscriptItem> for PersistedTranscriptItem {
                 id,
                 model_turn_id,
                 text,
-                images,
+                media,
                 origin,
             } => Self::UserMessage {
                 id: id.as_u64(),
                 model_turn_id: *model_turn_id,
                 text: text.to_string(),
-                images: images.iter().map(PersistedUserImage::from).collect(),
+                media: media.clone(),
                 origin: (*origin).into(),
             },
             TranscriptItem::AssistantText {
@@ -170,11 +144,8 @@ impl From<&TranscriptItem> for PersistedTranscriptItem {
                 result: result.clone(),
                 full_output: payload.full().clone(),
                 model_output: payload.model().cloned(),
-                images: payload
-                    .images()
-                    .iter()
-                    .map(PersistedUserImage::from)
-                    .collect(),
+                media: payload.media().to_vec(),
+                artifacts: payload.artifacts().to_vec(),
                 prompt_projection: *prompt_projection,
             },
         }
@@ -190,16 +161,13 @@ impl TryFrom<PersistedTranscriptItem> for TranscriptItem {
                 id,
                 model_turn_id,
                 text,
-                images,
+                media,
                 origin,
             } => Self::UserMessage {
                 id: TranscriptItemId::new(id),
                 model_turn_id,
                 text: text.into(),
-                images: images
-                    .into_iter()
-                    .map(UserImageInput::try_from)
-                    .collect::<Result<Vec<_>, _>>()?,
+                media,
                 origin: origin.into(),
             },
             PersistedTranscriptItem::AssistantText {
@@ -238,21 +206,15 @@ impl TryFrom<PersistedTranscriptItem> for TranscriptItem {
                 result,
                 full_output,
                 model_output,
-                images,
+                media,
+                artifacts,
                 prompt_projection,
             } => Self::ToolResult {
                 id: TranscriptItemId::new(id),
                 model_turn_id,
                 call_id,
                 result,
-                payload: ToolResultPayload::new(
-                    full_output,
-                    model_output,
-                    images
-                        .into_iter()
-                        .map(UserImageInput::try_from)
-                        .collect::<Result<Vec<_>, _>>()?,
-                ),
+                payload: ToolResultPayload::new(full_output, model_output, media, artifacts),
                 prompt_projection,
             },
         })

@@ -5,6 +5,7 @@ pub mod capability;
 pub mod content;
 pub mod error;
 pub mod event;
+pub mod file_store;
 pub mod model_card;
 pub mod model_catalog;
 pub mod output_progress;
@@ -21,10 +22,13 @@ pub mod tool;
 pub mod usage;
 
 pub use auth::{AuthTokenError, BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh};
-pub use capability::ModelCapabilities;
-pub use content::{ModelContent, ModelContentPart, ModelImage};
+pub use capability::{MediaCapabilities, ModelCapabilities};
+pub use content::{ModelContent, ModelContentPart, ModelMedia, ModelMediaSource, sha256_hex};
 pub use error::{ModelError, ProviderErrorKind};
 pub use event::ModelEvent;
+pub use file_store::{
+    ModelFileStore, ProviderFileHandle, ProviderFileUploadRequest, ProviderFileUploadSource,
+};
 pub use merry_core::{HttpProxyPolicy, ProxyUrl, ProxyUrlError};
 pub use model_card::{
     ModelCard, ModelCost, ModelModalities, ModelStatus, ReasoningCapability, TokenCostMicros,

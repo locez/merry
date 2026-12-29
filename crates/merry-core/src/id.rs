@@ -183,6 +183,12 @@ macro_rules! define_id {
 }
 
 define_id!(
+    ArtifactId,
+    "ArtifactId",
+    MAX_IDENTIFIER_LEN,
+    validate_session_id
+);
+define_id!(
     SessionId,
     "SessionId",
     MAX_IDENTIFIER_LEN,
@@ -204,6 +210,14 @@ define_id!(ToolBindingName, "ToolBindingName", 1024);
 define_id!(ToolSourceFingerprint, "ToolSourceFingerprint");
 define_id!(ToolCallBatchId, "ToolCallBatchId");
 define_id!(ToolCallId, "ToolCallId", MAX_TOOL_CALL_ID_LEN);
+
+impl ArtifactId {
+    /// Generates a random filesystem-safe artifact id.
+    #[must_use]
+    pub fn random() -> Self {
+        Self(Uuid::new_v4().to_string())
+    }
+}
 
 impl SessionId {
     /// Maximum length in characters/bytes of a valid [`SessionId`].

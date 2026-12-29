@@ -3,17 +3,17 @@ use super::{
     TrackedStoreKey,
     checkpoint_window::ArchivedRefManifest,
     journal::{
-        JournalAppendInput, JournalCursor, JournalImageFile, PreparedJournalAppend,
-        PreparedJournalRotation, ReplayedJournal, collect_transcript_image_ids,
-        collect_unflushed_images_from_items, journal_file_has_header, prepare_journal_append,
-        prepare_journal_rotation, session_from_journal, upload_journal_images,
+        JournalAppendInput, JournalCursor, JournalMediaFile, PreparedJournalAppend,
+        PreparedJournalRotation, ReplayedJournal, collect_transcript_media_keys,
+        collect_unflushed_media_from_items, journal_file_has_header, prepare_journal_append,
+        prepare_journal_rotation, session_from_journal, upload_journal_media,
     },
     transcript::{
         ToolCallPromptProjection, ToolResultPromptProjection, Transcript, TranscriptItem,
     },
 };
 use crate::{
-    RuntimeError, SessionStore, SessionStoreError, UserMessageInput,
+    MediaBlobStore, RuntimeError, SessionStore, SessionStoreError,
     context::{CompactedCheckpoint, ContextCompiler, SessionContextSnapshot},
     plan::PlanSessionState,
     session_store::JOURNAL_FILE_NAME,
@@ -32,7 +32,7 @@ pub(crate) struct PersistableSessionBundle {
     pub(crate) session_id: SessionId,
     pub(crate) header_bytes: Vec<u8>,
     pub(crate) document_bytes: Vec<u8>,
-    pub(crate) images: Vec<JournalImageFile>,
+    pub(crate) media: Vec<JournalMediaFile>,
     pub(crate) cursor: JournalCursor,
     pub(crate) search_user_text: Option<String>,
     pub(crate) rotation: Option<PreparedJournalRotation>,
@@ -61,7 +61,7 @@ impl SessionState {
         let has_header = journal_destination_has_header(store, &self.session_id).await?;
         let cursor = self.cursor_for_destination(true, has_header);
         let bundle = self.persistable_bundle_with_cursor(&cursor)?;
-        let sync_err = write_session_bundle(store, &bundle).await?;
+        let sync_err = write_session_bundle(store, None, &bundle).await?;
         self.adopt_journal_cursor(bundle.cursor);
         if let Some(tracked) = TrackedStoreKey::from_ref(store) {
             self.set_tracked_store(tracked);
@@ -157,19 +157,19 @@ impl SessionState {
         }
     }
 
-    pub(crate) fn pending_images_for_compaction(
+    pub(crate) fn pending_media_for_compaction(
         &self,
         prepared: &PreparedCompactionInstall,
         retention: &crate::HistoryRetention,
-    ) -> Result<Vec<JournalImageFile>, SessionStoreError> {
+    ) -> Result<Vec<JournalMediaFile>, SessionStoreError> {
         self.validate_persistable_view(&self.view_with_compaction(prepared))?;
         let mut seen = self.journal_cursor.flushed_image_ids().clone();
         let mut pending = Vec::new();
-        collect_unflushed_images_from_items(prepared.transcript().items(), &mut seen, &mut pending);
+        collect_unflushed_media_from_items(prepared.transcript().items(), &mut seen, &mut pending);
         if let Some(pruned) = prepared.pruned_segment()
             && retention.archive_config().is_some()
         {
-            collect_unflushed_images_from_items(&pruned.pruned_items, &mut seen, &mut pending);
+            collect_unflushed_media_from_items(&pruned.pruned_items, &mut seen, &mut pending);
         }
         Ok(pending)
     }
@@ -202,7 +202,7 @@ impl SessionState {
         if rotation.is_some() {
             bundle
                 .cursor
-                .set_flushed_image_ids(collect_transcript_image_ids(prepared.transcript()));
+                .set_flushed_image_ids(collect_transcript_media_keys(prepared.transcript()));
         }
         bundle.rotation = rotation;
         Ok(bundle)
@@ -250,10 +250,11 @@ impl SessionState {
                     .contains(entry.as_summary().id())
             })
             .collect::<Vec<_>>();
+        let media_artifacts: Vec<_> = self.media_artifacts.values().cloned().collect();
         let PreparedJournalAppend {
             header_bytes,
             commit_bytes,
-            images,
+            media,
             cursor,
             search_user_text,
         } = prepare_journal_append(JournalAppendInput {
@@ -272,12 +273,13 @@ impl SessionState {
             context_entries: &persisted_context_entries,
             topic: self.topic.as_deref(),
             subagents: &self.persisted_subagents,
+            media_artifacts: &media_artifacts,
         })?;
         Ok(PersistableSessionBundle {
             session_id: self.session_id.clone(),
             header_bytes,
             document_bytes: commit_bytes,
-            images,
+            media,
             cursor,
             search_user_text,
             rotation: None,
@@ -333,10 +335,10 @@ impl SessionState {
 
         for item in transcript.items() {
             match item {
-                TranscriptItem::UserMessage { text, images, .. } => {
-                    UserMessageInput::new(text.as_ref(), images.clone()).map_err(|_| {
-                        invalid_document("stored user transcript message is invalid")
-                    })?;
+                TranscriptItem::UserMessage { text, media, .. } => {
+                    if text.trim().is_empty() && media.is_empty() {
+                        return Err(invalid_document("stored user transcript message is blank"));
+                    }
                 }
                 TranscriptItem::AssistantText { .. } => {}
                 TranscriptItem::AssistantReasoning { text, .. } => {
@@ -459,12 +461,13 @@ impl SessionState {
 /// `on_user_text_committed`, and returns `Ok(Some(err))` on `CommittedButNotSynced`.
 pub(crate) async fn write_session_bundle(
     store: &dyn SessionStore,
+    fallback_blobs: Option<&dyn MediaBlobStore>,
     bundle: &PersistableSessionBundle,
 ) -> Result<Option<SessionStoreError>, SessionStoreError> {
     if bundle.document_bytes.is_empty() {
         return Ok(None);
     }
-    upload_journal_images(store, &bundle.session_id, &bundle.images).await?;
+    upload_journal_media(store, fallback_blobs, &bundle.session_id, &bundle.media).await?;
     let sync_err = match store
         .append_journal(
             &bundle.session_id,

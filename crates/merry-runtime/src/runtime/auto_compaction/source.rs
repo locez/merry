@@ -36,6 +36,21 @@ pub(super) async fn manual_compaction_budget(
         .map_err(|error| RuntimeError::CompactionModelRequest {
             message: error.to_string(),
         })?;
+    let provider = config.provider();
+    let file_store = provider.file_store();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (resolved_media, _) = crate::media::resolve_step_media(
+        inner,
+        &inputs.transcript,
+        &[],
+        provider.capabilities().media(),
+        file_store.as_ref(),
+        &cancel,
+    )
+    .await
+    .map_err(|error| RuntimeError::CompactionModelRequest {
+        message: error.to_string(),
+    })?;
     let request = compile_step_request_from_inputs(
         &input,
         config.model(),
@@ -44,6 +59,7 @@ pub(super) async fn manual_compaction_budget(
         generation.clone(),
         &inner.models,
         None,
+        Some(&resolved_media),
     )
     .map_err(|error| RuntimeError::CompactionModelRequest {
         message: error.to_string(),

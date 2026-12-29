@@ -184,6 +184,8 @@ impl ModelRetryPolicy {
                 self.can_retry().then_some(RetryMode::Transient)
             }
             ProviderErrorKind::InvalidRequest
+            | ProviderErrorKind::PayloadTooLarge
+            | ProviderErrorKind::FileNotFound
             | ProviderErrorKind::Cancelled
             | ProviderErrorKind::Authentication
             | ProviderErrorKind::Protocol
@@ -753,6 +755,10 @@ impl ModelProvider for RetryingModelProvider {
 
     fn capabilities(&self) -> &ModelCapabilities {
         self.inner.capabilities()
+    }
+
+    fn file_store(&self) -> Option<Arc<dyn crate::ModelFileStore>> {
+        self.inner.file_store()
     }
 
     fn tier_spec(&self) -> Option<ProviderTierSpec> {

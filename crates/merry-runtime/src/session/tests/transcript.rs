@@ -3,21 +3,21 @@ use crate::session::transcript::{
     PersistedTranscript, ToolResultPayload, ToolResultPromptProjection,
 };
 use crate::session::{ModelTurnId, ModelTurnStatus, Transcript, TranscriptItem, UserInputOrigin};
-use crate::{UserImageInput, UserMessageInput};
+use crate::{UserMediaInput, UserMessageInput};
 use std::sync::Arc;
 
 fn image_message() -> UserMessageInput {
     UserMessageInput::new(
         "inspect [Image #1] and [Image #2]",
         vec![
-            UserImageInput::png(
+            UserMediaInput::png(
                 "[Image #1]",
                 Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 1]),
                 2,
                 3,
             )
             .expect("valid first image"),
-            UserImageInput::png(
+            UserMediaInput::png(
                 "[Image #2]",
                 Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 2]),
                 4,
@@ -179,20 +179,20 @@ fn session_user_message_records_ordered_normalized_images() {
         .record_user_message(turn_id, &message)
         .expect("image message should record");
 
-    let [TranscriptItem::UserMessage { text, images, .. }] = session.transcript.items() else {
+    let [TranscriptItem::UserMessage { text, media, .. }] = session.transcript.items() else {
         panic!("transcript should contain one image-bearing user message");
     };
     assert_eq!(text.as_ref(), message.text());
-    assert_eq!(images.as_slice(), message.images());
+    assert_eq!(media.len(), message.media().len());
 
     let snapshot = session.provider_transcript_snapshot();
-    let [crate::session::TranscriptItemSnapshot::UserMessage { text, images, .. }] =
+    let [crate::session::TranscriptItemSnapshot::UserMessage { text, media, .. }] =
         snapshot.as_slice()
     else {
         panic!("provider snapshot should contain one user message");
     };
     assert_eq!(text, message.text());
-    assert_eq!(images.as_slice(), message.images());
+    assert_eq!(media.len(), message.media().len());
 }
 
 #[test]
@@ -277,7 +277,12 @@ fn model_turn_grouping_keeps_full_batch_pairs_intact() {
         .push_tool_result(
             call_b.id().clone(),
             ToolCallResult::succeeded(call_b.id().clone()),
-            ToolResultPayload::new(ToolOutput::json(r#"{"b":true}"#), None, Vec::new()),
+            ToolResultPayload::new(
+                ToolOutput::json(r#"{"b":true}"#),
+                None,
+                Vec::new(),
+                Vec::new(),
+            ),
             ToolResultPromptProjection::Full,
         )
         .expect("second result records first");
@@ -285,7 +290,12 @@ fn model_turn_grouping_keeps_full_batch_pairs_intact() {
         .push_tool_result(
             call_a.id().clone(),
             ToolCallResult::succeeded(call_a.id().clone()),
-            ToolResultPayload::new(ToolOutput::json(r#"{"a":true}"#), None, Vec::new()),
+            ToolResultPayload::new(
+                ToolOutput::json(r#"{"a":true}"#),
+                None,
+                Vec::new(),
+                Vec::new(),
+            ),
             ToolResultPromptProjection::Full,
         )
         .expect("first result records second");
@@ -483,6 +493,7 @@ fn provider_transcript_projection_skips_blank_assistant_items_and_compiles() {
         tool_specs: Vec::new(),
         generation_config: GenerationConfig::default(),
         response_format: None,
+        resolved_media: None,
     })
     .expect("request compilation succeeds after skipping legacy blank assistant items");
 }

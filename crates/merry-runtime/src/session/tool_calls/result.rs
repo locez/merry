@@ -48,7 +48,7 @@ impl SessionState {
         transcript.push_tool_result(
             call_id.clone(),
             result,
-            ToolResultPayload::new(output, None, Vec::new()),
+            ToolResultPayload::new(output, None, Vec::new(), Vec::new()),
             ToolResultPromptProjection::Hidden,
         )?;
         self.transcript = transcript;
@@ -149,9 +149,16 @@ impl SessionState {
         call_id: &ToolCallId,
         output: ToolOutput,
     ) -> Result<(), RuntimeError> {
-        let payload = self.prepare_tool_result_payload(call_id, output.into())?;
-        self.transcript
-            .replace_tool_result_payload(call_id, payload)
+        self.validate_tool_output(call_id, &output)?;
+        let (media, artifacts) = self
+            .transcript
+            .tool_result_payload(call_id)
+            .map(|existing| (existing.media().to_vec(), existing.artifacts().to_vec()))
+            .unwrap_or_default();
+        self.transcript.replace_tool_result_payload(
+            call_id,
+            ToolResultPayload::new(output, None, media, artifacts),
+        )
     }
 
     pub(crate) fn submit_tool_execution_outcome(

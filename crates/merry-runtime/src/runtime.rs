@@ -231,6 +231,14 @@ impl Runtime {
         &self.inner.session_id
     }
 
+    /// Returns the scoped session media handle (`ingest`, `list`, `read_bytes`, `export`).
+    #[must_use]
+    pub fn media(&self) -> crate::MediaHandle {
+        crate::MediaHandle {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
     /// Returns the model-written session topic, waiting briefly for the
     /// first-turn side call when it is still running.
     pub async fn session_topic(&self) -> Option<String> {
@@ -297,7 +305,12 @@ impl Runtime {
             let bundle = session.persistable_bundle_with_cursor(&cursor)?;
             (bundle, tracked, adopt_destination)
         };
-        let sync_err = write_session_bundle(store.as_ref(), &bundle).await?;
+        let sync_err = write_session_bundle(
+            store.as_ref(),
+            Some(self.inner.media.blob_store.as_ref()),
+            &bundle,
+        )
+        .await?;
         if tracked {
             let mut session = self.inner.session.lock().await;
             if adopt_destination {
@@ -453,7 +466,12 @@ impl Runtime {
             session.persistable_bundle_if_resume_safe()?
         };
         if let Some(bundle) = prepared {
-            let sync_err = write_session_bundle(store.as_ref(), &bundle).await?;
+            let sync_err = write_session_bundle(
+                store.as_ref(),
+                Some(self.inner.media.blob_store.as_ref()),
+                &bundle,
+            )
+            .await?;
             self.inner
                 .session
                 .lock()

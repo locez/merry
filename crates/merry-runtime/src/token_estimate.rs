@@ -1,7 +1,9 @@
 //! Deterministic token estimates used by request budgeting and compaction planning.
 
+use crate::StoredMediaRef;
+use merry_core::{MediaKind, MimeType};
 use merry_llm::{
-    ModelCapabilities, ModelContent, ModelImage, ModelInputItem, ModelRequest, ModelResponseFormat,
+    ModelCapabilities, ModelContent, ModelInputItem, ModelMedia, ModelRequest, ModelResponseFormat,
 };
 
 mod calibration;
@@ -104,32 +106,82 @@ fn estimate_model_input_item_tokens(
                         .expect("tool arguments must serialize for budget estimation"),
                 )
         }
-        ModelInputItem::ToolResult(result) => estimate_images_tokens(
+        ModelInputItem::ToolResult(result) => estimate_media_tokens(
             estimate_text_tokens(result.content().as_str()),
-            result.images().iter(),
+            result.media().iter(),
         ),
     }
 }
 
 fn estimate_model_content_tokens(content: &ModelContent) -> u64 {
-    estimate_images_tokens(estimate_text_tokens(content.as_text()), content.images())
+    estimate_media_tokens(estimate_text_tokens(content.as_text()), content.media())
 }
 
-fn estimate_images_tokens<'a>(
-    base_tokens: u64,
-    images: impl Iterator<Item = &'a ModelImage>,
-) -> u64 {
-    images.fold(base_tokens, |estimated_tokens, image| {
-        let pixels = u64::from(image.width()) * u64::from(image.height());
-        estimated_tokens.saturating_add(pixels.div_ceil(750).max(85))
+pub(crate) fn estimate_stored_media_tokens(items: &[StoredMediaRef]) -> u64 {
+    items.iter().fold(0_u64, |acc, m| {
+        let s = &m.summary;
+        acc.saturating_add(estimate_one_media_tokens(
+            s.kind,
+            &s.mime_type,
+            s.byte_len,
+            s.width,
+            s.height,
+            s.duration_ms,
+            s.page_count,
+        ))
     })
+}
+
+fn estimate_media_tokens<'a>(base: u64, media: impl Iterator<Item = &'a ModelMedia>) -> u64 {
+    media.fold(base, |acc, m| {
+        acc.saturating_add(estimate_one_media_tokens(
+            m.kind,
+            &m.mime_type,
+            m.byte_len,
+            m.width,
+            m.height,
+            m.duration_ms,
+            m.page_count,
+        ))
+    })
+}
+
+fn estimate_one_media_tokens(
+    kind: MediaKind,
+    mime: &MimeType,
+    byte_len: u64,
+    width: Option<u32>,
+    height: Option<u32>,
+    duration_ms: Option<u64>,
+    page_count: Option<u32>,
+) -> u64 {
+    match kind {
+        MediaKind::Image => {
+            let px = u64::from(width.unwrap_or(1024)) * u64::from(height.unwrap_or(1024));
+            px.div_ceil(750).max(85)
+        }
+        MediaKind::Audio => duration_ms.map_or_else(
+            || byte_len.div_ceil(2_000).max(32),
+            |ms| ms.div_ceil(1_000).saturating_mul(32).max(32),
+        ),
+        MediaKind::Video => duration_ms.map_or_else(
+            || byte_len.div_ceil(4_000).max(258),
+            |ms| ms.div_ceil(1_000).saturating_mul(258).max(258),
+        ),
+        MediaKind::Document if mime.as_str() == "application/pdf" => page_count.map_or_else(
+            || byte_len.div_ceil(10_000).clamp(1, 200).saturating_mul(258),
+            |p| u64::from(p.max(1)).saturating_mul(258),
+        ),
+        MediaKind::Document => estimate_utf8_tokens(byte_len).max(64),
+        MediaKind::Binary => byte_len.div_ceil(1_024).max(64),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{ReasoningTokenAccounting, estimate_model_input_item_tokens, estimate_text_tokens};
     use merry_llm::{
-        ModelContent, ModelImage, ModelInputItem, ModelMessage, ModelMessageRole, ModelToolCallId,
+        ModelContent, ModelInputItem, ModelMedia, ModelMessage, ModelMessageRole, ModelToolCallId,
         ModelToolResult, ModelToolResultContent,
     };
     use std::sync::Arc;
@@ -137,11 +189,11 @@ mod tests {
     #[test]
     fn image_token_estimate_adds_each_image_to_the_text_projection() {
         let png = Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]);
-        let content = ModelContent::user_with_images(
+        let content = ModelContent::user_with_media(
             "inspect [Image #1] and [Image #2]",
             vec![
-                ModelImage::png("[Image #1]", Arc::clone(&png), 1, 1).expect("valid small image"),
-                ModelImage::png("[Image #2]", png, 1_000, 1_000).expect("valid large image"),
+                ModelMedia::png("[Image #1]", Arc::clone(&png), 1, 1).expect("valid small image"),
+                ModelMedia::png("[Image #2]", png, 1_000, 1_000).expect("valid large image"),
             ],
         )
         .expect("valid image content");
@@ -163,8 +215,8 @@ mod tests {
             ModelToolCallId::new("call-img").expect("valid call id"),
             ModelToolResultContent::text("assets/ui.png: png image").expect("valid text"),
         )
-        .with_images(vec![
-            ModelImage::png("assets/ui.png", png, 1_200, 800).expect("valid image"),
+        .with_media(vec![
+            ModelMedia::png("assets/ui.png", png, 1_200, 800).expect("valid image"),
         ]);
         let text_tokens = estimate_text_tokens(result.content().as_str());
         let item = ModelInputItem::ToolResult(result);

@@ -78,12 +78,15 @@ impl RequestTokenProfile {
 }
 
 fn request_has_images(request: &ModelRequest) -> bool {
-    request.input().iter().any(|item| {
-        matches!(item, ModelInputItem::Message(message) if message.content().images().next().is_some())
+    request.input().iter().any(|item| match item {
+        ModelInputItem::Message(message) => message.content().has_media(),
+        ModelInputItem::ToolResult(result) => !result.media().is_empty(),
+        ModelInputItem::Reasoning(_) | ModelInputItem::ToolCall(_) => false,
     })
 }
 
 /// Captured after compaction and before sending, so usage cannot match a stale estimate.
+#[derive(Clone)]
 pub(crate) struct RequestTokenObservation {
     profile: RequestTokenProfile,
     base_input_tokens: u64,

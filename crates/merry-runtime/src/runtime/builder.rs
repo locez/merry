@@ -98,6 +98,9 @@ pub struct RuntimeBuilder {
     memory_maintenance: bool,
     hook_handler: Option<Arc<dyn crate::RuntimeHookHandler>>,
     bridge_hook_subscriptions: crate::HookSubscriptions,
+    media_blob_store: Option<Arc<dyn crate::MediaBlobStore>>,
+    media_processor: Option<Arc<dyn crate::MediaProcessor>>,
+    provider_file_cache: Option<Arc<dyn crate::ProviderFileCache>>,
 }
 
 impl RuntimeBuilder {
@@ -165,6 +168,9 @@ impl RuntimeBuilder {
             memory_maintenance: false,
             hook_handler: None,
             bridge_hook_subscriptions: crate::HookSubscriptions::none(),
+            media_blob_store: None,
+            media_processor: None,
+            provider_file_cache: None,
         }
     }
 
@@ -955,6 +961,27 @@ impl RuntimeBuilder {
     pub fn durable_memory(mut self, memory: Arc<crate::DurableMemory>, maintain: bool) -> Self {
         self.durable_memory = Some(memory);
         self.memory_maintenance = maintain;
+        self
+    }
+
+    /// Configures a custom content-addressed [`crate::MediaBlobStore`].
+    #[must_use]
+    pub fn media_blob_store(mut self, store: Arc<dyn crate::MediaBlobStore>) -> Self {
+        self.media_blob_store = Some(store);
+        self
+    }
+
+    /// Configures a custom [`crate::MediaProcessor`] for ingest validation and model adaptation.
+    #[must_use]
+    pub fn media_processor(mut self, processor: Arc<dyn crate::MediaProcessor>) -> Self {
+        self.media_processor = Some(processor);
+        self
+    }
+
+    /// Configures a custom [`crate::ProviderFileCache`] for upload-once provider file handles.
+    #[must_use]
+    pub fn provider_file_cache(mut self, cache: Arc<dyn crate::ProviderFileCache>) -> Self {
+        self.provider_file_cache = Some(cache);
         self
     }
 }

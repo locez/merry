@@ -6,8 +6,8 @@ use crate::{
     compaction::{ArchiveOnlyCompactionInput, CompactionOutcome},
     events::ActiveStepPermit,
     session::{
-        JournalImageFile, PreparedArchiveCommit, PreparedCompactionInstall, SessionState,
-        run_post_commit_rotation_cleanup, upload_journal_images, write_pre_commit_archive_segment,
+        JournalMediaFile, PreparedArchiveCommit, PreparedCompactionInstall, SessionState,
+        run_post_commit_rotation_cleanup, upload_journal_media, write_pre_commit_archive_segment,
     },
 };
 use std::{collections::BTreeSet, sync::Arc};
@@ -93,8 +93,8 @@ async fn install_compaction_transaction(
         return Ok(session.commit_prepared_compaction_install(prepared));
     };
 
-    let pending_images =
-        session.pending_images_for_compaction(&prepared, &inner.persistence.history_retention)?;
+    let pending_media =
+        session.pending_media_for_compaction(&prepared, &inner.persistence.history_retention)?;
     drop(session);
 
     let token = token.clone();
@@ -105,7 +105,7 @@ async fn install_compaction_transaction(
             inner,
             store,
             prepared,
-            pending_images,
+            pending_media,
             token,
             active_permit,
         )
@@ -138,7 +138,7 @@ async fn commit_compaction_transaction(
     inner: Arc<RuntimeInner>,
     store: Arc<dyn SessionStore>,
     prepared: PreparedCompactionInstall,
-    pending_images: Vec<JournalImageFile>,
+    pending_media: Vec<JournalMediaFile>,
     token: CancellationToken,
     _active_permit: ActiveStepPermit,
 ) -> Result<Option<CompactionOutcome>, RuntimeError> {
@@ -146,11 +146,16 @@ async fn commit_compaction_transaction(
         return Err(compaction_cancelled_before_install());
     }
 
-    // Upload new content-addressed images outside `session` and `write_lock`.
-    let mut uploaded_image_ids = BTreeSet::new();
-    if !pending_images.is_empty() {
-        upload_journal_images(store.as_ref(), &inner.session_id, &pending_images).await?;
-        uploaded_image_ids.extend(pending_images.into_iter().map(|image| image.id));
+    let mut uploaded_media_keys = BTreeSet::new();
+    if !pending_media.is_empty() {
+        upload_journal_media(
+            store.as_ref(),
+            Some(inner.media.blob_store.as_ref()),
+            &inner.session_id,
+            &pending_media,
+        )
+        .await?;
+        uploaded_media_keys.extend(pending_media.into_iter().map(|m| m.key.as_str().to_owned()));
     }
 
     #[cfg(test)]
@@ -166,7 +171,7 @@ async fn commit_compaction_transaction(
         let bundle = session.persistable_bundle_with_compaction(
             &prepared,
             &inner.persistence.history_retention,
-            &uploaded_image_ids,
+            &uploaded_media_keys,
         )?;
         let rotated = bundle.rotation.is_some();
         (bundle, rotated)

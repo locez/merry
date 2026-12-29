@@ -2,7 +2,7 @@
 
 use super::{
     append::{JournalCursor, cursor_after_load},
-    images::load_images,
+    media::replay_media_refs,
     wire::{
         CURRENT_SESSION_JOURNAL_FORMAT_VERSION, FieldPatch, JournalContextEntry, JournalItem,
         JournalRecord, JournalTaskAnchor, JournalUserInputOrigin, complete_journal_lines,
@@ -10,7 +10,7 @@ use super::{
     },
 };
 use crate::{
-    ContextEntry, ContextSummary, SessionStore, SessionStoreError, TaskAnchor,
+    ContextEntry, ContextSummary, SessionStore, SessionStoreError, StoredMediaRef, TaskAnchor,
     plan::{PersistedPlanModeState, PlanSessionState},
     session::{
         ModelTurnId, ModelTurnStatus, PromptHistoryProjection, SessionState,
@@ -28,9 +28,8 @@ use merry_core::{
     SessionId, SessionToolCatalog, SessionUsage, TodoItem, ToolCallResult, ToolOutput,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::Arc,
 };
 
 pub(crate) struct ReplayedJournal {
@@ -66,6 +65,7 @@ struct ReplayedSideState {
     subagents: Vec<crate::subagent::PersistedSubagentRecord>,
     pruned_through: Option<ModelTurnId>,
     pruned_external_turns: u32,
+    media_artifacts: Vec<StoredMediaRef>,
 }
 
 impl ReplayedSideState {
@@ -128,6 +128,9 @@ impl ReplayedSideState {
         if let Some(pruned_external_turns) = delta.pruned_external_turns {
             self.pruned_external_turns = self.pruned_external_turns.max(pruned_external_turns);
         }
+        if let Some(media_artifacts) = delta.media_artifacts {
+            self.media_artifacts = media_artifacts;
+        }
         Ok(())
     }
 }
@@ -181,7 +184,6 @@ async fn session_from_journal_inner(
     let mut compactions = Vec::new();
     let mut state = ReplayedSideState::default();
     let mut saw_commit = false;
-    let mut image_cache = HashMap::<String, Arc<[u8]>>::new();
 
     for record in records.into_iter().skip(1) {
         let JournalRecord::Commit {
@@ -197,9 +199,7 @@ async fn session_from_journal_inner(
             if !seen_item_ids.insert(item.id()) {
                 continue;
             }
-            transcript_items.push(
-                transcript_item_from_journal(item, store, session_id, &mut image_cache).await?,
-            );
+            transcript_items.push(transcript_item_from_journal(item)?);
         }
         if let Some(compaction) = compaction {
             compactions.push(compaction);
@@ -326,9 +326,15 @@ async fn session_from_journal_inner(
         topic: state.topic,
         topic_task: None,
         persisted_subagents: state.subagents,
+        media_artifacts: state
+            .media_artifacts
+            .into_iter()
+            .filter_map(|m| m.summary.artifact_id.clone().map(|id| (id, m)))
+            .collect(),
         tracked_store: None,
         journal_cursor: JournalCursor::default(),
     };
+    let _ = store;
     if let Some(anchor) = state.task_anchor {
         session.set_task_anchor(
             TaskAnchor::new(anchor.objective)
@@ -496,11 +502,13 @@ pub(crate) fn extract_session_preview(
                 JournalItem::UserMessage {
                     text,
                     images,
+                    media,
                     origin: JournalUserInputOrigin::ExternalUser,
                     ..
                 } => {
                     turn_count += 1;
-                    let excerpt = compact_preview_excerpt(&text, !images.is_empty());
+                    let excerpt =
+                        compact_preview_excerpt(&text, !images.is_empty() || !media.is_empty());
                     if !excerpt.is_empty() {
                         messages.push(SessionPreviewMessage {
                             role: SessionPreviewRole::User,
@@ -575,14 +583,13 @@ fn compact_preview_excerpt(text: &str, has_images: bool) -> String {
 /// for on-demand scrollback paging in UI or SDK callers.
 pub(super) async fn transcript_items_from_segment_journal(
     bytes: &[u8],
-    store: &dyn SessionStore,
-    session_id: &SessionId,
+    _store: &dyn SessionStore,
+    _session_id: &SessionId,
 ) -> Result<Vec<TranscriptItem>, SessionStoreError> {
     let (complete_bytes, _) = complete_journal_prefix(bytes);
     let records = parse_journal_records(complete_bytes)?;
     let mut seen_item_ids = BTreeSet::new();
     let mut transcript_items = Vec::new();
-    let mut image_cache = HashMap::<String, Arc<[u8]>>::new();
     for record in records {
         let JournalRecord::Commit { items, .. } = record else {
             continue;
@@ -591,9 +598,7 @@ pub(super) async fn transcript_items_from_segment_journal(
             if !seen_item_ids.insert(item.id()) {
                 continue;
             }
-            transcript_items.push(
-                transcript_item_from_journal(item, store, session_id, &mut image_cache).await?,
-            );
+            transcript_items.push(transcript_item_from_journal(item)?);
         }
     }
     mark_hidden_tool_calls(&mut transcript_items);
@@ -636,24 +641,20 @@ fn parse_journal_records(complete_bytes: &[u8]) -> Result<Vec<JournalRecord>, Se
     Ok(records)
 }
 
-async fn transcript_item_from_journal(
-    item: JournalItem,
-    store: &dyn SessionStore,
-    session_id: &SessionId,
-    image_cache: &mut HashMap<String, Arc<[u8]>>,
-) -> Result<TranscriptItem, SessionStoreError> {
+fn transcript_item_from_journal(item: JournalItem) -> Result<TranscriptItem, SessionStoreError> {
     Ok(match item {
         JournalItem::UserMessage {
             id,
             model_turn_id,
             text,
             images,
+            media,
             origin,
         } => TranscriptItem::UserMessage {
             id: TranscriptItemId::new(id),
             model_turn_id,
             text: text.into(),
-            images: load_images(&images, store, session_id, image_cache).await?,
+            media: replay_media_refs(images, media)?,
             origin: origin.into(),
         },
         JournalItem::AssistantText {
@@ -693,6 +694,8 @@ async fn transcript_item_from_journal(
             full_output,
             model_output,
             images,
+            media,
+            artifacts,
             final_output,
         } => {
             let result = ToolCallResult::new(call_id.clone(), status, diagnostic)
@@ -709,7 +712,8 @@ async fn transcript_item_from_journal(
                 payload: ToolResultPayload::new(
                     full_output,
                     model_output,
-                    load_images(&images, store, session_id, image_cache).await?,
+                    replay_media_refs(images, media)?,
+                    artifacts,
                 ),
                 prompt_projection: if final_output {
                     ToolResultPromptProjection::Hidden

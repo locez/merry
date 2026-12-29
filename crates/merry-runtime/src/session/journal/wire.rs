@@ -5,10 +5,11 @@
 
 use super::super::{ModelTurnId, ModelTurnStatus, transcript::UserInputOrigin};
 use crate::{
-    SessionStoreError, plan::PersistedPlanModeState, token_estimate::RequestTokenCalibration,
+    SessionStoreError, StoredMediaRef, plan::PersistedPlanModeState,
+    token_estimate::RequestTokenCalibration,
 };
 use merry_core::{
-    ErrorInfo, PendingToolCall, SessionId, SessionUsage, TodoItem, ToolCallId,
+    ArtifactId, ErrorInfo, PendingToolCall, SessionId, SessionUsage, TodoItem, ToolCallId,
     ToolCallResultStatus, ToolOutput,
 };
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,8 @@ pub(super) enum JournalItem {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<JournalImageRef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<StoredMediaRef>,
         origin: JournalUserInputOrigin,
     },
     AssistantText {
@@ -114,6 +117,10 @@ pub(super) enum JournalItem {
         model_output: Option<ToolOutput>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<JournalImageRef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<StoredMediaRef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        artifacts: Vec<ArtifactId>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         final_output: bool,
     },
@@ -213,6 +220,8 @@ pub(super) struct JournalStateDelta {
     pub(super) pruned_through: Option<ModelTurnId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pruned_external_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) media_artifacts: Option<Vec<StoredMediaRef>>,
 }
 
 impl JournalStateDelta {
@@ -232,6 +241,7 @@ impl JournalStateDelta {
             && self.subagents.is_none()
             && self.pruned_through.is_none()
             && self.pruned_external_turns.is_none()
+            && self.media_artifacts.is_none()
     }
 }
 
@@ -269,31 +279,42 @@ pub(super) fn complete_journal_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]
     complete.split(|byte| *byte == b'\n')
 }
 
-/// Collects all content-addressed image ids referenced by any commit line in `bytes`.
-pub(super) fn collect_journal_image_ids(bytes: &[u8]) -> std::collections::BTreeSet<String> {
-    let mut ids = std::collections::BTreeSet::new();
+/// Collects all content-addressed media blob keys (`media/...` and legacy `images/...`) referenced in `bytes`.
+pub(super) fn collect_journal_media_keys(bytes: &[u8]) -> std::collections::BTreeSet<String> {
+    let mut keys = std::collections::BTreeSet::new();
     for line in complete_journal_lines(bytes) {
         if line.is_empty() {
             continue;
         }
-        let Ok(JournalRecord::Commit { items, .. }) = serde_json::from_slice::<JournalRecord>(line)
+        let Ok(JournalRecord::Commit { items, state, .. }) =
+            serde_json::from_slice::<JournalRecord>(line)
         else {
             continue;
         };
+        if let Some(artifacts) = state.media_artifacts {
+            for a in artifacts {
+                if let Some(k) = a.blob_key {
+                    keys.insert(k);
+                }
+            }
+        }
         for item in items {
-            let images = match item {
-                JournalItem::UserMessage { images, .. }
-                | JournalItem::ToolResult { images, .. } => images,
-                JournalItem::AssistantText { .. }
-                | JournalItem::AssistantReasoning { .. }
-                | JournalItem::ToolCall { .. } => continue,
+            let (images, media) = match item {
+                JournalItem::UserMessage { images, media, .. }
+                | JournalItem::ToolResult { images, media, .. } => (images, media),
+                _ => continue,
             };
             for image in images {
-                ids.insert(image.id);
+                keys.insert(format!("images/{}.png", image.id));
+            }
+            for m in media {
+                if let Some(k) = m.blob_key {
+                    keys.insert(k);
+                }
             }
         }
     }
-    ids
+    keys
 }
 
 /// Scans a journal byte buffer for a recorded tool result matching `call_id`.

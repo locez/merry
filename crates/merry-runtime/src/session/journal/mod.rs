@@ -7,24 +7,24 @@
 
 mod append;
 mod archive;
-mod images;
 mod markdown_archive;
+mod media;
 mod replay;
 mod wire;
 
 use super::SessionState;
 
 pub(crate) use self::append::{
-    JournalAppendInput, JournalCursor, PreparedJournalAppend, collect_transcript_image_ids,
-    collect_unflushed_images_from_items, prepare_journal_append,
+    JournalAppendInput, JournalCursor, PreparedJournalAppend, collect_transcript_media_keys,
+    collect_unflushed_media_from_items, prepare_journal_append,
 };
 pub(crate) use self::archive::{
     PreparedArchiveCommit, PreparedJournalRotation, PrunedCompactionSegment,
     list_archived_segment_numbers, prepare_journal_rotation, read_archived_segment_transcript,
     read_archived_tool_output, run_post_commit_rotation_cleanup, write_pre_commit_archive_segment,
 };
-pub(crate) use self::images::{JournalImageFile, upload_journal_images};
 pub(crate) use self::markdown_archive::civil_utc_from_epoch_secs;
+pub(crate) use self::media::{JournalMediaFile, upload_journal_media};
 pub(crate) use self::replay::{
     ReplayedJournal, extract_search_snapshot, extract_session_preview, journal_file_has_header,
     session_from_journal,

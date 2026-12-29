@@ -49,7 +49,7 @@ fn compaction_install_advances_prompt_boundary_without_deleting_full_transcript(
         session.provider_transcript_snapshot(),
         vec![crate::session::TranscriptItemSnapshot::UserMessage {
             text: "retained user".to_owned(),
-            images: Vec::new(),
+            media: Vec::new(),
             origin: crate::session::UserInputOrigin::ExternalUser,
         }]
     );
@@ -97,7 +97,7 @@ fn compaction_install_advances_boundary_through_trailing_empty_aborted_turn() {
         session.provider_transcript_snapshot(),
         vec![crate::session::TranscriptItemSnapshot::UserMessage {
             text: "retained after empty turn".to_owned(),
-            images: Vec::new(),
+            media: Vec::new(),
             origin: crate::session::UserInputOrigin::ExternalUser,
         }]
     );
@@ -208,7 +208,7 @@ fn installing_valid_checkpoint_hides_only_covered_history_from_provider() {
         session.provider_transcript_snapshot(),
         vec![crate::session::TranscriptItemSnapshot::UserMessage {
             text: "tail user".to_owned(),
-            images: Vec::new(),
+            media: Vec::new(),
             origin: crate::session::UserInputOrigin::ExternalUser,
         }]
     );

@@ -206,7 +206,7 @@ fn collapsed_notice_reaches_the_compaction_payload_instead_of_the_full_body() {
         session.provider_transcript_snapshot(),
         vec![crate::session::TranscriptItemSnapshot::UserMessage {
             text: "retained collapsed notice tail".to_owned(),
-            images: Vec::new(),
+            media: Vec::new(),
             origin: crate::session::UserInputOrigin::ExternalUser,
         }]
     );
@@ -286,7 +286,7 @@ fn compaction_accepts_resolved_multi_tool_batches() {
         session.provider_transcript_snapshot(),
         vec![crate::session::TranscriptItemSnapshot::UserMessage {
             text: "retained raw tail".to_owned(),
-            images: Vec::new(),
+            media: Vec::new(),
             origin: crate::session::UserInputOrigin::ExternalUser,
         }]
     );
@@ -471,7 +471,7 @@ async fn installing_compaction_preserves_hidden_final_output_in_full_and_stored_
         loaded.provider_transcript_snapshot(),
         vec![crate::session::TranscriptItemSnapshot::UserMessage {
             text: "retained visible tail".to_owned(),
-            images: Vec::new(),
+            media: Vec::new(),
             origin: crate::session::UserInputOrigin::ExternalUser,
         }]
     );

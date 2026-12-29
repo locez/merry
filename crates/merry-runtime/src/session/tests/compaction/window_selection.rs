@@ -123,14 +123,19 @@ fn compaction_structure_errors_map_to_stale_window() {
         model_turn_id,
         call_id: call.id().clone(),
         result: result.clone(),
-        payload: ToolResultPayload::new(ToolOutput::text("invalid-structure"), None, Vec::new()),
+        payload: ToolResultPayload::new(
+            ToolOutput::text("invalid-structure"),
+            None,
+            Vec::new(),
+            Vec::new(),
+        ),
         prompt_projection: ToolResultPromptProjection::Full,
     };
     let user_item = |id, model_turn_id, text: &str| TranscriptItem::UserMessage {
         id: TranscriptItemId::new(id),
         model_turn_id,
         text: Arc::<str>::from(text),
-        images: Vec::new(),
+        media: Vec::new(),
         origin: crate::session::UserInputOrigin::ExternalUser,
     };
 

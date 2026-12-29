@@ -30,11 +30,18 @@ pub enum SessionTranscriptItem {
 impl From<TranscriptItemSnapshot> for SessionTranscriptItem {
     fn from(value: TranscriptItemSnapshot) -> Self {
         match value {
-            TranscriptItemSnapshot::UserMessage { text, images, .. } => Self::UserMessage {
+            TranscriptItemSnapshot::UserMessage { text, media, .. } => Self::UserMessage {
                 text,
-                images: images
+                images: media
                     .into_iter()
-                    .map(|image| ImageSummary::new(image.label(), image.width(), image.height()))
+                    .filter(|m| m.summary.kind == merry_core::MediaKind::Image)
+                    .map(|m| {
+                        ImageSummary::new(
+                            m.summary.label,
+                            m.summary.width.unwrap_or(0),
+                            m.summary.height.unwrap_or(0),
+                        )
+                    })
                     .collect(),
             },
             TranscriptItemSnapshot::AssistantText { text } => Self::AssistantText { text },

@@ -136,15 +136,15 @@ impl PreparedSegmentMarkdown {
         for item in pruned_items {
             let turn_id = item.model_turn_id().as_u64();
             match item {
-                TranscriptItem::UserMessage { text, images, .. } => {
+                TranscriptItem::UserMessage { text, media, .. } => {
                     stats.user_messages += 1;
                     keyword_sources.push_str(text);
                     keyword_sources.push('\n');
                     let _ = writeln!(body, "### Turn {turn_id} — User\n");
                     body.push_str(text.trim());
                     body.push('\n');
-                    if !images.is_empty() {
-                        let _ = writeln!(body, "\n_({} attached image(s))_", images.len());
+                    if !media.is_empty() {
+                        let _ = writeln!(body, "\n_({} attached image(s))_", media.len());
                     }
                     body.push('\n');
                 }

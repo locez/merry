@@ -1,7 +1,7 @@
 //! Deterministic model provider utilities for tests.
 
 use crate::{
-    ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelProvider,
+    ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelFileStore, ModelProvider,
     ModelProviderFuture, ModelRequest, ModelStreamContext, ProviderErrorKind,
 };
 use futures_core::Stream;
@@ -18,6 +18,7 @@ use std::{
 pub struct FakeModelProvider {
     name: ProviderName,
     capabilities: ModelCapabilities,
+    file_store: Option<Arc<dyn ModelFileStore>>,
     script: FakeProviderScript,
     recorded_requests: Arc<Mutex<Vec<ModelRequest>>>,
 }
@@ -82,9 +83,17 @@ impl FakeModelProvider {
         Self {
             name: ProviderName::new("fake-model-provider").expect("static provider name is valid"),
             capabilities,
+            file_store: None,
             script,
             recorded_requests: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Attaches a mock [`ModelFileStore`] to this fake provider.
+    #[must_use]
+    pub fn with_file_store(mut self, store: Arc<dyn ModelFileStore>) -> Self {
+        self.file_store = Some(store);
+        self
     }
 
     /// Returns the requests recorded after non-cancelled setup.
@@ -121,6 +130,10 @@ impl ModelProvider for FakeModelProvider {
 
     fn capabilities(&self) -> &ModelCapabilities {
         &self.capabilities
+    }
+
+    fn file_store(&self) -> Option<Arc<dyn ModelFileStore>> {
+        self.file_store.clone()
     }
 
     fn stream_model<'a>(

@@ -4,21 +4,32 @@ use crate::{
     EphemeralContextScope, EphemeralTurnContext, PromptBlock, RuntimeError,
     prompt::merge_prompt_blocks,
 };
-use merry_llm::{ModelContent, ModelImage};
-use std::{borrow::Cow, sync::Arc};
+use merry_core::{
+    ArtifactId, MediaKind, MimeType,
+    media::{probe_image_dimensions, validate_media_magic_bytes, validate_remote_http_url},
+};
+use merry_llm::{ModelContent, ModelMedia};
+use std::{borrow::Cow, path::PathBuf, sync::Arc};
 
-const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-
-/// Maximum number of images accepted in one user message.
+/// Maximum number of media attachments accepted in one user message.
 pub const MAX_USER_IMAGES: usize = 20;
 /// Maximum encoded PNG size accepted for one image.
 pub const MAX_USER_IMAGE_PNG_BYTES: usize = 10 * 1024 * 1024;
-/// Maximum combined encoded PNG size accepted for one user message.
+/// Maximum combined inline media size accepted for one user message.
 pub const MAX_USER_IMAGE_TOTAL_PNG_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum width or height accepted for one image.
 pub const MAX_USER_IMAGE_DIMENSION: u32 = 8_000;
 /// Maximum decoded pixel count accepted for one image.
 pub const MAX_USER_IMAGE_PIXELS: u64 = 32_000_000;
+
+/// Source for one user- or tool-supplied multimodal media attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserMediaSource {
+    Bytes(Arc<[u8]>),
+    FilePath(PathBuf),
+    RemoteUrl(String),
+    Artifact(ArtifactId),
+}
 
 /// Returns the canonical one-based label for a user image.
 pub fn user_image_label(index: usize) -> Result<String, RuntimeError> {
@@ -28,112 +39,175 @@ pub fn user_image_label(index: usize) -> Result<String, RuntimeError> {
     Ok(format!("[Image #{index}]"))
 }
 
-/// A validated normalized PNG attached to one user message.
+/// A validated multimodal media attachment supplied by a user or tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UserImageInput {
-    label: String,
-    png_bytes: Arc<[u8]>,
-    width: u32,
-    height: u32,
+pub struct UserMediaInput {
+    pub label: String,
+    pub mime_type: MimeType,
+    pub source: UserMediaSource,
+    pub filename: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<u64>,
+    pub page_count: Option<u32>,
 }
 
-impl UserImageInput {
-    /// Creates a normalized PNG user image.
-    pub fn png(
+impl UserMediaInput {
+    fn make(
         label: &str,
-        png_bytes: impl Into<Arc<[u8]>>,
-        width: u32,
-        height: u32,
+        mime_type: MimeType,
+        source: UserMediaSource,
+        filename: Option<String>,
+        dims: Option<(u32, u32)>,
     ) -> Result<Self, RuntimeError> {
         if label.trim().is_empty() || label.chars().any(char::is_control) {
             return Err(invalid_image(
-                "user image label must be non-blank and contain no control characters",
+                "user media label must be non-blank and control-free",
             ));
         }
+        if let Some((w, h)) = dims {
+            if w == 0 || h == 0 || w > MAX_USER_IMAGE_DIMENSION || h > MAX_USER_IMAGE_DIMENSION {
+                return Err(invalid_image("user image dimensions must be in 1..=8000"));
+            }
+            if u64::from(w).saturating_mul(u64::from(h)) > MAX_USER_IMAGE_PIXELS {
+                return Err(invalid_image(
+                    "one user image must not exceed 32 million pixels",
+                ));
+            }
+        }
+        Ok(Self {
+            label: label.to_owned(),
+            mime_type,
+            source,
+            filename,
+            width: dims.map(|d| d.0),
+            height: dims.map(|d| d.1),
+            duration_ms: None,
+            page_count: None,
+        })
+    }
 
-        let png_bytes = png_bytes.into();
-        if !png_bytes.starts_with(PNG_SIGNATURE) {
-            return Err(invalid_image(
-                "user image bytes must contain normalized PNG data",
-            ));
-        }
-        if png_bytes.len() > MAX_USER_IMAGE_PNG_BYTES {
+    pub fn png(
+        label: &str,
+        png_bytes: impl Into<Arc<[u8]>>,
+        w: u32,
+        h: u32,
+    ) -> Result<Self, RuntimeError> {
+        let b = png_bytes.into();
+        let mime = MimeType::new("image/png").expect("static png mime");
+        validate_media_magic_bytes(&mime, &b)
+            .map_err(|_| invalid_image("user image bytes must contain normalized PNG data"))?;
+        if b.len() > MAX_USER_IMAGE_PNG_BYTES {
             return Err(invalid_image(
                 "one user image encoded PNG must be at most 10 MiB",
             ));
         }
-        if width == 0 || height == 0 {
-            return Err(invalid_image(
-                "user image dimensions must be greater than zero",
-            ));
-        }
-        if width > MAX_USER_IMAGE_DIMENSION || height > MAX_USER_IMAGE_DIMENSION {
-            return Err(invalid_image(
-                "user image dimensions must not exceed 8000 pixels per dimension",
-            ));
-        }
-        let pixels = u64::from(width)
-            .checked_mul(u64::from(height))
-            .ok_or_else(|| invalid_image("user image pixel count overflowed"))?;
-        if pixels > MAX_USER_IMAGE_PIXELS {
-            return Err(invalid_image(
-                "one user image must not exceed 32 million pixels",
-            ));
-        }
-
-        Ok(Self {
-            label: label.to_owned(),
-            png_bytes,
-            width,
-            height,
-        })
+        Self::make(label, mime, UserMediaSource::Bytes(b), None, Some((w, h)))
     }
 
-    /// Canonical user-visible image label.
+    pub fn from_bytes(
+        label: &str,
+        mime: MimeType,
+        bytes: impl Into<Arc<[u8]>>,
+    ) -> Result<Self, RuntimeError> {
+        let b = bytes.into();
+        validate_media_magic_bytes(&mime, &b).map_err(|e| invalid_image(e.to_string()))?;
+        let dims = probe_image_dimensions(&mime, &b);
+        Self::make(label, mime, UserMediaSource::Bytes(b), None, dims)
+    }
+
+    pub fn from_file_path(
+        label: &str,
+        path: impl Into<PathBuf>,
+        mime: Option<MimeType>,
+    ) -> Result<Self, RuntimeError> {
+        let path = path.into();
+        let mime = match mime {
+            Some(m) => m,
+            None => path
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(MimeType::from_extension)
+                .ok_or_else(|| invalid_image("cannot infer MIME type from file extension"))?,
+        };
+        let name = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+        let dims = (mime.media_kind() == MediaKind::Image)
+            .then(|| {
+                use std::io::Read;
+                let mut hdr = [0u8; 65_536];
+                let n = std::fs::File::open(&path).ok()?.read(&mut hdr).ok()?;
+                probe_image_dimensions(&mime, &hdr[..n])
+            })
+            .flatten();
+        Self::make(label, mime, UserMediaSource::FilePath(path), name, dims)
+    }
+
+    pub fn from_remote_url(
+        label: &str,
+        mime: MimeType,
+        url: impl Into<String>,
+    ) -> Result<Self, RuntimeError> {
+        let url = url.into();
+        validate_remote_http_url(&url).map_err(|e| invalid_image(e.to_string()))?;
+        Self::make(label, mime, UserMediaSource::RemoteUrl(url), None, None)
+    }
+
+    pub fn from_artifact(
+        label: &str,
+        mime: MimeType,
+        id: ArtifactId,
+    ) -> Result<Self, RuntimeError> {
+        Self::make(label, mime, UserMediaSource::Artifact(id), None, None)
+    }
+
     #[must_use]
     pub fn label(&self) -> &str {
         &self.label
     }
-
-    /// Normalized PNG bytes.
     #[must_use]
-    pub fn png_bytes(&self) -> &[u8] {
-        &self.png_bytes
+    pub fn kind(&self) -> MediaKind {
+        self.mime_type.media_kind()
+    }
+    #[must_use]
+    pub fn mime_type(&self) -> &MimeType {
+        &self.mime_type
+    }
+    #[must_use]
+    pub fn inline_bytes(&self) -> Option<&[u8]> {
+        match &self.source {
+            UserMediaSource::Bytes(b) => Some(b),
+            _ => None,
+        }
     }
 
-    /// Cheap shared ownership of the normalized PNG bytes.
-    #[must_use]
-    pub fn shared_png_bytes(&self) -> Arc<[u8]> {
-        Arc::clone(&self.png_bytes)
-    }
-
-    /// Decoded image width in pixels.
-    #[must_use]
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    /// Decoded image height in pixels.
-    #[must_use]
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    fn model_image(&self) -> Result<ModelImage, merry_llm::ModelError> {
-        ModelImage::png(
-            self.label(),
-            self.shared_png_bytes(),
-            self.width(),
-            self.height(),
-        )
+    pub(crate) fn model_media_sync(&self) -> Result<ModelMedia, merry_llm::ModelError> {
+        let mut m = match &self.source {
+            UserMediaSource::Bytes(b) => {
+                ModelMedia::inline_bytes(self.mime_type.clone(), &self.label, Arc::clone(b))?
+            }
+            UserMediaSource::RemoteUrl(u) => {
+                ModelMedia::remote_url(self.mime_type.clone(), &self.label, u.clone())?
+            }
+            _ => {
+                return Err(merry_llm::ModelError::invalid_request(
+                    "file/artifact media requires async resolution",
+                ));
+            }
+        };
+        m.filename.clone_from(&self.filename);
+        if self.width.is_some() && self.height.is_some() {
+            (m.width, m.height) = (self.width, self.height);
+        }
+        (m.duration_ms, m.page_count) = (self.duration_ms, self.page_count);
+        Ok(m)
     }
 }
 
-/// One validated user message with zero or more normalized PNG attachments.
+/// One validated user message with zero or more multimodal media attachments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserMessageInput {
     text: String,
-    images: Vec<UserImageInput>,
+    media: Vec<UserMediaInput>,
 }
 
 impl UserMessageInput {
@@ -142,75 +216,68 @@ impl UserMessageInput {
         Self::new(text, Vec::new())
     }
 
-    /// Creates a user message with ordered image attachments.
-    ///
-    /// Windows (`\r\n`) and bare carriage-return (`\r`) line endings are
-    /// normalized to `\n`, and other non-whitespace Unicode control characters
-    /// (such as NUL, BEL, or ESC) are stripped before validation and storage.
-    pub fn new(text: &str, images: Vec<UserImageInput>) -> Result<Self, RuntimeError> {
+    /// Creates a user message with ordered media attachments (blank text allowed when media non-empty).
+    pub fn new(text: &str, media: Vec<UserMediaInput>) -> Result<Self, RuntimeError> {
         let sanitized = sanitize_freeform_text(text);
         let text = sanitized.as_ref();
-        validate_user_text(text)?;
-        if images.len() > MAX_USER_IMAGES {
+        if media.is_empty() {
+            validate_user_text(text)?;
+        }
+        if media.len() > MAX_USER_IMAGES {
             return Err(invalid_image(
-                "one user message may contain at most 20 images",
+                "one user message may contain at most 20 media attachments",
             ));
         }
-
-        let mut total_png_bytes = 0_usize;
-        for (offset, image) in images.iter().enumerate() {
-            let expected_label = user_image_label(offset + 1)?;
-            if image.label() != expected_label {
-                return Err(invalid_image(format!(
-                    "user image {} label must be {expected_label}",
-                    offset + 1
-                )));
+        let mut total_inline_bytes = 0_usize;
+        for item in &media {
+            if let Some(bytes) = item.inline_bytes() {
+                total_inline_bytes = total_inline_bytes
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| invalid_image("user media total byte count overflowed"))?;
             }
-            if !text.contains(image.label()) {
-                return Err(invalid_image(format!(
-                    "user message text must contain image label {}",
-                    image.label()
-                )));
-            }
-            total_png_bytes = total_png_bytes
-                .checked_add(image.png_bytes().len())
-                .ok_or_else(|| invalid_image("user image total PNG byte count overflowed"))?;
         }
-        if total_png_bytes > MAX_USER_IMAGE_TOTAL_PNG_BYTES {
+        if total_inline_bytes > MAX_USER_IMAGE_TOTAL_PNG_BYTES {
             return Err(invalid_image(
-                "one user message encoded PNG data must total at most 20 MiB",
+                "one user message inline media data must total at most 20 MiB",
             ));
         }
-
+        let final_text = if text.trim().is_empty() {
+            media
+                .iter()
+                .map(UserMediaInput::label)
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            sanitized.into_owned()
+        };
         Ok(Self {
-            text: sanitized.into_owned(),
-            images,
+            text: final_text,
+            media,
         })
     }
 
-    /// Full user text containing the image labels.
+    /// Full user text (auto-labeled from attached media when text was blank).
     #[must_use]
     pub fn text(&self) -> &str {
         &self.text
     }
 
-    /// Ordered normalized PNG attachments.
+    /// Ordered multimodal media attachments.
     #[must_use]
-    pub fn images(&self) -> &[UserImageInput] {
-        &self.images
+    pub fn media(&self) -> &[UserMediaInput] {
+        &self.media
     }
 
     pub(crate) fn model_content(&self) -> Result<ModelContent, merry_llm::ModelError> {
-        if self.images.is_empty() {
+        if self.media.is_empty() {
             return ModelContent::text(self.text());
         }
-
-        let images = self
-            .images
+        let media = self
+            .media
             .iter()
-            .map(UserImageInput::model_image)
+            .map(UserMediaInput::model_media_sync)
             .collect::<Result<Vec<_>, _>>()?;
-        ModelContent::user_with_images(self.text(), images)
+        ModelContent::user_with_media(self.text(), media)
     }
 }
 

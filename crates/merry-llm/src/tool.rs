@@ -1,6 +1,6 @@
 //! Model tool call protocol.
 
-use crate::{ModelError, content::ModelImage};
+use crate::{ModelError, content::ModelMedia};
 use merry_core::{ErrorInfo, ToolCallResultStatus, ToolName};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -295,7 +295,7 @@ pub struct ModelToolResult {
     content: ModelToolResultContent,
     diagnostic: Option<ErrorInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    images: Vec<ModelImage>,
+    media: Vec<ModelMedia>,
 }
 
 impl ModelToolResult {
@@ -312,7 +312,7 @@ impl ModelToolResult {
             status,
             content,
             diagnostic,
-            images: Vec::new(),
+            media: Vec::new(),
         })
     }
 
@@ -324,7 +324,7 @@ impl ModelToolResult {
             status: ToolCallResultStatus::Succeeded,
             content,
             diagnostic: None,
-            images: Vec::new(),
+            media: Vec::new(),
         }
     }
 
@@ -340,14 +340,14 @@ impl ModelToolResult {
             status: ToolCallResultStatus::Failed,
             content,
             diagnostic: Some(diagnostic),
-            images: Vec::new(),
+            media: Vec::new(),
         }
     }
 
-    /// Attaches normalized PNG images observed alongside the tool result.
+    /// Attaches multimodal media observed alongside the tool result.
     #[must_use]
-    pub fn with_images(mut self, images: Vec<ModelImage>) -> Self {
-        self.images = images;
+    pub fn with_media(mut self, media: Vec<ModelMedia>) -> Self {
+        self.media = media;
         self
     }
 
@@ -375,10 +375,10 @@ impl ModelToolResult {
         self.diagnostic.as_ref()
     }
 
-    /// Borrows normalized PNG images attached to this tool result.
+    /// Borrows multimodal media attached to this tool result.
     #[must_use]
-    pub fn images(&self) -> &[ModelImage] {
-        &self.images
+    pub fn media(&self) -> &[ModelMedia] {
+        &self.media
     }
 }
 
@@ -390,7 +390,7 @@ struct ModelToolResultWire {
     content: ModelToolResultContent,
     diagnostic: Option<ErrorInfo>,
     #[serde(default)]
-    images: Vec<ModelImage>,
+    media: Vec<ModelMedia>,
 }
 
 impl<'de> Deserialize<'de> for ModelToolResult {
@@ -399,10 +399,13 @@ impl<'de> Deserialize<'de> for ModelToolResult {
         D: Deserializer<'de>,
     {
         let wire = ModelToolResultWire::deserialize(deserializer)?;
+        for m in &wire.media {
+            m.validate().map_err(de::Error::custom)?;
+        }
         Ok(
             Self::new(wire.call_id, wire.status, wire.content, wire.diagnostic)
                 .map_err(de::Error::custom)?
-                .with_images(wire.images),
+                .with_media(wire.media),
         )
     }
 }
@@ -670,26 +673,26 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn model_tool_result_omits_empty_images_and_round_trips_attached_images() {
+    fn model_tool_result_omits_empty_media_and_round_trips_attached_media() {
         let call_id = ModelToolCallId::new("call_1").expect("valid call id");
         let content = ModelToolResultContent::text("ok").expect("valid content");
         let plain = ModelToolResult::succeeded(call_id.clone(), content.clone());
         let plain_json = serde_json::to_value(&plain).expect("plain result serializes");
-        assert!(plain_json.get("images").is_none());
+        assert!(plain_json.get("media").is_none());
 
-        let image = ModelImage::png(
+        let image = ModelMedia::png(
             "snapshot.png",
             Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 42]),
             1,
             1,
         )
         .expect("valid png");
-        let with_images = ModelToolResult::succeeded(call_id, content).with_images(vec![image]);
-        assert_eq!(with_images.images().len(), 1);
+        let with_media = ModelToolResult::succeeded(call_id, content).with_media(vec![image]);
+        assert_eq!(with_media.media().len(), 1);
 
-        let encoded = serde_json::to_string(&with_images).expect("image result serializes");
+        let encoded = serde_json::to_string(&with_media).expect("media result serializes");
         let decoded: ModelToolResult =
-            serde_json::from_str(&encoded).expect("image result deserializes");
-        assert_eq!(decoded, with_images);
+            serde_json::from_str(&encoded).expect("media result deserializes");
+        assert_eq!(decoded, with_media);
     }
 }

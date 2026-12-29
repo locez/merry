@@ -320,6 +320,8 @@ fn completion_failure(
 fn is_retryable_provider_error(kind: ProviderErrorKind) -> bool {
     match kind {
         ProviderErrorKind::InvalidRequest
+        | ProviderErrorKind::PayloadTooLarge
+        | ProviderErrorKind::FileNotFound
         | ProviderErrorKind::InvalidToolCall
         | ProviderErrorKind::Cancelled
         | ProviderErrorKind::Authentication

@@ -755,6 +755,11 @@ impl SessionStore for FileSessionStore {
     fn local_archive_dir(&self, session_id: &SessionId) -> Option<PathBuf> {
         Some(self.session_dir(session_id).join("archive"))
     }
+    fn media_blobs(&self) -> Option<Arc<dyn crate::MediaBlobStore>> {
+        Some(Arc::new(file_blobs::FileMediaBlobStore {
+            sessions_dir: self.sessions_dir.clone(),
+        }))
+    }
     fn on_user_text_committed<'a>(
         &'a self,
         id: &'a SessionId,

@@ -36,6 +36,7 @@ mod git_worktree;
 mod handoff;
 mod hooks;
 mod live_policy;
+mod media;
 mod model_completion;
 mod model_config;
 mod network_policy;
@@ -116,9 +117,15 @@ pub use hooks::{
     HookRequest, HookSubscriptions, RuntimeHookHandler, ToolHookFilter,
 };
 pub use live_policy::{ChildWorkspacePolicyOverride, LivePolicyBaseline, LivePolicyHandle};
+pub use media::{
+    AdaptedMedia, DefaultMediaProcessor, DefaultProviderFileCache, MediaBlobStore,
+    MediaBytesLoader, MediaHandle, MediaProcessor, MediaStoreFuture, ProviderFileCache,
+    StoredMediaRef,
+};
 pub use merry_core::{
-    ApprovalScope, CapabilityPolicy, ContextWindowSource, ImageSummary, ToolOutput, ToolOutputKind,
-    ToolOutputPreview, ToolOutputStream, ToolSpec,
+    ApprovalScope, ArtifactId, CapabilityPolicy, ContextWindowSource, ImageSummary, MediaKind,
+    MediaSummary, MimeType, ToolOutput, ToolOutputKind, ToolOutputPreview, ToolOutputStream,
+    ToolSpec,
 };
 pub use model_config::RuntimeModelRole;
 pub use network_policy::{
@@ -218,6 +225,6 @@ pub use tool_api::{Tool, ToolBuildError};
 pub use tool_catalog::LoadedSession;
 pub use user_input::{
     MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PIXELS, MAX_USER_IMAGE_PNG_BYTES,
-    MAX_USER_IMAGE_TOTAL_PNG_BYTES, MAX_USER_IMAGES, StepInput, UserImageInput, UserMessageInput,
-    normalize_line_endings, sanitize_freeform_text, user_image_label,
+    MAX_USER_IMAGE_TOTAL_PNG_BYTES, MAX_USER_IMAGES, StepInput, UserMediaInput, UserMediaSource,
+    UserMessageInput, normalize_line_endings, sanitize_freeform_text, user_image_label,
 };

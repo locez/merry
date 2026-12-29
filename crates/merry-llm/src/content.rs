@@ -1,105 +1,199 @@
 //! Provider-neutral ordered model content.
 
 use crate::ModelError;
+use merry_core::{
+    MediaKind, MimeType,
+    media::{
+        is_valid_sha256, probe_image_dimensions, validate_media_magic_bytes,
+        validate_remote_http_url,
+    },
+};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use sha2::{Digest, Sha256};
 use std::{borrow::Cow, sync::Arc};
 
-const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-
-/// A normalized PNG image visible to a model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ModelImage {
-    label: String,
-    #[schemars(with = "Vec<u8>")]
-    png_bytes: Arc<[u8]>,
-    width: u32,
-    height: u32,
+/// Computes a lowercase 64-character hexadecimal SHA-256 digest.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for b in Sha256::digest(bytes) {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
-impl ModelImage {
-    /// Creates a validated normalized PNG image.
+/// Delivery source for one provider-neutral [`ModelMedia`] item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ModelMediaSource {
+    InlineBytes {
+        #[schemars(with = "Vec<u8>")]
+        bytes: Arc<[u8]>,
+    },
+    ProviderFile {
+        file_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_uri: Option<String>,
+        provider_scope: String,
+    },
+    RemoteUrl {
+        url: String,
+    },
+}
+
+/// Validated multimodal media payload visible to a model provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelMedia {
+    pub kind: MediaKind,
+    pub mime_type: MimeType,
+    pub label: String,
+    pub sha256: String,
+    pub byte_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_count: Option<u32>,
+    pub source: ModelMediaSource,
+}
+
+impl ModelMedia {
+    fn new_src(
+        mime_type: MimeType,
+        label: &str,
+        sha256: String,
+        byte_len: u64,
+        source: ModelMediaSource,
+    ) -> Result<Self, ModelError> {
+        let m = Self {
+            kind: mime_type.media_kind(),
+            mime_type,
+            label: label.to_owned(),
+            sha256,
+            byte_len,
+            filename: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+            page_count: None,
+            source,
+        };
+        m.validate().map(|()| m)
+    }
+
+    fn from_bytes_dims(
+        mime: MimeType,
+        label: &str,
+        bytes: Arc<[u8]>,
+        dims: Option<(u32, u32)>,
+    ) -> Result<Self, ModelError> {
+        let (sha, len) = (sha256_hex(&bytes), bytes.len() as u64);
+        let src = ModelMediaSource::InlineBytes { bytes };
+        let mut m = Self::new_src(mime, label, sha, len, src)?;
+        if let Some((w, h)) = dims {
+            (m.width, m.height) = (Some(w), Some(h));
+            m.validate()?;
+        }
+        Ok(m)
+    }
+
+    pub fn inline_bytes(
+        mime: MimeType,
+        label: &str,
+        bytes: impl Into<Arc<[u8]>>,
+    ) -> Result<Self, ModelError> {
+        let b = bytes.into();
+        let dims = probe_image_dimensions(&mime, &b);
+        Self::from_bytes_dims(mime, label, b, dims)
+    }
+
     pub fn png(
         label: &str,
         png_bytes: impl Into<Arc<[u8]>>,
-        width: u32,
-        height: u32,
+        w: u32,
+        h: u32,
     ) -> Result<Self, ModelError> {
-        validate_text("ModelImage label", label)?;
-        if label.chars().any(char::is_control) {
+        let mime = MimeType::new("image/png").expect("static mime");
+        Self::from_bytes_dims(mime, label, png_bytes.into(), Some((w, h)))
+    }
+
+    pub fn provider_file(
+        mime: MimeType,
+        label: &str,
+        sha256: String,
+        byte_len: u64,
+        file_id: String,
+        file_uri: Option<String>,
+        provider_scope: String,
+    ) -> Result<Self, ModelError> {
+        let src = ModelMediaSource::ProviderFile {
+            file_id,
+            file_uri,
+            provider_scope,
+        };
+        Self::new_src(mime, label, sha256, byte_len, src)
+    }
+
+    pub fn remote_url(mime: MimeType, label: &str, url: String) -> Result<Self, ModelError> {
+        let sha = sha256_hex(url.as_bytes());
+        Self::new_src(mime, label, sha, 0, ModelMediaSource::RemoteUrl { url })
+    }
+
+    pub fn from_summary(
+        s: &merry_core::MediaSummary,
+        source: ModelMediaSource,
+    ) -> Result<Self, ModelError> {
+        let m = Self {
+            kind: s.kind,
+            mime_type: s.mime_type.clone(),
+            label: s.label.clone(),
+            sha256: s.sha256.clone(),
+            byte_len: s.byte_len,
+            filename: s.filename.clone(),
+            width: s.width.filter(|_| s.height.is_some()),
+            height: s.height.filter(|_| s.width.is_some()),
+            duration_ms: s.duration_ms,
+            page_count: s.page_count,
+            source,
+        };
+        m.validate().map(|()| m)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ModelError> {
+        validate_text("ModelMedia label", &self.label)?;
+        if self.label.chars().any(char::is_control)
+            || !is_valid_sha256(&self.sha256)
+            || self.width == Some(0)
+            || self.height == Some(0)
+        {
             return Err(ModelError::invalid_request(
-                "ModelImage label must not contain control characters",
+                "ModelMedia metadata is invalid",
             ));
         }
-
-        let png_bytes = png_bytes.into();
-        if !png_bytes.starts_with(PNG_SIGNATURE) {
-            return Err(ModelError::invalid_request(
-                "ModelImage png_bytes must contain normalized PNG data",
-            ));
+        match &self.source {
+            ModelMediaSource::InlineBytes { bytes } => {
+                validate_media_magic_bytes(&self.mime_type, bytes)
+                    .map_err(|e| ModelError::invalid_request(e.to_string()))
+            }
+            ModelMediaSource::ProviderFile {
+                file_id,
+                provider_scope,
+                ..
+            } => {
+                validate_text("ModelMedia file_id", file_id)?;
+                validate_text("ModelMedia provider_scope", provider_scope)
+            }
+            ModelMediaSource::RemoteUrl { url } => validate_remote_http_url(url)
+                .map_err(|e| ModelError::invalid_request(e.to_string())),
         }
-        if width == 0 || height == 0 {
-            return Err(ModelError::invalid_request(
-                "ModelImage dimensions must be greater than zero",
-            ));
-        }
-
-        Ok(Self {
-            label: label.to_owned(),
-            png_bytes,
-            width,
-            height,
-        })
-    }
-
-    /// User-visible label associated with this image.
-    #[must_use]
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-
-    /// Normalized PNG bytes.
-    #[must_use]
-    pub fn png_bytes(&self) -> &[u8] {
-        &self.png_bytes
-    }
-
-    /// Cheap shared ownership of the normalized PNG bytes.
-    #[must_use]
-    pub fn shared_png_bytes(&self) -> Arc<[u8]> {
-        Arc::clone(&self.png_bytes)
-    }
-
-    /// Decoded image width in pixels.
-    #[must_use]
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    /// Decoded image height in pixels.
-    #[must_use]
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ModelImageWire {
-    label: String,
-    png_bytes: Vec<u8>,
-    width: u32,
-    height: u32,
-}
-
-impl<'de> Deserialize<'de> for ModelImage {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let wire = ModelImageWire::deserialize(deserializer)?;
-        Self::png(&wire.label, wire.png_bytes, wire.width, wire.height).map_err(de::Error::custom)
     }
 }
 
@@ -109,8 +203,8 @@ impl<'de> Deserialize<'de> for ModelImage {
 pub enum ModelContentPart {
     /// A text segment.
     Text { text: String },
-    /// A normalized PNG image.
-    Image { image: ModelImage },
+    /// A validated multimodal media item.
+    Media { media: ModelMedia },
 }
 
 /// Provider-neutral model input content.
@@ -132,81 +226,86 @@ impl ModelContent {
         })
     }
 
-    /// Creates ordered user content with labeled image frames before the full text.
-    pub fn user_with_images(text: &str, images: Vec<ModelImage>) -> Result<Self, ModelError> {
-        validate_text("ModelContent text", text)?;
-        if images.is_empty() {
+    /// Creates ordered user content with labeled media frames before optional user text.
+    pub fn user_with_media(text: &str, media: Vec<ModelMedia>) -> Result<Self, ModelError> {
+        if media.is_empty() {
             return Self::text(text);
         }
-
-        let mut parts = Vec::with_capacity(images.len().saturating_mul(3).saturating_add(1));
-        for image in images {
+        let mut parts = Vec::with_capacity(media.len().saturating_mul(3).saturating_add(1));
+        for item in media {
+            let tag = if item.kind == MediaKind::Image {
+                "image"
+            } else {
+                "media"
+            };
             parts.push(ModelContentPart::Text {
-                text: format!("<image name={}>", image.label()),
+                text: format!("<{tag} name={}>", item.label),
             });
-            parts.push(ModelContentPart::Image { image });
+            parts.push(ModelContentPart::Media { media: item });
             parts.push(ModelContentPart::Text {
-                text: "</image>".to_owned(),
+                text: format!("</{tag}>"),
             });
         }
-        parts.push(ModelContentPart::Text {
-            text: text.to_owned(),
-        });
-
+        if !text.trim().is_empty() {
+            parts.push(ModelContentPart::Text {
+                text: text.to_owned(),
+            });
+        }
         Self::from_parts(parts)
     }
 
-    fn from_parts(parts: Vec<ModelContentPart>) -> Result<Self, ModelError> {
+    /// Creates multimodal content directly from ordered parts (allows media-only content).
+    pub fn from_parts(parts: Vec<ModelContentPart>) -> Result<Self, ModelError> {
         if parts.is_empty() {
             return Err(ModelError::invalid_request(
                 "ModelContent parts must not be empty",
             ));
         }
-
         let mut text_projection = String::new();
-        let mut has_images = false;
+        let mut has_media = false;
         for part in &parts {
             match part {
                 ModelContentPart::Text { text } => {
                     validate_text("ModelContent text part", text)?;
                     text_projection.push_str(text);
                 }
-                ModelContentPart::Image { .. } => has_images = true,
+                ModelContentPart::Media { media } => {
+                    media.validate()?;
+                    has_media = true;
+                }
             }
         }
-        if !has_images {
+        if !has_media {
             return Err(ModelError::invalid_request(
-                "ModelContent parts must contain at least one image",
+                "ModelContent parts must contain at least one media item",
             ));
         }
-        validate_text("ModelContent text projection", &text_projection)?;
-
         Ok(Self {
             parts,
             text_projection,
         })
     }
 
-    /// Ordered text and image parts.
+    /// Ordered text and media parts.
     #[must_use]
     pub fn parts(&self) -> &[ModelContentPart] {
         &self.parts
     }
 
-    /// Iterates over images in model-visible order.
-    pub fn images(&self) -> impl Iterator<Item = &ModelImage> {
+    /// Iterates over media items in model-visible order.
+    pub fn media(&self) -> impl Iterator<Item = &ModelMedia> {
         self.parts.iter().filter_map(|part| match part {
-            ModelContentPart::Image { image } => Some(image),
+            ModelContentPart::Media { media } => Some(media),
             ModelContentPart::Text { .. } => None,
         })
     }
 
-    /// Whether this content contains any image parts.
+    /// Whether this content contains any media parts.
     #[must_use]
-    pub fn has_images(&self) -> bool {
+    pub fn has_media(&self) -> bool {
         self.parts
             .iter()
-            .any(|part| matches!(part, ModelContentPart::Image { .. }))
+            .any(|part| matches!(part, ModelContentPart::Media { .. }))
     }
 
     /// Returns the text-only projection used by existing context consumers.
@@ -228,7 +327,7 @@ impl Serialize for ModelContent {
     where
         S: Serializer,
     {
-        if self.has_images() {
+        if self.has_media() {
             ModelContentRef::Parts {
                 parts: self.parts(),
             }

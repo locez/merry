@@ -1,18 +1,18 @@
-use crate::{UserImageInput, UserMessageInput};
+use crate::{UserMediaInput, UserMessageInput};
 use std::sync::Arc;
 
 fn persisted_image_message() -> UserMessageInput {
     UserMessageInput::new(
         "resume [Image #1] and [Image #2]",
         vec![
-            UserImageInput::png(
+            UserMediaInput::png(
                 "[Image #1]",
                 Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 11]),
                 6,
                 7,
             )
             .expect("valid first image"),
-            UserImageInput::png(
+            UserMediaInput::png(
                 "[Image #2]",
                 Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 22]),
                 8,

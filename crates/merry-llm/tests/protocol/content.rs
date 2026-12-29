@@ -1,5 +1,5 @@
 use crate::assert_json_round_trip;
-use merry_llm::{ModelContent, ModelContentPart, ModelImage, ModelMessage, ModelMessageRole};
+use merry_llm::{ModelContent, ModelContentPart, ModelMedia, ModelMessage, ModelMessageRole};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -21,14 +21,14 @@ fn model_text_content_uses_validated_constructor_and_accessor() {
 
 #[test]
 fn model_user_image_content_preserves_frame_and_text_order() {
-    let image_1 = ModelImage::png(
+    let image_1 = ModelMedia::png(
         "[Image #1]",
         Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]),
         2,
         3,
     )
     .expect("valid first image");
-    let image_2 = ModelImage::png(
+    let image_2 = ModelMedia::png(
         "[Image #2]",
         Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 1]),
         4,
@@ -36,7 +36,7 @@ fn model_user_image_content_preserves_frame_and_text_order() {
     )
     .expect("valid second image");
 
-    let content = ModelContent::user_with_images(
+    let content = ModelContent::user_with_media(
         "look at [Image #1] and [Image #2]",
         vec![image_1.clone(), image_2.clone()],
     )
@@ -48,14 +48,14 @@ fn model_user_image_content_preserves_frame_and_text_order() {
             ModelContentPart::Text {
                 text: "<image name=[Image #1]>".to_owned(),
             },
-            ModelContentPart::Image { image: image_1 },
+            ModelContentPart::Media { media: image_1 },
             ModelContentPart::Text {
                 text: "</image>".to_owned(),
             },
             ModelContentPart::Text {
                 text: "<image name=[Image #2]>".to_owned(),
             },
-            ModelContentPart::Image { image: image_2 },
+            ModelContentPart::Media { media: image_2 },
             ModelContentPart::Text {
                 text: "</image>".to_owned(),
             },
@@ -64,8 +64,8 @@ fn model_user_image_content_preserves_frame_and_text_order() {
             },
         ]
     );
-    assert_eq!(content.images().count(), 2);
-    assert!(content.has_images());
+    assert_eq!(content.media().count(), 2);
+    assert!(content.has_media());
     assert_eq!(
         content.as_text(),
         "<image name=[Image #1]></image><image name=[Image #2]></image>look at [Image #1] and [Image #2]"
@@ -74,10 +74,10 @@ fn model_user_image_content_preserves_frame_and_text_order() {
 
 #[test]
 fn model_user_image_content_round_trips_provider_neutral_png_parts() {
-    let content = ModelContent::user_with_images(
+    let content = ModelContent::user_with_media(
         "inspect [Image #1]",
         vec![
-            ModelImage::png(
+            ModelMedia::png(
                 "[Image #1]",
                 Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 42]),
                 7,
@@ -90,12 +90,12 @@ fn model_user_image_content_round_trips_provider_neutral_png_parts() {
 
     let encoded = serde_json::to_value(&content).expect("content should serialize");
     assert_eq!(encoded["type"], json!("parts"));
-    assert_eq!(encoded["parts"][1]["type"], json!("image"));
-    assert_eq!(encoded["parts"][1]["image"]["label"], json!("[Image #1]"));
-    assert_eq!(encoded["parts"][1]["image"]["width"], json!(7));
-    assert_eq!(encoded["parts"][1]["image"]["height"], json!(9));
+    assert_eq!(encoded["parts"][1]["type"], json!("media"));
+    assert_eq!(encoded["parts"][1]["media"]["label"], json!("[Image #1]"));
+    assert_eq!(encoded["parts"][1]["media"]["width"], json!(7));
+    assert_eq!(encoded["parts"][1]["media"]["height"], json!(9));
     assert_eq!(
-        encoded["parts"][1]["image"]["png_bytes"],
+        encoded["parts"][1]["media"]["source"]["bytes"],
         json!([137, 80, 78, 71, 13, 10, 26, 10, 42])
     );
     assert_json_round_trip(&content);
@@ -104,7 +104,7 @@ fn model_user_image_content_round_trips_provider_neutral_png_parts() {
 #[test]
 fn model_image_rejects_invalid_normalized_png_values() {
     assert!(
-        ModelImage::png(
+        ModelMedia::png(
             "",
             Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]),
             1,
@@ -112,10 +112,10 @@ fn model_image_rejects_invalid_normalized_png_values() {
         )
         .is_err()
     );
-    assert!(ModelImage::png("[Image #1]", Arc::<[u8]>::from([]), 1, 1).is_err());
-    assert!(ModelImage::png("[Image #1]", Arc::<[u8]>::from([1, 2, 3]), 1, 1).is_err());
+    assert!(ModelMedia::png("[Image #1]", Arc::<[u8]>::from([]), 1, 1).is_err());
+    assert!(ModelMedia::png("[Image #1]", Arc::<[u8]>::from([1, 2, 3]), 1, 1).is_err());
     assert!(
-        ModelImage::png(
+        ModelMedia::png(
             "[Image #1]",
             Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]),
             0,
@@ -124,7 +124,7 @@ fn model_image_rejects_invalid_normalized_png_values() {
         .is_err()
     );
     assert!(
-        ModelImage::png(
+        ModelMedia::png(
             "[Image #1]",
             Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]),
             1,
@@ -137,10 +137,10 @@ fn model_image_rejects_invalid_normalized_png_values() {
 #[test]
 fn model_message_allows_images_only_for_user_role() {
     for role in [ModelMessageRole::System, ModelMessageRole::Assistant] {
-        let content = ModelContent::user_with_images(
+        let content = ModelContent::user_with_media(
             "inspect [Image #1]",
             vec![
-                ModelImage::png(
+                ModelMedia::png(
                     "[Image #1]",
                     Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]),
                     1,
@@ -154,6 +154,20 @@ fn model_message_allows_images_only_for_user_role() {
         let error = ModelMessage::new(role, content).expect_err("role should reject image input");
         assert!(error.to_string().contains("user role"));
     }
+    let media_only = ModelContent::user_with_media(
+        "  ",
+        vec![
+            ModelMedia::png(
+                "[Image #1]",
+                Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]),
+                1,
+                1,
+            )
+            .unwrap(),
+        ],
+    )
+    .expect("media-only content");
+    assert!(ModelMessage::new(ModelMessageRole::User, media_only).is_ok());
 }
 
 #[test]

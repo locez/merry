@@ -1,5 +1,7 @@
 use super::SessionState;
-use crate::{RuntimeError, session::transcript::ToolResultPayload, tool::ToolResultContent};
+use crate::{
+    RuntimeError, StoredMediaRef, session::transcript::ToolResultPayload, tool::ToolResultContent,
+};
 use merry_core::{ToolCallId, ToolOutput};
 
 impl SessionState {
@@ -13,8 +15,12 @@ impl SessionState {
         if let Some(model) = content.model() {
             self.validate_tool_output(call_id, model)?;
         }
-        let (full, model, images) = content.into_parts();
-        Ok(ToolResultPayload::new(full, model, images))
+        let (full, model, media_inputs, artifacts) = content.into_parts();
+        let media = media_inputs
+            .iter()
+            .map(|m| StoredMediaRef::from_user_media_sync(m, &self.media_artifacts))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ToolResultPayload::new(full, model, media, artifacts))
     }
 
     pub(crate) fn validate_tool_output(

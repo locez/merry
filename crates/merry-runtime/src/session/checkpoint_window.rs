@@ -707,18 +707,18 @@ fn hash_transcript(transcript: &Transcript, hash: &mut u64) -> Result<(), Runtim
         match item {
             TranscriptItem::UserMessage {
                 text,
-                images,
+                media,
                 origin,
                 ..
             } => {
                 fnv_update(hash, &[1]);
                 fnv_update(hash, text.as_bytes());
-                fnv_u64(hash, images.len() as u64);
-                for image in images {
-                    fnv_update(hash, image.label().as_bytes());
-                    fnv_update(hash, image.png_bytes());
-                    fnv_u64(hash, u64::from(image.width()));
-                    fnv_u64(hash, u64::from(image.height()));
+                fnv_u64(hash, media.len() as u64);
+                for item in media {
+                    fnv_update(hash, item.summary.label.as_bytes());
+                    fnv_update(hash, item.summary.mime_type.as_str().as_bytes());
+                    fnv_update(hash, item.summary.sha256.as_bytes());
+                    fnv_u64(hash, item.summary.byte_len);
                 }
                 fnv_update(
                     hash,
@@ -778,10 +778,11 @@ fn hash_transcript(transcript: &Transcript, hash: &mut u64) -> Result<(), Runtim
                 } else {
                     fnv_update(hash, &[0]);
                 }
-                fnv_u64(hash, payload.images().len() as u64);
-                for image in payload.images() {
-                    fnv_update(hash, image.label().as_bytes());
-                    fnv_update(hash, image.png_bytes());
+                fnv_u64(hash, payload.media().len() as u64);
+                for item in payload.media() {
+                    fnv_update(hash, item.summary.label.as_bytes());
+                    fnv_update(hash, item.summary.mime_type.as_str().as_bytes());
+                    fnv_update(hash, item.summary.sha256.as_bytes());
                 }
                 fnv_update(
                     hash,

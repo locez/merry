@@ -113,8 +113,17 @@ impl AgentInputQueue {
             });
         }
         let message_slot = self.pending_message_mut(id)?;
-        let images = message_slot.images().to_vec();
-        *message_slot = UserMessageInput::new(&sanitized, images)?;
+        if message_slot
+            .media()
+            .iter()
+            .any(|m| message_slot.text().contains(m.label()) && !sanitized.contains(m.label()))
+        {
+            return Err(AgentError::InvalidInput {
+                reason: "updated text must keep existing media labels",
+            });
+        }
+        let media = message_slot.media().to_vec();
+        *message_slot = UserMessageInput::new(&sanitized, media)?;
         Ok(())
     }
 
@@ -316,7 +325,7 @@ pub(crate) fn step_input_from_accepted(accepted: &[AcceptedAgentInput]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{UserImageInput, UserMessageInput};
+    use crate::{UserMediaInput, UserMessageInput};
     use std::sync::Arc;
 
     fn submit_text(queue: &mut AgentInputQueue, text: &str) -> Result<QueuedInputId, AgentError> {
@@ -327,7 +336,7 @@ mod tests {
     fn image_message(bytes: Arc<[u8]>) -> UserMessageInput {
         UserMessageInput::new(
             "inspect [Image #1]",
-            vec![UserImageInput::png("[Image #1]", bytes, 2, 3).expect("valid image input")],
+            vec![UserMediaInput::png("[Image #1]", bytes, 2, 3).expect("valid image input")],
         )
         .expect("valid image message")
     }
@@ -464,7 +473,7 @@ mod tests {
             .expect("label-preserving update should succeed");
         let accepted = queue.accept_all_pending();
         assert_eq!(accepted[0].message().text(), "updated [Image #1]");
-        assert_eq!(accepted[0].message().images(), message.images());
+        assert_eq!(accepted[0].message().media(), message.media());
 
         let second_id = queue.submit_message(message, None, InputDelivery::AfterTurn);
         assert!(queue.update(second_id, "label removed").is_err());

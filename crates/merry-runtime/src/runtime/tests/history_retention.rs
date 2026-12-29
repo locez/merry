@@ -1,6 +1,6 @@
 use crate::{
     ArchiveConfig, CitationCompactionPolicy, FileSessionStore, HistoryRetention, RuntimeModelRole,
-    SessionTranscriptItem, StepContext, UserImageInput, UserMessageInput,
+    SessionTranscriptItem, StepContext, UserMediaInput, UserMessageInput,
     durable_memory::condense::{condense_turn_range_with_offset, count_external_turns},
     runtime::{
         Runtime,
@@ -18,10 +18,10 @@ use merry_core::{
 use merry_llm::{FinishReason, ModelCapabilities, ModelOutput};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
-pub(super) fn test_png(byte: u8) -> UserImageInput {
+pub(super) fn test_png(byte: u8) -> UserMediaInput {
     let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     bytes.extend_from_slice(&[byte; 56]);
-    UserImageInput::png("[Image #1]", bytes, 16, 16).expect("valid test png")
+    UserMediaInput::png("[Image #1]", bytes, 16, 16).expect("valid test png")
 }
 
 pub(super) fn compactor_provider(summaries: Vec<&str>) -> RecordingModelProvider {
@@ -162,7 +162,7 @@ async fn context_only_persisted_rotates_journal_deletes_orphan_images_and_resume
     }
 
     runtime.save_session().await.expect("initial save succeeds");
-    let images_dir = store.session_dir(&id).join("images");
+    let images_dir = store.session_dir(&id).join("media");
     assert_eq!(count_png_files(&images_dir).await, 2);
 
     runtime
@@ -337,7 +337,7 @@ async fn archive_rotates_exports_markdown_with_time_range_pages_transcript_and_e
     )));
 
     // Image from turn 1 is still referenced by seg_0001.jsonl, so GC keeps it.
-    let images_dir = store.session_dir(&id).join("images");
+    let images_dir = store.session_dir(&id).join("media");
     assert_eq!(count_png_files(&images_dir).await, 1);
 
     // Hot transcript pruned turn 1, yet read_tool_output falls back to archive!
@@ -432,7 +432,7 @@ fn dream_condense_with_pruned_offset_keeps_monotonic_external_turn_numbers() {
     let surviving = vec![
         TranscriptItemSnapshot::UserMessage {
             text: "turn three prompt".to_owned(),
-            images: Vec::new(),
+            media: Vec::new(),
             origin: UserInputOrigin::ExternalUser,
         },
         TranscriptItemSnapshot::AssistantText {
@@ -440,7 +440,7 @@ fn dream_condense_with_pruned_offset_keeps_monotonic_external_turn_numbers() {
         },
         TranscriptItemSnapshot::UserMessage {
             text: "turn four prompt".to_owned(),
-            images: Vec::new(),
+            media: Vec::new(),
             origin: UserInputOrigin::ExternalUser,
         },
         TranscriptItemSnapshot::AssistantText {

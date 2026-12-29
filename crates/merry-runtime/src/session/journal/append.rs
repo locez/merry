@@ -4,7 +4,7 @@
 //! transcript items or unchanging catalogs.
 
 use super::{
-    images::{JournalImageFile, image_id, image_refs},
+    media::{JournalMediaFile, collect_media_files},
     wire::{
         FieldPatch, JournalCompaction, JournalContextEntry, JournalItem, JournalModelTurn,
         JournalRecord, JournalStateDelta, JournalTaskAnchor, encode_header_line,
@@ -12,7 +12,7 @@ use super::{
     },
 };
 use crate::{
-    ContextEntry, SessionStoreError, TaskAnchor,
+    ContextEntry, SessionBlobKey, SessionStoreError, StoredMediaRef, TaskAnchor,
     plan::{PersistedPlanModeState, PlanSessionState},
     session::{
         ModelTurnId, ModelTurnStatus, PromptHistoryProjection, SessionState,
@@ -55,6 +55,7 @@ pub(crate) struct JournalCursor {
     flushed_user_message_count: usize,
     flushed_pruned_through: Option<ModelTurnId>,
     flushed_pruned_external_turns: u32,
+    flushed_media_artifacts: Vec<StoredMediaRef>,
 }
 
 impl JournalCursor {
@@ -136,6 +137,9 @@ impl JournalCursor {
         self.flushed_pruned_external_turns = self
             .flushed_pruned_external_turns
             .max(committed.flushed_pruned_external_turns);
+        if !committed.flushed_media_artifacts.is_empty() {
+            self.flushed_media_artifacts = committed.flushed_media_artifacts;
+        }
     }
 }
 
@@ -143,7 +147,7 @@ impl JournalCursor {
 pub(crate) struct PreparedJournalAppend {
     pub(crate) header_bytes: Vec<u8>,
     pub(crate) commit_bytes: Vec<u8>,
-    pub(crate) images: Vec<JournalImageFile>,
+    pub(crate) media: Vec<JournalMediaFile>,
     pub(crate) cursor: JournalCursor,
     pub(crate) search_user_text: Option<String>,
 }
@@ -164,13 +168,14 @@ pub(crate) struct JournalAppendInput<'a> {
     pub(crate) context_entries: &'a [&'a ContextEntry],
     pub(crate) topic: Option<&'a str>,
     pub(crate) subagents: &'a [crate::subagent::PersistedSubagentRecord],
+    pub(crate) media_artifacts: &'a [StoredMediaRef],
 }
 
 pub(crate) fn prepare_journal_append(
     input: JournalAppendInput<'_>,
 ) -> Result<PreparedJournalAppend, SessionStoreError> {
     let cursor = input.cursor;
-    let mut images = Vec::new();
+    let mut media = Vec::new();
     let mut items = Vec::new();
     let mut flushed_item_ids = cursor.flushed_item_ids.clone();
     let mut flushed_image_ids = cursor.flushed_image_ids.clone();
@@ -184,9 +189,10 @@ pub(crate) fn prepare_journal_append(
         if !flushed_item_ids.insert(id) {
             continue;
         }
-        items.push(journal_item_from_transcript(item, &mut images));
+        items.push(journal_item_from_transcript(item, &mut media));
     }
-    images.retain(|image| flushed_image_ids.insert(image.id.clone()));
+    collect_media_files(input.media_artifacts, &mut media);
+    media.retain(|file| flushed_image_ids.insert(file.key.as_str().to_owned()));
 
     let summary = input
         .compacted_checkpoint
@@ -240,7 +246,7 @@ pub(crate) fn prepare_journal_append(
     Ok(PreparedJournalAppend {
         header_bytes,
         commit_bytes,
-        images,
+        media,
         cursor: next_cursor,
         search_user_text,
     })
@@ -260,12 +266,10 @@ pub(super) fn cursor_after_load(session: &SessionState) -> JournalCursor {
         if matches!(item, TranscriptItem::UserMessage { .. }) {
             user_message_count += 1;
         }
-        flushed_image_ids.extend(
-            item_images(item)
-                .iter()
-                .map(|i| image_id(&i.shared_png_bytes())),
-        );
+        flushed_image_ids.extend(item_media(item).iter().filter_map(|m| m.blob_key.clone()));
     }
+    let media_artifacts: Vec<StoredMediaRef> = session.media_artifacts.values().cloned().collect();
+    flushed_image_ids.extend(media_artifacts.iter().filter_map(|m| m.blob_key.clone()));
     JournalCursor {
         committed_any: true,
         flushed_item_ids,
@@ -296,6 +300,7 @@ pub(super) fn cursor_after_load(session: &SessionState) -> JournalCursor {
         flushed_user_message_count: user_message_count,
         flushed_pruned_through: session.transcript.pruned_through(),
         flushed_pruned_external_turns: session.transcript.pruned_external_turns(),
+        flushed_media_artifacts: media_artifacts,
     }
 }
 
@@ -401,6 +406,10 @@ fn build_state_delta(
         != cursor.flushed_pruned_external_turns)
         .then_some(pruned_external_turns_current);
 
+    let media_artifacts_current = input.media_artifacts.to_vec();
+    let media_artifacts = (cursor.flushed_media_artifacts != media_artifacts_current)
+        .then(|| media_artifacts_current.clone());
+
     let delta = JournalStateDelta {
         next_sequence,
         session_started,
@@ -417,6 +426,7 @@ fn build_state_delta(
         subagents,
         pruned_through,
         pruned_external_turns,
+        media_artifacts,
     };
 
     let next_cursor = JournalCursor {
@@ -442,6 +452,7 @@ fn build_state_delta(
         flushed_user_message_count: user_message_count,
         flushed_pruned_through: pruned_through_current,
         flushed_pruned_external_turns: pruned_external_turns_current,
+        flushed_media_artifacts: media_artifacts_current,
     };
 
     (delta, next_cursor)
@@ -512,55 +523,63 @@ pub(super) fn encode_pruned_segment_journal(
     Ok(bytes)
 }
 
-pub(crate) fn collect_transcript_image_ids(transcript: &Transcript) -> BTreeSet<String> {
+pub(crate) fn collect_transcript_media_keys(transcript: &Transcript) -> BTreeSet<String> {
     transcript
         .items()
         .iter()
-        .flat_map(item_images)
-        .map(|image| image_id(&image.shared_png_bytes()))
+        .flat_map(item_media)
+        .filter_map(|m| m.blob_key.clone())
         .collect()
 }
 
-pub(crate) fn collect_unflushed_images_from_items(
+pub(crate) fn collect_unflushed_media_from_items(
     items: &[TranscriptItem],
-    seen_ids: &mut BTreeSet<String>,
-    out: &mut Vec<JournalImageFile>,
+    seen_keys: &mut BTreeSet<String>,
+    out: &mut Vec<JournalMediaFile>,
 ) {
-    for image in items.iter().flat_map(item_images) {
-        let bytes = image.shared_png_bytes();
-        let id = image_id(&bytes);
-        if seen_ids.insert(id.clone()) {
-            out.push(JournalImageFile { id, bytes });
+    for m in items.iter().flat_map(item_media) {
+        if let Some(k) = &m.blob_key
+            && seen_keys.insert(k.clone())
+            && let Ok(key) = SessionBlobKey::new(k.clone())
+        {
+            out.push(JournalMediaFile {
+                key,
+                bytes: m.inline_bytes.clone(),
+            });
         }
     }
 }
 
-fn item_images(item: &TranscriptItem) -> &[crate::UserImageInput] {
+fn item_media(item: &TranscriptItem) -> &[StoredMediaRef] {
     match item {
-        TranscriptItem::UserMessage { images, .. } => images,
-        TranscriptItem::ToolResult { payload, .. } => payload.images(),
+        TranscriptItem::UserMessage { media, .. } => media,
+        TranscriptItem::ToolResult { payload, .. } => payload.media(),
         _ => &[],
     }
 }
 
 fn journal_item_from_transcript(
     item: &TranscriptItem,
-    images: &mut Vec<JournalImageFile>,
+    media_files: &mut Vec<JournalMediaFile>,
 ) -> JournalItem {
     match item {
         TranscriptItem::UserMessage {
             id,
             model_turn_id,
             text,
-            images: item_images,
+            media,
             origin,
-        } => JournalItem::UserMessage {
-            id: id.as_u64(),
-            model_turn_id: *model_turn_id,
-            text: text.to_string(),
-            images: image_refs(item_images, images),
-            origin: (*origin).into(),
-        },
+        } => {
+            collect_media_files(media, media_files);
+            JournalItem::UserMessage {
+                id: id.as_u64(),
+                model_turn_id: *model_turn_id,
+                text: text.to_string(),
+                images: Vec::new(),
+                media: media.clone(),
+                origin: (*origin).into(),
+            }
+        }
         TranscriptItem::AssistantText {
             id,
             model_turn_id,
@@ -599,6 +618,7 @@ fn journal_item_from_transcript(
         } => {
             let full_output = crate::process::sanitize_process_output_for_journal(payload.full());
             let model_output = retained_model_output(&full_output, payload.model());
+            collect_media_files(payload.media(), media_files);
             JournalItem::ToolResult {
                 id: id.as_u64(),
                 model_turn_id: *model_turn_id,
@@ -607,7 +627,9 @@ fn journal_item_from_transcript(
                 diagnostic: result.diagnostic().cloned(),
                 full_output,
                 model_output,
-                images: image_refs(payload.images(), images),
+                images: Vec::new(),
+                media: payload.media().to_vec(),
+                artifacts: payload.artifacts().to_vec(),
                 final_output: matches!(prompt_projection, ToolResultPromptProjection::Hidden),
             }
         }

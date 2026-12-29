@@ -184,6 +184,12 @@ impl Agent {
         self.runtime.session_id()
     }
 
+    /// Returns the scoped session media handle (`ingest`, `list`, `read_bytes`, `export`).
+    #[must_use]
+    pub fn media(&self) -> crate::MediaHandle {
+        self.runtime.media()
+    }
+
     /// Borrows the agent's immutable loop configuration.
     #[must_use]
     pub fn config(&self) -> &AgentConfig {

@@ -504,6 +504,22 @@ pub(super) async fn execute_tool_call_with_active_permit(
     } else {
         Vec::new()
     };
+    let mut content = content;
+    if !content.media().is_empty() {
+        let mut ingested = Vec::with_capacity(content.media().len());
+        for item in content.media().to_vec() {
+            let s = crate::media::ingest_media_into_runtime(inner, item)
+                .await?
+                .summary;
+            let id = s.artifact_id.expect("ingested media has artifact_id");
+            ingested.push(crate::UserMediaInput::from_artifact(
+                &s.label,
+                s.mime_type,
+                id,
+            )?);
+        }
+        content.replace_media(ingested);
+    }
     let events = if let Some(proposal) = allowed_proposal {
         if status == ToolCallResultStatus::Succeeded && execution_evidence.is_none() {
             return Err(RuntimeError::MissingActionExecutionEvidence {

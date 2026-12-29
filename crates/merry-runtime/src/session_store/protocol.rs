@@ -97,6 +97,10 @@ pub trait SessionStore: Send + Sync + fmt::Debug {
     fn local_archive_dir(&self, _session_id: &SessionId) -> Option<PathBuf> {
         None
     }
+    /// Returns a media blob store adapter when this backend supports direct media blobs.
+    fn media_blobs(&self) -> Option<Arc<dyn crate::MediaBlobStore>> {
+        None
+    }
     /// Best-effort post-commit hook for local search indexing.
     fn on_user_text_committed<'a>(
         &'a self,

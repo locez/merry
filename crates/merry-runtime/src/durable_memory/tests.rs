@@ -497,7 +497,7 @@ fn condensed_transcript_marks_omitted_steps() {
     let items = (0..8)
         .map(|_| TranscriptItemSnapshot::UserMessage {
             text: text.clone(),
-            images: Vec::new(),
+            media: Vec::new(),
             origin: UserInputOrigin::ExternalUser,
         })
         .collect::<Vec<_>>();

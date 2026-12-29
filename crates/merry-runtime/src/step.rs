@@ -7,17 +7,24 @@
 pub use crate::user_input::StepInput;
 use crate::{
     CompiledContext, FinalOutputContract, GlobalInstructions, ProjectRules, PromptProfile,
-    ReasoningVisibility, SkillCatalog, TaskAnchor, UserImageInput, UserMessageInput,
-    final_output::ResolvedFinalOutputContract, prompt::render_prompt_block,
-    session::TranscriptItemSnapshot,
+    ReasoningVisibility, SkillCatalog, StoredMediaRef, TaskAnchor,
+    final_output::ResolvedFinalOutputContract, media::ResolvedMediaItem,
+    prompt::render_prompt_block, session::TranscriptItemSnapshot,
 };
 use merry_core::{PendingToolCall, ToolCallResult, ToolCallResultStatus, ToolOutput, ToolSpec};
 use merry_llm::{
-    GenerationConfig, ModelContent, ModelImage, ModelInputItem, ModelMessage, ModelMessageRole,
+    GenerationConfig, ModelContent, ModelInputItem, ModelMedia, ModelMessage, ModelMessageRole,
     ModelName, ModelReasoning, ModelRequest, ModelResponseFormat, ModelToolCall, ModelToolCallId,
     ModelToolResult, ModelToolResultContent, ToolArguments,
 };
+use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Default)]
+pub(crate) struct ResolvedStepMedia {
+    pub(crate) transcript: HashMap<usize, ResolvedMediaItem>,
+    pub(crate) current_messages: Vec<(String, ResolvedMediaItem)>,
+}
 
 /// Context shared with runtime step producers.
 ///
@@ -150,6 +157,7 @@ pub(crate) struct StepModelRequestParts<'a> {
     pub(crate) tool_specs: Vec<ToolSpec>,
     pub(crate) generation_config: GenerationConfig,
     pub(crate) response_format: Option<ModelResponseFormat>,
+    pub(crate) resolved_media: Option<&'a ResolvedStepMedia>,
 }
 
 /// Stable prompt material every request for one session starts with.
@@ -363,6 +371,7 @@ pub(crate) fn compile_step_model_request(
         tool_specs,
         generation_config,
         response_format,
+        resolved_media,
     } = parts;
 
     // Keep provider prompt projection allowlisted and strictly 5-segment cache-ordered:
@@ -378,15 +387,26 @@ pub(crate) fn compile_step_model_request(
     let persistent_user_messages = input.user_messages_for_history();
     messages.reserve(transcript.len() + persistent_user_messages.len());
 
-    for item in transcript {
-        messages.push(model_input_from_transcript_snapshot(item)?);
+    for (idx, item) in transcript.iter().enumerate() {
+        let resolved = resolved_media.and_then(|rm| rm.transcript.get(&idx));
+        messages.push(model_input_from_transcript_snapshot(item, resolved)?);
     }
 
-    for message in persistent_user_messages {
-        messages.push(ModelInputItem::Message(ModelMessage::new(
-            ModelMessageRole::User,
-            message.model_content()?,
-        )?));
+    if let Some(rm) = resolved_media {
+        for (text, resolved) in &rm.current_messages {
+            let full_text = append_notes(text, &resolved.notes);
+            messages.push(ModelInputItem::Message(ModelMessage::new(
+                ModelMessageRole::User,
+                ModelContent::user_with_media(&full_text, resolved.media.clone())?,
+            )?));
+        }
+    } else {
+        for message in persistent_user_messages {
+            messages.push(ModelInputItem::Message(ModelMessage::new(
+                ModelMessageRole::User,
+                message.model_content()?,
+            )?));
+        }
     }
 
     let turn_volatile_start = messages.len();
@@ -403,16 +423,48 @@ pub(crate) fn compile_step_model_request(
     .with_segment_boundaries(leading_system_item_count, turn_volatile_start)
 }
 
+fn append_notes(text: &str, notes: &[String]) -> String {
+    std::iter::once(text)
+        .chain(notes.iter().map(String::as_str))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn sync_model_media(items: &[StoredMediaRef]) -> Result<Vec<ModelMedia>, merry_llm::ModelError> {
+    items
+        .iter()
+        .map(|m| {
+            let src = if let Some(b) = &m.inline_bytes {
+                merry_llm::ModelMediaSource::InlineBytes {
+                    bytes: std::sync::Arc::clone(b),
+                }
+            } else if let Some(url) = &m.remote_url {
+                merry_llm::ModelMediaSource::RemoteUrl { url: url.clone() }
+            } else {
+                return Err(merry_llm::ModelError::invalid_request(
+                    "stored media requires async resolution",
+                ));
+            };
+            ModelMedia::from_summary(&m.summary, src)
+        })
+        .collect()
+}
+
 fn model_input_from_transcript_snapshot(
     snapshot: &TranscriptItemSnapshot,
+    resolved: Option<&ResolvedMediaItem>,
 ) -> Result<ModelInputItem, merry_llm::ModelError> {
     match snapshot {
-        TranscriptItemSnapshot::UserMessage { text, images, .. } => {
-            let message = UserMessageInput::new(text, images.clone())
-                .map_err(|error| merry_llm::ModelError::invalid_request(error.to_string()))?;
+        TranscriptItemSnapshot::UserMessage { text, media, .. } => {
+            let (full_text, model_media) = match resolved {
+                Some(r) => (append_notes(text, &r.notes), r.media.clone()),
+                None => (text.clone(), sync_model_media(media)?),
+            };
+            let content = ModelContent::user_with_media(&full_text, model_media)?;
             Ok(ModelInputItem::Message(ModelMessage::new(
                 ModelMessageRole::User,
-                message.model_content()?,
+                content,
             )?))
         }
         TranscriptItemSnapshot::AssistantText { text } => Ok(ModelInputItem::Message(
@@ -428,11 +480,11 @@ fn model_input_from_transcript_snapshot(
             call_id,
             result,
             output,
-            images,
+            media,
         } => {
             debug_assert_eq!(call_id, result.call_id());
             Ok(ModelInputItem::ToolResult(model_tool_result_from_result(
-                result, output, images,
+                result, output, media, resolved,
             )?))
         }
     }
@@ -451,22 +503,20 @@ fn model_tool_call_from_pending(
 fn model_tool_result_from_result(
     result: &ToolCallResult,
     output: &ToolOutput,
-    images: &[UserImageInput],
+    media: &[StoredMediaRef],
+    resolved: Option<&ResolvedMediaItem>,
 ) -> Result<ModelToolResult, merry_llm::ModelError> {
     let call_id = ModelToolCallId::new(result.call_id().as_str())?;
-    let content = model_tool_result_content(output)?;
-    let model_images = images
-        .iter()
-        .map(|input| {
-            ModelImage::png(
-                input.label(),
-                input.shared_png_bytes(),
-                input.width(),
-                input.height(),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
+    let (model_media, notes) = match resolved {
+        Some(r) => (r.media.clone(), r.notes.as_slice()),
+        None => (sync_model_media(media)?, &[][..]),
+    };
+    let effective_output = if notes.is_empty() {
+        output.clone()
+    } else {
+        ToolOutput::text(append_notes(output.as_str(), notes))
+    };
+    let content = model_tool_result_content(&effective_output)?;
     let model_result = match result.status() {
         ToolCallResultStatus::Succeeded => ModelToolResult::new(
             call_id,
@@ -481,7 +531,7 @@ fn model_tool_result_from_result(
             result.diagnostic().cloned(),
         )?,
     };
-    Ok(model_result.with_images(model_images))
+    Ok(model_result.with_media(model_media))
 }
 
 fn model_tool_result_content(
@@ -497,7 +547,7 @@ fn model_tool_result_content(
 mod tests {
     use super::{StepContext, StepInput};
     use crate::prompt::DEFAULT_RUNTIME_BASE_INSTRUCTIONS;
-    use crate::{RuntimeError, UserImageInput, UserMessageInput};
+    use crate::{RuntimeError, UserMediaInput, UserMessageInput};
     use merry_llm::{GenerationConfig, ModelContentPart};
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
@@ -607,7 +657,7 @@ mod tests {
         let message = UserMessageInput::new(
             "inspect [Image #1]",
             vec![
-                UserImageInput::png(
+                UserMediaInput::png(
                     "[Image #1]",
                     Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]),
                     2,
@@ -626,7 +676,7 @@ mod tests {
         ));
         assert!(matches!(
             &content.parts()[1],
-            ModelContentPart::Image { image } if image.label() == "[Image #1]"
+            ModelContentPart::Media { media } if media.label == "[Image #1]"
         ));
         assert!(matches!(
             &content.parts()[2],

@@ -115,7 +115,7 @@ fn locked(id: &SessionId, s: &TestStore) -> RuntimeBuilder {
     let b = Runtime::builder(id.clone()).session_store(s.clone());
     b.session_lock(true)
 }
-fn msg(t: &str, img: Option<UserImageInput>) -> UserMessageInput {
+fn msg(t: &str, img: Option<crate::UserMediaInput>) -> UserMessageInput {
     UserMessageInput::new(t, img.into_iter().collect()).unwrap()
 }
 async fn resume(id: SessionId, s: impl IntoSessionStore, ctx: bool) -> Runtime {
@@ -222,19 +222,22 @@ async fn cursor_reset_sync_error_and_image_lifecycle() {
     rt1.save_session_to(sb.clone()).await.unwrap();
     assert_eq!(sb.n(PUT), 1);
     let loaded = LoadedSession::load(&sa, &id).await.unwrap();
-    assert_eq!(sa.n(GET), 1);
+    assert_eq!(
+        sa.n(GET),
+        0,
+        "lazy resume must not eagerly load media blobs"
+    );
     let sc = Mem::new();
     let b = Runtime::builder(id.clone()).with_loaded_session(loaded);
     let rtc = b.session_store(sc.clone()).build().unwrap();
     push(&rtc, &[msg("t3", None)], true).await;
     let rc = resume(id.clone(), sc, false).await;
     assert_eq!(rc.session_transcript().await.unwrap().len(), 3);
-    let img_pref = SessionBlobPrefix::new("images/").unwrap();
+    let img_pref = SessionBlobPrefix::new("media/").unwrap();
     let blobs = sb.list_blobs(&id, &img_pref).await.unwrap();
+    assert_eq!(blobs.len(), 1);
     sb.delete_blob(&id, &blobs[0].key).await.unwrap();
-    let r = LoadedSession::load(&sb, &id).await;
-    let Err(Rse { source }) = r else { panic!() };
-    assert!(matches!(source, SE::InvalidDocument { .. }));
+    assert!(LoadedSession::load(&sb, &id).await.is_ok());
     push(&rt1, &[msg("t3", None)], true).await;
     compact(&rt1).await.unwrap().unwrap();
     assert!(sa.list_blobs(&id, &img_pref).await.unwrap().is_empty());

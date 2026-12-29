@@ -1,6 +1,9 @@
 //! Deterministic hashes for stable request prefixes, tools, and dynamic inputs.
 
-use crate::request::{message::ModelInputItem, response_format::ModelResponseFormat};
+use crate::{
+    content::{ModelContentPart, ModelMedia, ModelMediaSource},
+    request::{message::ModelInputItem, response_format::ModelResponseFormat},
+};
 use merry_core::ToolSpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -65,10 +68,7 @@ pub(super) fn stable_input_prefix_hash(
     tools: &[ToolSpec],
     response_format: Option<&ModelResponseFormat>,
 ) -> RequestContentHash {
-    let mut chunks = input
-        .iter()
-        .map(|item| stable_chunk("input", item))
-        .collect::<Vec<_>>();
+    let mut chunks = input.iter().map(stable_input_chunk).collect::<Vec<_>>();
     // Preserve provider-visible tool registration order: reordering `tools`
     // invalidates provider KV caches even when the tool set is unchanged.
     chunks.extend(tools.iter().map(|tool| stable_chunk("tool", tool)));
@@ -79,11 +79,60 @@ pub(super) fn stable_input_prefix_hash(
 }
 
 pub(super) fn dynamic_input_hash(input: &[ModelInputItem]) -> RequestContentHash {
-    let chunks = input
-        .iter()
-        .map(|item| stable_chunk("input", item))
-        .collect::<Vec<_>>();
-    request_content_hash(chunks)
+    request_content_hash(input.iter().map(stable_input_chunk).collect())
+}
+
+fn media_key(m: &ModelMedia) -> String {
+    let s = match &m.source {
+        ModelMediaSource::InlineBytes { .. } => "in".into(),
+        ModelMediaSource::RemoteUrl { url } => format!("u:{url}"),
+        ModelMediaSource::ProviderFile {
+            file_id: f,
+            file_uri: u,
+            provider_scope: p,
+        } => {
+            format!("f:{p}:{f}:{}", u.as_deref().unwrap_or(""))
+        }
+    };
+    format!(
+        "m:{}:{}:{}:{}:{}:{s}",
+        m.kind.as_str(),
+        m.mime_type,
+        m.label,
+        m.sha256,
+        m.byte_len
+    )
+}
+
+fn stable_input_chunk(item: &ModelInputItem) -> String {
+    match item {
+        ModelInputItem::Message(msg) if msg.content().has_media() => {
+            let mut out = format!("input:msg:{:?}", msg.role());
+            for p in msg.content().parts() {
+                let seg = match p {
+                    ModelContentPart::Text { text } => format!("\0t:{text}"),
+                    ModelContentPart::Media { media } => format!("\0{}", media_key(media)),
+                };
+                out.push_str(&seg);
+            }
+            out
+        }
+        ModelInputItem::ToolResult(r) if !r.media().is_empty() => {
+            let c = stable_chunk("c", r.content());
+            let mut out = format!(
+                "input:tr:{}:{:?}:{c}:{:?}",
+                r.call_id(),
+                r.status(),
+                r.diagnostic()
+            );
+            for m in r.media() {
+                out.push('\0');
+                out.push_str(&media_key(m));
+            }
+            out
+        }
+        other => stable_chunk("input", other),
+    }
 }
 
 pub(super) fn stable_chunk<T>(kind: &'static str, value: &T) -> String

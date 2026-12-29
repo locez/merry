@@ -6,6 +6,7 @@ pub mod event;
 pub mod host_paths;
 pub mod id;
 pub mod journal;
+pub mod media;
 pub mod output_rate;
 pub mod plan;
 pub mod proxy;
@@ -23,10 +24,12 @@ pub use error::CoreError;
 pub use event::{ErrorInfo, MerryErrorDomain, MerryErrorInfo, MerryRetryability};
 pub use host_paths::HostPathPolicy;
 pub use id::{
-    PlanId, ProviderName, SessionId, SubagentId, SubagentTaskId, ToolAdapterId, ToolBindingName,
-    ToolCallBatchId, ToolCallId, ToolName, ToolSourceFingerprint, ToolSourceId, TrajectoryRecordId,
+    ArtifactId, PlanId, ProviderName, SessionId, SubagentId, SubagentTaskId, ToolAdapterId,
+    ToolBindingName, ToolCallBatchId, ToolCallId, ToolName, ToolSourceFingerprint, ToolSourceId,
+    TrajectoryRecordId,
 };
 pub use journal::{RuntimeJournalEvent, RuntimeJournalPayload};
+pub use media::{MediaKind, MediaSummary, MimeType};
 pub use output_rate::{ModelOutputRate, OutputTimingQuality, OutputTokenSource};
 pub use plan::{
     PlanDocument, PlanDocumentStatus, PlanDocumentSummary, PlanModeState, PlanReviewDecision,

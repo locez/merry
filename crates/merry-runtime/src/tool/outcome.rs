@@ -1,5 +1,5 @@
-use crate::{UserImageInput, tool::proposal::ActionExecutionEvidence};
-use merry_core::{ErrorInfo, ToolCallResultStatus, ToolOutput};
+use crate::{UserMediaInput, tool::proposal::ActionExecutionEvidence};
+use merry_core::{ArtifactId, ErrorInfo, ToolCallResultStatus, ToolOutput};
 
 /// Domain-level result from a tool execution.
 ///
@@ -14,12 +14,13 @@ pub struct ToolExecutionOutcome {
     execution_evidence: Option<ActionExecutionEvidence>,
 }
 
-/// Full output, optional model body, and optional normalized PNG images, kept together through admission.
+/// Full output, optional model body, media items, and artifact ids kept together through admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolResultContent {
     full: ToolOutput,
     model: Option<Box<ToolOutput>>,
-    images: Vec<UserImageInput>,
+    media: Vec<UserMediaInput>,
+    artifacts: Vec<ArtifactId>,
 }
 
 impl From<ToolOutput> for ToolResultContent {
@@ -27,7 +28,8 @@ impl From<ToolOutput> for ToolResultContent {
         Self {
             full,
             model: None,
-            images: Vec::new(),
+            media: Vec::new(),
+            artifacts: Vec::new(),
         }
     }
 }
@@ -41,8 +43,21 @@ impl ToolResultContent {
         self.model.as_deref()
     }
 
-    pub(crate) fn images(&self) -> &[UserImageInput] {
-        &self.images
+    pub(crate) fn media(&self) -> &[UserMediaInput] {
+        &self.media
+    }
+
+    pub(crate) fn artifacts(&self) -> &[ArtifactId] {
+        &self.artifacts
+    }
+
+    pub(crate) fn replace_full(&mut self, output: ToolOutput) {
+        self.full = output;
+        self.model = None;
+    }
+
+    pub(crate) fn replace_media(&mut self, media: Vec<UserMediaInput>) {
+        self.media = media;
     }
 
     pub(crate) fn with_model(mut self, model: ToolOutput) -> Self {
@@ -50,21 +65,43 @@ impl ToolResultContent {
         self
     }
 
-    pub(crate) fn with_image(mut self, image: UserImageInput) -> Self {
-        self.images.push(image);
+    pub(crate) fn with_media_item(mut self, media: UserMediaInput) -> Self {
+        self.media.push(media);
         self
     }
 
-    pub(crate) fn with_images<I>(mut self, images: I) -> Self
-    where
-        I: IntoIterator<Item = UserImageInput>,
-    {
-        self.images.extend(images);
+    pub(crate) fn with_media<I: IntoIterator<Item = UserMediaInput>>(mut self, media: I) -> Self {
+        self.media.extend(media);
         self
     }
 
-    pub(crate) fn into_parts(self) -> (ToolOutput, Option<ToolOutput>, Vec<UserImageInput>) {
-        (self.full, self.model.map(|content| *content), self.images)
+    pub(crate) fn with_artifact(mut self, artifact: ArtifactId) -> Self {
+        self.artifacts.push(artifact);
+        self
+    }
+
+    pub(crate) fn with_artifacts<I: IntoIterator<Item = ArtifactId>>(
+        mut self,
+        artifacts: I,
+    ) -> Self {
+        self.artifacts.extend(artifacts);
+        self
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        ToolOutput,
+        Option<ToolOutput>,
+        Vec<UserMediaInput>,
+        Vec<ArtifactId>,
+    ) {
+        (
+            self.full,
+            self.model.map(|content| *content),
+            self.media,
+            self.artifacts,
+        )
     }
 }
 
@@ -106,7 +143,7 @@ impl ToolExecutionOutcome {
     }
 
     pub(crate) fn replace_output(&mut self, output: ToolOutput) {
-        self.content = ToolResultContent::from(output);
+        self.content.replace_full(output);
     }
 
     /// Borrows the exact full execution output.
@@ -156,27 +193,44 @@ impl ToolExecutionOutcome {
         self
     }
 
-    /// Attaches one normalized PNG image observed alongside this tool outcome.
+    /// Attaches one multimodal media item observed alongside this tool outcome.
     #[must_use]
-    pub fn with_image(mut self, image: UserImageInput) -> Self {
-        self.content = self.content.with_image(image);
+    pub fn with_media_item(mut self, media: UserMediaInput) -> Self {
+        self.content = self.content.with_media_item(media);
         self
     }
 
-    /// Attaches normalized PNG images observed alongside this tool outcome.
+    /// Attaches multimodal media items observed alongside this tool outcome.
     #[must_use]
-    pub fn with_images<I>(mut self, images: I) -> Self
-    where
-        I: IntoIterator<Item = UserImageInput>,
-    {
-        self.content = self.content.with_images(images);
+    pub fn with_media<I: IntoIterator<Item = UserMediaInput>>(mut self, media: I) -> Self {
+        self.content = self.content.with_media(media);
         self
     }
 
-    /// Borrows normalized PNG images attached to this tool outcome.
+    /// Borrows multimodal media items attached to this tool outcome.
     #[must_use]
-    pub fn images(&self) -> &[UserImageInput] {
-        self.content.images()
+    pub fn media(&self) -> &[UserMediaInput] {
+        self.content.media()
+    }
+
+    /// Attaches one session artifact id produced by this tool outcome.
+    #[must_use]
+    pub fn with_artifact(mut self, artifact: ArtifactId) -> Self {
+        self.content = self.content.with_artifact(artifact);
+        self
+    }
+
+    /// Attaches session artifact ids produced by this tool outcome.
+    #[must_use]
+    pub fn with_artifacts<I: IntoIterator<Item = ArtifactId>>(mut self, artifacts: I) -> Self {
+        self.content = self.content.with_artifacts(artifacts);
+        self
+    }
+
+    /// Borrows session artifact ids attached to this tool outcome.
+    #[must_use]
+    pub fn artifacts(&self) -> &[ArtifactId] {
+        self.content.artifacts()
     }
 
     /// Borrows the optional failure diagnostic.

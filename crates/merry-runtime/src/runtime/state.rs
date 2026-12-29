@@ -283,6 +283,13 @@ pub(super) struct SubagentState {
     pub(super) event_sink: SubagentEventSink,
 }
 
+/// Pluggable multimodal media storage, adaptation, and remote file cache state.
+pub(crate) struct MediaState {
+    pub(crate) blob_store: Arc<dyn crate::MediaBlobStore>,
+    pub(crate) processor: Arc<dyn crate::MediaProcessor>,
+    pub(crate) file_cache: Arc<dyn crate::ProviderFileCache>,
+}
+
 pub(crate) struct RuntimeInner {
     pub(crate) session_id: SessionId,
     pub(crate) root_session_id: SessionId,
@@ -299,6 +306,7 @@ pub(crate) struct RuntimeInner {
     pub(crate) session_handoff_supported: bool,
     pub(super) trajectory: Arc<RuntimeObservability>,
     pub(super) persistence: SessionPersistenceState,
+    pub(crate) media: MediaState,
     pub(super) models: ModelContextState,
     pub(super) memory: MemoryState,
     pub(super) tools: ToolDispatchState,

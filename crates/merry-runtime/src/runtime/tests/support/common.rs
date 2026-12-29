@@ -149,6 +149,17 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
             history_retention_explicit: false,
             compaction_stage_pause: None,
         },
+        media: {
+            let blobs = crate::media::default_media_blob_store(None);
+            crate::runtime::state::MediaState {
+                file_cache: Arc::new(crate::DefaultProviderFileCache::new(
+                    session_id.clone(),
+                    Arc::clone(&blobs),
+                )),
+                blob_store: blobs,
+                processor: Arc::new(crate::DefaultMediaProcessor),
+            }
+        },
         models: ModelContextState {
             prompt_cache_key: session_id,
             configs: model_configs,

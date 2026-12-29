@@ -348,7 +348,7 @@ impl SubagentEventSink {
         let Ok(Some(bundle)) = prepared else {
             return;
         };
-        match crate::session::write_session_bundle(store.as_ref(), &bundle).await {
+        match crate::session::write_session_bundle(store.as_ref(), None, &bundle).await {
             Ok(sync_err) => {
                 self.session
                     .lock()

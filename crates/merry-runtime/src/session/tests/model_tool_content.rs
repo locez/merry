@@ -290,12 +290,12 @@ async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() 
     use crate::step::{
         DynamicContextSlots, StablePrefixParts, StepModelRequestParts, compile_step_model_request,
     };
-    use crate::{PromptProfile, StepContext, StepInput, UserImageInput};
+    use crate::{PromptProfile, StepContext, StepInput, UserMediaInput};
     use merry_core::ErrorInfo;
     use merry_llm::{GenerationConfig, ModelInputItem, ModelName};
 
     let png_bytes = std::sync::Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10, 42]);
-    let snapshot = UserImageInput::png("browser-snapshot.png", png_bytes, 1, 1).expect("valid png");
+    let snapshot = UserMediaInput::png("browser-snapshot.png", png_bytes, 1, 1).expect("valid png");
 
     // 1. Both succeeded and failed outcomes preserve attached screenshots and persist across save/load.
     let mut session = SessionState::new(session_id());
@@ -314,7 +314,8 @@ async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() 
         .submit_tool_execution_outcomes(vec![
             (
                 ok_call.id().clone(),
-                ToolExecutionOutcome::succeeded_text("ok snapshot").with_image(snapshot.clone()),
+                ToolExecutionOutcome::succeeded_text("ok snapshot")
+                    .with_media_item(snapshot.clone()),
             ),
             (
                 fail_call.id().clone(),
@@ -322,10 +323,10 @@ async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() 
                     "click failed",
                     ErrorInfo::new("click_failed", "element covered").expect("diagnostic"),
                 )
-                .with_image(snapshot.clone()),
+                .with_media_item(snapshot.clone()),
             ),
         ])
-        .expect("resolve outcomes with images");
+        .expect("resolve outcomes with media");
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store = FileSessionStore::new(dir.path());
@@ -333,33 +334,47 @@ async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() 
     let loaded = SessionState::load_from(&store, &session_id())
         .await
         .expect("load");
-    let transcript = loaded.provider_transcript_snapshot();
+    assert!(
+        loaded
+            .provider_transcript_snapshot()
+            .iter()
+            .all(|item| match item {
+                TranscriptItemSnapshot::ToolResult { media, .. } =>
+                    media.len() == 1 && media[0].inline_bytes.is_none(),
+                _ => true,
+            })
+    );
+    let transcript = session.provider_transcript_snapshot();
     let empty_context = ContextCompiler::new()
         .compile(&SessionContextSnapshot::new(Vec::new(), None))
         .expect("empty context compiles");
     let prompt_profile = PromptProfile::default();
-    let compiled = compile_step_model_request(StepModelRequestParts {
-        input: &StepInput::user_text("continue").expect("input"),
-        model: &ModelName::new("test-model").expect("model"),
-        stable_prefix: StablePrefixParts {
-            prompt_profile: &prompt_profile,
-            progress_commentary: false,
-            skill_catalog: None,
-            global_instructions: None,
-            project_rules: None,
-        },
-        dynamic_slots: DynamicContextSlots {
-            memory_context: None,
-            task_anchor: None,
-            plan_control: None,
-            context: &empty_context,
-        },
-        transcript: &transcript,
-        tool_specs: Vec::new(),
-        generation_config: GenerationConfig::default(),
-        response_format: None,
-    })
-    .expect("compile request");
+    let compile = |tr: &[TranscriptItemSnapshot]| {
+        compile_step_model_request(StepModelRequestParts {
+            input: &StepInput::user_text("continue").expect("input"),
+            model: &ModelName::new("test-model").expect("model"),
+            stable_prefix: StablePrefixParts {
+                prompt_profile: &prompt_profile,
+                progress_commentary: false,
+                skill_catalog: None,
+                global_instructions: None,
+                project_rules: None,
+            },
+            dynamic_slots: DynamicContextSlots {
+                memory_context: None,
+                task_anchor: None,
+                plan_control: None,
+                context: &empty_context,
+            },
+            transcript: tr,
+            resolved_media: None,
+            tool_specs: Vec::new(),
+            generation_config: GenerationConfig::default(),
+            response_format: None,
+        })
+        .expect("compile request")
+    };
+    let compiled = compile(&transcript);
 
     let model_results = compiled
         .input()
@@ -370,10 +385,10 @@ async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() 
         })
         .collect::<Vec<_>>();
     assert_eq!(model_results.len(), 2);
-    assert_eq!(model_results[0].images().len(), 1);
-    assert_eq!(model_results[0].images()[0].label(), "browser-snapshot.png");
-    assert_eq!(model_results[1].images().len(), 1);
-    assert_eq!(model_results[1].images()[0].label(), "browser-snapshot.png");
+    assert_eq!(model_results[0].media().len(), 1);
+    assert_eq!(model_results[0].media()[0].label, "browser-snapshot.png");
+    assert_eq!(model_results[1].media().len(), 1);
+    assert_eq!(model_results[1].media()[0].label, "browser-snapshot.png");
     let _ = StepContext::default();
 
     // 2. Collapsing older tool results drops screenshots from active provider projection.
@@ -387,7 +402,7 @@ async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() 
             .submit_tool_execution_outcomes(vec![(
                 call.id().clone(),
                 ToolExecutionOutcome::succeeded_text("dom ".repeat(200))
-                    .with_image(snapshot.clone()),
+                    .with_media_item(snapshot.clone()),
             )])
             .expect("resolve");
     }
@@ -411,7 +426,7 @@ async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() 
     let archived_item = active_snapshot
         .iter()
         .find_map(|item| match item {
-            TranscriptItemSnapshot::ToolResult { images, .. } => Some(images),
+            TranscriptItemSnapshot::ToolResult { media, .. } => Some(media),
             _ => None,
         })
         .expect("collapsed tool result present");
@@ -423,11 +438,52 @@ async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() 
     let full_item = full_snapshot
         .iter()
         .find_map(|item| match item {
-            TranscriptItemSnapshot::ToolResult { images, .. } => Some(images),
+            TranscriptItemSnapshot::ToolResult { media, .. } => Some(media),
             _ => None,
         })
         .expect("full tool result present");
     assert_eq!(full_item.len(), 1);
+
+    // 3. Compaction emits [attached media: ...] and calibration distinguishes ToolResult media.
+    let mut ms = SessionState::new(session_id());
+    let wav = merry_core::MimeType::new("audio/wav").unwrap();
+    let audio =
+        UserMediaInput::from_bytes("clip.wav", wav, b"RIFF\x24\x00\x00\x00WAVEfmt ".as_slice())
+            .unwrap();
+    let t1 = ms.begin_model_turn().unwrap();
+    ms.record_user_message(
+        t1,
+        &crate::UserMessageInput::new("listen", vec![audio]).unwrap(),
+    )
+    .unwrap();
+    ms.record_assistant_text_output(t1, "heard".into(), None)
+        .unwrap();
+    ms.close_model_response(t1, false).unwrap();
+    let c = pending_tool_call("c-media");
+    ms.record_test_tool_call_pending(c.clone()).unwrap();
+    let out = ToolExecutionOutcome::succeeded_text("ok").with_media_item(snapshot);
+    ms.submit_tool_execution_outcomes(vec![(c.id().clone(), out)])
+        .unwrap();
+    ms.record_test_user_message_body("latest").unwrap();
+    let pol = CitationCompactionPolicy::new(None, None, 1).unwrap();
+    let seg = ms
+        .build_test_citation_compaction_input(pol)
+        .unwrap()
+        .unwrap()
+        .render_covered_segment();
+    assert!(seg.contains("[attached media: clip.wav (audio/wav,"));
+    assert!(seg.contains("[attached media: browser-snapshot.png (image/png,"));
+    let prov = merry_core::ProviderName::new("test").unwrap();
+    let req_media = compile(&ms.provider_transcript_snapshot());
+    let text_req = compile(&[]);
+    let obs = crate::token_estimate::RequestTokenObservation::new(
+        &prov,
+        &req_media,
+        crate::token_estimate::ReasoningTokenAccounting::Exclude,
+    );
+    let cal = crate::token_estimate::RequestTokenCalibration::observe(None, obs, 50_000).unwrap();
+    assert!(cal.scale_for(&prov, &req_media).estimate(100) > 100);
+    assert_eq!(cal.scale_for(&prov, &text_req).estimate(100), 100);
 }
 
 #[test]

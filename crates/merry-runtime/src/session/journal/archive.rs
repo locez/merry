@@ -3,12 +3,11 @@
 
 use super::{
     append::encode_pruned_segment_journal,
-    images::is_image_id,
     markdown_archive::{
         IndexRow, PreparedSegmentMarkdown, parse_index_markdown, render_index_markdown,
     },
     replay::transcript_items_from_segment_journal,
-    wire::{collect_journal_image_ids, find_tool_output_in_journal_bytes},
+    wire::{collect_journal_media_keys, find_tool_output_in_journal_bytes},
 };
 use crate::{
     ArchiveConfig, HistoryRetention, SessionBlobKey, SessionBlobPrefix, SessionStore,
@@ -20,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const ARCHIVE_PREFIX: &str = "archive/";
 const IMAGES_PREFIX: &str = "images/";
+const MEDIA_PREFIX: &str = "media/";
 const INDEX_BLOB_KEY: &str = "archive/INDEX.md";
 
 /// Pruned transcript slice produced when a checkpoint compaction evicts turns
@@ -176,10 +176,10 @@ pub(crate) async fn run_post_commit_rotation_cleanup(
         }
     }
     if store.supports_blobs()
-        && let Err(error) = gc_orphan_images(store, session_id, live_journal_bytes).await
+        && let Err(error) = gc_orphan_media(store, session_id, live_journal_bytes).await
         && !matches!(error, SessionStoreError::Unsupported { .. })
     {
-        tracing::warn!(%session_id, %error, "failed to garbage-collect orphan session images");
+        tracing::warn!(%session_id, %error, "failed to garbage-collect orphan session media");
     }
 }
 
@@ -358,19 +358,23 @@ async fn update_index_markdown(
     Ok(())
 }
 
-async fn gc_orphan_images(
+async fn gc_orphan_media(
     store: &dyn SessionStore,
     session_id: &SessionId,
     live_journal_bytes: &[u8],
 ) -> Result<(), SessionStoreError> {
-    let image_blobs = store
-        .list_blobs(session_id, &blob_prefix(IMAGES_PREFIX))
+    let mut blobs = store
+        .list_blobs(session_id, &blob_prefix(MEDIA_PREFIX))
         .await?;
-    if image_blobs.is_empty() {
+    blobs.extend(
+        store
+            .list_blobs(session_id, &blob_prefix(IMAGES_PREFIX))
+            .await?,
+    );
+    if blobs.is_empty() {
         return Ok(());
     }
-
-    let mut referenced = collect_journal_image_ids(live_journal_bytes);
+    let mut referenced = collect_journal_media_keys(live_journal_bytes);
     let segments = match list_archive_segments(store, session_id).await {
         Ok(segments) => segments,
         Err(SessionStoreError::Unsupported { .. }) => Vec::new(),
@@ -378,21 +382,11 @@ async fn gc_orphan_images(
     };
     for segment in segments {
         if let Some(bytes) = store.get_blob(session_id, &segment.jsonl_key).await? {
-            referenced.extend(collect_journal_image_ids(&bytes));
+            referenced.extend(collect_journal_media_keys(&bytes));
         }
     }
-
-    for blob in image_blobs {
-        let Some(stem) = blob
-            .key
-            .as_str()
-            .strip_prefix(IMAGES_PREFIX)
-            .and_then(|n| n.strip_suffix(".png"))
-            .filter(|stem| is_image_id(stem))
-        else {
-            continue;
-        };
-        if !referenced.contains(stem) {
+    for blob in blobs {
+        if !referenced.contains(blob.key.as_str()) {
             store.delete_blob(session_id, &blob.key).await?;
         }
     }

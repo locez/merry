@@ -167,8 +167,8 @@ fn render_item(
     stats: &mut CondensationStats,
 ) -> Option<serde_json::Value> {
     let rendered = match item {
-        TranscriptItemSnapshot::UserMessage { text, images, .. } => {
-            if !images.is_empty() {
+        TranscriptItemSnapshot::UserMessage { text, media, .. } => {
+            if !media.is_empty() {
                 stats.images_dropped = true;
             }
             let (text, trimmed) = bounded(text, USER_TEXT_MAX);
@@ -189,8 +189,8 @@ fn render_item(
                 "arguments": arguments
             })
         }
-        TranscriptItemSnapshot::ToolResult { output, images, .. } => {
-            if !images.is_empty() {
+        TranscriptItemSnapshot::ToolResult { output, media, .. } => {
+            if !media.is_empty() {
                 stats.images_dropped = true;
             }
             let (text, trimmed) = bounded(output.as_str(), TOOL_OUTPUT_MAX);

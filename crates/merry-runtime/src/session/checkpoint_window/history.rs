@@ -190,9 +190,11 @@ impl SessionState {
 
         for &item in turn.items() {
             match item {
-                TranscriptItem::UserMessage { id, text, .. } => {
+                TranscriptItem::UserMessage {
+                    id, text, media, ..
+                } => {
                     items.push(CompactionHistoryRecord {
-                        item: CompactionHistoryItem::user(id.as_u64(), text),
+                        item: CompactionHistoryItem::user(id.as_u64(), text, media),
                         reference: history_checkpoint_ref(*id, CheckpointSourceKind::UserMessage)?,
                     });
                 }
@@ -241,10 +243,9 @@ impl SessionState {
                             id.as_u64(),
                             call,
                             result,
-                            payload.full(),
+                            payload,
                             *call_projection,
                             result_projection,
-                            payload.model(),
                         ),
                         reference: history_checkpoint_ref(id, CheckpointSourceKind::ToolResult)?,
                     });

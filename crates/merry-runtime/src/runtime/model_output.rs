@@ -118,6 +118,8 @@ pub(super) use crate::model_completion::is_cancelled_model_error;
 pub(super) fn diagnostic_from_model_error(error: ModelError) -> ErrorInfo {
     let code = match error.kind() {
         ProviderErrorKind::InvalidRequest => "model_invalid_request",
+        ProviderErrorKind::PayloadTooLarge => "model_payload_too_large",
+        ProviderErrorKind::FileNotFound => "model_file_not_found",
         ProviderErrorKind::InvalidToolCall => "model_invalid_tool_call",
         ProviderErrorKind::Cancelled => "cancelled",
         ProviderErrorKind::Authentication => "model_authentication",

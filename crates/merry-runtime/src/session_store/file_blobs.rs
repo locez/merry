@@ -185,3 +185,59 @@ async fn walk_safe_dir(root: &Path, segs: &[&str], create: bool) -> Result<Optio
     }
     Ok(Some(cur))
 }
+
+type BlobFut<'a, T = ()> = crate::MediaStoreFuture<'a, Result<T, SE>>;
+
+#[derive(Debug, Clone)]
+pub(super) struct FileMediaBlobStore {
+    pub(super) sessions_dir: PathBuf,
+}
+
+impl crate::MediaBlobStore for FileMediaBlobStore {
+    fn put_bytes<'a>(&'a self, id: &'a SessionId, k: &'a BlobKey, d: &'a [u8]) -> BlobFut<'a> {
+        Box::pin(put_blob(&self.sessions_dir, id, k, d))
+    }
+    fn get_bytes<'a>(&'a self, id: &'a SessionId, k: &'a BlobKey) -> BlobFut<'a, Option<Vec<u8>>> {
+        Box::pin(get_blob(&self.sessions_dir, id, k))
+    }
+    fn delete<'a>(&'a self, id: &'a SessionId, k: &'a BlobKey) -> BlobFut<'a> {
+        Box::pin(delete_blob(&self.sessions_dir, id, k))
+    }
+    fn put_from_path<'a>(
+        &'a self,
+        id: &'a SessionId,
+        k: &'a BlobKey,
+        src: &'a Path,
+    ) -> BlobFut<'a, u64> {
+        Box::pin(async move {
+            let target = blob_path(&self.sessions_dir, id, k, true)
+                .await?
+                .expect("mk=true");
+            let parent = target
+                .parent()
+                .ok_or_else(|| inv(target.clone(), "missing parent"))?;
+            let tmp = parent.join(format!(
+                ".tmp.media.{}.{}",
+                std::process::id(),
+                NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            let len = fs::copy(src, &tmp)
+                .await
+                .map_err(|s| io_error(tmp.clone(), s))?;
+            if let Err(s) = fs::rename(&tmp, &target).await {
+                let _ = fs::remove_file(&tmp).await;
+                return Err(io_error(target, s));
+            }
+            Ok(len)
+        })
+    }
+    fn local_path(&self, id: &SessionId, k: &BlobKey) -> Option<PathBuf> {
+        let p = k
+            .segments()
+            .fold(self.sessions_dir.join(id.as_str()), |a, s| a.join(s));
+        std::fs::symlink_metadata(&p)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|_| p)
+    }
+}

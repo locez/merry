@@ -184,7 +184,7 @@ fn image_requests_do_not_reuse_text_only_feedback() {
         estimate_request_input_tokens(&request, ReasoningTokenAccounting::Include) * 2,
     )
     .expect("measurement");
-    let image = merry_llm::ModelImage::png(
+    let image = merry_llm::ModelMedia::png(
         "[Image #1]",
         std::sync::Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]),
         100,
@@ -195,7 +195,7 @@ fn image_requests_do_not_reuse_text_only_feedback() {
     input.push(merry_llm::ModelInputItem::Message(
         ModelMessage::new(
             ModelMessageRole::User,
-            ModelContent::user_with_images("inspect [Image #1]", vec![image])
+            ModelContent::user_with_media("inspect [Image #1]", vec![image])
                 .expect("image content"),
         )
         .expect("message"),

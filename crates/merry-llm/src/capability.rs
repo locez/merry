@@ -1,8 +1,33 @@
 //! Model capability declarations.
 
-use crate::ModelError;
+use crate::{ModelCard, ModelError, ModelModalities};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
+
+/// Multimodal input, files API, and inline payload limits declared by a provider/model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MediaCapabilities {
+    #[serde(default, skip_serializing_if = "ModelModalities::is_empty")]
+    pub input_modalities: ModelModalities,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_files_api: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_remote_urls: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_tool_result_media: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inline_request_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inline_part_bytes: Option<u64>,
+}
+
+impl MediaCapabilities {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// Provider-neutral model capability flags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -22,6 +47,8 @@ pub struct ModelCapabilities {
     structured_output: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     json_object: bool,
+    #[serde(default, skip_serializing_if = "MediaCapabilities::is_default")]
+    media: MediaCapabilities,
 }
 
 impl ModelCapabilities {
@@ -54,6 +81,7 @@ impl ModelCapabilities {
             tool_choice_none_invalidates_messages_cache: false,
             structured_output: false,
             json_object: false,
+            media: MediaCapabilities::default(),
         })
     }
 
@@ -160,6 +188,25 @@ impl ModelCapabilities {
         self.json_object = json_object;
         self
     }
+
+    #[must_use]
+    pub const fn media(&self) -> &MediaCapabilities {
+        &self.media
+    }
+    #[must_use]
+    pub const fn with_media(mut self, media: MediaCapabilities) -> Self {
+        self.media = media;
+        self
+    }
+    /// Folds `input_modalities` and `supports_structured_output` from a [`ModelCard`].
+    #[must_use]
+    pub fn with_model_card(mut self, card: &ModelCard) -> Self {
+        self.media.input_modalities = card.input_modalities.unwrap_or(self.media.input_modalities);
+        self.structured_output = card
+            .supports_structured_output
+            .unwrap_or(self.structured_output);
+        self
+    }
 }
 
 impl Default for ModelCapabilities {
@@ -175,6 +222,7 @@ impl Default for ModelCapabilities {
             tool_choice_none_invalidates_messages_cache: false,
             structured_output: false,
             json_object: false,
+            media: MediaCapabilities::default(),
         }
     }
 }
@@ -196,6 +244,8 @@ struct ModelCapabilitiesWire {
     structured_output: bool,
     #[serde(default)]
     json_object: bool,
+    #[serde(default)]
+    media: MediaCapabilities,
 }
 
 impl<'de> Deserialize<'de> for ModelCapabilities {
@@ -220,6 +270,7 @@ impl<'de> Deserialize<'de> for ModelCapabilities {
                 )
                 .with_structured_output(wire.structured_output)
                 .with_json_object(wire.json_object)
+                .with_media(wire.media)
         })
         .map_err(de::Error::custom)
     }

@@ -63,6 +63,7 @@ pub const fn classify_http_status_code(status_code: u16) -> ProviderErrorKind {
     match status_code {
         401 | 403 => ProviderErrorKind::Authentication,
         408 => ProviderErrorKind::Unavailable,
+        413 => ProviderErrorKind::PayloadTooLarge,
         429 => ProviderErrorKind::RateLimited,
         400..=499 => ProviderErrorKind::InvalidRequest,
         500..=599 => ProviderErrorKind::Unavailable,
@@ -80,6 +81,35 @@ pub const fn classify_model_catalog_status_code(status_code: u16) -> ModelCatalo
         429 => ModelCatalogErrorKind::RateLimited,
         _ => ModelCatalogErrorKind::Transport,
     }
+}
+
+/// Validates a single URL path segment for a provider file identifier.
+pub fn validate_file_id_segment(id: &str) -> Result<(), ModelError> {
+    let ok = !id.is_empty()
+        && id.len() <= 256
+        && !matches!(id, "." | "..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b));
+    ok.then_some(())
+        .ok_or_else(|| ModelError::invalid_request("invalid provider file_id segment"))
+}
+
+/// Computes a deterministic, non-secret provider file-cache scope fingerprint.
+#[must_use]
+pub fn build_provider_scope(
+    prefix: &str,
+    base_url: &str,
+    extra: Option<&str>,
+    secret: Option<&str>,
+) -> String {
+    let url = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let raw = format!(
+        "{prefix}\0{url}\0{}\0{}",
+        extra.unwrap_or(""),
+        secret.unwrap_or("")
+    );
+    format!("{prefix}:{}", &crate::sha256_hex(raw.as_bytes())[..16])
 }
 
 /// Returns a redacted representation of a secret suitable for diagnostics.

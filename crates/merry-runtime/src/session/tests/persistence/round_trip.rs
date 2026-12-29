@@ -27,13 +27,20 @@ async fn session_state_round_trip_preserves_user_images_for_provider_history() {
         .await
         .expect("image session should load");
     let snapshot = loaded.provider_transcript_snapshot();
-    let [crate::session::TranscriptItemSnapshot::UserMessage { text, images, .. }] =
+    let [crate::session::TranscriptItemSnapshot::UserMessage { text, media, .. }] =
         snapshot.as_slice()
     else {
         panic!("provider history should contain one image message");
     };
     assert_eq!(text, message.text());
-    assert_eq!(images.as_slice(), message.images());
+    assert_eq!(media.len(), message.media().len());
+    assert!(
+        media
+            .iter()
+            .all(|m| m.inline_bytes.is_none() && m.blob_key.is_some())
+    );
+    assert_eq!(media[0].summary.label, message.media()[0].label);
+    assert_eq!(media[1].summary.label, message.media()[1].label);
 }
 
 #[tokio::test]
