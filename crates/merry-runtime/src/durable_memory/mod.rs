@@ -275,9 +275,8 @@ Treat memory as historical context, not current truth. Verify paths, commands, r
     }
 
     pub(crate) fn captured_turns(&self, session_id: &str) -> Result<u32, DurableMemoryError> {
-        let session_id = session_id.to_owned();
-        state::update(self.layout.workspace_dir(), move |state| {
-            Ok(state.session_turns.get(&session_id).copied().unwrap_or(0))
+        state::with_exclusive_lock(self.layout.workspace_dir(), |state| {
+            Ok(state.session_turns.get(session_id).copied().unwrap_or(0))
         })
     }
 
@@ -388,9 +387,11 @@ Treat memory as historical context, not current truth. Verify paths, commands, r
         })?;
         let hash = paths::content_hash(&bytes);
         let key = policy::snapshot_key(&classified.absolute);
-        let saved = state::update(&classified.scope_dir, |state| Ok(state.snapshots.clone()))?;
-        match saved.get(&key) {
-            Some(existing) if existing == &hash => Ok(()),
+        let saved = state::with_exclusive_lock(&classified.scope_dir, |state| {
+            Ok(state.snapshots.get(&key).cloned())
+        })?;
+        match saved.as_deref() {
+            Some(existing) if existing == hash => Ok(()),
             Some(_) => Err(policy::deny(
                 "memory file changed since it was read; read_file it again before editing",
             )),
@@ -399,8 +400,9 @@ Treat memory as historical context, not current truth. Verify paths, commands, r
     }
 
     fn refresh_scope(&self, scope_dir: &Path, heading: &str) -> Result<String, DurableMemoryError> {
-        let reads = state::update(scope_dir, |state| Ok(state.topic_reads.clone()))?;
-        manifest::write_scope_manifest(scope_dir, heading, &reads)
+        state::with_exclusive_lock(scope_dir, |state| {
+            manifest::write_scope_manifest(scope_dir, heading, &state.topic_reads)
+        })
     }
 
     fn manifest_text(&self, scope_dir: &Path, heading: &str) -> Result<String, DurableMemoryError> {

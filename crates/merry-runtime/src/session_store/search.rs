@@ -6,10 +6,13 @@
 
 use super::{FileSessionStore, JOURNAL_FILE_NAME};
 use merry_core::SessionId;
-use rusqlite::{Connection, ErrorCode, params};
+use rusqlite::{
+    Connection, Error as SqliteError, ErrorCode as Ec, OpenFlags, TransactionBehavior, params,
+};
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use thiserror::Error;
@@ -17,6 +20,7 @@ use thiserror::Error;
 const INDEX_FILE_NAME: &str = "session_search.sqlite";
 const SCHEMA_VERSION: i64 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+static TEMP_INDEX_SEQ: AtomicU64 = AtomicU64::new(0);
 const SCHEMA: &str = "
 CREATE TABLE session_search (
     session_id TEXT PRIMARY KEY,
@@ -59,8 +63,16 @@ impl SearchIndexError {
     fn is_corruption(&self) -> bool {
         matches!(
             self,
-            Self::Sqlite(rusqlite::Error::SqliteFailure(err, _))
-                if matches!(err.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            Self::Sqlite(SqliteError::SqliteFailure(e, _))
+                if matches!(e.code, Ec::DatabaseCorrupt | Ec::NotADatabase)
+        )
+    }
+
+    fn is_stale_open_race(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(SqliteError::SqliteFailure(e, _))
+                if matches!(e.code, Ec::CannotOpen | Ec::ReadOnly | Ec::SystemIoFailure)
         )
     }
 }
@@ -202,19 +214,21 @@ fn with_recoverable_index<T>(
     sessions_dir: &Path,
     mut op: impl FnMut(&mut Connection) -> Result<T, SearchIndexError>,
 ) -> Result<T, SearchIndexError> {
-    match open_or_create_index(path, sessions_dir).and_then(|mut connection| op(&mut connection)) {
-        Ok(value) => Ok(value),
-        Err(error) if error.is_corruption() => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %error,
-                "rebuilding corrupt session search index"
-            );
-            let mut connection = reset_and_rebuild_index(path, sessions_dir)?;
-            op(&mut connection)
-        }
-        Err(error) => Err(error),
+    let (err, from_op) = match open_or_create_index(path, sessions_dir) {
+        Ok(mut conn) => match op(&mut conn) {
+            Ok(val) => return Ok(val),
+            Err(err) => (err, true),
+        },
+        Err(err) => (err, false),
+    };
+    let corrupt = err.is_corruption();
+    if !corrupt && !(from_op && err.is_stale_open_race()) {
+        return Err(err);
     }
+    if corrupt {
+        tracing::warn!(path = %path.display(), error = %err, "recovering corrupt session search index");
+    }
+    op(&mut reset_and_rebuild_index(path, sessions_dir, corrupt)?)
 }
 
 fn search_ids(
@@ -239,61 +253,157 @@ fn search_ids(
     Ok(ids)
 }
 
+struct IndexRebuildLock(std::fs::File);
+
+impl IndexRebuildLock {
+    fn acquire(index_path: &Path) -> Result<Self, SearchIndexError> {
+        if let Some(p) = index_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(p)?;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let file = opts.open(append_suffix(index_path, ".lock"))?;
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for IndexRebuildLock {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.unlock() {
+            tracing::warn!(error = %err, "failed to unlock session search index");
+        }
+    }
+}
+
+fn open_existing(path: &Path) -> Result<Option<Connection>, SearchIndexError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = match Connection::open_with_flags(path, flags) {
+        Ok(conn) => conn,
+        Err(SqliteError::SqliteFailure(e, _)) if e.code == Ec::CannotOpen => return Ok(None),
+        Err(err) => return Err(SearchIndexError::Sqlite(err)),
+    };
+    configure(&conn, false)?;
+    Ok(Some(conn))
+}
+
 fn open_or_create_index(path: &Path, sessions_dir: &Path) -> Result<Connection, SearchIndexError> {
-    if !path.exists() {
-        return reset_and_rebuild_index(path, sessions_dir);
+    match open_existing(path).and_then(|opt| match opt {
+        Some(c) if schema_version(&c)? == SCHEMA_VERSION => {
+            c.pragma_update(None, "journal_mode", "WAL")?;
+            Ok(Some(c))
+        }
+        _ => Ok(None),
+    }) {
+        Ok(Some(conn)) => Ok(conn),
+        Ok(None) => reset_and_rebuild_index(path, sessions_dir, false),
+        Err(err) if err.is_stale_open_race() => reset_and_rebuild_index(path, sessions_dir, false),
+        Err(err) => Err(err),
     }
-    let connection = Connection::open(path)?;
-    configure(&connection)?;
-    let version = schema_version(&connection)?;
-    if version == SCHEMA_VERSION {
-        return Ok(connection);
+}
+
+fn is_index_healthy(conn: &Connection) -> Result<bool, SearchIndexError> {
+    let check: Result<bool, SqliteError> = (|| {
+        if conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? != "ok" {
+            return Ok(false);
+        }
+        let fts = "INSERT INTO session_fts(session_fts) VALUES('integrity-check')";
+        conn.execute(fts, [])?;
+        Ok(true)
+    })();
+    match check {
+        Ok(ok) => Ok(ok),
+        Err(SqliteError::SqliteFailure(e, _) | SqliteError::SqlInputError { error: e, .. })
+            if matches!(e.code, Ec::DatabaseCorrupt | Ec::NotADatabase | Ec::Unknown) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(SearchIndexError::Sqlite(err)),
     }
-    drop(connection);
-    reset_and_rebuild_index(path, sessions_dir)
 }
 
 fn reset_and_rebuild_index(
     path: &Path,
     sessions_dir: &Path,
+    corrupt: bool,
 ) -> Result<Connection, SearchIndexError> {
-    if path.exists() {
-        remove_index_files(path);
+    let _lock = IndexRebuildLock::acquire(path)?;
+    if let Some(mut conn) = open_existing(path)? {
+        let reused = (|| -> Result<bool, SearchIndexError> {
+            let v = schema_version(&conn)?;
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            if v == SCHEMA_VERSION && (!corrupt || is_index_healthy(&conn)?) {
+                return Ok(true);
+            }
+            rebuild(&mut conn, sessions_dir, true)?;
+            Ok(!corrupt || is_index_healthy(&conn)?)
+        })();
+        match reused {
+            Ok(true) => return Ok(conn),
+            Ok(false) => {}
+            Err(err) if err.is_corruption() => {}
+            Err(err) => return Err(err),
+        }
+        let _ = conn.pragma_update(None, "journal_mode", "DELETE");
+        drop(conn);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let seq = TEMP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = append_suffix(path, &format!(".tmp-{}-{seq}", std::process::id()));
+    let res = (|| {
+        let mut conn = Connection::open(&temp)?;
+        configure(&conn, false)?;
+        rebuild(&mut conn, sessions_dir, false)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        drop(conn);
+        remove_index_files(path)?;
+        retry_win(|| std::fs::rename(&temp, path))?;
+        let conn = Connection::open(path)?;
+        configure(&conn, true).map(|()| conn)
+    })();
+    if res.is_err() {
+        let _ = remove_index_files(&temp);
     }
-    let mut connection = Connection::open(path)?;
-    configure(&connection)?;
-    connection.execute_batch(SCHEMA)?;
-    rebuild(&mut connection, sessions_dir)?;
-    connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    Ok(connection)
+    res
 }
 
 fn schema_version(connection: &Connection) -> Result<i64, SearchIndexError> {
     Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
-fn configure(connection: &Connection) -> Result<(), SearchIndexError> {
+fn configure(connection: &Connection, enable_wal: bool) -> Result<(), SearchIndexError> {
     // Use `PRAGMA busy_timeout` instead of `Connection::busy_timeout`:
     // rusqlite 0.43 calls `sqlite3_set_clientdata` (SQLite 3.44+) inside
     // `busy_timeout`, which is missing from Apple's system `libsqlite3` on
     // macOS and iOS when `bundled-sqlite` is disabled.
     let timeout_ms = i64::try_from(BUSY_TIMEOUT.as_millis()).unwrap_or(i64::MAX);
     connection.pragma_update(None, "busy_timeout", timeout_ms)?;
-    connection.pragma_update(None, "journal_mode", "WAL")?;
+    if enable_wal {
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+    }
     Ok(())
 }
 
-fn rebuild(connection: &mut Connection, sessions_dir: &Path) -> Result<(), SearchIndexError> {
+fn rebuild(
+    conn: &mut Connection,
+    sessions_dir: &Path,
+    drop_existing: bool,
+) -> Result<(), SearchIndexError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if drop_existing {
+        tx.execute_batch("DROP TABLE IF EXISTS session_fts; DROP TABLE IF EXISTS session_search;")?;
+    }
+    tx.execute_batch(SCHEMA)?;
     let entries = match std::fs::read_dir(sessions_dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+            return Ok(());
+        }
         Err(error) => return Err(SearchIndexError::Io(error)),
     };
-    let tx = connection.transaction()?;
-    tx.execute("DELETE FROM session_search", [])?;
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -345,6 +455,7 @@ fn rebuild(connection: &mut Connection, sessions_dir: &Path) -> Result<(), Searc
             ],
         )?;
     }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
 }
@@ -356,13 +467,35 @@ fn meta_topic(path: &Path) -> Option<String> {
         .and_then(|labels| labels.topic)
 }
 
-fn remove_index_files(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    for suffix in ["-wal", "-shm"] {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        let _ = std::fs::remove_file(PathBuf::from(name));
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn retry_win<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    if cfg!(windows) {
+        for _ in 0..24 {
+            match op() {
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                res => return res,
+            }
+        }
     }
+    op()
+}
+
+fn remove_index_files(path: &Path) -> Result<(), std::io::Error> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        if let Err(e) = retry_win(|| std::fs::remove_file(append_suffix(path, suffix)))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Inserts spaces around CJK characters so FTS5's `unicode61` tokenizer indexes
@@ -440,6 +573,61 @@ fn fts_query(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::session::SessionState;
+    use std::sync::Barrier;
+
+    async fn save_user_turn(store: &FileSessionStore, id: &SessionId, text: &str) {
+        let mut s = SessionState::new(id.clone());
+        let t = s.begin_model_turn().unwrap();
+        s.record_user_message_body(t, text).unwrap();
+        s.close_model_response(t, false).unwrap();
+        s.save_to(store).await.unwrap();
+    }
+
+    async fn seed_store(tok: &str) -> (tempfile::TempDir, FileSessionStore, Vec<SessionId>) {
+        let temp = tempfile::tempdir().unwrap();
+        let store = FileSessionStore::new(temp.path());
+        let mut ids = Vec::new();
+        for name in ["s-a", "s-b", "s-c"] {
+            let id = SessionId::new(name).unwrap();
+            save_user_turn(&store, &id, &format!("{tok} {name} 落盘")).await;
+            ids.push(id);
+        }
+        (temp, store, ids)
+    }
+
+    fn assert_concurrent_searches(store: &FileSessionStore, query: &str, expected: &[SessionId]) {
+        let (path, dir) = (store.search_index_path(), store.sessions_dir());
+        let (fts, barrier) = (fts_query(query).unwrap(), Barrier::new(8));
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        let mut ids =
+                            with_recoverable_index(&path, dir, |c| search_ids(c, &fts)).unwrap();
+                        ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+                        ids
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .for_each(|j| assert_eq!(j.join().unwrap(), expected));
+        });
+        assert!(append_suffix(&path, ".lock").is_file());
+        for e in std::fs::read_dir(dir).unwrap() {
+            let name = e.unwrap().file_name();
+            assert!(!name.to_string_lossy().contains(".tmp-"));
+        }
+    }
+
+    async fn assert_skips_rebuild(store: &FileSessionStore, id: &SessionId, corrupt: bool) {
+        store.update_session_search_labels(id, Some("marker")).await;
+        let path = store.search_index_path();
+        let conn = reset_and_rebuild_index(&path, store.sessions_dir(), corrupt).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
+        drop(conn);
+        assert_eq!(store.search_session_ids("marker").await, vec![id.clone()]);
+    }
 
     #[tokio::test]
     async fn search_index_finds_english_and_cjk_and_rebuilds_topic_from_journal() {
@@ -479,13 +667,7 @@ mod tests {
         assert!(store.search_session_ids("策略优化").await.is_empty());
         assert!(store.search_session_ids("missing-token").await.is_empty());
 
-        for entry in std::fs::read_dir(temp.path()).expect("sessions dir reads") {
-            let path = entry.expect("entry").path();
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            if name.starts_with(INDEX_FILE_NAME) {
-                std::fs::remove_file(path).expect("index file removes");
-            }
-        }
+        remove_index_files(&temp.path().join(INDEX_FILE_NAME)).expect("index files remove");
 
         // Rebuilding without meta.json still recovers both user text and journal topic.
         assert_eq!(
@@ -507,15 +689,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let store = FileSessionStore::new(temp.path());
         let session_id = SessionId::new("corrupt-search-session").expect("valid session id");
-        let mut session = SessionState::new(session_id.clone());
-        let turn_id = session.begin_model_turn().expect("turn begins");
-        session
-            .record_user_message_body(turn_id, "recover-me")
-            .expect("user message records");
-        session
-            .close_model_response(turn_id, false)
-            .expect("turn closes");
-        session.save_to(&store).await.expect("session saves");
+        save_user_turn(&store, &session_id, "recover-me").await;
 
         std::fs::write(temp.path().join(INDEX_FILE_NAME), b"not a sqlite database")
             .expect("corrupt index writes");
@@ -527,24 +701,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_cold_start_builds_index_without_race() {
+        let (_temp, store, expected) = seed_store("cold-shared").await;
+        let index_path = store.search_index_path();
+        let _ = std::fs::remove_file(append_suffix(&index_path, ".lock"));
+        for _ in 0..3 {
+            remove_index_files(&index_path).unwrap();
+            assert_concurrent_searches(&store, "cold-shared", &expected);
+        }
+        let c = Connection::open(&index_path).unwrap();
+        c.pragma_update(None, "user_version", 0).unwrap();
+        drop(c);
+        assert_concurrent_searches(&store, "cold-shared", &expected);
+        assert_skips_rebuild(&store, &expected[0], false).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_corruption_rebuild_recovers_and_skips_redundant_rebuilds() {
+        let (_temp, store, expected) = seed_store("corrupt-shared").await;
+        let index_path = store.search_index_path();
+        for _ in 0..3 {
+            std::fs::write(&index_path, b"not a sqlite database").unwrap();
+            assert_concurrent_searches(&store, "corrupt-shared", &expected);
+        }
+        {
+            let mut conn = Connection::open(&index_path).unwrap();
+            let sql = "UPDATE session_fts_data SET block = X'ffffffffffffffff' WHERE id = 10";
+            assert_eq!(conn.execute(sql, []).unwrap(), 1);
+            assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
+            assert!(!is_index_healthy(&conn).unwrap());
+            let q = fts_query("corrupt-shared").unwrap();
+            assert!(search_ids(&mut conn, &q).unwrap_err().is_corruption());
+        }
+        assert_concurrent_searches(&store, "corrupt-shared", &expected);
+        assert_skips_rebuild(&store, &expected[0], true).await;
+    }
+
+    #[tokio::test]
     async fn subagents_store_disables_fts_index_while_root_store_indexes_normally() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root_store = FileSessionStore::new(temp.path());
         let parent_id = SessionId::new("root-session").expect("valid parent id");
         let child_id = SessionId::new("agent-1").expect("valid child id");
         let grandchild_id = SessionId::new("agent-1.1").expect("valid grandchild id");
-
-        async fn save_user_turn(store: &FileSessionStore, id: &SessionId, text: &str) {
-            let mut session = SessionState::new(id.clone());
-            let turn_id = session.begin_model_turn().expect("turn begins");
-            session
-                .record_user_message_body(turn_id, text)
-                .expect("user message records");
-            session
-                .close_model_response(turn_id, false)
-                .expect("turn closes");
-            session.save_to(store).await.expect("session saves");
-        }
 
         save_user_turn(&root_store, &parent_id, "root-indexed-token").await;
         assert!(temp.path().join(INDEX_FILE_NAME).is_file());

@@ -27,7 +27,7 @@ pub(crate) struct ManifestEntry {
     pub(crate) read_count: u64,
 }
 
-/// Rewrites one scope's `MEMORY.md` and returns the file body.
+/// Rewrites one scope's `MEMORY.md` when its rendered bytes changed and returns the file body.
 pub(crate) fn write_scope_manifest(
     scope_dir: &Path,
     heading: &str,
@@ -36,6 +36,18 @@ pub(crate) fn write_scope_manifest(
     let entries = collect_topics(scope_dir, read_counts)?;
     let content = render_manifest(heading, scope_dir, &entries);
     let path = scope_dir.join(MANIFEST_FILE);
+    match fs::read(&path) {
+        Ok(existing) if existing == content.as_bytes() => return Ok(content),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(DurableMemoryError::Io {
+                operation: "read memory index",
+                path,
+                source,
+            });
+        }
+    }
     atomic_write(&path, content.as_bytes())?;
     Ok(content)
 }

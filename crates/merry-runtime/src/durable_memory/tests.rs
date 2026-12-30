@@ -1,6 +1,8 @@
 use std::{
     fs,
     path::Path,
+    sync::Barrier,
+    thread,
     time::{Duration, SystemTime},
 };
 
@@ -12,6 +14,7 @@ use super::{
     condense::{self, count_external_turns},
     dream::{self, dream_should_run},
     paths::{ARCHIVE_DIR, INBOX_DIR, MANIFEST_FILE},
+    state,
 };
 use crate::session::{TranscriptItemSnapshot, UserInputOrigin};
 
@@ -513,17 +516,145 @@ fn condensed_transcript_marks_omitted_steps() {
     assert!(condensed.json.len() <= 48 * 1024);
 }
 
+#[test]
+fn unchanged_manifest_skips_rewrite_and_changed_topic_updates_it() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let memory = open_memory(&temp);
+    let layout = memory.layout().clone();
+    let global = layout.global_dir().join(MANIFEST_FILE);
+    let ws = layout.workspace_dir().join(MANIFEST_FILE);
+    let age = Duration::from_secs(60 * 60);
+    set_file_age(&global, age);
+    set_file_age(&ws, age);
+    let (global_before, ws_before) = (manifest_stamp(&global), manifest_stamp(&ws));
+
+    DurableMemory::open(layout.clone()).expect("reopen skips unchanged manifests");
+    assert_eq!(manifest_stamp(&global), global_before);
+    assert_eq!(manifest_stamp(&ws), ws_before);
+
+    let topic = layout.workspace_dir().join("topics/alpha.md");
+    fs::write(&topic, "# Alpha\n\nFact.\n").expect("topic");
+    DurableMemory::open(layout).expect("reopen updates changed workspace manifest");
+    assert_eq!(manifest_stamp(&global), global_before);
+    let ws_after = manifest_stamp(&ws);
+    assert!(ws_after.0 > ws_before.0);
+    #[cfg(unix)]
+    assert_ne!(ws_after.1, ws_before.1);
+    let ws_text = fs::read_to_string(&ws).expect("ws manifest");
+    assert!(ws_text.contains("Alpha"));
+
+    set_file_age(&ws, age);
+    let populated = manifest_stamp(&ws);
+    memory
+        .refresh_after_writes(std::slice::from_ref(&topic))
+        .expect("refresh with identical topic skips rewrite");
+    assert_eq!(manifest_stamp(&ws), populated);
+}
+
+#[test]
+fn concurrent_open_and_atomic_write_preserve_intact_files() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("memory");
+    let (ws0, ws1) = (workspace(&temp), temp.path().join("workspace-other"));
+    fs::create_dir(&ws1).expect("other workspace");
+    let primary = MemoryLayout::at(&root, &ws0).expect("primary layout");
+    fs::create_dir_all(primary.global_dir().join("topics")).expect("global topics");
+    fs::create_dir_all(primary.workspace_dir().join("topics")).expect("workspace topics");
+    let topics = [
+        primary.workspace_dir().join("topics/alpha.md"),
+        primary.workspace_dir().join("topics/beta.md"),
+        primary.global_dir().join("topics/shared.md"),
+    ];
+    fs::write(&topics[0], "# Alpha\n").expect("alpha");
+    fs::write(&topics[1], "# Beta\n").expect("beta");
+    fs::write(&topics[2], "# Shared Global\n").expect("global");
+
+    let barrier = Barrier::new(8);
+    thread::scope(|scope| {
+        for worker in 0..8 {
+            let ws = if worker < 5 { &ws0 } else { &ws1 };
+            let (root, topics, barrier) = (&root, &topics, &barrier);
+            scope.spawn(move || {
+                let layout = MemoryLayout::at(root, ws).expect("layout");
+                barrier.wait();
+                for round in 0..12 {
+                    let mem = DurableMemory::open(layout.clone()).expect("concurrent open");
+                    let topic = &topics[if worker < 5 { (worker + round) % 2 } else { 2 }];
+                    mem.note_read(topic).expect("note_read");
+                    mem.refresh_after_writes(std::slice::from_ref(topic))
+                        .expect("refresh");
+                }
+            });
+        }
+    });
+
+    let global_md = fs::read_to_string(primary.global_dir().join(MANIFEST_FILE)).expect("global");
+    let ws_md = fs::read_to_string(primary.workspace_dir().join(MANIFEST_FILE)).expect("ws");
+    assert!(global_md.starts_with("# Global memory index\n"));
+    assert!(global_md.contains("Shared Global"));
+    assert!(ws_md.starts_with("# Workspace memory index\n"));
+    assert!(ws_md.contains("Alpha") && ws_md.contains("Beta"));
+    assert_no_temp_files(primary.global_dir());
+    assert_no_temp_files(primary.workspace_dir());
+
+    let atomic_dir = temp.path().join("atomic");
+    fs::create_dir(&atomic_dir).expect("atomic dir");
+    let target = atomic_dir.join("target.md");
+    let payloads: Vec<_> = (0..8)
+        .map(|w| format!("w-{w}:{}\n", "x".repeat(4096 + w * 257)))
+        .collect();
+    thread::scope(|scope| {
+        for payload in &payloads {
+            let (target, barrier) = (&target, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for _ in 0..16 {
+                    state::atomic_write(target, payload.as_bytes()).expect("atomic_write");
+                }
+            });
+        }
+    });
+    assert!(payloads.contains(&fs::read_to_string(&target).expect("target")));
+    #[cfg(unix)]
+    {
+        let perms = fs::metadata(&target).expect("meta").permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&perms) & 0o777,
+            0o600
+        );
+    }
+    let dir_target = atomic_dir.join("dir");
+    fs::create_dir(&dir_target).expect("dir target");
+    assert!(state::atomic_write(&dir_target, b"fail").is_err());
+    assert_no_temp_files(&atomic_dir);
+}
+
 fn write_note(path: &Path, age: Option<Duration>) {
     fs::write(path, "# Note\n").expect("note should be written");
     if let Some(age) = age {
-        let file = fs::File::options()
-            .write(true)
-            .open(path)
-            .expect("note should open");
-        let modified = SystemTime::now()
-            .checked_sub(age)
-            .expect("age should fit in the clock");
-        file.set_modified(modified)
-            .expect("note mtime should be set");
+        set_file_age(path, age);
     }
+}
+
+fn set_file_age(path: &Path, age: Duration) {
+    let file = fs::File::options().write(true).open(path).expect("open");
+    let modified = SystemTime::now().checked_sub(age).expect("clock age");
+    file.set_modified(modified).expect("set mtime");
+}
+
+fn manifest_stamp(path: &Path) -> (SystemTime, u64) {
+    let meta = fs::metadata(path).expect("manifest metadata");
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let ino = 0;
+    (meta.modified().expect("manifest mtime"), ino)
+}
+
+fn assert_no_temp_files(dir: &Path) {
+    let has_tmp = fs::read_dir(dir)
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_name().to_string_lossy().contains(".tmp"));
+    assert!(!has_tmp, "leftover temp files in {}", dir.display());
 }

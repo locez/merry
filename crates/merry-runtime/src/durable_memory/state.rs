@@ -6,15 +6,22 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs,
     io::{Seek, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 use serde::{Deserialize, Serialize};
 
 use super::{DurableMemoryError, paths::STATE_FILE};
+
+static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ScopeState {
@@ -58,36 +65,72 @@ fn state_path(scope_dir: &Path) -> PathBuf {
     scope_dir.join(STATE_FILE)
 }
 
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), DurableMemoryError> {
-    let mut temporary_name = path.as_os_str().to_owned();
-    temporary_name.push(".tmp");
-    let temporary = PathBuf::from(temporary_name);
-    {
-        let mut file = fs::File::create(&temporary).map_err(|source| DurableMemoryError::Io {
-            operation: "create memory temporary file",
-            path: temporary.clone(),
-            source,
-        })?;
-        file.write_all(bytes)
-            .map_err(|source| DurableMemoryError::Io {
-                operation: "write memory temporary file",
-                path: temporary.clone(),
-                source,
-            })?;
-        file.sync_all().map_err(|source| DurableMemoryError::Io {
-            operation: "sync memory temporary file",
-            path: temporary.clone(),
-            source,
-        })?;
+fn io_err(operation: &'static str, path: PathBuf, source: std::io::Error) -> DurableMemoryError {
+    DurableMemoryError::Io {
+        operation,
+        path,
+        source,
     }
-    fs::rename(&temporary, path).map_err(|source| {
-        let _ = fs::remove_file(&temporary);
-        DurableMemoryError::Io {
-            operation: "publish memory file",
-            path: path.to_path_buf(),
-            source,
+}
+
+fn temporary_path(path: &Path) -> PathBuf {
+    let mut name = OsString::from(".");
+    if let Some(file_name) = path.file_name() {
+        name.push(file_name);
+    }
+    name.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    path.with_file_name(name)
+}
+
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), DurableMemoryError> {
+    let mut attempt = 0usize;
+    let (temporary, mut file) = loop {
+        let temporary = temporary_path(path);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists && attempt < 15 => {
+                attempt += 1;
+            }
+            Err(source) => return Err(io_err("create memory temporary file", temporary, source)),
         }
-    })
+    };
+
+    let result = (|| {
+        file.write_all(bytes)
+            .map_err(|s| io_err("write memory temporary file", temporary.clone(), s))?;
+        file.sync_all()
+            .map_err(|s| io_err("sync memory temporary file", temporary.clone(), s))?;
+        drop(file);
+        publish_temp(&temporary, path)
+            .map_err(|s| io_err("publish memory file", path.to_path_buf(), s))
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn publish_temp(temporary: &Path, path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    for attempt in 1..=9u64 {
+        match fs::rename(temporary, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if matches!(err.raw_os_error(), Some(5 | 32)) && !path.is_dir() => {
+                std::thread::sleep(std::time::Duration::from_millis(attempt * 5));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    fs::rename(temporary, path)
 }
 
 /// Applies a read-modify-write to one scope under an exclusive file lock.
@@ -98,6 +141,27 @@ pub(crate) fn update<T>(
     scope_dir: &Path,
     mutate: impl FnOnce(&mut ScopeState) -> Result<T, DurableMemoryError>,
 ) -> Result<T, DurableMemoryError> {
+    let mut locked = open_locked(scope_dir)?;
+    let mut state = read_state(&mut locked.file, &locked.path)?;
+    let value = mutate(&mut state)?;
+    write_state(&mut locked.file, &locked.path, &state)?;
+    Ok(value)
+}
+
+/// Runs `operation` with read-only access to one scope's state while holding
+/// its exclusive state-file lock, without rewriting `memory_state.json`.
+///
+/// Only local filesystem I/O may run inside `operation` (never model or network calls).
+pub(crate) fn with_exclusive_lock<T>(
+    scope_dir: &Path,
+    operation: impl FnOnce(&ScopeState) -> Result<T, DurableMemoryError>,
+) -> Result<T, DurableMemoryError> {
+    let mut locked = open_locked(scope_dir)?;
+    let state = read_state(&mut locked.file, &locked.path)?;
+    operation(&state)
+}
+
+fn open_locked(scope_dir: &Path) -> Result<StateFileLock, DurableMemoryError> {
     let path = state_path(scope_dir);
     let file = fs::OpenOptions::new()
         .read(true)
@@ -105,21 +169,10 @@ pub(crate) fn update<T>(
         .create(true)
         .truncate(false)
         .open(&path)
-        .map_err(|source| DurableMemoryError::Io {
-            operation: "open memory state",
-            path: path.clone(),
-            source,
-        })?;
-    file.lock().map_err(|source| DurableMemoryError::Io {
-        operation: "lock memory state",
-        path: path.clone(),
-        source,
-    })?;
-    let mut locked = StateFileLock { file, path };
-    let mut state = read_state(&mut locked.file, &locked.path)?;
-    let value = mutate(&mut state)?;
-    write_state(&mut locked.file, &locked.path, &state)?;
-    Ok(value)
+        .map_err(|s| io_err("open memory state", path.clone(), s))?;
+    file.lock()
+        .map_err(|s| io_err("lock memory state", path.clone(), s))?;
+    Ok(StateFileLock { file, path })
 }
 
 struct StateFileLock {
