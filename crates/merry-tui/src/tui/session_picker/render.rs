@@ -636,6 +636,17 @@ impl Ctx<'_, '_, '_> {
         if !(compact && compact_detail) {
             items.push((pick(wide, "Alt+N New", "New"), P::FooterNew, p.fg(p.text)));
         }
+        if !compact {
+            items.push((
+                pick(
+                    picker.scope == SessionPickerScope::CurrentWorkspace,
+                    "Tab All dirs",
+                    "Tab This dir",
+                ),
+                P::ToggleScope,
+                p.fg(p.text),
+            ));
+        }
         items.push((
             pick(wide, "F2 Rename", "Rename"),
             P::FooterRename,

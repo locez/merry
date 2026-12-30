@@ -132,7 +132,7 @@ fn catalog_budgets_keymap_shuffle_and_hydration() {
         cyc.insert(st.tip_resolved(true).unwrap().0);
     }
     assert_eq!(cyc.len(), total);
-    for needle in ["/skills", "/tier", "filter by provider"] {
+    for needle in ["/skills", "/tier", "filter by provider", "toggle all dirs"] {
         assert!(cyc.iter().any(|s| s.contains(needle)), "missing {needle}");
     }
 }

@@ -327,11 +327,16 @@ fn responsive_breakpoints_scrolling_cjk_truncation_and_pointer_controls() {
     assert!(
         wide.contains("Sessions · merry")
             && !wide.contains("[TUI+CLI]")
+            && wide.contains("Tab All dirs")
             && wide.contains("Copied ID")
             && wide.contains("6 turns")
             && !wide.contains("Ready to resume")
     );
-    assert!(find_ptr(desktop, &p, &P::FooterResume).is_some());
+    let footer_y = find_ptr(desktop, &p, &P::FooterResume).unwrap().y;
+    assert!((0..desktop.width).any(|x| {
+        session_picker_pointer(desktop, &p, Position::new(x, footer_y), NOW_MS)
+            == Some(P::ToggleScope)
+    }));
     assert!(session_picker_is_detail_pane(
         desktop,
         &p,
@@ -362,7 +367,11 @@ fn responsive_breakpoints_scrolling_cjk_truncation_and_pointer_controls() {
     // iPad Stacked (80x32): renders both list and bottom preview.
     let ipad = Rect::new(0, 0, 80, 32);
     let ipad_txt = render_text(&p, ipad.width, ipad.height);
-    assert!(ipad_txt.contains("TODAY") && ipad_txt.contains("You: Line with enough"));
+    assert!(
+        ipad_txt.contains("TODAY")
+            && ipad_txt.contains("You: Line with enough")
+            && ipad_txt.contains("Tab All dirs")
+    );
     assert!(session_picker_is_detail_pane(
         ipad,
         &p,
@@ -371,6 +380,10 @@ fn responsive_breakpoints_scrolling_cjk_truncation_and_pointer_controls() {
 
     // iPhone Compact (42x24): full-bleed, reachable scope/Detail/4 footer buttons, aligned ‹ Back, compact Rename & Switch modal.
     p.handle_pointer(P::ClearSearch, Instant::now());
+    let min_wide = render_text(&p, 92, 24);
+    assert!(min_wide.contains("Tab All dirs") && min_wide.contains("Del Delete"));
+    let min_stacked = render_text(&p, 64, 24);
+    assert!(min_stacked.contains("Tab All dirs") && min_stacked.contains("Delete"));
     let iphone = Rect::new(0, 0, 42, 24);
     for t in [
         P::ToggleScope,
@@ -410,6 +423,7 @@ fn responsive_breakpoints_scrolling_cjk_truncation_and_pointer_controls() {
     ));
 
     p.handle_pointer(P::ToggleScope, Instant::now());
+    assert!(render_text(&p, desktop.width, desktop.height).contains("Tab This dir"));
     p.selected_id = Some(entries[1].metadata.session_id.clone());
     p.handle_key(k(KeyCode::Enter));
     let sw = render_text(&p, iphone.width, iphone.height);

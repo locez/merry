@@ -94,6 +94,7 @@ pub(crate) const TIP_CATALOG: &[TipEntry] = tip_entries! {
     "Session": G::Any => "Run `/compact [focus]` to trim older context" | "`/compact` trims context";
     "Session": G::Any => "Run `/handoff [focus]` to continue fresh" | "`/handoff` starts fresh";
     "Session": G::Any => "Run `/resume` to search & switch past sessions" | "`/resume` switches sessions";
+    "Session": G::Any => "Press `Tab` in `/resume` to toggle all dirs" | "`Tab` in `/resume`: all dirs";
     "Session": G::Any => "Run `/rename <title>` to name this session" | "`/rename` titles session";
     "Session": G::Any => "Run `/copy` to copy the latest assistant reply" | "`/copy` copies last reply";
     "Customization": G::Any => "Click model in header or run `/model` to switch" | "`/model` switches models";
