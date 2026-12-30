@@ -1,3 +1,4 @@
+import { agentDisplayLabel, findAgentNode } from "../model/agent-tree-model.js";
 import type { ConnectionState, SessionSummary, ThemeMode, ViewState } from "../model/types.js";
 import { escapeHtml } from "../trajectory-format.js";
 
@@ -33,6 +34,7 @@ export function renderHeaderHtml(state: ViewState): string {
       </a>
       <div class="topbar-session">
         ${isSession ? renderSessionControl(state.sessionId, state.sessions, state.capabilities?.session_list ?? false) : renderDirectoryCrumb(state.sessions.length)}
+        ${isSession ? renderActiveAgentPill(state) : ""}
         ${isSession ? renderConnectionPill(state.connection) : ""}
       </div>
       <div class="topbar-actions">
@@ -124,6 +126,33 @@ function renderSessionSelect(currentSessionId: string, sessions: readonly Sessio
 function renderDirectoryCrumb(count: number): string {
   const label = count > 0 ? `${count} available ${count === 1 ? "session" : "sessions"}` : "Session directory";
   return `<span class="muted">${escapeHtml(label)}</span>`;
+}
+
+function renderActiveAgentPill(state: ViewState): string {
+  const activeAgentId = state.activeAgentId ?? null;
+  if (activeAgentId === null || activeAgentId.trim().length === 0) {
+    return "";
+  }
+  const node = findAgentNode(state.agentTree ?? null, activeAgentId);
+  const label = node !== null ? agentDisplayLabel(node) : activeAgentId;
+  const statusDot = node !== null
+    ? `<span class="agent-status-dot is-${escapeHtml(node.status)}" aria-hidden="true"></span>`
+    : "";
+  const roleTag = node?.role !== null && node?.role !== undefined
+    ? `<span class="agent-role-badge">${escapeHtml(node.role)}</span>`
+    : "";
+  return `
+    <button
+      type="button"
+      class="subagent-chip kind-spawn"
+      data-action="toggle-agent-sidebar"
+      title="Viewing subagent ${escapeHtml(activeAgentId)}. Click to toggle agent sidebar."
+      aria-label="Active subagent ${escapeHtml(label)}"
+    >
+      ${statusDot}
+      <span>${escapeHtml(label)}</span>
+      ${roleTag}
+    </button>`;
 }
 
 function renderConnectionPill(connection: ConnectionState): string {

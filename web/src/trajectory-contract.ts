@@ -75,6 +75,52 @@ export const SESSION_SUMMARY_FIELDS = [
   "turn_count",
 ] as const;
 
+export const WEB_AGENT_STATUS_VALUES = [
+  "queued",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+  "blocked",
+] as const;
+
+export type WebAgentStatus = (typeof WEB_AGENT_STATUS_VALUES)[number];
+
+export const WEB_AGENT_USAGE_FIELDS = [
+  "cached_input_tokens",
+  "input_tokens",
+  "output_tokens",
+  "reasoning_output_tokens",
+  "total_tokens",
+] as const;
+
+export const WEB_AGENT_NODE_FIELDS = [
+  "active_children",
+  "agent_id",
+  "changed_paths",
+  "children",
+  "depth",
+  "diagnostic",
+  "display_name",
+  "elapsed_ms",
+  "failed_tool_calls",
+  "model",
+  "parent_agent_id",
+  "role",
+  "status",
+  "summary",
+  "tool_calls",
+  "turns_used",
+  "usage",
+] as const;
+
+export const WEB_AGENT_TREE_FIELDS = [
+  "active_agents",
+  "agents",
+  "session_id",
+  "total_agents",
+] as const;
+
 export interface WebToolOutput {
   readonly call_id: ToolCallId;
   readonly kind: TrajectoryPayloadKind;
@@ -88,6 +134,42 @@ export interface Capabilities {
   readonly routes: readonly string[];
   readonly session_list: boolean;
   readonly tool_output_download: boolean;
+  readonly agent_tree: boolean;
+}
+
+export interface WebAgentUsage {
+  readonly input_tokens: WireInteger;
+  readonly cached_input_tokens: WireInteger | null;
+  readonly output_tokens: WireInteger;
+  readonly reasoning_output_tokens: WireInteger | null;
+  readonly total_tokens: WireInteger;
+}
+
+export interface WebAgentNode {
+  readonly agent_id: string;
+  readonly parent_agent_id: string | null;
+  readonly depth: number;
+  readonly display_name: string | null;
+  readonly role: string | null;
+  readonly model: string | null;
+  readonly status: WebAgentStatus;
+  readonly summary: string;
+  readonly turns_used: number;
+  readonly tool_calls: number;
+  readonly failed_tool_calls: number;
+  readonly elapsed_ms: WireInteger;
+  readonly active_children: number;
+  readonly changed_paths: readonly string[];
+  readonly usage: WebAgentUsage | null;
+  readonly diagnostic: Diagnostic | null;
+  readonly children: readonly WebAgentNode[];
+}
+
+export interface WebAgentTree {
+  readonly session_id: SessionId;
+  readonly total_agents: number;
+  readonly active_agents: number;
+  readonly agents: readonly WebAgentNode[];
 }
 
 export interface SessionSummary {
@@ -179,11 +261,81 @@ export function decodeCapabilities(value: unknown): Capabilities {
   const tool_output_download = object.tool_output_download === undefined
     ? false
     : readBoolean(object.tool_output_download, "capabilities.tool_output_download");
+  const agent_tree = object.agent_tree === undefined
+    ? false
+    : readBoolean(object.agent_tree, "capabilities.agent_tree");
   return {
     api_version,
     routes,
     session_list,
     tool_output_download,
+    agent_tree,
+  };
+}
+
+/** Decodes `/api/v1/sessions/:session_id/agents` into a validated multi-level agent tree. */
+export function decodeAgentTree(value: unknown): WebAgentTree {
+  const object = readObject(value, "agent tree", WEB_AGENT_TREE_FIELDS);
+  return {
+    session_id: readString(object.session_id, "agent tree.session_id"),
+    total_agents: readCount(object.total_agents, "agent tree.total_agents"),
+    active_agents: readCount(object.active_agents, "agent tree.active_agents"),
+    agents: readArray(object.agents, "agent tree.agents").map((item: unknown, index: number) =>
+      decodeAgentNode(item, `agent tree.agents[${index}]`, 0),
+    ),
+  };
+}
+
+const MAX_AGENT_TREE_DEPTH = 64;
+
+function decodeAgentNode(value: unknown, field: string, recursionDepth: number): WebAgentNode {
+  if (recursionDepth > MAX_AGENT_TREE_DEPTH) {
+    throw new Error(`${field} exceeds maximum nesting depth`);
+  }
+  const object = readObject(value, field, WEB_AGENT_NODE_FIELDS);
+  return {
+    agent_id: readAgentId(object.agent_id, `${field}.agent_id`),
+    parent_agent_id: object.parent_agent_id === undefined || object.parent_agent_id === null
+      ? null
+      : readAgentId(object.parent_agent_id, `${field}.parent_agent_id`),
+    depth: readCount(object.depth, `${field}.depth`),
+    display_name: readNullableString(object.display_name, `${field}.display_name`),
+    role: readNullableString(object.role, `${field}.role`),
+    model: readNullableString(object.model, `${field}.model`),
+    status: readEnum(object.status, WEB_AGENT_STATUS_VALUES, `${field}.status`),
+    summary: readString(object.summary, `${field}.summary`),
+    turns_used: readCount(object.turns_used, `${field}.turns_used`),
+    tool_calls: readCount(object.tool_calls, `${field}.tool_calls`),
+    failed_tool_calls: readCount(object.failed_tool_calls, `${field}.failed_tool_calls`),
+    elapsed_ms: readU64(object.elapsed_ms, `${field}.elapsed_ms`),
+    active_children: readCount(object.active_children, `${field}.active_children`),
+    changed_paths: readArray(object.changed_paths, `${field}.changed_paths`).map(
+      (entry: unknown, index: number) => readString(entry, `${field}.changed_paths[${index}]`),
+    ),
+    usage: object.usage === undefined || object.usage === null
+      ? null
+      : decodeAgentUsage(object.usage, `${field}.usage`),
+    diagnostic: object.diagnostic === undefined || object.diagnostic === null
+      ? null
+      : decodeDiagnostic(object.diagnostic),
+    children: readArray(object.children, `${field}.children`).map(
+      (child: unknown, index: number) =>
+        decodeAgentNode(child, `${field}.children[${index}]`, recursionDepth + 1),
+    ),
+  };
+}
+
+function decodeAgentUsage(value: unknown, field: string): WebAgentUsage {
+  const object = readObject(value, field, WEB_AGENT_USAGE_FIELDS);
+  return {
+    input_tokens: readU64(object.input_tokens, `${field}.input_tokens`),
+    cached_input_tokens: readNullableU64(object.cached_input_tokens, `${field}.cached_input_tokens`),
+    output_tokens: readU64(object.output_tokens, `${field}.output_tokens`),
+    reasoning_output_tokens: readNullableU64(
+      object.reasoning_output_tokens,
+      `${field}.reasoning_output_tokens`,
+    ),
+    total_tokens: readU64(object.total_tokens, `${field}.total_tokens`),
   };
 }
 
@@ -408,6 +560,19 @@ function readToolName(value: unknown, field: string): string {
     throw new Error(`${field} has an invalid tool name`);
   }
   return name;
+}
+
+function readAgentId(value: unknown, field: string): string {
+  const id = readString(value, field);
+  if (
+    id.length === 0
+    || id.length > 128
+    || id.includes("..")
+    || !/^[A-Za-z0-9_-](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?$/.test(id)
+  ) {
+    throw new Error(`${field} has an invalid agent id`);
+  }
+  return id;
 }
 
 function readNullableToolName(value: unknown, field: string): string | null {

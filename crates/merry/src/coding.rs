@@ -644,6 +644,48 @@ impl CodingSessionHandle {
         self.runtime.inspect_subagent_descendant(agent_id).await
     }
 
+    /// Returns a read-only trajectory snapshot for a direct child or nested descendant.
+    pub async fn subagent_trajectory_snapshot(
+        &self,
+        agent_id: &SubagentId,
+    ) -> Option<merry_core::TrajectorySnapshot> {
+        Some(
+            self.runtime
+                .subagent_trajectory_subscription(agent_id)
+                .await?
+                .0,
+        )
+    }
+
+    /// Returns an initial trajectory snapshot and live update subscription for a
+    /// direct child or nested descendant subagent.
+    pub async fn subagent_trajectory_subscription(
+        &self,
+        agent_id: &SubagentId,
+    ) -> Option<(
+        merry_core::TrajectorySnapshot,
+        tokio::sync::broadcast::Receiver<merry_core::TrajectoryEvent>,
+    )> {
+        self.runtime
+            .subagent_trajectory_subscription(agent_id)
+            .await
+    }
+
+    /// Reads a bounded tool-output preview from a direct child or nested descendant.
+    ///
+    /// Returns `Ok(None)` when `agent_id` does not exist, or `Ok(Some(None))` when
+    /// the subagent exists but has no recorded output for `call_id`.
+    pub async fn read_subagent_tool_output_preview(
+        &self,
+        agent_id: &SubagentId,
+        call_id: &ToolCallId,
+        max_bytes: usize,
+    ) -> Result<Option<Option<merry_core::ToolOutputPreview>>, RuntimeError> {
+        self.runtime
+            .read_subagent_tool_output_preview(agent_id, call_id, max_bytes)
+            .await
+    }
+
     /// Sends a follow-up message to a managed subagent.
     pub async fn send_subagent_message(
         &self,

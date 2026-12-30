@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  decodeAgentTree,
   decodeCapabilities,
   decodeEvent,
   decodeSessionList,
@@ -172,20 +173,27 @@ test("decodes Capabilities with optional feature flags and forward compatibility
   assert.equal(minimal.api_version, "v1");
   assert.equal(minimal.session_list, true);
   assert.equal(minimal.tool_output_download, false);
+  assert.equal(minimal.agent_tree, false);
 
   const extended = decodeCapabilities({
     api_version: "v1",
     routes: ["/api/v1/healthz"],
     session_list: false,
     tool_output_download: true,
+    agent_tree: true,
     future_flag: true,
   });
   assert.equal(extended.session_list, false);
   assert.equal(extended.tool_output_download, true);
+  assert.equal(extended.agent_tree, true);
 
   assert.throws(
     () => decodeCapabilities({ api_version: "v1", routes: [123] }),
     /capabilities\.routes\[0\] must be a string/,
+  );
+  assert.throws(
+    () => decodeCapabilities({ api_version: "v1", routes: [], agent_tree: "yes" }),
+    /capabilities\.agent_tree must be a boolean/,
   );
 });
 
@@ -234,5 +242,150 @@ test("decodes SessionList summaries with wire counters and nullable timing/previ
       sessions: [{ session_id: "bad", closed: false, revision: "1", latest_sequence: "1", record_count: -1, turn_count: 0, tool_call_count: 0, failed_count: 0, running_count: 0, preview: null, started_at_ms: null, finished_at_ms: null }],
     }),
     /session summary\.record_count must be a non-negative integer/,
+  );
+});
+
+function makeWireAgentNode(overrides = {}) {
+  return {
+    agent_id: "agent-1",
+    parent_agent_id: null,
+    depth: 1,
+    display_name: "researcher",
+    role: "explore",
+    model: "gpt-5.4-mini",
+    status: "completed",
+    summary: "Mapped router files",
+    turns_used: 4,
+    tool_calls: 6,
+    failed_tool_calls: 0,
+    elapsed_ms: "1820",
+    active_children: 0,
+    changed_paths: ["crates/merry-web/src/lib.rs"],
+    usage: {
+      input_tokens: "4200",
+      cached_input_tokens: "1600",
+      output_tokens: "890",
+      reasoning_output_tokens: "310",
+      total_tokens: "5090",
+    },
+    diagnostic: null,
+    children: [],
+    ...overrides,
+  };
+}
+
+test("decodes multi-level WebAgentTree with lossless WireInteger usage and nullable fields", () => {
+  const tree = decodeAgentTree({
+    session_id: "sess-agents",
+    total_agents: 3,
+    active_agents: 1,
+    agents: [
+      makeWireAgentNode({
+        agent_id: "agent-1",
+        active_children: 1,
+        children: [
+          makeWireAgentNode({
+            agent_id: "agent-1.1",
+            parent_agent_id: "agent-1",
+            depth: 2,
+            display_name: null,
+            role: "review",
+            model: null,
+            status: "running",
+            summary: "Checking edge cases",
+            elapsed_ms: "9007199254740995",
+            usage: {
+              input_tokens: "1000",
+              cached_input_tokens: null,
+              output_tokens: "250",
+              reasoning_output_tokens: null,
+              total_tokens: "1250",
+            },
+            changed_paths: [],
+          }),
+        ],
+      }),
+      makeWireAgentNode({
+        agent_id: "agent-2",
+        status: "blocked",
+        usage: null,
+        diagnostic: { code: "subagent_timeout", message: "exceeded turn timeout" },
+      }),
+    ],
+  });
+
+  assert.equal(tree.session_id, "sess-agents");
+  assert.equal(tree.total_agents, 3);
+  assert.equal(tree.active_agents, 1);
+  assert.equal(tree.agents.length, 2);
+  assert.equal(tree.agents[0].elapsed_ms, 1820n);
+  assert.equal(tree.agents[0].usage?.total_tokens, 5090n);
+  assert.equal(tree.agents[0].children[0].agent_id, "agent-1.1");
+  assert.equal(tree.agents[0].children[0].elapsed_ms, 9007199254740995n);
+  assert.equal(tree.agents[0].children[0].usage?.cached_input_tokens, null);
+  assert.deepEqual(tree.agents[1].diagnostic, {
+    code: "subagent_timeout",
+    message: "exceeded turn timeout",
+  });
+});
+
+test("rejects malformed WebAgentTree payloads strictly", () => {
+  assert.throws(
+    () => decodeAgentTree({ session_id: "s", total_agents: 0, active_agents: 0, agents: [], extra: 1 }),
+    /contains unsupported field: extra/,
+  );
+  assert.throws(
+    () => decodeAgentTree({
+      session_id: "s",
+      total_agents: 1,
+      active_agents: 0,
+      agents: [makeWireAgentNode({ elapsed_ms: 1820 })],
+    }),
+    /elapsed_ms must be a non-negative integer string/,
+  );
+  assert.throws(
+    () => decodeAgentTree({
+      session_id: "s",
+      total_agents: 1,
+      active_agents: 0,
+      agents: [makeWireAgentNode({ status: "unknown" })],
+    }),
+    /status has an unsupported value/,
+  );
+  assert.throws(
+    () => decodeAgentTree({
+      session_id: "s",
+      total_agents: 1,
+      active_agents: 0,
+      agents: [makeWireAgentNode({ agent_id: "agent..1" })],
+    }),
+    /invalid agent id/,
+  );
+  assert.throws(
+    () => decodeAgentTree({
+      session_id: "s",
+      total_agents: 1,
+      active_agents: 0,
+      agents: [makeWireAgentNode({ agent_id: ".agent-1" })],
+    }),
+    /invalid agent id/,
+  );
+  assert.throws(
+    () => decodeAgentTree({
+      session_id: "s",
+      total_agents: 1,
+      active_agents: 0,
+      agents: [makeWireAgentNode({ usage: { input_tokens: 10, cached_input_tokens: null, output_tokens: "1", reasoning_output_tokens: null, total_tokens: "11" } })],
+    }),
+    /usage\.input_tokens must be a non-negative integer string/,
+  );
+  assert.throws(
+    () => decodeAgentTree({
+      session_id: "s",
+      total_agents: 1,
+      active_agents: 0,
+      agents: [makeWireAgentNode({ turns_used: -1 })],
+    }),
+    /turns_used must be a non-negative integer/,
   );
 });

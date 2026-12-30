@@ -108,6 +108,26 @@ impl SubagentManager {
         views
     }
 
+    /// Returns the live child [`crate::Runtime`] for a hot direct or nested descendant.
+    pub(crate) async fn hot_descendant_runtime(&self, id: &SubagentId) -> Option<crate::Runtime> {
+        let next = {
+            let state = self.inner.state.lock().await;
+            if let Some(a) = state.agents.get(id) {
+                return a.agent.as_ref().map(|c| c.runtime().clone());
+            }
+            let anc = find_direct_ancestor_id(&state.agents, id)?;
+            state
+                .agents
+                .get(&anc)?
+                .agent
+                .as_ref()?
+                .runtime()
+                .subagent_manager()
+                .cloned()?
+        };
+        Box::pin(next.hot_descendant_runtime(id)).await
+    }
+
     /// Inspects either a direct child or a nested `.`-separated descendant.
     ///
     /// Returns live transcript + live event stream when the target is hot, or

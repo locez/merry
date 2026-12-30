@@ -1,11 +1,15 @@
 use super::Runtime;
 use crate::{
-    RuntimeError,
+    RuntimeError, SessionTranscriptItem,
     subagent::{SubagentActivityReceiver, SubagentManager},
+    trajectory::RuntimeObservability,
 };
-use merry_core::RuntimeJournalEvent;
+use merry_core::{
+    RuntimeJournalEvent, SessionId, SubagentId, ToolCallId, ToolOutputPreview, TrajectoryEvent,
+    TrajectorySnapshot,
+};
 use std::sync::Arc;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast::Receiver};
 
 impl Runtime {
     /// Subscribes to the latest UI-only activity snapshots for managed subagents.
@@ -58,6 +62,51 @@ impl Runtime {
             Some(manager) => manager.inspect_descendant(agent_id).await,
             None => None,
         }
+    }
+
+    /// Returns an initial trajectory snapshot and live update channel for a subagent.
+    pub async fn subagent_trajectory_subscription(
+        &self,
+        id: &SubagentId,
+    ) -> Option<(TrajectorySnapshot, Receiver<TrajectoryEvent>)> {
+        if let Some(m) = self.subagent_manager()
+            && let Some(c) = m.hot_descendant_runtime(id).await
+        {
+            return c.trajectory_subscription().await.ok();
+        }
+        let inspect = self.inspect_subagent_descendant(id).await?;
+        let obs = RuntimeObservability::new(SessionId::new(id.as_str()).ok()?, vec![]);
+        obs.seed_from_transcript(&inspect.transcript);
+        if inspect.status.status.is_terminal() {
+            obs.close();
+        }
+        Some(obs.subscribe_with_snapshot())
+    }
+
+    /// Reads a bounded tool-output preview from a hot or cold descendant subagent.
+    pub async fn read_subagent_tool_output_preview(
+        &self,
+        id: &SubagentId,
+        call_id: &ToolCallId,
+        max_bytes: usize,
+    ) -> Result<Option<Option<ToolOutputPreview>>, RuntimeError> {
+        if let Some(m) = self.subagent_manager()
+            && let Some(c) = m.hot_descendant_runtime(id).await
+        {
+            return Ok(Some(c.read_tool_output_preview(call_id, max_bytes).await?));
+        }
+        let Some(inspect) = self.inspect_subagent_descendant(id).await else {
+            return Ok(None);
+        };
+        let preview = inspect.transcript.iter().rev().find_map(|it| match it {
+            SessionTranscriptItem::ToolResult {
+                call_id: cid,
+                output,
+                ..
+            } if cid == call_id => output.as_ref().map(|o| o.bounded_preview(max_bytes)),
+            _ => None,
+        });
+        Ok(Some(preview))
     }
 
     /// Sends a follow-up user message directly to one managed subagent.

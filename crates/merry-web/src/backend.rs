@@ -2,8 +2,9 @@
 
 use futures_util::future::BoxFuture;
 use merry_core::{
-    SessionId, ToolCallId, ToolOutputKind, TrajectoryEvent, TrajectoryRecordDetails,
-    TrajectoryRecordKind, TrajectoryRecordStatus, TrajectorySnapshot, TrajectoryTurnId,
+    ErrorInfo, ModelUsage, SessionId, SubagentId, SubagentStatus, ToolCallId, ToolOutputKind,
+    TrajectoryEvent, TrajectoryRecordDetails, TrajectoryRecordKind, TrajectoryRecordStatus,
+    TrajectorySnapshot, TrajectoryTurnId,
 };
 use serde::{Serialize, Serializer};
 use std::{collections::BTreeSet, fmt::Debug};
@@ -17,6 +18,9 @@ pub enum WebBackendError {
     /// The requested session is not owned by this Web service instance.
     #[error("session is not available")]
     SessionUnavailable,
+    /// The requested subagent is not available in this session.
+    #[error("subagent is not available")]
+    AgentUnavailable,
     /// The backend could not provide a read-model response.
     #[error("Web backend is temporarily unavailable")]
     Unavailable,
@@ -74,6 +78,148 @@ pub struct WebSessionSummary {
     /// Latest known wall-clock finish timestamp across records, if recorded.
     #[serde(serialize_with = "serialize_optional_u64_as_string")]
     finished_at_ms: Option<u64>,
+}
+
+/// Lossless token usage summary exposed for one subagent node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAgentUsage {
+    /// Prompt/input token count.
+    #[serde(serialize_with = "serialize_u64_as_string")]
+    pub input_tokens: u64,
+    /// Cached prompt token count, if reported.
+    #[serde(serialize_with = "serialize_optional_u64_as_string")]
+    pub cached_input_tokens: Option<u64>,
+    /// Output token count.
+    #[serde(serialize_with = "serialize_u64_as_string")]
+    pub output_tokens: u64,
+    /// Reasoning output token count, if reported.
+    #[serde(serialize_with = "serialize_optional_u64_as_string")]
+    pub reasoning_output_tokens: Option<u64>,
+    /// Total token count.
+    #[serde(serialize_with = "serialize_u64_as_string")]
+    pub total_tokens: u64,
+}
+
+impl From<ModelUsage> for WebAgentUsage {
+    fn from(usage: ModelUsage) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            output_tokens: usage.output_tokens,
+            reasoning_output_tokens: usage.reasoning_output_tokens,
+            total_tokens: usage.total_tokens,
+        }
+    }
+}
+
+/// Compact recursive status node for one subagent in a session tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAgentNode {
+    /// Runtime-owned hierarchical subagent identifier (`agent-1`, `agent-1.1`).
+    pub agent_id: SubagentId,
+    /// Immediate parent subagent identifier (`None` for direct children of root).
+    pub parent_agent_id: Option<SubagentId>,
+    /// 1-based delegation depth beneath the root session.
+    pub depth: usize,
+    /// Optional short human label.
+    pub display_name: Option<String>,
+    /// Optional specialist role name.
+    pub role: Option<String>,
+    /// Resolved model name, when known.
+    pub model: Option<String>,
+    /// Compact subagent lifecycle status.
+    pub status: SubagentStatus,
+    /// Compact progress or completion summary.
+    pub summary: String,
+    /// Cumulative model turns executed by this subagent.
+    pub turns_used: u32,
+    /// Cumulative tool calls resolved by this subagent.
+    pub tool_calls: u32,
+    /// Count of failed tool calls executed by this subagent.
+    pub failed_tool_calls: u32,
+    /// Wall-clock elapsed execution time in milliseconds.
+    #[serde(serialize_with = "serialize_u64_as_string")]
+    pub elapsed_ms: u64,
+    /// Count of currently active (non-terminal) descendants owned by this subagent.
+    pub active_children: usize,
+    /// Shared-workspace paths changed by this subagent.
+    pub changed_paths: Vec<String>,
+    /// Cumulative token usage reported by this subagent, when available.
+    pub usage: Option<WebAgentUsage>,
+    /// Compact failure or cancellation diagnostic, when present.
+    pub diagnostic: Option<ErrorInfo>,
+    /// Nested descendant subagent nodes.
+    pub children: Vec<WebAgentNode>,
+}
+
+/// Recursive subagent tree exposed by `GET /api/v1/sessions/{session_id}/agents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAgentTree {
+    /// Owning root session identifier.
+    session_id: SessionId,
+    /// Total subagent nodes across all nesting levels.
+    total_agents: usize,
+    /// Total non-terminal (`queued` | `running`) subagents across all levels.
+    active_agents: usize,
+    /// Direct child subagents with nested descendants under `children`.
+    agents: Vec<WebAgentNode>,
+}
+
+impl WebAgentTree {
+    /// Builds a tree summary from a session id and its direct child nodes.
+    #[must_use]
+    pub fn new(session_id: SessionId, agents: Vec<WebAgentNode>) -> Self {
+        let (total_agents, active_agents) = count_agent_nodes(&agents);
+        Self {
+            session_id,
+            total_agents,
+            active_agents,
+            agents,
+        }
+    }
+
+    /// Borrows the owning root session identifier.
+    #[must_use]
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// Returns total descendant agent count across all nesting levels.
+    #[must_use]
+    pub fn total_agents(&self) -> usize {
+        self.total_agents
+    }
+
+    /// Returns total non-terminal agent count across all nesting levels.
+    #[must_use]
+    pub fn active_agents(&self) -> usize {
+        self.active_agents
+    }
+
+    /// Borrows the top-level child agent nodes.
+    #[must_use]
+    pub fn agents(&self) -> &[WebAgentNode] {
+        &self.agents
+    }
+}
+
+fn count_agent_nodes(nodes: &[WebAgentNode]) -> (usize, usize) {
+    nodes.iter().fold((0, 0), |(total, active), node| {
+        let self_active = usize::from(matches!(
+            node.status,
+            SubagentStatus::Queued | SubagentStatus::Running
+        ));
+        let (child_total, child_active) = count_agent_nodes(&node.children);
+        (
+            total.saturating_add(1).saturating_add(child_total),
+            active
+                .saturating_add(self_active)
+                .saturating_add(child_active),
+        )
+    })
 }
 
 fn serialize_u64_as_string<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
@@ -346,6 +492,49 @@ pub trait WebBackend: Send + Sync + 'static {
         session_id: &SessionId,
         call_id: &ToolCallId,
     ) -> BoxFuture<'_, Result<Option<WebToolOutput>, WebBackendError>>;
+
+    /// Lists the recursive subagent tree owned by one session.
+    fn agent_tree(
+        &self,
+        session_id: &SessionId,
+    ) -> BoxFuture<'_, Result<WebAgentTree, WebBackendError>> {
+        let session_id = session_id.clone();
+        Box::pin(async move { Ok(WebAgentTree::new(session_id, Vec::new())) })
+    }
+
+    /// Reads the current trajectory snapshot for one subagent within a session.
+    fn agent_trajectory_snapshot(
+        &self,
+        _session_id: &SessionId,
+        _agent_id: &SubagentId,
+    ) -> BoxFuture<'_, Result<TrajectorySnapshot, WebBackendError>> {
+        Box::pin(async { Err(WebBackendError::AgentUnavailable) })
+    }
+
+    /// Creates a trajectory event stream for one subagent within a session.
+    fn agent_trajectory_stream(
+        &self,
+        _session_id: &SessionId,
+        _agent_id: &SubagentId,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            futures_util::stream::BoxStream<'static, Result<TrajectoryEvent, WebBackendError>>,
+            WebBackendError,
+        >,
+    > {
+        Box::pin(async { Err(WebBackendError::AgentUnavailable) })
+    }
+
+    /// Reads a bounded tool output preview for one tool call executed by a subagent.
+    fn agent_tool_output(
+        &self,
+        _session_id: &SessionId,
+        _agent_id: &SubagentId,
+        _call_id: &ToolCallId,
+    ) -> BoxFuture<'_, Result<Option<WebToolOutput>, WebBackendError>> {
+        Box::pin(async { Err(WebBackendError::AgentUnavailable) })
+    }
 }
 
 #[cfg(test)]
@@ -456,5 +645,71 @@ mod tests {
         assert_eq!(wire["running_count"], 1);
         assert_eq!(wire["started_at_ms"], "1700000000000");
         assert_eq!(wire["finished_at_ms"], "1700000001500");
+    }
+
+    #[test]
+    fn agent_tree_counts_nested_nodes_and_serializes_lossless_wire_fields() {
+        let session_id = SessionId::new("sess-tree").expect("valid session id");
+        let child_id = SubagentId::new("agent-1").expect("valid agent id");
+        let grandchild_id = SubagentId::new("agent-1.1").expect("valid agent id");
+        let tree = WebAgentTree::new(
+            session_id,
+            vec![WebAgentNode {
+                agent_id: child_id.clone(),
+                parent_agent_id: None,
+                depth: 1,
+                display_name: Some("researcher".to_owned()),
+                role: Some("explore".to_owned()),
+                model: Some("gpt-5.4-mini".to_owned()),
+                status: SubagentStatus::Completed,
+                summary: "audited assets".to_owned(),
+                turns_used: 3,
+                tool_calls: 5,
+                failed_tool_calls: 0,
+                elapsed_ms: 9_007_199_254_740_993,
+                active_children: 1,
+                changed_paths: vec![],
+                usage: Some(WebAgentUsage::from(ModelUsage::with_details(
+                    1_200,
+                    Some(400),
+                    300,
+                    Some(80),
+                    1_500,
+                ))),
+                diagnostic: None,
+                children: vec![WebAgentNode {
+                    agent_id: grandchild_id,
+                    parent_agent_id: Some(child_id),
+                    depth: 2,
+                    display_name: Some("auditor".to_owned()),
+                    role: Some("review".to_owned()),
+                    model: None,
+                    status: SubagentStatus::Running,
+                    summary: "checking csp".to_owned(),
+                    turns_used: 1,
+                    tool_calls: 2,
+                    failed_tool_calls: 0,
+                    elapsed_ms: 420,
+                    active_children: 0,
+                    changed_paths: vec!["crates/merry-web/src/server.rs".to_owned()],
+                    usage: None,
+                    diagnostic: None,
+                    children: vec![],
+                }],
+            }],
+        );
+        assert_eq!(tree.total_agents(), 2);
+        assert_eq!(tree.active_agents(), 1);
+        let wire = serde_json::to_value(&tree).expect("tree serializes");
+        assert_eq!(wire["session_id"], "sess-tree");
+        assert_eq!(wire["total_agents"], 2);
+        assert_eq!(wire["active_agents"], 1);
+        assert_eq!(wire["agents"][0]["elapsed_ms"], "9007199254740993");
+        assert_eq!(wire["agents"][0]["usage"]["total_tokens"], "1500");
+        assert_eq!(
+            wire["agents"][0]["children"][0]["parent_agent_id"],
+            "agent-1"
+        );
+        assert_eq!(wire["agents"][0]["children"][0]["depth"], 2);
     }
 }

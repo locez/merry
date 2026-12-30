@@ -23,16 +23,21 @@ function collectJsFiles(dir) {
 
 function extractThemeBlock(css, selector) {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(`(?:^|\\n)${escaped}\\s*\\{([\\s\\S]*?)\\n\\}`, "m");
-  const match = pattern.exec(css);
-  assert.ok(match !== null, `expected CSS block for ${selector}`);
+  const pattern = new RegExp(`(?:^|\\n)${escaped}\\s*\\{([\\s\\S]*?)\\n\\}`, "gm");
   const tokens = new Map();
-  for (const line of match[1].split("\n")) {
-    const tokenMatch = /^\s*(--[a-z0-9-]+)\s*:\s*([^;]+);/i.exec(line);
-    if (tokenMatch !== null) {
-      tokens.set(tokenMatch[1], tokenMatch[2].trim());
+  let matchedBlocks = 0;
+  let match = pattern.exec(css);
+  while (match !== null) {
+    matchedBlocks += 1;
+    for (const line of match[1].split("\n")) {
+      const tokenMatch = /^\s*(--[a-z0-9-]+)\s*:\s*([^;]+);/i.exec(line);
+      if (tokenMatch !== null) {
+        tokens.set(tokenMatch[1], tokenMatch[2].trim());
+      }
     }
+    match = pattern.exec(css);
   }
+  assert.ok(matchedBlocks > 0, `expected CSS block for ${selector}`);
   return tokens;
 }
 
@@ -133,6 +138,7 @@ test("build emits required root assets and ordered modular CSS bundle", () => {
     "/* === 03-timeline.css === */",
     "/* === 04-ledger.css === */",
     "/* === 05-inspector.css === */",
+    "/* === 06-agents.css === */",
   ];
   let previousIndex = -1;
   for (const header of expectedHeaders) {
@@ -167,6 +173,25 @@ test("dist/app.css defines matching core light/dark tokens with WCAG AA contrast
     "--diff-hunk-fg",
     "--search-hit-bg",
     "--search-hit-fg",
+    "--agent-sidebar-bg",
+    "--agent-role-fg",
+    "--agent-role-bg",
+    "--agent-model-fg",
+    "--agent-model-bg",
+    "--agent-banner-bg",
+    "--comm-spawn-fg",
+    "--comm-spawn-bg",
+    "--comm-message-fg",
+    "--comm-message-bg",
+    "--comm-wait-fg",
+    "--comm-wait-bg",
+    "--comm-notification-fg",
+    "--comm-notification-bg",
+    "--comm-cancel-fg",
+    "--comm-cancel-bg",
+    "--comm-handoff-fg",
+    "--comm-handoff-bg",
+    "--comm-canvas-bg",
   ];
 
   for (const token of requiredCoreTokens) {
@@ -190,6 +215,19 @@ test("dist/app.css defines matching core light/dark tokens with WCAG AA contrast
     ["--diff-del-fg", "--diff-del-bg"],
     ["--diff-hunk-fg", "--diff-hunk-bg"],
     ["--search-hit-fg", "--search-hit-bg"],
+    ["--text-primary", "--agent-sidebar-bg"],
+    ["--text-muted", "--agent-sidebar-bg"],
+    ["--text-primary", "--agent-banner-bg"],
+    ["--text-primary", "--comm-canvas-bg"],
+    ["--text-muted", "--comm-canvas-bg"],
+    ["--agent-role-fg", "--agent-role-bg"],
+    ["--agent-model-fg", "--agent-model-bg"],
+    ["--comm-spawn-fg", "--comm-spawn-bg"],
+    ["--comm-message-fg", "--comm-message-bg"],
+    ["--comm-wait-fg", "--comm-wait-bg"],
+    ["--comm-notification-fg", "--comm-notification-bg"],
+    ["--comm-cancel-fg", "--comm-cancel-bg"],
+    ["--comm-handoff-fg", "--comm-handoff-bg"],
   ];
 
   for (const [themeName, tokens] of [["light", lightTokens], ["dark", darkTokens]]) {

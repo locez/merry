@@ -1,7 +1,15 @@
 import {
+  commRecordKey,
+  parseSubagentNotifications,
+  type AgentCommsGraph,
+} from "../model/agent-comms-model.js";
+import { buildToolOutputApiUrl } from "../model/api-client.js";
+import {
   INSPECTOR_TABS,
+  type AgentCommEdge,
   type DerivedTrajectory,
   type InspectorTab,
+  type ParsedSubagentNotification,
   type ToolOutputFetchState,
   type ViewState,
 } from "../model/types.js";
@@ -21,7 +29,11 @@ import {
   formatTimestamp,
   renderCodeContent,
 } from "../trajectory-format.js";
-import { recordBadgeInfo, recordDisplayTitle } from "./ledger-view.js";
+import {
+  recordBadgeInfo,
+  recordDisplayTitle,
+  renderSubagentChipBarHtml,
+} from "./ledger-view.js";
 
 const TAB_LABELS: Readonly<Record<InspectorTab, string>> = {
   summary: "Summary",
@@ -35,6 +47,7 @@ const TAB_LABELS: Readonly<Record<InspectorTab, string>> = {
 export function renderInspectorHtml(
   derived: DerivedTrajectory | null,
   state: ViewState,
+  commsGraph: AgentCommsGraph | null = null,
 ): string {
   if (derived === null || state.selectedRecordId === null) {
     return `
@@ -114,7 +127,7 @@ export function renderInspectorHtml(
       }).join("")}
     </div>
     <div class="inspector-body">
-      ${renderActiveTab(record, state.inspectorTab, derived, state, spec)}
+      ${renderActiveTab(record, state.inspectorTab, derived, state, spec, commsGraph)}
     </div>`;
 }
 
@@ -137,10 +150,11 @@ function renderActiveTab(
   derived: DerivedTrajectory,
   state: ViewState,
   spec: ToolSpec | null,
+  commsGraph: AgentCommsGraph | null,
 ): string {
   switch (tab) {
     case "summary":
-      return renderSummaryTab(record, derived, state, spec);
+      return renderSummaryTab(record, derived, state, spec, commsGraph);
     case "payload":
       return renderPayloadTab(record, state);
     case "result":
@@ -157,6 +171,7 @@ function renderSummaryTab(
   derived: DerivedTrajectory,
   state: ViewState,
   spec: ToolSpec | null,
+  commsGraph: AgentCommsGraph | null,
 ): string {
   const badge = recordBadgeInfo(record);
   const turnNum = derived.turnNumbers.get(record.id) ?? 0;
@@ -166,6 +181,9 @@ function renderSummaryTab(
   const parentRecord = record.parent_id === null ? undefined : derived.recordById.get(record.parent_id);
   const children = derived.childrenMap.get(record.id) ?? [];
   const batch = derived.batchMap.get(record.id);
+  const linkedEdges = commsGraph?.edgesByRecordKey.get(
+    commRecordKey(state.activeAgentId ?? null, record.id),
+  ) ?? [];
 
   const quickJumps: string[] = [];
   if (record.details.type !== "none") {
@@ -185,6 +203,7 @@ function renderSummaryTab(
       <span class="summary-triggers">${quickJumps.join("")}</span>
     </div>
     ${renderDiagnosticBanner(record)}
+    ${renderLinkedCommsCard(linkedEdges, state)}
     <dl class="detail-grid">
       <dt>Record ID</dt>
       <dd>
@@ -218,6 +237,19 @@ function renderSummaryTab(
 function renderSummaryPreview(record: TrajectoryRecord, state: ViewState): string {
   if (record.details.type === "message") {
     const content = record.details.content;
+    if (record.kind === "user_input") {
+      const notifications = parseSubagentNotifications(content);
+      if (notifications.length > 0) {
+        return `
+          <div>
+            <div class="overview-header">
+              <span class="eyebrow">SUBAGENT COMPLETION RECEIPTS (${notifications.length})</span>
+              <button class="btn" type="button" data-action="set-tab" data-tab="payload">Open Full Receipt</button>
+            </div>
+            ${renderNotificationCardsHtml(notifications, state.filter.query, true)}
+          </div>`;
+      }
+    }
     const isLong = content.length > 650;
     const snippet = isLong ? `${content.slice(0, 650)}\n\n…` : content;
     return `
@@ -275,6 +307,10 @@ function renderPayloadTab(record: TrajectoryRecord, state: ViewState): string {
   if (record.details.type === "message") {
     const mode = state.renderModeByRecord.get(record.id) ?? "rendered";
     const content = record.details.content;
+    const notifications = record.kind === "user_input" ? parseSubagentNotifications(content) : [];
+    const renderedContent = notifications.length > 0
+      ? renderNotificationCardsHtml(notifications, state.filter.query, false)
+      : renderMarkdown(content, state.filter.query);
     return `
       <div class="filter-bar-row">
         <div class="view-mode-toggle" role="group" aria-label="Message view mode">
@@ -304,7 +340,7 @@ function renderPayloadTab(record: TrajectoryRecord, state: ViewState): string {
         >Copy message</button>
       </div>
       ${mode === "rendered"
-        ? renderMarkdown(content, state.filter.query)
+        ? renderedContent
         : `<pre class="code-block"><code>${renderCodeContent(content, "text")}</code></pre>`}`;
   }
 
@@ -470,7 +506,7 @@ function renderTruncationBar(
   const sessionId = state.sessionId;
   const serverDownload = (state.capabilities?.tool_output_download ?? false) && sessionId !== null;
   const downloadControl = serverDownload
-    ? `<a class="btn" href="/api/v1/sessions/${encodeURIComponent(sessionId)}/tool-calls/${encodeURIComponent(callId)}/output?download=1" download>Download raw</a>`
+    ? `<a class="btn" href="${escapeHtml(buildToolOutputApiUrl(sessionId, state.activeAgentId ?? null, callId, true))}" download>Download raw</a>`
     : `<button class="btn" type="button" data-action="download-tool-output" data-tool-call-id="${escapeHtml(callId)}" data-output-kind="${kind}">Download</button>`;
 
   if (fetchState?.status === "loading") {
@@ -583,6 +619,84 @@ function renderTimingTab(record: TrajectoryRecord, derived: DerivedTrajectory): 
           }).join("")}
         </div>
       </div>` : ""}`;
+}
+
+function renderLinkedCommsCard(edges: readonly AgentCommEdge[], state: ViewState): string {
+  if (edges.length === 0) {
+    return "";
+  }
+  const firstEdge = edges[0];
+  const chipBar = renderSubagentChipBarHtml(edges, state);
+  return `
+    <div class="tool-spec-card">
+      <div class="tool-spec-header">
+        <span class="eyebrow">INTER-AGENT COMMUNICATION (${edges.length})</span>
+        ${firstEdge !== undefined ? `
+          <button
+            class="btn"
+            type="button"
+            data-action="open-comm-for-record"
+            data-edge-id="${escapeHtml(firstEdge.id)}"
+          >View in Agent Comms</button>` : ""}
+      </div>
+      ${chipBar}
+    </div>`;
+}
+
+function renderNotificationCardsHtml(
+  notifications: readonly ParsedSubagentNotification[],
+  query: string,
+  compact: boolean,
+): string {
+  const cards = notifications.map((notif) => {
+    const label = notif.name ?? notif.agentId;
+    const statusClass = `is-${escapeHtml(notif.status)}`;
+    const conclusionText = notif.conclusion !== null && compact && notif.conclusion.length > 500
+      ? `${notif.conclusion.slice(0, 500)}\n\n…`
+      : notif.conclusion;
+
+    return `
+      <article class="subagent-notification-card ${statusClass}">
+        <div class="subagent-notification-header">
+          <div class="subagent-notification-identity">
+            <span class="agent-status-dot ${statusClass}" aria-hidden="true"></span>
+            <strong>${escapeHtml(label)}</strong>
+            ${label !== notif.agentId ? `<code>${escapeHtml(notif.agentId)}</code>` : ""}
+            ${notif.role !== null ? `<span class="agent-role-badge">${escapeHtml(notif.role)}</span>` : ""}
+            ${notif.model !== null ? `<span class="agent-model-tag">${escapeHtml(notif.model)}</span>` : ""}
+            <span class="status-pill status-${escapeHtml(notif.status)}">${escapeHtml(notif.status)}</span>
+          </div>
+          <button
+            type="button"
+            class="btn"
+            data-action="navigate-agent"
+            data-agent-id="${escapeHtml(notif.agentId)}"
+          >Open Agent Trajectory &#8594;</button>
+        </div>
+        <div class="subagent-notification-body">
+          ${notif.error !== null ? `
+            <div class="diagnostic-banner" role="alert">
+              <code>SUBAGENT_ERROR</code>
+              <p>${escapeHtml(notif.error)}</p>
+            </div>` : ""}
+          ${conclusionText !== null ? renderMarkdown(conclusionText, query) : ""}
+          ${notif.changedPaths.length > 0 ? `
+            <div class="subagent-notification-paths" aria-label="Changed paths">
+              ${notif.changedPaths.map((path) => `<code>${escapeHtml(path)}</code>`).join("")}
+            </div>` : ""}
+          ${!compact && notif.structuredOutput !== null ? `
+            <details class="prompt-block">
+              <summary class="prompt-block-header"><span>Structured Output</span></summary>
+              <div class="prompt-block-body">${renderJsonTree(notif.structuredOutput, 2)}</div>
+            </details>` : ""}
+          ${notif.failedToolCalls !== null && notif.failedToolCalls > 0 ? `
+            <span class="muted">${notif.failedToolCalls} failed tool ${notif.failedToolCalls === 1 ? "call" : "calls"}</span>` : ""}
+          ${!compact && notif.continueNote !== null ? `<p class="muted">${escapeHtml(notif.continueNote)}</p>` : ""}
+        </div>
+      </article>`;
+  }).join("");
+
+  return `<div class="subagent-notification-list">${cards}</div>`;
 }
 
 function renderDiagnosticBanner(record: TrajectoryRecord): string {

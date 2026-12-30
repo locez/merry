@@ -1,5 +1,12 @@
+import {
+  commRecordKey,
+  parseSubagentNotifications,
+  type AgentCommsGraph,
+} from "../model/agent-comms-model.js";
+import { ROOT_AGENT_KEY, agentDisplayLabel, findAgentNode } from "../model/agent-tree-model.js";
 import { isFilterActive } from "../model/filter-model.js";
 import type {
+  AgentCommEdge,
   DensityMode,
   DerivedTrajectory,
   ViewMode,
@@ -141,7 +148,11 @@ export function renderFilterControlsHtml(derived: DerivedTrajectory, state: View
 }
 
 /** Renders the ledger event list with collapsible turn groups, parallel batches, and progressive windowing. */
-export function renderLedgerListHtml(derived: DerivedTrajectory, state: ViewState): string {
+export function renderLedgerListHtml(
+  derived: DerivedTrajectory,
+  state: ViewState,
+  commsGraph: AgentCommsGraph | null = null,
+): string {
   const totalVisible = derived.visibleRecords.length;
   if (totalVisible === 0) {
     const filtered = isFilterActive(state.filter);
@@ -169,13 +180,13 @@ export function renderLedgerListHtml(derived: DerivedTrajectory, state: ViewStat
       const remaining = limit - renderedCount;
       const groupRecords = collapsed ? [] : group.records.slice(0, remaining);
       renderedCount += collapsed ? 0 : groupRecords.length;
-      parts.push(renderTurnGroup(group, groupRecords, collapsed, derived, state));
+      parts.push(renderTurnGroup(group, groupRecords, collapsed, derived, state, commsGraph));
     }
     bodyHtml = parts.join("");
   } else {
     const slice = derived.visibleRecords.slice(0, limit);
     renderedCount = slice.length;
-    bodyHtml = renderRecordSequence(slice, derived, state);
+    bodyHtml = renderRecordSequence(slice, derived, state, commsGraph);
   }
 
   const remainingTotal = countRemainingRows(derived, state, renderedCount);
@@ -225,6 +236,7 @@ function renderTurnGroup(
   collapsed: boolean,
   derived: DerivedTrajectory,
   state: ViewState,
+  commsGraph: AgentCommsGraph | null,
 ): string {
   const turnCode = group.number === 0 ? "HISTORY" : `T${group.number.toString().padStart(2, "0")}`;
   const title = group.number === 0 ? "Session history" : `Turn ${group.number}`;
@@ -243,9 +255,12 @@ function renderTurnGroup(
   const seqRange = group.startSequence === group.endSequence
     ? `#${group.startSequence}`
     : `#${group.startSequence} -> #${group.endSequence}`;
-  const preview = group.preview === null
+  const rawPreview = group.preview !== null && group.preview.includes("<subagent-notification>")
+    ? summarizeNotificationTurnPreview(group.records)
+    : group.preview;
+  const preview = rawPreview === null
     ? ""
-    : `<span class="muted">${highlightPlainText(group.preview, state.filter.query)}</span>`;
+    : `<span class="muted">${highlightPlainText(rawPreview, state.filter.query)}</span>`;
 
   return `
     <section class="turn-group ${collapsed ? "is-collapsed" : ""}" aria-label="${escapeHtml(title)}">
@@ -267,7 +282,7 @@ function renderTurnGroup(
         </span>
       </button>
       <div class="turn-body">
-        ${collapsed ? "" : renderRecordSequence(renderedRecords, derived, state)}
+        ${collapsed ? "" : renderRecordSequence(renderedRecords, derived, state, commsGraph)}
       </div>
     </section>`;
 }
@@ -276,6 +291,7 @@ function renderRecordSequence(
   records: readonly TrajectoryRecord[],
   derived: DerivedTrajectory,
   state: ViewState,
+  commsGraph: AgentCommsGraph | null,
 ): string {
   const html: string[] = [];
   let index = 0;
@@ -304,13 +320,13 @@ function renderRecordSequence(
               <span>Parallel batch &middot; &times;${grouped.length}</span>
               <span>#${batch.startSequence}</span>
             </div>
-            ${grouped.map((member) => renderLedgerRow(member, derived, state)).join("")}
+            ${grouped.map((member) => renderLedgerRow(member, derived, state, commsGraph)).join("")}
           </div>`);
         index = cursor;
         continue;
       }
     }
-    html.push(renderLedgerRow(record, derived, state));
+    html.push(renderLedgerRow(record, derived, state, commsGraph));
     index += 1;
   }
 
@@ -321,6 +337,7 @@ function renderLedgerRow(
   record: TrajectoryRecord,
   derived: DerivedTrajectory,
   state: ViewState,
+  commsGraph: AgentCommsGraph | null,
 ): string {
   const selected = state.selectedRecordId === record.id;
   const isFailed = record.status === "failed" || (record.diagnostic !== null && record.status !== "cancelled");
@@ -332,6 +349,10 @@ function renderLedgerRow(
   const query = state.filter.query;
   const title = recordDisplayTitle(record);
   const { previewHtml, chipsHtml } = renderRowEvidence(record, query);
+  const linkedEdges = commsGraph?.edgesByRecordKey.get(
+    commRecordKey(state.activeAgentId ?? null, record.id),
+  ) ?? [];
+  const subagentChipBarHtml = renderSubagentChipBarHtml(linkedEdges, state);
   const durationText = record.started_at_ms !== null && record.finished_at_ms !== null
     ? formatDurationMs(record.finished_at_ms >= record.started_at_ms ? record.finished_at_ms - record.started_at_ms : 0n)
     : record.end_sequence !== null && record.end_sequence !== record.start_sequence
@@ -348,10 +369,10 @@ function renderLedgerRow(
   ].filter((value) => value.length > 0).join(" ");
 
   return `
-    <button
+    <div
       class="${rowClasses}"
-      type="button"
       role="option"
+      tabindex="0"
       aria-selected="${selected}"
       data-action="select-ledger"
       data-record-id="${escapeHtml(record.id)}"
@@ -367,6 +388,7 @@ function renderLedgerRow(
         </span>
         ${previewHtml}
         ${chipsHtml}
+        ${subagentChipBarHtml}
       </span>
       <span class="ledger-row-meta">
         <span class="ledger-row-status">
@@ -375,7 +397,7 @@ function renderLedgerRow(
         </span>
         ${durationText.length > 0 ? `<span>${escapeHtml(durationText)}</span>` : ""}
       </span>
-    </button>`;
+    </div>`;
 }
 
 function renderRowEvidence(
@@ -408,6 +430,22 @@ function renderRowEvidence(
   }
 
   if (record.details.type === "message") {
+    if (record.kind === "user_input") {
+      const notifications = parseSubagentNotifications(record.details.content);
+      if (notifications.length > 0) {
+        const summaryText = notifications
+          .map((notif) => {
+            const label = notif.name ?? notif.agentId;
+            const detail = notif.conclusion ?? notif.error ?? notif.status;
+            return `${label}: ${compactSnippet(detail, 110)}`;
+          })
+          .join(" · ");
+        return {
+          previewHtml: `<span class="ledger-row-preview">${highlightPlainText(compactSnippet(summaryText, 240), query)}</span>`,
+          chipsHtml: "",
+        };
+      }
+    }
     const snippet = compactSnippet(record.details.content, 240);
     return {
       previewHtml: snippet.length > 0
@@ -431,6 +469,58 @@ function renderRowEvidence(
   };
 }
 
+/** Renders clickable inline `.subagent-chip-bar` pills for linked inter-agent comm edges. */
+export function renderSubagentChipBarHtml(
+  edges: readonly AgentCommEdge[],
+  state: ViewState,
+): string {
+  if (edges.length === 0) {
+    return "";
+  }
+  const ownerKey = state.activeAgentId ?? ROOT_AGENT_KEY;
+  const chips: string[] = [];
+  const seen = new Set<string>();
+
+  for (const edge of edges) {
+    const outgoing = edge.fromAgentId === ownerKey;
+    const peerId = outgoing ? edge.toAgentId : edge.fromAgentId;
+    if (peerId === ROOT_AGENT_KEY) {
+      continue;
+    }
+    const dedupeKey = `${edge.kind}:${peerId}`;
+    if (seen.has(dedupeKey)) {
+      continue;
+    }
+    seen.add(dedupeKey);
+
+    const node = findAgentNode(state.agentTree ?? null, peerId);
+    const label = node !== null ? agentDisplayLabel(node) : peerId;
+    const status = edge.status ?? node?.status ?? null;
+    const isFailed = edge.error !== null || status === "failed" || status === "blocked";
+    const arrow = outgoing ? "&#8594;" : "&#8592;";
+    const dot = status !== null
+      ? `<span class="agent-status-dot is-${escapeHtml(status)}" aria-hidden="true"></span>`
+      : "";
+
+    chips.push(`
+      <button
+        type="button"
+        class="subagent-chip kind-${edge.kind} ${isFailed ? "is-failed" : ""}"
+        data-action="navigate-agent"
+        data-agent-id="${escapeHtml(peerId)}"
+        title="Open ${escapeHtml(label)} (${escapeHtml(peerId)}) trajectory"
+      >
+        <span class="subagent-chip-arrow" aria-hidden="true">${arrow}</span>
+        ${dot}
+        <span>${escapeHtml(label)}</span>
+      </button>`);
+  }
+
+  return chips.length > 0
+    ? `<div class="subagent-chip-bar" role="group" aria-label="Linked subagents">${chips.join("")}</div>`
+    : "";
+}
+
 export function recordBadgeInfo(record: TrajectoryRecord): { readonly label: string; readonly className: string } {
   switch (record.kind) {
     case "user_input":
@@ -450,7 +540,26 @@ export function recordDisplayTitle(record: TrajectoryRecord): string {
   if (record.details.type === "tool" && record.details.tool.tool_name !== null) {
     return record.details.tool.tool_name;
   }
+  if (record.kind === "user_input" && record.details.type === "message") {
+    const notifications = parseSubagentNotifications(record.details.content);
+    if (notifications.length > 0) {
+      const names = notifications.map((notif) => notif.name ?? notif.agentId).join(", ");
+      return `Subagent receipt · ${names}`;
+    }
+  }
   return record.label;
+}
+
+function summarizeNotificationTurnPreview(records: readonly TrajectoryRecord[]): string | null {
+  const firstInput = records.find((record) => record.kind === "user_input" && record.details.type === "message");
+  if (firstInput === undefined || firstInput.details.type !== "message") {
+    return null;
+  }
+  const notifications = parseSubagentNotifications(firstInput.details.content);
+  if (notifications.length === 0) {
+    return null;
+  }
+  return `Subagent receipt · ${notifications.map((notif) => `${notif.name ?? notif.agentId} (${notif.status})`).join(", ")}`;
 }
 
 function compactSnippet(value: string, maxChars: number): string {

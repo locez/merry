@@ -7,13 +7,26 @@ import type {
   TrajectoryRecordKind,
   TrajectoryRecordStatus,
   TrajectorySnapshot,
+  WebAgentNode,
+  WebAgentStatus,
+  WebAgentTree,
+  WebAgentUsage,
   WebToolOutput,
   WireInteger,
 } from "../trajectory-contract.js";
 import type { BatchMeta, MessageGroup } from "../trajectory-message-model.js";
 import type { EnhancedTimeline, TimelineScaleMode } from "../trajectory-timeline.js";
 
-export type { Capabilities, SessionSummary, TimelineScaleMode, WebToolOutput };
+export type {
+  Capabilities,
+  SessionSummary,
+  TimelineScaleMode,
+  WebAgentNode,
+  WebAgentStatus,
+  WebAgentTree,
+  WebAgentUsage,
+  WebToolOutput,
+};
 
 export type ConnectionState = "connecting" | "live" | "resyncing" | "closed" | "error";
 export type ViewMode = "sequence" | "turns" | "calls";
@@ -24,6 +37,15 @@ export type ModalKind = "prompt" | "tools" | "shortcuts";
 export type RecordRenderMode = "rendered" | "raw";
 export type JsonViewMode = "tree" | "raw";
 export type AppRoute = "session" | "directory";
+export type WorkspaceTab = "trajectory" | "comms";
+export type AgentCommKind =
+  | "spawn"
+  | "message"
+  | "wait_result"
+  | "notification"
+  | "cancel"
+  | "handoff";
+export type CommsViewMode = "split" | "diagram" | "feed";
 
 export const VIEW_MODES: readonly ViewMode[] = ["turns", "sequence", "calls"] as const;
 export const DENSITY_MODES: readonly DensityMode[] = ["compact", "comfortable"] as const;
@@ -36,6 +58,59 @@ export const INSPECTOR_TABS: readonly InspectorTab[] = [
   "schema",
   "timing",
 ] as const;
+export const WORKSPACE_TABS: readonly WorkspaceTab[] = ["trajectory", "comms"] as const;
+export const AGENT_COMM_KINDS: readonly AgentCommKind[] = [
+  "spawn",
+  "message",
+  "wait_result",
+  "notification",
+  "cancel",
+  "handoff",
+] as const;
+export const COMMS_VIEW_MODES: readonly CommsViewMode[] = ["split", "diagram", "feed"] as const;
+
+export interface AgentCommEdge {
+  readonly id: string;
+  readonly kind: AgentCommKind;
+  readonly fromAgentId: string;
+  readonly toAgentId: string;
+  readonly ownerAgentId: string | null;
+  readonly sourceRecordId: string;
+  readonly sequence: WireInteger;
+  readonly orderIndex: number;
+  readonly title: string;
+  readonly preview: string;
+  readonly body: string;
+  readonly status: string | null;
+  readonly delivery: string | null;
+  readonly role: string | null;
+  readonly model: string | null;
+  readonly changedPaths: readonly string[];
+  readonly error: { readonly code: string; readonly message: string } | null;
+  readonly rawJson: string | null;
+}
+
+export interface AgentCommsFilter {
+  readonly agentId: string | null;
+  readonly kinds: ReadonlySet<AgentCommKind>;
+  readonly query: string;
+}
+
+export interface ParsedSubagentNotification {
+  readonly agentId: string;
+  readonly name: string | null;
+  readonly role: string | null;
+  readonly status: string;
+  readonly model: string | null;
+  readonly changedPaths: readonly string[];
+  readonly failedToolCalls: number | null;
+  readonly activeChildren: number | null;
+  readonly error: string | null;
+  readonly conclusion: string | null;
+  readonly structuredOutput: string | null;
+  readonly continueNote: string | null;
+  readonly rawBlock: string;
+}
 
 export interface FilterState {
   readonly query: string;
@@ -123,6 +198,20 @@ export interface ViewState {
   readonly toolOutputs: ReadonlyMap<string, ToolOutputFetchState>;
   readonly visibleLimit: number;
   readonly toastMessage: string | null;
+  readonly activeAgentId?: string | null;
+  readonly agentTree?: WebAgentTree | null;
+  readonly agentTreeLoading?: boolean;
+  readonly agentTreeError?: string | null;
+  readonly agentSidebarCollapsed?: boolean;
+  readonly agentDrawerOpen?: boolean;
+  readonly agentTreeQuery?: string;
+  readonly collapsedAgentIds?: ReadonlySet<string>;
+  readonly workspaceTab?: WorkspaceTab;
+  readonly commsSnapshots?: ReadonlyMap<string, TrajectorySnapshot>;
+  readonly commsLoading?: boolean;
+  readonly commsFilter?: AgentCommsFilter;
+  readonly selectedCommEdgeId?: string | null;
+  readonly commsViewMode?: CommsViewMode;
 }
 
 export type ViewAction =
@@ -175,4 +264,20 @@ export type ViewAction =
   | { readonly type: "export_markdown" }
   | { readonly type: "load_more_records" }
   | { readonly type: "focus_search" }
-  | { readonly type: "dismiss_toast" };
+  | { readonly type: "dismiss_toast" }
+  | { readonly type: "navigate_agent"; readonly agentId: string | null; readonly selectRecordId?: string | null }
+  | { readonly type: "refresh_agent_tree" }
+  | { readonly type: "toggle_agent_sidebar" }
+  | { readonly type: "set_agent_sidebar_collapsed"; readonly collapsed: boolean }
+  | { readonly type: "set_agent_drawer"; readonly open: boolean }
+  | { readonly type: "set_agent_tree_query"; readonly query: string }
+  | { readonly type: "toggle_agent_node_collapsed"; readonly agentId: string }
+  | { readonly type: "set_workspace_tab"; readonly tab: WorkspaceTab }
+  | { readonly type: "set_comms_view_mode"; readonly mode: CommsViewMode }
+  | { readonly type: "set_comms_agent_filter"; readonly agentId: string | null }
+  | { readonly type: "toggle_comms_kind"; readonly kind: AgentCommKind }
+  | { readonly type: "set_comms_query"; readonly query: string }
+  | { readonly type: "reset_comms_filter" }
+  | { readonly type: "select_comm_edge"; readonly edgeId: string | null }
+  | { readonly type: "jump_to_comm_source"; readonly edgeId: string }
+  | { readonly type: "jump_to_comm_agent"; readonly agentId: string | null };

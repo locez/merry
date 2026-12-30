@@ -37,6 +37,55 @@
   padding: 0 var(--space-5) var(--space-8);
 }
 
+/* Two-pane outer body shell (optional collapsible left agent tree + main workspace) */
+.app-body-shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 0;
+  min-width: 0;
+}
+
+.app-body-shell > * {
+  min-width: 0;
+}
+
+.app-body-shell.has-agent-sidebar {
+  grid-template-columns: var(--agent-sidebar-width, 280px) minmax(0, 1fr);
+  gap: var(--space-4);
+}
+
+.app-body-shell.has-agent-sidebar.is-sidebar-collapsed {
+  grid-template-columns: 0px minmax(0, 1fr);
+  gap: 0;
+}
+
+.app-body-shell.has-agent-sidebar.is-sidebar-collapsed:has(> .agent-sidebar.is-rail) {
+  grid-template-columns: var(--agent-sidebar-rail-width, 44px) minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+.app-main-pane {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+@media (min-width: 1440px) {
+  .app-shell:has(.app-body-shell.has-agent-sidebar:not(.is-sidebar-collapsed)) {
+    max-width: 1880px;
+  }
+}
+
+@media (max-width: 1180px) {
+  .app-body-shell.has-agent-sidebar,
+  .app-body-shell.has-agent-sidebar.is-sidebar-collapsed,
+  .app-body-shell.has-agent-sidebar.is-sidebar-collapsed:has(> .agent-sidebar.is-rail) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+}
+
 .loading-shell {
   width: min(100% - 40px, 560px);
   min-height: 100vh;
@@ -84,6 +133,10 @@
 }
 
 /* Sticky topbar */
+[data-region="topbar"] {
+  display: contents;
+}
+
 .topbar {
   position: sticky;
   top: 0;
@@ -137,8 +190,9 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex: 0 1 280px;
   max-width: 340px;
-  min-width: 0;
+  min-width: 120px;
   padding: 5px 10px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);

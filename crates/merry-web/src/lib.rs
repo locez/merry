@@ -5,6 +5,9 @@ mod backend;
 mod config;
 mod server;
 
-pub use backend::{WebBackend, WebBackendError, WebSessionSummary, WebToolOutput};
+pub use backend::{
+    WebAgentNode, WebAgentTree, WebAgentUsage, WebBackend, WebBackendError, WebSessionSummary,
+    WebToolOutput,
+};
 pub use config::{DEFAULT_PORT, WebServerConfig};
 pub use server::{WebServerError, WebServerHandle, start};

@@ -265,6 +265,19 @@ async fn cold_lazy_walk_snapshots_and_inspects_nested_tree_without_waking_and_bl
     assert_eq!(d3_inspect.status.agent_id, d3_id);
     assert_eq!(d3_inspect.task, "Run depth-3 leaf verification.");
     assert!(!d3_inspect.transcript.is_empty());
+    let (s, _) = resumed_root
+        .subagent_trajectory_subscription(&d2_id)
+        .await
+        .expect("snap");
+    assert!(s.session_id().as_str() == "agent-1.1" && s.is_closed() && !s.records().is_empty());
+    let cid = merry_core::ToolCallId::new("spawn-d3").expect("id");
+    let out = resumed_root
+        .read_subagent_tool_output_preview(&d2_id, &cid, 4096)
+        .await
+        .expect("ok")
+        .flatten()
+        .expect("out");
+    assert!(out.content().contains("agent-1.1.1"));
     assert_eq!(cold_builds.load(Ordering::SeqCst), 0);
 
     // 3. `send_descendant_message` refuses chained cold wake with actionable ancestor hint.
@@ -349,6 +362,16 @@ async fn hot_descendant_control_wait_include_settled_and_direct_child_write_boun
     let d1_id = SubagentId::new("agent-1").expect("id");
     let d2_id = SubagentId::new("agent-1.1").expect("id");
     let unknown_dotted = SubagentId::new("agent-99.1").expect("id");
+    let (hs, _) = root
+        .subagent_trajectory_subscription(&d2_id)
+        .await
+        .expect("hot");
+    assert!(hs.session_id().as_str() == "agent-1.1" && !hs.is_closed());
+    assert!(
+        root.subagent_trajectory_subscription(&unknown_dotted)
+            .await
+            .is_none()
+    );
 
     // 1. `wait_subagents(include_settled: true)` returns immediately without blocking even with
     //    `mode: "all"` and no `timeout_secs`, nesting `agent-1.1` under `agent-1.children`.

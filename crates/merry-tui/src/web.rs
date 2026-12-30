@@ -1,12 +1,17 @@
 //! CLI-owned adapters for the runtime-neutral local Web service.
 
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
-use merry::observability::{
-    SessionId, ToolCallId, TrajectoryEvent, TrajectoryHandle, TrajectorySnapshot,
+use merry::{
+    coding::CodingSessionHandle,
+    events::{SubagentId, SubagentStatus, SubagentStatusLabel, SubagentStatusView},
+    observability::{
+        SessionId, ToolCallId, ToolOutputPreview, TrajectoryEvent, TrajectoryHandle,
+        TrajectorySnapshot,
+    },
 };
 use merry_web::{
-    WebBackend, WebBackendError, WebServerConfig, WebServerError, WebServerHandle,
-    WebSessionSummary, WebToolOutput,
+    WebAgentNode, WebAgentTree, WebAgentUsage, WebBackend, WebBackendError, WebServerConfig,
+    WebServerError, WebServerHandle, WebSessionSummary, WebToolOutput,
 };
 use std::{
     net::{IpAddr, Ipv4Addr},
@@ -16,22 +21,25 @@ use tokio::sync::broadcast;
 
 const MAX_WEB_TOOL_OUTPUT_BYTES: usize = 1024 * 1024;
 
-/// Adapts one read-only session trajectory handle to the local Web service boundary.
+/// Adapts one session handle and its read-only trajectory handle to the local Web service.
 pub(crate) struct RuntimeWebBackend {
+    session: CodingSessionHandle,
     trajectory: TrajectoryHandle,
 }
 
 /// Owns the local Web service for the lifetime of one TUI session.
 pub(crate) struct RuntimeWebService {
+    session: CodingSessionHandle,
     trajectory: TrajectoryHandle,
     server: Option<WebServerHandle>,
 }
 
 impl RuntimeWebService {
-    /// Creates an unstarted service bound to one session trajectory handle.
+    /// Creates an unstarted service bound to one session and trajectory handle.
     #[must_use]
-    pub(crate) fn new(trajectory: TrajectoryHandle) -> Self {
+    pub(crate) fn new(session: CodingSessionHandle, trajectory: TrajectoryHandle) -> Self {
         Self {
+            session,
             trajectory,
             server: None,
         }
@@ -49,7 +57,7 @@ impl RuntimeWebService {
         {
             tracing::warn!(%error, "previous Web service task ended unexpectedly");
         }
-        let server = start_server(self.trajectory.clone()).await?;
+        let server = start_server(self.session.clone(), self.trajectory.clone()).await?;
         self.server = Some(server);
         Ok(())
     }
@@ -75,14 +83,22 @@ impl RuntimeWebService {
     }
 }
 
-async fn start_server(trajectory: TrajectoryHandle) -> Result<WebServerHandle, WebServerError> {
+async fn start_server(
+    session: CodingSessionHandle,
+    trajectory: TrajectoryHandle,
+) -> Result<WebServerHandle, WebServerError> {
     let default_config = WebServerConfig::default();
-    match merry_web::start(RuntimeWebBackend::new(trajectory.clone()), default_config).await {
+    match merry_web::start(
+        RuntimeWebBackend::new(session.clone(), trajectory.clone()),
+        default_config,
+    )
+    .await
+    {
         Err(WebServerError::Bind { source, .. })
             if source.kind() == std::io::ErrorKind::AddrInUse =>
         {
             merry_web::start(
-                RuntimeWebBackend::new(trajectory),
+                RuntimeWebBackend::new(session, trajectory),
                 WebServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             )
             .await
@@ -92,10 +108,13 @@ async fn start_server(trajectory: TrajectoryHandle) -> Result<WebServerHandle, W
 }
 
 impl RuntimeWebBackend {
-    /// Creates a backend bound to one read-only session trajectory handle.
+    /// Creates a backend bound to one session handle and trajectory handle.
     #[must_use]
-    pub(crate) fn new(trajectory: TrajectoryHandle) -> Self {
-        Self { trajectory }
+    pub(crate) fn new(session: CodingSessionHandle, trajectory: TrajectoryHandle) -> Self {
+        Self {
+            session,
+            trajectory,
+        }
     }
 
     fn owns_session(&self, session_id: &SessionId) -> bool {
@@ -180,21 +199,160 @@ impl WebBackend for RuntimeWebBackend {
                     tracing::debug!(error = %error, %call_id, "tool output read failed");
                     WebBackendError::Unavailable
                 })?;
-            let Some(preview) = preview else {
-                return Ok(None);
-            };
-            let byte_length =
-                u64::try_from(preview.byte_length()).map_err(|_| WebBackendError::Unavailable)?;
-            Ok(Some(WebToolOutput::new(
-                call_id,
-                preview.kind(),
-                preview.content().to_owned(),
-                preview.truncated(),
-                byte_length,
-            )))
+            preview
+                .map(|preview| web_tool_output_from_preview(call_id, preview))
+                .transpose()
         }
         .boxed()
     }
+
+    fn agent_tree(
+        &self,
+        session_id: &SessionId,
+    ) -> BoxFuture<'_, Result<WebAgentTree, WebBackendError>> {
+        if !self.owns_session(session_id) {
+            return async { Err(WebBackendError::SessionUnavailable) }.boxed();
+        }
+        let session = self.session.clone();
+        let session_id = session_id.clone();
+        async move {
+            let views = session.subagent_tree_snapshot().await.unwrap_or_default();
+            let nodes = web_agent_nodes_from_views(&views, None, 1);
+            Ok(WebAgentTree::new(session_id, nodes))
+        }
+        .boxed()
+    }
+
+    fn agent_trajectory_snapshot(
+        &self,
+        session_id: &SessionId,
+        agent_id: &SubagentId,
+    ) -> BoxFuture<'_, Result<TrajectorySnapshot, WebBackendError>> {
+        if !self.owns_session(session_id) {
+            return async { Err(WebBackendError::SessionUnavailable) }.boxed();
+        }
+        let session = self.session.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            session
+                .subagent_trajectory_snapshot(&agent_id)
+                .await
+                .ok_or(WebBackendError::AgentUnavailable)
+        }
+        .boxed()
+    }
+
+    fn agent_trajectory_stream(
+        &self,
+        session_id: &SessionId,
+        agent_id: &SubagentId,
+    ) -> BoxFuture<
+        '_,
+        Result<BoxStream<'static, Result<TrajectoryEvent, WebBackendError>>, WebBackendError>,
+    > {
+        if !self.owns_session(session_id) {
+            return async { Err(WebBackendError::SessionUnavailable) }.boxed();
+        }
+        let session = self.session.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            let (snapshot, receiver) = session
+                .subagent_trajectory_subscription(&agent_id)
+                .await
+                .ok_or(WebBackendError::AgentUnavailable)?;
+            Ok(trajectory_stream(
+                snapshot.clone(),
+                receiver,
+                snapshot.is_closed(),
+            ))
+        }
+        .boxed()
+    }
+
+    fn agent_tool_output(
+        &self,
+        session_id: &SessionId,
+        agent_id: &SubagentId,
+        call_id: &ToolCallId,
+    ) -> BoxFuture<'_, Result<Option<WebToolOutput>, WebBackendError>> {
+        if !self.owns_session(session_id) {
+            return async { Err(WebBackendError::SessionUnavailable) }.boxed();
+        }
+        let session = self.session.clone();
+        let agent_id = agent_id.clone();
+        let call_id = call_id.clone();
+        async move {
+            let Some(preview) = session
+                .read_subagent_tool_output_preview(&agent_id, &call_id, MAX_WEB_TOOL_OUTPUT_BYTES)
+                .await
+                .map_err(|error| {
+                    tracing::debug!(error = %error, %agent_id, %call_id, "subagent tool output read failed");
+                    WebBackendError::Unavailable
+                })?
+            else {
+                return Err(WebBackendError::AgentUnavailable);
+            };
+            preview
+                .map(|preview| web_tool_output_from_preview(call_id, preview))
+                .transpose()
+        }
+        .boxed()
+    }
+}
+
+fn web_tool_output_from_preview(
+    call_id: ToolCallId,
+    preview: ToolOutputPreview,
+) -> Result<WebToolOutput, WebBackendError> {
+    let byte_length =
+        u64::try_from(preview.byte_length()).map_err(|_| WebBackendError::Unavailable)?;
+    Ok(WebToolOutput::new(
+        call_id,
+        preview.kind(),
+        preview.content().to_owned(),
+        preview.truncated(),
+        byte_length,
+    ))
+}
+
+fn map_subagent_status(status: &SubagentStatusLabel) -> SubagentStatus {
+    match status {
+        SubagentStatusLabel::Queued => SubagentStatus::Queued,
+        SubagentStatusLabel::Running => SubagentStatus::Running,
+        SubagentStatusLabel::Completed => SubagentStatus::Completed,
+        SubagentStatusLabel::Failed => SubagentStatus::Failed,
+        SubagentStatusLabel::Blocked => SubagentStatus::Blocked,
+        SubagentStatusLabel::Cancelled => SubagentStatus::Cancelled,
+    }
+}
+
+fn web_agent_nodes_from_views(
+    views: &[SubagentStatusView],
+    parent_agent_id: Option<&SubagentId>,
+    depth: usize,
+) -> Vec<WebAgentNode> {
+    views
+        .iter()
+        .map(|view| WebAgentNode {
+            agent_id: view.agent_id.clone(),
+            parent_agent_id: parent_agent_id.cloned(),
+            depth,
+            display_name: view.display_name.clone(),
+            role: view.role.clone(),
+            model: view.model.clone(),
+            status: map_subagent_status(&view.status),
+            summary: view.summary.clone(),
+            turns_used: view.turns_used,
+            tool_calls: view.tool_calls,
+            failed_tool_calls: view.failed_tool_calls,
+            elapsed_ms: view.elapsed_ms,
+            active_children: view.active_children,
+            changed_paths: view.changed_paths.clone(),
+            usage: view.usage.map(WebAgentUsage::from),
+            diagnostic: view.diagnostics.clone(),
+            children: web_agent_nodes_from_views(&view.children, Some(&view.agent_id), depth + 1),
+        })
+        .collect()
 }
 
 fn trajectory_stream(
@@ -259,9 +417,15 @@ pub(crate) async fn open_in_browser(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::trajectory_stream;
+    use super::{trajectory_stream, web_agent_nodes_from_views};
     use futures_util::StreamExt;
-    use merry::observability::{SessionId, TrajectoryEvent, TrajectorySnapshot};
+    use merry::{
+        events::{
+            ModelUsage, SubagentId, SubagentStatus, SubagentStatusLabel, SubagentStatusView,
+            SubagentTaskId,
+        },
+        observability::{SessionId, TrajectoryEvent, TrajectorySnapshot},
+    };
     use tokio::sync::broadcast;
 
     #[tokio::test]
@@ -277,5 +441,45 @@ mod tests {
             Some(Ok(TrajectoryEvent::Snapshot { snapshot })) if snapshot.is_closed()
         ));
         assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn web_agent_nodes_from_views_preserves_nested_hierarchy_and_usage() {
+        let parent_id = SubagentId::new("agent-1").expect("valid id");
+        let child_id = SubagentId::new("agent-1.1").expect("valid id");
+        let mut child = SubagentStatusView::completed(
+            child_id.clone(),
+            SubagentTaskId::new("task-1.1").expect("valid task id"),
+            "audited csp",
+            vec!["crates/merry-web/src/assets.rs".to_owned()],
+        );
+        child.status = SubagentStatusLabel::Running;
+        child.turns_used = 2;
+        child.tool_calls = 3;
+
+        let mut parent = SubagentStatusView::completed(
+            parent_id.clone(),
+            SubagentTaskId::new("task-1").expect("valid task id"),
+            "delegated audit",
+            Vec::new(),
+        );
+        parent.display_name = Some("researcher".to_owned());
+        parent.role = Some("explore".to_owned());
+        parent.usage = Some(ModelUsage::new(100, 50));
+        parent.active_children = 1;
+        parent.children = vec![child];
+
+        let nodes = web_agent_nodes_from_views(&[parent], None, 1);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].agent_id, parent_id);
+        assert_eq!(nodes[0].parent_agent_id, None);
+        assert_eq!(nodes[0].depth, 1);
+        assert_eq!(nodes[0].status, SubagentStatus::Completed);
+        assert_eq!(nodes[0].usage.as_ref().map(|u| u.total_tokens), Some(150));
+        assert_eq!(nodes[0].children.len(), 1);
+        assert_eq!(nodes[0].children[0].agent_id, child_id);
+        assert_eq!(nodes[0].children[0].parent_agent_id, Some(parent_id));
+        assert_eq!(nodes[0].children[0].depth, 2);
+        assert_eq!(nodes[0].children[0].status, SubagentStatus::Running);
     }
 }

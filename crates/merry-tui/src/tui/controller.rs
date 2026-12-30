@@ -186,7 +186,7 @@ pub(crate) async fn run_controller(
     let mut permission_requests_open = true;
     let mut input_history_warning_shown = false;
     #[cfg(feature = "web")]
-    let mut web_service = RuntimeWebService::new(session.trajectory_handle());
+    let mut web_service = RuntimeWebService::new(session.handle(), session.trajectory_handle());
     let mut siwc_flow = super::controller_provider::chatgpt_siwc::ChatGptSiwcFlow::new();
     let mut bg_poll_ticks: u8 = 0;
     let mut stream_dirty = false;

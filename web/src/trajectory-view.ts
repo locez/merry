@@ -1,10 +1,15 @@
-import type {
-  DerivedTrajectory,
-  InspectorTab,
-  ModalKind,
-  ViewAction,
-  ViewMode,
-  ViewState,
+import type { AgentCommsGraph } from "./model/agent-comms-model.js";
+import {
+  AGENT_COMM_KINDS,
+  COMMS_VIEW_MODES,
+  type AgentCommKind,
+  type CommsViewMode,
+  type DerivedTrajectory,
+  type InspectorTab,
+  type ModalKind,
+  type ViewAction,
+  type ViewMode,
+  type ViewState,
 } from "./model/types.js";
 import {
   TRAJECTORY_LANE_VALUES,
@@ -15,6 +20,17 @@ import {
   type TrajectoryRecordStatus,
 } from "./trajectory-contract.js";
 import { escapeHtml } from "./trajectory-format.js";
+import {
+  renderCommsSummaryStripHtml,
+  renderCommsToolbarControlsHtml,
+  renderCommsWorkspaceBodyHtml,
+} from "./views/agent-comms-view.js";
+import {
+  renderAgentContextBarHtml,
+  renderAgentSidebarMetaHtml,
+  renderAgentTreeListHtml,
+  renderChildOriginBannerHtml,
+} from "./views/agent-tree-view.js";
 import { renderHeaderHtml, renderReconnectBannerHtml } from "./views/header-view.js";
 import { renderInspectorHtml } from "./views/inspector-view.js";
 import {
@@ -36,7 +52,7 @@ import { renderTimelineHtml } from "./views/timeline-view.js";
 export type { ViewAction, ViewState } from "./model/types.js";
 
 export interface TrajectoryViewController {
-  render(state: ViewState, derived: DerivedTrajectory | null): void;
+  render(state: ViewState, derived: DerivedTrajectory | null, commsGraph?: AgentCommsGraph | null): void;
   focusSearch(): void;
   scrollRecordIntoView(recordId: string): void;
   scrollLedgerToBottom(): void;
@@ -45,6 +61,124 @@ export interface TrajectoryViewController {
 }
 
 type SurfaceMode = "none" | "loading" | "error" | "directory" | "session";
+
+const SIMPLE_CLICK_ACTIONS: Readonly<Record<string, ViewAction>> = {
+  refresh: { type: "refresh" },
+  "cycle-theme": { type: "cycle_theme" },
+  "toggle-follow": { type: "toggle_follow_live" },
+  "jump-latest": { type: "jump_latest" },
+  "export-json": { type: "export_json" },
+  "export-markdown": { type: "export_markdown" },
+  "close-modal": { type: "close_modal" },
+  "toggle-timeline": { type: "toggle_timeline" },
+  "toggle-errors": { type: "toggle_errors_only" },
+  "reset-filters": { type: "reset_filters" },
+  "clear-selection": { type: "clear_selection" },
+  "close-drawer": { type: "set_inspector_drawer", open: false },
+  "toggle-inspector-wide": { type: "toggle_inspector_wide" },
+  "load-more": { type: "load_more_records" },
+  "toggle-agent-sidebar": { type: "toggle_agent_sidebar" },
+  "close-agent-drawer": { type: "set_agent_drawer", open: false },
+  "reset-comms-filter": { type: "reset_comms_filter" },
+};
+
+const SESSION_CACHE_KEYS = [
+  "surface",
+  "agent-context-bar",
+  "agent-sidebar-meta",
+  "agent-tree-list",
+  "child-origin-banner",
+  "comms-summary",
+  "comms-toolbar-controls",
+  "comms-workspace-body",
+  "summary",
+  "timeline",
+  "filter-controls",
+  "ledger-list",
+  "unread-pill",
+  "inspector",
+] as const;
+
+const SESSION_SURFACE_HTML = `
+  <div data-region="agent-context-bar"></div>
+  <div class="app-body-shell" data-region="body-shell">
+    <aside class="agent-sidebar" aria-label="Agent hierarchy" data-region="agent-sidebar">
+      <div class="agent-sidebar-header">
+        <div data-region="agent-sidebar-meta"></div>
+        <input type="search" class="agent-tree-search" data-action="agent-tree-search" placeholder="Filter agents, roles, paths..." aria-label="Filter agents" />
+      </div>
+      <div class="agent-tree-list" role="tree" aria-label="Session agents" data-region="agent-tree-list"></div>
+    </aside>
+    <div class="app-main-pane">
+      <div data-region="child-origin-banner"></div>
+      <div class="trajectory-workspace" data-region="trajectory-workspace">
+        <div data-region="summary"></div>
+        <div data-region="timeline"></div>
+        <div class="workspace-grid" data-region="workspace-grid">
+          <section class="ledger-panel" id="ledger-main" aria-label="Trajectory ledger">
+            <div class="filter-bar">
+              <div class="filter-bar-row">
+                <div class="search-box">
+                  <input type="search" class="search-input" data-action="search" placeholder="Search events, tools, args, errors... (/)" aria-label="Search trajectory events" />
+                  <span class="search-count" data-slot="search-count">0 / 0</span>
+                  <button type="button" class="search-clear" data-action="clear-search" aria-label="Clear search" title="Clear search" hidden>&times;</button>
+                </div>
+              </div>
+              <div data-region="filter-controls"></div>
+            </div>
+            <div class="ledger-list" role="listbox" aria-label="Trajectory events" data-region="ledger-list"></div>
+            <div data-region="unread-pill"></div>
+          </section>
+          <div class="split-handle" role="separator" aria-orientation="vertical" aria-label="Resize inspector panel" tabindex="0" data-action="split-handle"></div>
+          <aside class="inspector-panel" aria-label="Record inspector" data-region="inspector"></aside>
+        </div>
+        <div class="drawer-backdrop" data-action="close-drawer"></div>
+      </div>
+      <div class="comms-surface" data-region="comms-workspace-shell" hidden>
+        <div data-region="comms-summary"></div>
+        <div class="comms-toolbar">
+          <div class="comms-toolbar-row">
+            <div class="search-box">
+              <input type="search" class="search-input comms-search-input" data-action="comms-search" placeholder="Search spawns, messages, conclusions, paths..." aria-label="Search inter-agent communications" />
+              <button type="button" class="search-clear" data-action="clear-comms-search" aria-label="Clear communications search" title="Clear communications search" hidden>&times;</button>
+            </div>
+          </div>
+          <div data-region="comms-toolbar-controls"></div>
+        </div>
+        <div data-region="comms-workspace-body"></div>
+      </div>
+    </div>
+  </div>
+  <div class="agent-drawer-backdrop" data-action="close-agent-drawer"></div>`;
+
+interface SessionRegions {
+  readonly agentContextBar: HTMLElement;
+  readonly bodyShell: HTMLElement;
+  readonly agentSidebar: HTMLElement;
+  readonly agentSidebarMeta: HTMLElement;
+  readonly agentTreeSearch: HTMLInputElement | null;
+  readonly agentTreeList: HTMLElement;
+  readonly agentDrawerBackdrop: HTMLElement | null;
+  readonly childOriginBanner: HTMLElement;
+  readonly trajectoryWorkspace: HTMLElement;
+  readonly commsWorkspaceShell: HTMLElement;
+  readonly commsSummary: HTMLElement;
+  readonly commsSearchInput: HTMLInputElement | null;
+  readonly commsSearchClearBtn: HTMLButtonElement | null;
+  readonly commsToolbarControls: HTMLElement;
+  readonly commsWorkspaceBody: HTMLElement;
+  readonly summary: HTMLElement;
+  readonly timeline: HTMLElement;
+  readonly workspaceGrid: HTMLElement;
+  readonly filterControls: HTMLElement;
+  readonly searchInput: HTMLInputElement | null;
+  readonly searchCount: HTMLElement | null;
+  readonly searchClearBtn: HTMLButtonElement | null;
+  readonly ledgerList: HTMLElement;
+  readonly unreadPill: HTMLElement;
+  readonly inspector: HTMLElement;
+  readonly drawerBackdrop: HTMLElement | null;
+}
 
 /**
  * Mounts the persistent application shell once and incrementally patches only
@@ -78,24 +212,11 @@ export function createTrajectoryView(
   let currentModal: ModalKind | null = null;
   let lastFocusBeforeModal: HTMLElement | null = null;
   let latestState: ViewState | null = null;
-  let searchComposing = false;
   let lastInspectorRecordId: string | null = null;
   let lastInspectorTab: InspectorTab | null = null;
-
+  let regions: SessionRegions | null = null;
+  const composingActions = new Set<string>();
   const htmlCache = new Map<string, string>();
-
-  // Persistent session sub-region refs (mounted once per session surface)
-  let summarySlot: HTMLElement | null = null;
-  let timelineSlot: HTMLElement | null = null;
-  let workspaceGridEl: HTMLElement | null = null;
-  let filterControlsSlot: HTMLElement | null = null;
-  let searchInputEl: HTMLInputElement | null = null;
-  let searchCountSlot: HTMLElement | null = null;
-  let searchClearBtn: HTMLButtonElement | null = null;
-  let ledgerListSlot: HTMLElement | null = null;
-  let unreadPillSlot: HTMLElement | null = null;
-  let inspectorSlot: HTMLElement | null = null;
-  let drawerBackdropEl: HTMLElement | null = null;
 
   bindDelegatedEvents();
 
@@ -108,97 +229,74 @@ export function createTrajectoryView(
     return true;
   }
 
-  function ensureSessionSurface(): void {
-    if (currentSurface === "session") {
-      return;
+  function ensureSessionSurface(): SessionRegions {
+    if (currentSurface === "session" && regions !== null) {
+      return regions;
     }
     currentSurface = "session";
-    htmlCache.delete("surface");
-    htmlCache.delete("summary");
-    htmlCache.delete("timeline");
-    htmlCache.delete("filter-controls");
-    htmlCache.delete("ledger-list");
-    htmlCache.delete("unread-pill");
-    htmlCache.delete("inspector");
-
-    surfaceSlot.innerHTML = `
-      <div data-region="summary"></div>
-      <div data-region="timeline"></div>
-      <div class="workspace-grid" data-region="workspace-grid">
-        <section class="ledger-panel" id="ledger-main" aria-label="Trajectory ledger">
-          <div class="filter-bar">
-            <div class="filter-bar-row">
-              <div class="search-box">
-                <input
-                  type="search"
-                  class="search-input"
-                  data-action="search"
-                  placeholder="Search events, tools, args, errors... (/)"
-                  aria-label="Search trajectory events"
-                />
-                <span class="search-count" data-slot="search-count">0 / 0</span>
-                <button
-                  type="button"
-                  class="search-clear"
-                  data-action="clear-search"
-                  aria-label="Clear search"
-                  title="Clear search"
-                  hidden
-                >&times;</button>
-              </div>
-            </div>
-            <div data-region="filter-controls"></div>
-          </div>
-          <div class="ledger-list" role="listbox" aria-label="Trajectory events" data-region="ledger-list"></div>
-          <div data-region="unread-pill"></div>
-        </section>
-        <div
-          class="split-handle"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize inspector panel"
-          tabindex="0"
-          data-action="split-handle"
-        ></div>
-        <aside class="inspector-panel" aria-label="Record inspector" data-region="inspector"></aside>
-      </div>
-      <div class="drawer-backdrop" data-action="close-drawer"></div>`;
-
-    summarySlot = requireRegion(surfaceSlot, "summary");
-    timelineSlot = requireRegion(surfaceSlot, "timeline");
-    workspaceGridEl = requireRegion(surfaceSlot, "workspace-grid");
-    filterControlsSlot = requireRegion(surfaceSlot, "filter-controls");
-    searchInputEl = surfaceSlot.querySelector<HTMLInputElement>("[data-action='search']");
-    searchCountSlot = surfaceSlot.querySelector<HTMLElement>("[data-slot='search-count']");
-    searchClearBtn = surfaceSlot.querySelector<HTMLButtonElement>("[data-action='clear-search']");
-    ledgerListSlot = requireRegion(surfaceSlot, "ledger-list");
-    unreadPillSlot = requireRegion(surfaceSlot, "unread-pill");
-    inspectorSlot = requireRegion(surfaceSlot, "inspector");
-    drawerBackdropEl = surfaceSlot.querySelector<HTMLElement>(".drawer-backdrop");
+    for (const key of SESSION_CACHE_KEYS) {
+      htmlCache.delete(key);
+    }
+    surfaceSlot.innerHTML = SESSION_SURFACE_HTML;
+    regions = {
+      agentContextBar: requireRegion(surfaceSlot, "agent-context-bar"),
+      bodyShell: requireRegion(surfaceSlot, "body-shell"),
+      agentSidebar: requireRegion(surfaceSlot, "agent-sidebar"),
+      agentSidebarMeta: requireRegion(surfaceSlot, "agent-sidebar-meta"),
+      agentTreeSearch: surfaceSlot.querySelector<HTMLInputElement>("[data-action='agent-tree-search']"),
+      agentTreeList: requireRegion(surfaceSlot, "agent-tree-list"),
+      agentDrawerBackdrop: surfaceSlot.querySelector<HTMLElement>(".agent-drawer-backdrop"),
+      childOriginBanner: requireRegion(surfaceSlot, "child-origin-banner"),
+      trajectoryWorkspace: requireRegion(surfaceSlot, "trajectory-workspace"),
+      commsWorkspaceShell: requireRegion(surfaceSlot, "comms-workspace-shell"),
+      commsSummary: requireRegion(surfaceSlot, "comms-summary"),
+      commsSearchInput: surfaceSlot.querySelector<HTMLInputElement>("[data-action='comms-search']"),
+      commsSearchClearBtn: surfaceSlot.querySelector<HTMLButtonElement>("[data-action='clear-comms-search']"),
+      commsToolbarControls: requireRegion(surfaceSlot, "comms-toolbar-controls"),
+      commsWorkspaceBody: requireRegion(surfaceSlot, "comms-workspace-body"),
+      summary: requireRegion(surfaceSlot, "summary"),
+      timeline: requireRegion(surfaceSlot, "timeline"),
+      workspaceGrid: requireRegion(surfaceSlot, "workspace-grid"),
+      filterControls: requireRegion(surfaceSlot, "filter-controls"),
+      searchInput: surfaceSlot.querySelector<HTMLInputElement>("[data-action='search']"),
+      searchCount: surfaceSlot.querySelector<HTMLElement>("[data-slot='search-count']"),
+      searchClearBtn: surfaceSlot.querySelector<HTMLButtonElement>("[data-action='clear-search']"),
+      ledgerList: requireRegion(surfaceSlot, "ledger-list"),
+      unreadPill: requireRegion(surfaceSlot, "unread-pill"),
+      inspector: requireRegion(surfaceSlot, "inspector"),
+      drawerBackdrop: surfaceSlot.querySelector<HTMLElement>(".drawer-backdrop"),
+    };
+    return regions;
   }
 
-  function render(state: ViewState, derived: DerivedTrajectory | null): void {
+  function render(
+    state: ViewState,
+    derived: DerivedTrajectory | null,
+    commsGraph: AgentCommsGraph | null = null,
+  ): void {
     latestState = state;
     patchHtml("topbar", topbarSlot, renderHeaderHtml(state));
     patchHtml("reconnect", reconnectSlot, renderReconnectBannerHtml(state));
     patchHtml("toast", toastSlot, renderToastHtml(state.toastMessage));
-
     renderModalRegion(state);
 
     if (state.route === "directory") {
       currentSurface = "directory";
+      regions = null;
       patchHtml("surface", surfaceSlot, renderSessionDirectoryHtml(state));
       return;
     }
 
     if (state.snapshot === null) {
-      if (state.connection === "error" && state.errorMessage !== null) {
-        currentSurface = "error";
-        patchHtml("surface", surfaceSlot, renderFatalErrorHtml(state.sessionId, state.errorMessage));
-      } else {
-        currentSurface = "loading";
-        patchHtml("surface", surfaceSlot, renderLoadingHtml(state.sessionId));
-      }
+      regions = null;
+      currentSurface = state.connection === "error" && state.errorMessage !== null ? "error" : "loading";
+      patchHtml(
+        "surface",
+        surfaceSlot,
+        currentSurface === "error" && state.errorMessage !== null
+          ? renderFatalErrorHtml(state.sessionId, state.errorMessage)
+          : renderLoadingHtml(state.sessionId),
+      );
       return;
     }
 
@@ -206,59 +304,80 @@ export function createTrajectoryView(
       return;
     }
 
-    ensureSessionSurface();
+    const slot = ensureSessionSurface();
+    const tree = state.agentTree ?? null;
+    const hasAgentSidebar = tree !== null && tree.total_agents > 0;
+    const isCommsTab = (state.workspaceTab ?? "trajectory") === "comms";
 
-    if (summarySlot !== null) {
-      patchHtml("summary", summarySlot, renderSummaryHtml(state.snapshot, derived, state));
+    patchHtml("agent-context-bar", slot.agentContextBar, renderAgentContextBarHtml(state, tree, commsGraph));
+    slot.bodyShell.classList.toggle("has-agent-sidebar", hasAgentSidebar);
+    slot.bodyShell.classList.toggle("is-sidebar-collapsed", Boolean(state.agentSidebarCollapsed));
+    slot.agentSidebar.classList.toggle("is-open", hasAgentSidebar && Boolean(state.agentDrawerOpen));
+    slot.agentDrawerBackdrop?.classList.toggle("is-open", hasAgentSidebar && Boolean(state.agentDrawerOpen));
+
+    if (hasAgentSidebar) {
+      patchHtml("agent-sidebar-meta", slot.agentSidebarMeta, renderAgentSidebarMetaHtml(tree, state));
+      syncInputValue(slot.agentTreeSearch, "agent-tree-search", state.agentTreeQuery ?? "");
+      patchHtml("agent-tree-list", slot.agentTreeList, renderAgentTreeListHtml(state, tree, commsGraph));
     }
-    if (timelineSlot !== null) {
-      patchHtml("timeline", timelineSlot, renderTimelineHtml(derived, state));
+
+    patchHtml(
+      "child-origin-banner",
+      slot.childOriginBanner,
+      isCommsTab ? "" : renderChildOriginBannerHtml(state.activeAgentId ?? null, tree, commsGraph),
+    );
+    slot.trajectoryWorkspace.hidden = isCommsTab;
+    slot.commsWorkspaceShell.hidden = !isCommsTab;
+
+    if (isCommsTab && commsGraph !== null) {
+      const commsQuery = state.commsFilter?.query ?? "";
+      patchHtml("comms-summary", slot.commsSummary, renderCommsSummaryStripHtml(commsGraph, state));
+      syncInputValue(slot.commsSearchInput, "comms-search", commsQuery);
+      if (slot.commsSearchClearBtn !== null) {
+        slot.commsSearchClearBtn.hidden = commsQuery.length === 0;
+      }
+      patchHtml("comms-toolbar-controls", slot.commsToolbarControls, renderCommsToolbarControlsHtml(commsGraph, state));
+      patchHtml("comms-workspace-body", slot.commsWorkspaceBody, renderCommsWorkspaceBodyHtml(state, tree, commsGraph));
+      return;
     }
-    if (workspaceGridEl !== null) {
-      workspaceGridEl.classList.toggle("is-wide", state.inspectorWide);
-      workspaceGridEl.style.setProperty("--inspector-width", `${state.inspectorSplitPercent}%`);
-    }
-    if (searchInputEl !== null && !searchComposing && searchInputEl.value !== state.filter.query) {
-      searchInputEl.value = state.filter.query;
-    }
-    if (searchCountSlot !== null) {
+
+    patchHtml("summary", slot.summary, renderSummaryHtml(state.snapshot, derived, state));
+    patchHtml("timeline", slot.timeline, renderTimelineHtml(derived, state));
+    slot.workspaceGrid.classList.toggle("is-wide", state.inspectorWide);
+    slot.workspaceGrid.style.setProperty("--inspector-width", `${state.inspectorSplitPercent}%`);
+    syncInputValue(slot.searchInput, "search", state.filter.query);
+    if (slot.searchCount !== null) {
       const countText = `${derived.visibleRecords.length} / ${derived.modeRecords.length}`;
-      if (searchCountSlot.textContent !== countText) {
-        searchCountSlot.textContent = countText;
+      if (slot.searchCount.textContent !== countText) {
+        slot.searchCount.textContent = countText;
       }
     }
-    if (searchClearBtn !== null) {
-      searchClearBtn.hidden = state.filter.query.length === 0;
+    if (slot.searchClearBtn !== null) {
+      slot.searchClearBtn.hidden = state.filter.query.length === 0;
     }
-    if (filterControlsSlot !== null) {
-      patchHtml("filter-controls", filterControlsSlot, renderFilterControlsHtml(derived, state));
-    }
-    if (ledgerListSlot !== null) {
-      patchHtml("ledger-list", ledgerListSlot, renderLedgerListHtml(derived, state));
-    }
-    if (unreadPillSlot !== null) {
-      patchHtml("unread-pill", unreadPillSlot, renderUnreadPillHtml(state));
-    }
-    if (inspectorSlot !== null) {
-      inspectorSlot.classList.toggle("is-open", state.inspectorDrawerOpen);
-      const nextInspectorHtml = renderInspectorHtml(derived, state);
-      const sameTarget = lastInspectorRecordId === state.selectedRecordId
-        && lastInspectorTab === state.inspectorTab;
-      const previousBody = inspectorSlot.querySelector<HTMLElement>(".inspector-body");
-      const savedScrollTop = sameTarget && previousBody !== null ? previousBody.scrollTop : 0;
+    patchHtml("filter-controls", slot.filterControls, renderFilterControlsHtml(derived, state));
+    patchHtml("ledger-list", slot.ledgerList, renderLedgerListHtml(derived, state, commsGraph));
+    patchHtml("unread-pill", slot.unreadPill, renderUnreadPillHtml(state));
 
-      const changed = patchHtml("inspector", inspectorSlot, nextInspectorHtml);
-      if (changed && sameTarget && savedScrollTop > 0) {
-        const nextBody = inspectorSlot.querySelector<HTMLElement>(".inspector-body");
-        if (nextBody !== null) {
-          nextBody.scrollTop = savedScrollTop;
-        }
+    slot.inspector.classList.toggle("is-open", state.inspectorDrawerOpen);
+    const sameTarget = lastInspectorRecordId === state.selectedRecordId && lastInspectorTab === state.inspectorTab;
+    const savedScrollTop = sameTarget
+      ? (slot.inspector.querySelector<HTMLElement>(".inspector-body")?.scrollTop ?? 0)
+      : 0;
+    if (patchHtml("inspector", slot.inspector, renderInspectorHtml(derived, state, commsGraph)) && sameTarget && savedScrollTop > 0) {
+      const nextBody = slot.inspector.querySelector<HTMLElement>(".inspector-body");
+      if (nextBody !== null) {
+        nextBody.scrollTop = savedScrollTop;
       }
-      lastInspectorRecordId = state.selectedRecordId;
-      lastInspectorTab = state.inspectorTab;
     }
-    if (drawerBackdropEl !== null) {
-      drawerBackdropEl.classList.toggle("is-open", state.inspectorDrawerOpen);
+    lastInspectorRecordId = state.selectedRecordId;
+    lastInspectorTab = state.inspectorTab;
+    slot.drawerBackdrop?.classList.toggle("is-open", state.inspectorDrawerOpen);
+  }
+
+  function syncInputValue(input: HTMLInputElement | null, action: string, value: string): void {
+    if (input !== null && !composingActions.has(action) && input.value !== value) {
+      input.value = value;
     }
   }
 
@@ -285,8 +404,7 @@ export function createTrajectoryView(
       currentModal = nextModal;
       htmlCache.delete("modal-results");
       overlaysSlot.innerHTML = renderModalFrameHtml(nextModal, state);
-      const focusTarget = overlaysSlot.querySelector<HTMLElement>("input, button");
-      focusTarget?.focus();
+      overlaysSlot.querySelector<HTMLElement>("input, button")?.focus();
       return;
     }
 
@@ -296,46 +414,65 @@ export function createTrajectoryView(
     }
   }
 
+  function dispatchInputAction(action: string | undefined, value: string): void {
+    if (action === "search") {
+      dispatch({ type: "set_query", query: value });
+    } else if (action === "agent-tree-search") {
+      dispatch({ type: "set_agent_tree_query", query: value });
+    } else if (action === "comms-search") {
+      dispatch({ type: "set_comms_query", query: value });
+    } else if (action === "prompt-search") {
+      dispatch({ type: "set_prompt_query", query: value });
+    } else if (action === "tools-search") {
+      dispatch({ type: "set_tool_catalog_query", query: value });
+    }
+  }
+
   function bindDelegatedEvents(): void {
     root.addEventListener("click", (event: MouseEvent) => {
       const target = event.target;
       if (!(target instanceof Element)) {
         return;
       }
-      const actionEl = target.closest<HTMLElement>("[data-action]");
-      if (actionEl === null) {
+      const actionEl = target.closest<HTMLElement | SVGElement>("[data-action]");
+      if (actionEl !== null) {
+        handleClickAction(actionEl, event);
+      }
+    });
+
+    root.addEventListener("keydown", (event: KeyboardEvent) => {
+      if (event.key !== "Enter" && event.key !== " ") {
         return;
       }
-      handleClickAction(actionEl, event);
+      const target = event.target;
+      if (!(target instanceof HTMLElement || target instanceof SVGElement) || target.dataset.action === undefined) {
+        return;
+      }
+      const tag = target.tagName.toUpperCase();
+      if (tag === "BUTTON" || tag === "A" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
+        return;
+      }
+      event.preventDefault();
+      handleClickAction(target, event);
     });
 
     root.addEventListener("compositionstart", (event: CompositionEvent) => {
-      if (event.target instanceof HTMLInputElement && event.target.dataset.action === "search") {
-        searchComposing = true;
+      if (event.target instanceof HTMLInputElement && event.target.dataset.action !== undefined) {
+        composingActions.add(event.target.dataset.action);
       }
     });
 
     root.addEventListener("compositionend", (event: CompositionEvent) => {
-      if (event.target instanceof HTMLInputElement && event.target.dataset.action === "search") {
-        searchComposing = false;
-        dispatch({ type: "set_query", query: event.target.value });
+      if (event.target instanceof HTMLInputElement && event.target.dataset.action !== undefined) {
+        composingActions.delete(event.target.dataset.action);
+        dispatchInputAction(event.target.dataset.action, event.target.value);
       }
     });
 
     root.addEventListener("input", (event: Event) => {
       const target = event.target;
-      if (!(target instanceof HTMLInputElement)) {
-        return;
-      }
-      const action = target.dataset.action;
-      if (action === "search") {
-        if (!searchComposing) {
-          dispatch({ type: "set_query", query: target.value });
-        }
-      } else if (action === "prompt-search") {
-        dispatch({ type: "set_prompt_query", query: target.value });
-      } else if (action === "tools-search") {
-        dispatch({ type: "set_tool_catalog_query", query: target.value });
+      if (target instanceof HTMLInputElement && target.dataset.action !== undefined && !composingActions.has(target.dataset.action)) {
+        dispatchInputAction(target.dataset.action, target.value);
       }
     });
 
@@ -351,6 +488,8 @@ export function createTrajectoryView(
         dispatch({ type: "set_tool_filter", toolName: target.value.length > 0 ? target.value : null });
       } else if (action === "select-kind") {
         handleKindSelectChange(target.value);
+      } else if (action === "comms-agent-filter") {
+        dispatch({ type: "set_comms_agent_filter", agentId: target.value.length > 0 ? target.value : null });
       }
     });
 
@@ -360,8 +499,7 @@ export function createTrajectoryView(
         return;
       }
       event.preventDefault();
-      const input = target.querySelector<HTMLInputElement>("input[name='sessionId']");
-      const rawId = input?.value.trim() ?? "";
+      const rawId = target.querySelector<HTMLInputElement>("input[name='sessionId']")?.value.trim() ?? "";
       if (rawId.length > 0) {
         dispatch({ type: "navigate_session", sessionId: rawId });
       }
@@ -383,9 +521,14 @@ export function createTrajectoryView(
     }
   }
 
-  function handleClickAction(el: HTMLElement, event: MouseEvent): void {
+  function handleClickAction(el: HTMLElement | SVGElement, event: Event): void {
     const action = el.dataset.action;
     if (action === undefined) {
+      return;
+    }
+    const simple = SIMPLE_CLICK_ACTIONS[action];
+    if (simple !== undefined) {
+      dispatch(simple);
       return;
     }
 
@@ -394,208 +537,170 @@ export function createTrajectoryView(
         event.preventDefault();
         dispatch({ type: "navigate_directory" });
         return;
-      case "navigate-session": {
-        const sessionId = el.dataset.sessionId;
-        if (sessionId !== undefined && sessionId.length > 0) {
-          dispatch({ type: "navigate_session", sessionId });
+      case "navigate-session":
+        if (el.dataset.sessionId) {
+          dispatch({ type: "navigate_session", sessionId: el.dataset.sessionId });
         }
         return;
+      case "navigate-agent": {
+        const agentId = el.dataset.agentId && el.dataset.agentId.length > 0 ? el.dataset.agentId : null;
+        const selectRecordId = el.dataset.recordId;
+        dispatch(selectRecordId ? { type: "navigate_agent", agentId, selectRecordId } : { type: "navigate_agent", agentId });
+        return;
       }
-      case "refresh":
-        dispatch({ type: "refresh" });
-        return;
-      case "cycle-theme":
-        dispatch({ type: "cycle_theme" });
-        return;
-      case "toggle-follow":
-        dispatch({ type: "toggle_follow_live" });
-        return;
-      case "jump-latest":
-        dispatch({ type: "jump_latest" });
-        return;
-      case "export-json":
-        dispatch({ type: "export_json" });
-        return;
-      case "export-markdown":
-        dispatch({ type: "export_markdown" });
-        return;
-      case "open-modal": {
-        const modal = el.dataset.modal;
-        if (modal === "prompt" || modal === "tools" || modal === "shortcuts") {
-          dispatch({ type: "open_modal", modal });
+      case "toggle-agent-node":
+        if (el.dataset.agentId) {
+          dispatch({ type: "toggle_agent_node_collapsed", agentId: el.dataset.agentId });
         }
         return;
-      }
-      case "close-modal":
-        dispatch({ type: "close_modal" });
+      case "set-workspace-tab":
+        if (el.dataset.workspaceTab === "trajectory" || el.dataset.workspaceTab === "comms") {
+          dispatch({ type: "set_workspace_tab", tab: el.dataset.workspaceTab });
+        }
+        return;
+      case "set-comms-view-mode":
+        if (isCommsViewMode(el.dataset.commsViewMode)) {
+          dispatch({ type: "set_comms_view_mode", mode: el.dataset.commsViewMode });
+        }
+        return;
+      case "toggle-comms-kind":
+        if (isAgentCommKind(el.dataset.commKind)) {
+          dispatch({ type: "toggle_comms_kind", kind: el.dataset.commKind });
+        }
+        return;
+      case "clear-comms-search":
+        dispatch({ type: "set_comms_query", query: "" });
+        regions?.commsSearchInput?.focus();
+        return;
+      case "select-comm-edge":
+        if (el.dataset.edgeId) {
+          dispatch({ type: "select_comm_edge", edgeId: el.dataset.edgeId });
+        }
+        return;
+      case "jump-to-comm-source":
+        if (el.dataset.edgeId) {
+          dispatch({ type: "jump_to_comm_source", edgeId: el.dataset.edgeId });
+        }
+        return;
+      case "jump-to-comm-agent":
+        dispatch({
+          type: "jump_to_comm_agent",
+          agentId: el.dataset.agentId && el.dataset.agentId.length > 0 ? el.dataset.agentId : null,
+        });
+        return;
+      case "open-comm-for-record":
+        if (el.dataset.edgeId) {
+          dispatch({ type: "select_comm_edge", edgeId: el.dataset.edgeId });
+          dispatch({ type: "set_workspace_tab", tab: "comms" });
+        }
+        return;
+      case "open-modal":
+        if (el.dataset.modal === "prompt" || el.dataset.modal === "tools" || el.dataset.modal === "shortcuts") {
+          dispatch({ type: "open_modal", modal: el.dataset.modal });
+        }
         return;
       case "close-modal-backdrop":
         if (event.target === el) {
           dispatch({ type: "close_modal" });
         }
         return;
-      case "toggle-timeline":
-        dispatch({ type: "toggle_timeline" });
-        return;
-      case "set-timeline-scale": {
-        const scale = el.dataset.scale;
-        if (scale === "sequence" || scale === "time") {
-          dispatch({ type: "set_timeline_scale", scale });
+      case "set-timeline-scale":
+        if (el.dataset.scale === "sequence" || el.dataset.scale === "time") {
+          dispatch({ type: "set_timeline_scale", scale: el.dataset.scale });
         }
         return;
-      }
-      case "set-mode": {
-        const mode = el.dataset.mode;
-        if (isViewMode(mode)) {
-          dispatch({ type: "set_mode", mode });
+      case "set-mode":
+        if (isViewMode(el.dataset.mode)) {
+          dispatch({ type: "set_mode", mode: el.dataset.mode });
         }
         return;
-      }
-      case "set-density": {
-        const density = el.dataset.density;
-        if (density === "compact" || density === "comfortable") {
-          dispatch({ type: "set_density", density });
+      case "set-density":
+        if (el.dataset.density === "compact" || el.dataset.density === "comfortable") {
+          dispatch({ type: "set_density", density: el.dataset.density });
         }
         return;
-      }
-      case "toggle-lane": {
-        const lane = el.dataset.lane;
-        if (isTrajectoryLane(lane)) {
-          dispatch({ type: "toggle_lane", lane });
+      case "toggle-lane":
+        if (isTrajectoryLane(el.dataset.lane)) {
+          dispatch({ type: "toggle_lane", lane: el.dataset.lane });
         }
         return;
-      }
-      case "toggle-status": {
-        const status = el.dataset.status;
-        if (isTrajectoryStatus(status)) {
-          dispatch({ type: "toggle_status", status });
+      case "toggle-status":
+        if (isTrajectoryStatus(el.dataset.status)) {
+          dispatch({ type: "toggle_status", status: el.dataset.status });
         }
-        return;
-      }
-      case "toggle-errors":
-        dispatch({ type: "toggle_errors_only" });
-        return;
-      case "reset-filters":
-        dispatch({ type: "reset_filters" });
         return;
       case "clear-search":
         dispatch({ type: "set_query", query: "" });
-        searchInputEl?.focus();
+        regions?.searchInput?.focus();
         return;
-      case "toggle-turn": {
-        const turnKey = el.dataset.turnKey;
-        if (turnKey !== undefined) {
-          dispatch({ type: "toggle_turn_collapsed", turnKey });
+      case "toggle-turn":
+        if (el.dataset.turnKey !== undefined) {
+          dispatch({ type: "toggle_turn_collapsed", turnKey: el.dataset.turnKey });
         }
         return;
-      }
       case "toggle-all-turns":
         dispatch({ type: "set_all_turns_collapsed", collapsed: el.dataset.collapseAll === "true" });
         return;
-      case "select-ledger": {
-        const recordId = el.dataset.recordId;
-        if (recordId !== undefined) {
-          dispatch({ type: "select", recordId, focusLedger: false, openDrawer: true });
+      case "select-ledger":
+      case "select-timeline":
+      case "select-record":
+        if (el.dataset.recordId !== undefined) {
+          dispatch({
+            type: "select",
+            recordId: el.dataset.recordId,
+            focusLedger: action !== "select-ledger",
+            openDrawer: true,
+          });
         }
         return;
-      }
-      case "select-timeline": {
-        const recordId = el.dataset.recordId;
-        if (recordId !== undefined) {
-          dispatch({ type: "select", recordId, focusLedger: true, openDrawer: true });
+      case "set-tab":
+        if (isInspectorTab(el.dataset.tab)) {
+          dispatch({ type: "set_tab", tab: el.dataset.tab });
         }
         return;
-      }
-      case "select-record": {
-        const recordId = el.dataset.recordId;
-        if (recordId !== undefined) {
-          dispatch({ type: "select", recordId, focusLedger: true, openDrawer: true });
+      case "set-render-mode":
+        if (el.dataset.recordId !== undefined && (el.dataset.renderMode === "rendered" || el.dataset.renderMode === "raw")) {
+          dispatch({ type: "set_record_render_mode", recordId: el.dataset.recordId, mode: el.dataset.renderMode });
         }
         return;
-      }
-      case "clear-selection":
-        dispatch({ type: "clear_selection" });
-        return;
-      case "close-drawer":
-        dispatch({ type: "set_inspector_drawer", open: false });
-        return;
-      case "toggle-inspector-wide":
-        dispatch({ type: "toggle_inspector_wide" });
-        return;
-      case "set-tab": {
-        const tab = el.dataset.tab;
-        if (isInspectorTab(tab)) {
-          dispatch({ type: "set_tab", tab });
+      case "set-json-mode":
+        if (el.dataset.recordId !== undefined && (el.dataset.jsonMode === "tree" || el.dataset.jsonMode === "raw")) {
+          dispatch({ type: "set_record_render_mode", recordId: el.dataset.recordId, mode: "raw" });
+          dispatch({ type: "set_record_json_mode", recordId: el.dataset.recordId, mode: el.dataset.jsonMode });
         }
         return;
-      }
-      case "set-render-mode": {
-        const recordId = el.dataset.recordId;
-        const mode = el.dataset.renderMode;
-        if (recordId !== undefined && (mode === "rendered" || mode === "raw")) {
-          dispatch({ type: "set_record_render_mode", recordId, mode });
+      case "load-tool-output":
+        if (el.dataset.toolCallId !== undefined) {
+          dispatch({ type: "load_tool_output", toolCallId: el.dataset.toolCallId });
         }
         return;
-      }
-      case "set-json-mode": {
-        const recordId = el.dataset.recordId;
-        const mode = el.dataset.jsonMode;
-        if (recordId !== undefined && (mode === "tree" || mode === "raw")) {
-          dispatch({ type: "set_record_render_mode", recordId, mode: "raw" });
-          dispatch({ type: "set_record_json_mode", recordId, mode });
+      case "download-tool-output":
+        if (el.dataset.toolCallId !== undefined) {
+          triggerClientToolOutputDownload(el.dataset.toolCallId, el.dataset.outputKind === "json" ? "json" : "text");
         }
         return;
-      }
-      case "load-tool-output": {
-        const toolCallId = el.dataset.toolCallId;
-        if (toolCallId !== undefined) {
-          dispatch({ type: "load_tool_output", toolCallId });
+      case "copy-permalink":
+        if (el.dataset.recordId !== undefined) {
+          dispatch({ type: "copy_permalink", recordId: el.dataset.recordId });
         }
         return;
-      }
-      case "download-tool-output": {
-        const toolCallId = el.dataset.toolCallId;
-        const kind = el.dataset.outputKind === "json" ? "json" : "text";
-        if (toolCallId !== undefined) {
-          triggerClientToolOutputDownload(toolCallId, kind);
+      case "copy-text":
+      case "copy-prompt-block":
+        if (el.dataset.copyText !== undefined) {
+          dispatch({
+            type: "copy_text",
+            text: el.dataset.copyText,
+            label: action === "copy-prompt-block" ? "prompt block" : (el.dataset.copyLabel ?? "text"),
+          });
         }
         return;
-      }
-      case "load-more":
-        dispatch({ type: "load_more_records" });
-        return;
-      case "copy-permalink": {
-        const recordId = el.dataset.recordId;
-        if (recordId !== undefined) {
-          dispatch({ type: "copy_permalink", recordId });
-        }
-        return;
-      }
-      case "copy-text": {
-        const text = el.dataset.copyText;
-        const label = el.dataset.copyLabel ?? "text";
-        if (text !== undefined) {
-          dispatch({ type: "copy_text", text, label });
-        }
-        return;
-      }
-      case "copy-prompt-block": {
-        const text = el.dataset.copyText;
-        if (text !== undefined) {
-          dispatch({ type: "copy_text", text, label: "prompt block" });
-        }
-        return;
-      }
       case "copy-code": {
-        const codeEl = el.closest(".md-code-block")?.querySelector("pre code");
-        const text = codeEl?.textContent ?? "";
+        const text = el.closest(".md-code-block")?.querySelector("pre code")?.textContent ?? "";
         if (text.length > 0) {
           dispatch({ type: "copy_text", text, label: "code snippet" });
         }
         return;
       }
-      default:
-        return;
     }
   }
 
@@ -611,13 +716,13 @@ export function createTrajectoryView(
     if (content === null) {
       return;
     }
-    const ext = kind === "json" ? "json" : "txt";
-    const mime = kind === "json" ? "application/json;charset=utf-8" : "text/plain;charset=utf-8";
-    const blob = new Blob([content], { type: mime });
+    const blob = new Blob([content], {
+      type: kind === "json" ? "application/json;charset=utf-8" : "text/plain;charset=utf-8",
+    });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${toolCallId.replace(/[^A-Za-z0-9._-]/g, "_")}.${ext}`;
+    link.download = `${toolCallId.replace(/[^A-Za-z0-9._-]/g, "_")}.${kind === "json" ? "json" : "txt"}`;
     link.click();
     URL.revokeObjectURL(url);
   }
@@ -628,10 +733,7 @@ export function createTrajectoryView(
 
     root.addEventListener("pointerdown", (event: PointerEvent) => {
       const target = event.target;
-      if (!(target instanceof HTMLElement) || target.dataset.action !== "split-handle") {
-        return;
-      }
-      if (workspaceGridEl === null) {
+      if (!(target instanceof HTMLElement) || target.dataset.action !== "split-handle" || regions === null) {
         return;
       }
       dragging = true;
@@ -641,16 +743,15 @@ export function createTrajectoryView(
     });
 
     root.addEventListener("pointermove", (event: PointerEvent) => {
-      if (!dragging || workspaceGridEl === null) {
+      if (!dragging || regions === null) {
         return;
       }
-      const rect = workspaceGridEl.getBoundingClientRect();
+      const rect = regions.workspaceGrid.getBoundingClientRect();
       if (rect.width <= 0) {
         return;
       }
-      const fromRight = rect.right - event.clientX;
-      currentPercent = Math.round(Math.min(68, Math.max(26, (fromRight / rect.width) * 100)));
-      workspaceGridEl.style.setProperty("--inspector-width", `${currentPercent}%`);
+      currentPercent = Math.round(Math.min(68, Math.max(26, ((rect.right - event.clientX) / rect.width) * 100)));
+      regions.workspaceGrid.style.setProperty("--inspector-width", `${currentPercent}%`);
     });
 
     const endDrag = (event: PointerEvent): void => {
@@ -668,7 +769,6 @@ export function createTrajectoryView(
 
     root.addEventListener("pointerup", endDrag);
     root.addEventListener("pointercancel", endDrag);
-
     root.addEventListener("keydown", (event: KeyboardEvent) => {
       const target = event.target;
       if (!(target instanceof HTMLElement) || target.dataset.action !== "split-handle") {
@@ -677,15 +777,14 @@ export function createTrajectoryView(
       if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
         event.preventDefault();
         const base = latestState?.inspectorSplitPercent ?? 44;
-        const next = Math.min(68, Math.max(26, base + (event.key === "ArrowLeft" ? 4 : -4)));
-        dispatch({ type: "set_inspector_split", percent: next });
+        dispatch({ type: "set_inspector_split", percent: Math.min(68, Math.max(26, base + (event.key === "ArrowLeft" ? 4 : -4))) });
       }
     });
   }
 
   function bindTooltipEvents(): void {
     const show = (target: Element): void => {
-      const host = target.closest<HTMLElement>("[data-tooltip-title]");
+      const host = target.closest<HTMLElement | SVGElement>("[data-tooltip-title]");
       if (host === null) {
         return;
       }
@@ -699,17 +798,13 @@ export function createTrajectoryView(
       tooltipEl.hidden = false;
       const rect = host.getBoundingClientRect();
       const tipRect = tooltipEl.getBoundingClientRect();
-      const left = Math.min(
-        window.innerWidth - tipRect.width - 12,
-        Math.max(12, rect.left + rect.width / 2 - tipRect.width / 2),
-      );
+      const left = Math.min(window.innerWidth - tipRect.width - 12, Math.max(12, rect.left + rect.width / 2 - tipRect.width / 2));
       const top = rect.top - tipRect.height - 10 >= 8
         ? rect.top - tipRect.height - 10
         : Math.min(window.innerHeight - tipRect.height - 12, rect.bottom + 10);
       tooltipEl.style.left = `${left}px`;
       tooltipEl.style.top = `${top}px`;
     };
-
     const hide = (): void => {
       tooltipEl.hidden = true;
     };
@@ -735,38 +830,36 @@ export function createTrajectoryView(
   return {
     render,
     focusSearch(): void {
-      searchInputEl?.focus();
-      searchInputEl?.select();
+      const target = latestState?.workspaceTab === "comms" ? regions?.commsSearchInput : regions?.searchInput;
+      target?.focus();
+      target?.select();
     },
     scrollRecordIntoView(recordId: string): void {
-      if (ledgerListSlot === null) {
+      if (regions === null) {
         return;
       }
-      const row = Array.from(ledgerListSlot.querySelectorAll<HTMLElement>("[data-record-id]")).find(
+      const row = Array.from(regions.ledgerList.querySelectorAll<HTMLElement>("[data-record-id]")).find(
         (element) => element.dataset.recordId === recordId,
       );
       if (row === undefined) {
         return;
       }
       const bounds = row.getBoundingClientRect();
-      const targetTop = window.scrollY + bounds.top - (window.innerHeight - bounds.height) / 2;
       window.scrollTo({
         left: window.scrollX,
-        top: Math.max(targetTop, 0),
+        top: Math.max(window.scrollY + bounds.top - (window.innerHeight - bounds.height) / 2, 0),
         behavior: "smooth",
       });
     },
     scrollLedgerToBottom(): void {
-      const targetTop = document.documentElement.scrollHeight - window.innerHeight;
       window.scrollTo({
         left: window.scrollX,
-        top: Math.max(targetTop, 0),
+        top: Math.max(document.documentElement.scrollHeight - window.innerHeight, 0),
         behavior: "smooth",
       });
     },
     isNearBottom(): boolean {
-      const remaining = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
-      return remaining <= 160;
+      return document.documentElement.scrollHeight - (window.scrollY + window.innerHeight) <= 160;
     },
     announce(message: string): void {
       announcerEl.textContent = "";
@@ -790,11 +883,7 @@ function isViewMode(value: string | undefined): value is ViewMode {
 }
 
 function isInspectorTab(value: string | undefined): value is InspectorTab {
-  return value === "summary"
-    || value === "payload"
-    || value === "result"
-    || value === "schema"
-    || value === "timing";
+  return value === "summary" || value === "payload" || value === "result" || value === "schema" || value === "timing";
 }
 
 function isTrajectoryLane(value: string | undefined): value is TrajectoryLane {
@@ -807,4 +896,12 @@ function isTrajectoryStatus(value: string | undefined): value is TrajectoryRecor
 
 function isTrajectoryKind(value: string | undefined): value is TrajectoryRecordKind {
   return value !== undefined && (TRAJECTORY_RECORD_KIND_VALUES as readonly string[]).includes(value);
+}
+
+function isAgentCommKind(value: string | undefined): value is AgentCommKind {
+  return value !== undefined && (AGENT_COMM_KINDS as readonly string[]).includes(value);
+}
+
+function isCommsViewMode(value: string | undefined): value is CommsViewMode {
+  return value !== undefined && (COMMS_VIEW_MODES as readonly string[]).includes(value);
 }

@@ -4,7 +4,6 @@
 //! in-memory observability view directly from the replayed transcript, keeping
 //! only bounded previews of each tool result's model-facing output.
 
-#[cfg(test)]
 use crate::SessionTranscriptItem;
 use crate::{
     session::{SessionState, TranscriptItem},
@@ -67,7 +66,6 @@ impl RuntimeObservability {
         self.seed_items(items);
     }
 
-    #[cfg(test)]
     pub(crate) fn seed_from_transcript(&self, transcript: &[SessionTranscriptItem]) {
         let items = transcript.iter().filter_map(|item| {
             Some(match item {
