@@ -1,13 +1,22 @@
 export type * from "./trajectory-contract.generated.js";
+export {
+  TRAJECTORY_LANE_VALUES,
+  TRAJECTORY_PAYLOAD_KIND_VALUES,
+  TRAJECTORY_RECORD_KIND_VALUES,
+  TRAJECTORY_RECORD_STATUS_VALUES,
+} from "./trajectory-contract.generated.js";
 import type {
   Diagnostic,
   JsonObject,
   JsonSchemaValue,
   JsonValue,
+  SessionId,
+  ToolCallId,
   ToolSpec,
   TrajectoryEvent,
   TrajectoryLane,
   TrajectoryPayload,
+  TrajectoryPayloadKind,
   TrajectoryPromptBlock,
   TrajectoryPromptSnapshot,
   TrajectoryRecord,
@@ -42,6 +51,59 @@ import {
 const laneChoices: readonly TrajectoryLane[] = TRAJECTORY_LANE_VALUES;
 const kindChoices: readonly TrajectoryRecordKind[] = TRAJECTORY_RECORD_KIND_VALUES;
 const statusChoices: readonly TrajectoryRecordStatus[] = TRAJECTORY_RECORD_STATUS_VALUES;
+
+export const WEB_TOOL_OUTPUT_FIELDS = [
+  "byte_length",
+  "call_id",
+  "content",
+  "kind",
+  "truncated",
+] as const;
+
+export const SESSION_SUMMARY_FIELDS = [
+  "closed",
+  "failed_count",
+  "finished_at_ms",
+  "latest_sequence",
+  "preview",
+  "record_count",
+  "revision",
+  "running_count",
+  "session_id",
+  "started_at_ms",
+  "tool_call_count",
+  "turn_count",
+] as const;
+
+export interface WebToolOutput {
+  readonly call_id: ToolCallId;
+  readonly kind: TrajectoryPayloadKind;
+  readonly content: string;
+  readonly truncated: boolean;
+  readonly byte_length: WireInteger;
+}
+
+export interface Capabilities {
+  readonly api_version: string;
+  readonly routes: readonly string[];
+  readonly session_list: boolean;
+  readonly tool_output_download: boolean;
+}
+
+export interface SessionSummary {
+  readonly session_id: SessionId;
+  readonly closed: boolean;
+  readonly revision: WireInteger;
+  readonly latest_sequence: WireInteger;
+  readonly record_count: number;
+  readonly turn_count: number;
+  readonly tool_call_count: number;
+  readonly failed_count: number;
+  readonly running_count: number;
+  readonly preview: string | null;
+  readonly started_at_ms: WireInteger | null;
+  readonly finished_at_ms: WireInteger | null;
+}
 
 export function decodeSnapshot(value: unknown): TrajectorySnapshot {
   const object = readObject(value, "trajectory snapshot", TRAJECTORY_SNAPSHOT_FIELDS);
@@ -90,6 +152,63 @@ export function decodeEvent(value: unknown): TrajectoryEvent {
     };
   }
   throw new Error(`unsupported trajectory event: ${type}`);
+}
+
+/** Decodes a bounded full tool output response from `/tool-calls/:id/output`. */
+export function decodeWebToolOutput(value: unknown): WebToolOutput {
+  const object = readObject(value, "tool output", WEB_TOOL_OUTPUT_FIELDS);
+  return {
+    call_id: readString(object.call_id, "tool output.call_id"),
+    kind: readEnum(object.kind, TRAJECTORY_PAYLOAD_KIND_VALUES, "tool output.kind"),
+    content: readString(object.content, "tool output.content"),
+    truncated: readBoolean(object.truncated, "tool output.truncated"),
+    byte_length: readU64(object.byte_length, "tool output.byte_length"),
+  };
+}
+
+/** Decodes `/api/v1/capabilities` while staying forward-compatible with new flags. */
+export function decodeCapabilities(value: unknown): Capabilities {
+  const object = readObject(value, "capabilities");
+  const api_version = readString(object.api_version, "capabilities.api_version");
+  const routes = readArray(object.routes, "capabilities.routes").map((route: unknown, index: number) =>
+    readString(route, `capabilities.routes[${index}]`),
+  );
+  const session_list = object.session_list === undefined
+    ? routes.includes("/api/v1/sessions")
+    : readBoolean(object.session_list, "capabilities.session_list");
+  const tool_output_download = object.tool_output_download === undefined
+    ? false
+    : readBoolean(object.tool_output_download, "capabilities.tool_output_download");
+  return {
+    api_version,
+    routes,
+    session_list,
+    tool_output_download,
+  };
+}
+
+/** Decodes `/api/v1/sessions` into a list of typed session summaries. */
+export function decodeSessionList(value: unknown): readonly SessionSummary[] {
+  const object = readObject(value, "session list", ["sessions"]);
+  return readArray(object.sessions, "session list.sessions").map(decodeSessionSummary);
+}
+
+function decodeSessionSummary(value: unknown): SessionSummary {
+  const object = readObject(value, "session summary", SESSION_SUMMARY_FIELDS);
+  return {
+    session_id: readString(object.session_id, "session summary.session_id"),
+    closed: readBoolean(object.closed, "session summary.closed"),
+    revision: readU64(object.revision, "session summary.revision"),
+    latest_sequence: readU64(object.latest_sequence, "session summary.latest_sequence"),
+    record_count: readCount(object.record_count, "session summary.record_count"),
+    turn_count: readCount(object.turn_count, "session summary.turn_count"),
+    tool_call_count: readCount(object.tool_call_count, "session summary.tool_call_count"),
+    failed_count: readCount(object.failed_count, "session summary.failed_count"),
+    running_count: readCount(object.running_count, "session summary.running_count"),
+    preview: readNullableString(object.preview, "session summary.preview"),
+    started_at_ms: readNullableU64(object.started_at_ms, "session summary.started_at_ms"),
+    finished_at_ms: readNullableU64(object.finished_at_ms, "session summary.finished_at_ms"),
+  };
 }
 
 function decodeRecord(value: unknown): TrajectoryRecord {
@@ -171,10 +290,17 @@ function decodePromptBlock(value: unknown): TrajectoryPromptBlock {
 
 function decodeToolSpec(value: unknown): ToolSpec {
   const object = readObject(value, "tool spec", TOOL_SPEC_FIELDS);
+  const name = readToolName(object.name, "tool spec.name");
+  const description = readString(object.description, "tool spec.description");
+  const input_schema = readJsonSchema(object.input_schema, "tool spec.input_schema");
+  if (object.strict === undefined) {
+    return { name, description, input_schema };
+  }
   return {
-    name: readToolName(object.name, "tool spec.name"),
-    description: readString(object.description, "tool spec.description"),
-    input_schema: readJsonSchema(object.input_schema, "tool spec.input_schema"),
+    name,
+    description,
+    input_schema,
+    strict: readBoolean(object.strict, "tool spec.strict"),
   };
 }
 
@@ -295,6 +421,13 @@ function readNumber(value: unknown, field: string): number {
     || value < 0
     || value > 4_294_967_295
   ) {
+    throw new Error(`${field} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function readCount(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     throw new Error(`${field} must be a non-negative integer`);
   }
   return value;

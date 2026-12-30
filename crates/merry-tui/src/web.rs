@@ -5,7 +5,8 @@ use merry::observability::{
     SessionId, ToolCallId, TrajectoryEvent, TrajectoryHandle, TrajectorySnapshot,
 };
 use merry_web::{
-    WebBackend, WebBackendError, WebServerConfig, WebServerError, WebServerHandle, WebToolOutput,
+    WebBackend, WebBackendError, WebServerConfig, WebServerError, WebServerHandle,
+    WebSessionSummary, WebToolOutput,
 };
 use std::{
     net::{IpAddr, Ipv4Addr},
@@ -103,6 +104,18 @@ impl RuntimeWebBackend {
 }
 
 impl WebBackend for RuntimeWebBackend {
+    fn list_sessions(&self) -> BoxFuture<'_, Result<Vec<WebSessionSummary>, WebBackendError>> {
+        let trajectory = self.trajectory.clone();
+        async move {
+            let snapshot = trajectory.trajectory_snapshot().await.map_err(|error| {
+                tracing::debug!(error = %error, "trajectory snapshot read failed for session list");
+                WebBackendError::Unavailable
+            })?;
+            Ok(vec![WebSessionSummary::from_snapshot(&snapshot)])
+        }
+        .boxed()
+    }
+
     fn trajectory_snapshot(
         &self,
         session_id: &SessionId,

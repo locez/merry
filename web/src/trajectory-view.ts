@@ -1,781 +1,810 @@
 import type {
-  Diagnostic,
-  JsonValue,
-  ToolSpec,
-  TrajectoryLane,
-  TrajectoryPromptSnapshot,
-  TrajectoryRecord,
-  TrajectorySnapshot,
-  WireInteger,
-} from "./trajectory-contract.js";
+  DerivedTrajectory,
+  InspectorTab,
+  ModalKind,
+  ViewAction,
+  ViewMode,
+  ViewState,
+} from "./model/types.js";
 import {
-  buildMessageGroups,
-  compareRecords,
-  isConversationMessage,
-  matchesMessageGroup,
-  matchesRecordQuery,
-  type MessageGroup,
-} from "./trajectory-message-model.js";
-import { buildTimelineScale, type TimelineScale } from "./trajectory-timeline.js";
-import { formatJsonContent, renderCodeContent } from "./trajectory-format.js";
+  TRAJECTORY_LANE_VALUES,
+  TRAJECTORY_RECORD_KIND_VALUES,
+  TRAJECTORY_RECORD_STATUS_VALUES,
+  type TrajectoryLane,
+  type TrajectoryRecordKind,
+  type TrajectoryRecordStatus,
+} from "./trajectory-contract.js";
+import { escapeHtml } from "./trajectory-format.js";
+import { renderHeaderHtml, renderReconnectBannerHtml } from "./views/header-view.js";
+import { renderInspectorHtml } from "./views/inspector-view.js";
+import {
+  renderFilterControlsHtml,
+  renderLedgerListHtml,
+  renderUnreadPillHtml,
+} from "./views/ledger-view.js";
+import {
+  renderFatalErrorHtml,
+  renderLoadingHtml,
+  renderModalBodyHtml,
+  renderModalFrameHtml,
+  renderSessionDirectoryHtml,
+  renderToastHtml,
+} from "./views/overlays-view.js";
+import { renderSummaryHtml } from "./views/summary-view.js";
+import { renderTimelineHtml } from "./views/timeline-view.js";
 
-export type ConnectionState = "connecting" | "live" | "closed" | "error";
-export type ViewMode = "sequence" | "turns" | "calls";
-export type InspectorTab = "summary" | "payload" | "result" | "schema" | "timing";
+export type { ViewAction, ViewState } from "./model/types.js";
 
-export interface ViewState {
-  snapshot: TrajectorySnapshot | null;
-  selectedRecordId: string | null;
-  connection: ConnectionState;
-  mode: ViewMode;
-  inspectorTab: InspectorTab;
-  query: string;
+export interface TrajectoryViewController {
+  render(state: ViewState, derived: DerivedTrajectory | null): void;
+  focusSearch(): void;
+  scrollRecordIntoView(recordId: string): void;
+  scrollLedgerToBottom(): void;
+  isNearBottom(): boolean;
+  announce(message: string): void;
 }
 
-export type ViewAction =
-  | { readonly type: "select"; readonly recordId: string; readonly focusLedger: boolean }
-  | { readonly type: "clear_selection" }
-  | { readonly type: "set_mode"; readonly mode: ViewMode }
-  | { readonly type: "set_tab"; readonly tab: InspectorTab }
-  | { readonly type: "set_query"; readonly query: string }
-  | { readonly type: "refresh" };
+type SurfaceMode = "none" | "loading" | "error" | "directory" | "session";
 
-const laneOrder: readonly TrajectoryLane[] = ["input", "model", "tools", "system"];
-const laneNames: Readonly<Record<TrajectoryLane, string>> = {
-  input: "Input",
-  model: "Model",
-  tools: "Tools",
-  system: "System",
-};
-const laneShortNames: Readonly<Record<TrajectoryLane, string>> = {
-  input: "INPUT",
-  model: "MODEL",
-  tools: "TOOL",
-  system: "SYSTEM",
-};
-const modeNames: Readonly<Record<ViewMode, string>> = {
-  sequence: "Sequence",
-  turns: "Turns",
-  calls: "Calls",
-};
-const inspectorTabs: readonly InspectorTab[] = [
-  "summary",
-  "payload",
-  "result",
-  "schema",
-  "timing",
-];
-const inspectorTabNames: Readonly<Record<InspectorTab, string>> = {
-  summary: "Summary",
-  payload: "Payload",
-  result: "Result",
-  schema: "Schema",
-  timing: "Timing",
-};
-
-function recordBadgeLabel(record: TrajectoryRecord): string {
-  return laneShortNames[record.lane];
-}
-
-export function renderTrajectory(
+/**
+ * Mounts the persistent application shell once and incrementally patches only
+ * dirty regions on subsequent renders, preserving input focus, IME composition,
+ * text selection, and inspector scroll positions across live updates.
+ */
+export function createTrajectoryView(
   root: HTMLElement,
-  sessionId: string,
-  state: ViewState,
   dispatch: (action: ViewAction) => void,
-): void {
-  const snapshot = state.snapshot;
-  if (snapshot === null) {
-    root.innerHTML = renderLoading(sessionId);
-    bindRefresh(root, dispatch);
-    return;
-  }
-
-  const records = [...snapshot.records].sort(compareRecords);
-  const groups = buildMessageGroups(records);
-  const selected = records.find((record: TrajectoryRecord) => record.id === state.selectedRecordId);
-  const activeRecords = records.filter((record: TrajectoryRecord) => modeIncludes(record, state.mode));
-  const matchingRecords = activeRecords.filter((record: TrajectoryRecord) => matchesQuery(record, state.query));
-  const matchingGroups = groups.filter((group: MessageGroup) => matchesMessageGroup(group, state.query));
-
+): TrajectoryViewController {
   root.innerHTML = `
-    <main class="app-shell">
-      ${renderHeader(sessionId, state)}
-      ${renderSummary(snapshot, records, groups)}
-      ${renderOverview(snapshot, activeRecords, state)}
-      <div class="workspace-grid">
-        ${renderLedger(activeRecords, matchingRecords, matchingGroups, state, snapshot.tool_specs)}
-        <aside class="inspector-panel" aria-label="Record inspector">
-          ${selected === undefined ? renderEmptyInspector() : renderInspector(selected, state.inspectorTab, snapshot.tool_specs, sessionId)}
-        </aside>
-      </div>
-    </main>`;
-
-  bindActions(root, dispatch);
-}
-
-function renderLoading(sessionId: string): string {
-  return `
-    <main class="loading-shell">
-      <div class="brand-mark">M</div>
-      <p class="eyebrow">MERRY / OBSERVABILITY</p>
-      <h1>Trajectory</h1>
-      <code class="loading-session">${escapeHtml(sessionId)}</code>
-      <p class="muted">Connecting to the local session stream...</p>
-    </main>`;
-}
-
-export function renderError(sessionId: string, message: string): string {
-  return `
-    <main class="loading-shell">
-      <div class="brand-mark brand-mark-error">!</div>
-      <p class="eyebrow">MERRY / OBSERVABILITY</p>
-      <h1>Trajectory</h1>
-      <code class="loading-session">${escapeHtml(sessionId)}</code>
-      <p class="error-copy">${escapeHtml(message)}</p>
-      <button class="button button-primary" type="button" data-action="refresh">Refresh</button>
-    </main>`;
-}
-
-function renderHeader(sessionId: string, state: ViewState): string {
-  return `
-    <header class="app-header">
-      <div class="brand-lockup">
-        <div class="brand-mark">M</div>
-        <div>
-          <p class="eyebrow">MERRY / OBSERVABILITY</p>
-          <h1>Trajectory</h1>
-        </div>
-      </div>
-      <div class="header-meta">
-        <span class="connection connection-${state.connection}">
-          <span class="connection-dot"></span>${connectionLabel(state.connection)}
-        </span>
-        <code class="session-id" title="Session ID">${escapeHtml(sessionId)}</code>
-        <button class="icon-button" type="button" data-action="refresh" aria-label="Refresh trajectory" title="Refresh trajectory">&#8635;</button>
-      </div>
-    </header>`;
-}
-
-function renderSummary(
-  snapshot: TrajectorySnapshot,
-  records: readonly TrajectoryRecord[],
-  groups: readonly MessageGroup[],
-): string {
-  const turns = groups.filter((group) => group.number > 0).length;
-  const calls = records.filter((record: TrajectoryRecord) => record.lane === "tools").length;
-  return `
-    <section class="summary-strip" aria-label="Session summary">
-      ${summaryMetric("Revision", snapshot.revision.toString(), "pink")}
-      ${summaryMetric("Sequence", snapshot.latest_sequence.toString(), "mint")}
-      ${summaryMetric("Turns", turns.toString(), "lavender")}
-      ${summaryMetric("Calls", calls.toString(), "orange")}
-      <div class="summary-spacer"></div>
-      <span class="summary-note">${records.length} records &middot; journal-backed</span>
-    </section>`;
-}
-
-function summaryMetric(label: string, value: string, tone: string): string {
-  return `
-    <div class="summary-metric">
-      <span class="metric-mark metric-${tone}"></span>
-      <span class="summary-label">${escapeHtml(label)}</span>
-      <strong>${escapeHtml(value)}</strong>
-    </div>`;
-}
-
-function renderOverview(
-  snapshot: TrajectorySnapshot,
-  records: readonly TrajectoryRecord[],
-  state: ViewState,
-): string {
-  const timeline = buildTimelineScale(records, snapshot.latest_sequence);
-  return `
-    <section class="overview-panel" aria-label="Trajectory overview">
-      <div class="section-heading overview-heading">
-        <div>
-          <p class="eyebrow">MESSAGE TIMELINE</p>
-          <h2>Conversation timeline</h2>
-        </div>
-        <div class="overview-meta">
-          <span class="mode-caption">${modeNames[state.mode].toUpperCase()}</span>
-          <span class="timing-caption">Timing not recorded</span>
-        </div>
-      </div>
-      <div class="plot-area">
-        <div class="plot-axis-label">VISIBLE JOURNAL EVENTS</div>
-        <div class="plot-axis">
-          ${timeline.ticks.map((tick) => `<span class="axis-tick" style="left:${tick.position}%">${tick.sequence}</span>`).join("")}
-        </div>
-        ${laneOrder.map((lane: TrajectoryLane) => renderPlotLane(lane, records, timeline, state)).join("")}
-      </div>
-      <div class="plot-legend">
-        ${laneOrder.map((lane: TrajectoryLane) => `<span><i class="legend-dot dot-${lane}"></i>${laneNames[lane]}</span>`).join("")}
-        <span class="legend-spacer"></span>
-        <span><i class="legend-outline"></i>selection</span>
-      </div>
-    </section>`;
-}
-
-function renderPlotLane(
-  lane: TrajectoryLane,
-  records: readonly TrajectoryRecord[],
-  timeline: TimelineScale,
-  state: ViewState,
-): string {
-  const laneRecords = records.filter((record: TrajectoryRecord) => record.lane === lane);
-  return `
-    <div class="plot-row">
-      <div class="plot-row-label"><i class="legend-dot dot-${lane}"></i>${laneNames[lane]}</div>
-      <div class="plot-track">
-        <span class="plot-baseline"></span>
-        ${laneRecords.map((record: TrajectoryRecord) => renderPlotRecord(record, timeline, state)).join("")}
-      </div>
-    </div>`;
-}
-
-function renderPlotRecord(
-  record: TrajectoryRecord,
-  timeline: TimelineScale,
-  state: ViewState,
-): string {
-  const position = timeline.positions.get(record.id);
-  if (position === undefined) {
-    return "";
-  }
-  const selected = state.selectedRecordId === record.id;
-  const matching = matchesQuery(record, state.query);
-  return `
-    <button
-      class="plot-span plot-${record.lane} ${selected ? "plot-selected" : ""} ${matching ? "" : "plot-dimmed"}"
-      type="button"
-      style="left:${position.left}%;width:${position.width}%"
-      data-plot-record-id="${escapeHtml(record.id)}"
-      aria-label="${escapeHtml(recordTitle(record))}, ${escapeHtml(sequenceLabel(record))}"
-      title="${escapeHtml(recordTitle(record))} &middot; ${escapeHtml(sequenceLabel(record))}"></button>`;
-}
-
-function renderLedger(
-  activeRecords: readonly TrajectoryRecord[],
-  matchingRecords: readonly TrajectoryRecord[],
-  matchingGroups: readonly MessageGroup[],
-  state: ViewState,
-  toolSpecs: readonly ToolSpec[],
-): string {
-  const turnNumbers = buildTurnNumbers(activeRecords);
-  const matchingIds = new Set(matchingRecords.map((record: TrajectoryRecord) => record.id));
-  const rows = state.mode === "turns"
-    ? matchingGroups.map((group) => renderMessageGroup(group, state.query, state, toolSpecs)).join("")
-    : activeRecords
-      .map((record: TrajectoryRecord) => {
-        if (!matchingIds.has(record.id)) {
-          return "";
-        }
-        return renderLedgerRecord(record, turnNumbers.get(record.id) ?? 0, state, undefined, toolSpecs);
-      })
-      .join("");
-  const visibleCount = state.mode === "turns"
-    ? matchingGroups.reduce((total, group) => total + group.records.filter((record) => matchesRecordQuery(record, state.query)).length, 0)
-    : matchingRecords.length;
-  const empty = visibleCount === 0
-    ? `<div class="ledger-empty"><span class="empty-mark">&#8998;</span><strong>No matching events</strong></div>`
-    : "";
-  return `
-    <section class="ledger-panel" aria-label="Conversation message list">
-      <div class="section-heading ledger-heading">
-        <div>
-          <p class="eyebrow">MESSAGE LIST</p>
-          <h2>${state.mode === "turns" ? `${visibleCount} visible events` : `${matchingRecords.length} visible events`}</h2>
-        </div>
-        <div class="ledger-tools">
-          ${renderModeButtons(state.mode)}
-          <label class="search-box">
-            <span class="search-icon">&#8998;</span>
-            <input type="search" data-action="search" value="${escapeHtml(state.query)}" placeholder="Search events" aria-label="Search events" />
-          </label>
-        </div>
-      </div>
-      ${state.mode === "turns" ? renderPromptSummary(state.snapshot?.prompt ?? null) : ""}
-      <div class="ledger-columns" aria-hidden="true">
-        <span>${state.mode === "turns" ? "TURN" : "SEQ"}</span><span>MESSAGE</span><span>EVIDENCE</span><span>STATUS</span>
-      </div>
-      <div class="ledger-list">
-        ${empty}${rows}
-      </div>
-    </section>`;
-}
-
-function renderPromptSummary(prompt: TrajectoryPromptSnapshot | null): string {
-  const stableBlocks = prompt?.stable_blocks ?? [];
-  const contextCount = prompt?.dynamic_context_count ?? 0n;
-  const stableLabel = stableBlocks.length === 0
-    ? "No stable prompt snapshot"
-    : "Stable instructions";
-  const stableDescription = stableBlocks.length === 0
-    ? "Provider prompt details are unavailable for this session."
-    : `${stableBlocks.length} blocks retained once · ${contextCount} dynamic context messages observed`;
-  return `
-    <details class="prompt-summary">
-      <summary class="prompt-summary-toggle">
-        <span class="event-badge badge-system">SYSTEM PROMPT</span>
-        <span class="prompt-summary-copy"><strong>${stableLabel}</strong><small>${stableDescription}</small></span>
-        <span class="prompt-summary-action">${stableBlocks.length === 0 ? "Unavailable" : "View prompt"}</span>
-      </summary>
-      ${stableBlocks.length === 0 ? "" : `<div class="prompt-block-list">
-        ${stableBlocks.map((block) => `<details class="prompt-block"><summary>Block ${block.sequence_order + 1}</summary><pre>${escapeHtml(block.content)}</pre></details>`).join("")}
-      </div>`}
-      ${stableBlocks.length === 0 ? "" : `<span class="prompt-context-note">Stable instructions are shown once for the session; dynamic context is represented by the turn records below.</span>`}
-    </details>`;
-}
-
-function renderMessageGroup(group: MessageGroup, query: string, state: ViewState, toolSpecs: readonly ToolSpec[]): string {
-  const records = group.records.filter((record) => matchesRecordQuery(record, query));
-  if (records.length === 0) {
-    return "";
-  }
-  const messageCount = records.filter(isConversationMessage).length;
-  const toolCount = records.filter((record) => record.lane === "tools").length;
-  const lifecycleCount = records.filter((record) => record.kind === "lifecycle").length;
-  const details = [
-    messageCount === 0 ? "" : `${messageCount} message${messageCount === 1 ? "" : "s"}`,
-    toolCount === 0 ? "" : `${toolCount} tool${toolCount === 1 ? "" : "s"}`,
-    lifecycleCount === 0 ? "" : `${lifecycleCount} lifecycle event${lifecycleCount === 1 ? "" : "s"}`,
-  ].filter((value) => value.length > 0).join(" · ");
-  const turnLabel = group.number === 0 ? "HISTORY" : `T${group.number.toString().padStart(2, "0")}`;
-  const title = group.number === 0 ? "Session history" : `Turn ${group.number}`;
-  const rowCaption = group.number === 0 ? "HISTORY" : `T${group.number.toString().padStart(2, "0")}`;
-  return `
-    <section class="message-group" aria-label="${escapeHtml(title)}">
-      <div class="turn-header">
-        <span class="turn-marker">${turnLabel}</span>
-        <span class="turn-header-copy"><strong>${escapeHtml(title)}</strong><small>${escapeHtml(details)}</small></span>
-        <span class="turn-sequence">${sequenceLabelForRange(group.startSequence, group.endSequence)}</span>
-      </div>
-      ${records.map((record) => renderLedgerRecord(record, group.number, state, rowCaption, toolSpecs)).join("")}
-    </section>`;
-}
-
-function renderModeButtons(activeMode: ViewMode): string {
-  return `
-    <div class="mode-switch" role="tablist" aria-label="Trajectory view mode">
-      ${(["sequence", "turns", "calls"] as const)
-        .map(
-          (mode: ViewMode) => `
-            <button class="mode-button ${activeMode === mode ? "mode-active" : ""}" type="button" role="tab" aria-selected="${activeMode === mode}" data-action="mode" data-mode="${mode}">${modeNames[mode]}</button>`,
-        )
-        .join("")}
-    </div>`;
-}
-
-function renderLedgerRecord(
-  record: TrajectoryRecord,
-  turn: number,
-  state: ViewState,
-  turnCaption?: string,
-  toolSpecs: readonly ToolSpec[] = [],
-): string {
-  const selected = state.selectedRecordId === record.id;
-  const evidence = renderEvidence(record);
-  return `
-    <button class="ledger-row message-row ${selected ? "ledger-row-selected" : ""}" type="button" data-ledger-record-id="${escapeHtml(record.id)}">
-      <span class="ledger-sequence">
-        <strong>${record.start_sequence.toString().padStart(2, "0")}</strong>
-        <small>${escapeHtml(turnCaption ?? (turn === 0 ? "SYS" : `T${turn.toString().padStart(2, "0")}`))}</small>
-      </span>
-      <span class="ledger-event-label">
-          <span class="event-badge badge-${record.lane}">${recordBadgeLabel(record)}</span>
-        <span class="ledger-title-block">
-          <strong>${escapeHtml(recordTitle(record, toolSpecs))}</strong>
-          <span>${escapeHtml(recordSubtitle(record, toolSpecs))}</span>
-        </span>
-      </span>
-      <span class="ledger-evidence">${evidence}</span>
-      <span class="ledger-status"><i class="status-dot status-${record.status}"></i>${escapeHtml(statusLabel(record.status))}</span>
-    </button>`;
-}
-
-function renderEvidence(record: TrajectoryRecord): string {
-  if (record.details.type === "tool") {
-    const argumentText = textPreview(
-      record.details.tool.arguments_json || jsonPretty(record.details.tool.arguments),
-      220,
-    );
-    const output = record.details.tool.output;
-    return `
-      <span class="evidence-pair"><span class="evidence-label">args</span><code>${escapeHtml(argumentText)}</code></span>
-      ${output === null ? "" : `<span class="evidence-arrow">&rarr;</span><span class="evidence-pair"><span class="evidence-label evidence-result">result</span><code>${escapeHtml(textPreview(output.content, 180))}</code></span>`}`;
-  }
-  if (record.details.type === "message") {
-    return `<span class="message-preview">${escapeHtml(textPreview(record.details.content, 420))}</span>`;
-  }
-  if (record.diagnostic !== null) {
-    return `<span class="diagnostic-preview">${escapeHtml(record.diagnostic.message)}</span>`;
-  }
-  return `<span class="message-preview">${escapeHtml(record.summary ?? "Lifecycle event")}</span>`;
-}
-
-function renderInspector(
-  record: TrajectoryRecord,
-  activeTab: InspectorTab,
-  toolSpecs: readonly ToolSpec[],
-  sessionId: string,
-): string {
-  return `
-    <div class="inspector-shell">
-      <div class="inspector-header">
-        <div>
-          <p class="eyebrow">${escapeHtml(recordBadgeLabel(record))} &middot; SEQ ${record.start_sequence}</p>
-          <h2>${escapeHtml(recordTitle(record, toolSpecs))}</h2>
-        </div>
-        <button class="icon-button inspector-close" type="button" data-action="clear-selection" aria-label="Close inspector" title="Close inspector">&times;</button>
-      </div>
-      <div class="inspector-tabs" role="tablist" aria-label="Record details">
-        ${inspectorTabs.map((tab: InspectorTab) => `<button class="inspector-tab ${tab === activeTab ? "tab-active" : ""}" type="button" role="tab" aria-selected="${tab === activeTab}" data-action="tab" data-tab="${tab}">${inspectorTabNames[tab]}</button>`).join("")}
-      </div>
-      <div class="inspector-body">
-        ${renderInspectorTab(record, activeTab, toolSpecs, sessionId)}
-      </div>
-    </div>`;
-}
-
-function renderInspectorTab(
-  record: TrajectoryRecord,
-  tab: InspectorTab,
-  toolSpecs: readonly ToolSpec[],
-  sessionId: string,
-): string {
-  if (tab === "summary") {
-    return renderSummaryTab(record, toolSpecs, sessionId);
-  }
-  if (tab === "payload") {
-    return renderPayloadTab(record);
-  }
-  if (tab === "result") {
-    return renderResultTab(record, sessionId);
-  }
-  if (tab === "schema") {
-    return renderSchemaTab(record, toolSpecs);
-  }
-  return renderTimingTab(record);
-}
-
-function renderSummaryTab(
-  record: TrajectoryRecord,
-  toolSpecs: readonly ToolSpec[],
-  sessionId: string,
-): string {
-  return `
-    <div class="inspector-section first-section">
-      <div class="inspector-status-line"><span class="status-pill status-${record.status}">${escapeHtml(statusLabel(record.status))}</span><span class="kind-label">${escapeHtml(record.kind.replaceAll("_", " "))}</span></div>
-      <dl class="detail-list">
-        ${detail("Hierarchy", record.parent_id === null ? "Session root" : record.parent_id)}
-        ${detail("Lane", laneNames[record.lane])}
-        ${detail("Sequence", sequenceLabel(record))}
-        ${detail("Record ID", record.id, true)}
-        ${record.tool_call_id === null ? "" : detail("Tool call ID", record.tool_call_id, true)}
-      </dl>
+    <div class="app-shell">
+      <div data-region="topbar"></div>
+      <div data-region="reconnect"></div>
+      <main data-region="surface"></main>
     </div>
-    ${renderSummaryEvidence(record, toolSpecs)}
-    ${renderDiagnostic(record.diagnostic)}
-    ${renderToolOutputLink(record, sessionId)}`;
-}
+    <div data-region="overlays"></div>
+    <div class="toast-region" data-region="toast"></div>
+    <div class="timeline-tooltip" data-region="tooltip" hidden></div>
+    <div class="sr-only" aria-live="polite" aria-atomic="true" data-region="announcer"></div>`;
 
-function renderSummaryEvidence(record: TrajectoryRecord, toolSpecs: readonly ToolSpec[]): string {
-  if (record.details.type === "tool") {
-    const output = record.details.tool.output;
-    return `
-      ${codeSection("Payload", formatJsonContent(record.details.tool.arguments_json || jsonPretty(record.details.tool.arguments)), "json")}
-      ${output === null ? emptyInspectorSection("No result recorded yet.") : `${codeSection("Result", output.content, output.kind)}${truncationNotice(output.truncated)}`}
-      <div class="summary-facts">
-        <span><small>Schema</small><strong>${resolveToolSpec(record, toolSpecs) === null ? "Unavailable" : "Available"}</strong></span>
-        <span><small>Timing</small><strong>${record.started_at_ms === null ? "Not recorded" : "Recorded"}</strong></span>
-      </div>`;
-  }
-  if (record.details.type === "message") {
-    return codeSection("Message", record.details.content, "text");
-  }
-  return record.summary === null
-    ? ""
-    : codeSection("Event", record.summary, "text");
-}
+  const topbarSlot = requireRegion(root, "topbar");
+  const reconnectSlot = requireRegion(root, "reconnect");
+  const surfaceSlot = requireRegion(root, "surface");
+  const overlaysSlot = requireRegion(root, "overlays");
+  const toastSlot = requireRegion(root, "toast");
+  const tooltipEl = requireRegion(root, "tooltip");
+  const announcerEl = requireRegion(root, "announcer");
 
-function renderPayloadTab(record: TrajectoryRecord): string {
-  if (record.details.type === "tool") {
-    return codeSection("Arguments", formatJsonContent(record.details.tool.arguments_json || jsonPretty(record.details.tool.arguments)), "json");
-  }
-  if (record.details.type === "message") {
-    return codeSection("Message", record.details.content, "text");
-  }
-  return record.summary === null
-    ? emptyInspectorSection("No payload recorded for this event.")
-    : codeSection("Event", record.summary, "text");
-}
+  let currentSurface: SurfaceMode = "none";
+  let currentModal: ModalKind | null = null;
+  let lastFocusBeforeModal: HTMLElement | null = null;
+  let latestState: ViewState | null = null;
+  let searchComposing = false;
+  let lastInspectorRecordId: string | null = null;
+  let lastInspectorTab: InspectorTab | null = null;
 
-function renderResultTab(record: TrajectoryRecord, sessionId: string): string {
-  if (record.details.type !== "tool" || record.details.tool.output === null) {
-    return emptyInspectorSection("No tool result is attached to this event.");
-  }
-  const output = record.details.tool.output;
-  return `${codeSection("Tool result", output.content, output.kind)}${truncationNotice(output.truncated)}${renderToolOutputLink(record, sessionId)}`;
-}
+  const htmlCache = new Map<string, string>();
 
-function renderSchemaTab(record: TrajectoryRecord, toolSpecs: readonly ToolSpec[]): string {
-  const spec = resolveToolSpec(record, toolSpecs);
-  if (spec === null) {
-    return emptyInspectorSection("Schema unavailable for this event.");
-  }
-  return `
-    <div class="schema-heading"><span class="schema-name">${escapeHtml(spec.name)}</span><p>${escapeHtml(spec.description)}</p></div>
-    ${codeSection("Input schema", jsonPretty(spec.input_schema), "json")}`;
-}
+  // Persistent session sub-region refs (mounted once per session surface)
+  let summarySlot: HTMLElement | null = null;
+  let timelineSlot: HTMLElement | null = null;
+  let workspaceGridEl: HTMLElement | null = null;
+  let filterControlsSlot: HTMLElement | null = null;
+  let searchInputEl: HTMLInputElement | null = null;
+  let searchCountSlot: HTMLElement | null = null;
+  let searchClearBtn: HTMLButtonElement | null = null;
+  let ledgerListSlot: HTMLElement | null = null;
+  let unreadPillSlot: HTMLElement | null = null;
+  let inspectorSlot: HTMLElement | null = null;
+  let drawerBackdropEl: HTMLElement | null = null;
 
-function renderTimingTab(record: TrajectoryRecord): string {
-  const hasTiming = record.started_at_ms !== null && record.finished_at_ms !== null;
-  const duration = hasTiming && record.finished_at_ms !== null && record.started_at_ms !== null
-    ? `${maxInteger(record.finished_at_ms - record.started_at_ms, 0n)} ms`
-    : "Timing not recorded";
-  return `
-    <div class="timing-summary ${hasTiming ? "timing-available" : "timing-missing"}">
-      <span class="eyebrow">DURATION</span>
-      <strong>${escapeHtml(duration)}</strong>
-    </div>
-    <dl class="detail-list">
-      ${detail("Started", record.started_at_ms === null ? "Not recorded" : formatTimestamp(record.started_at_ms))}
-      ${detail("Finished", record.finished_at_ms === null ? "Not recorded" : formatTimestamp(record.finished_at_ms))}
-      ${detail("Sequence span", sequenceLabel(record))}
-    </dl>`;
-}
+  bindDelegatedEvents();
 
-function renderDiagnostic(diagnostic: Diagnostic | null): string {
-  return diagnostic === null
-    ? ""
-    : `<div class="diagnostic-box"><span>${escapeHtml(diagnostic.code)}</span><p>${escapeHtml(diagnostic.message)}</p></div>`;
-}
-
-function renderToolOutputLink(record: TrajectoryRecord, sessionId?: string): string {
-  if (
-    sessionId === undefined
-    || record.tool_call_id === null
-    || record.details.type !== "tool"
-    || record.details.tool.output === null
-  ) {
-    return "";
-  }
-  const output = record.details.tool.output;
-  return `
-    <div class="inspector-section">
-      <p class="eyebrow">TOOL OUTPUT</p>
-      <ul class="tool-output-list">
-        <li><code>${escapeHtml(record.tool_call_id)}</code><span>${escapeHtml(output.kind)}</span><a class="tool-output-link" href="${toolOutputUrl(sessionId, record.tool_call_id)}" target="_blank" rel="noreferrer" aria-label="Open full tool output" title="Open full tool output">&#8599;</a></li>
-      </ul>
-    </div>`;
-}
-
-function toolOutputUrl(sessionId: string, toolCallId: string): string {
-  return `/api/v1/sessions/${encodeURIComponent(sessionId)}/tool-calls/${encodeURIComponent(toolCallId)}/output`;
-}
-
-function codeSection(label: string, content: string, kind: string): string {
-  const normalizedKind = kind.toLocaleLowerCase() === "json" ? "json" : "text";
-  return `
-    <div class="inspector-section first-section">
-      <div class="code-heading"><p class="eyebrow">${escapeHtml(label)}</p><span>${escapeHtml(kind.toUpperCase())}</span></div>
-      <pre class="code-block code-${normalizedKind}"><code>${renderCodeContent(content, normalizedKind)}</code></pre>
-    </div>`;
-}
-
-function emptyInspectorSection(message: string): string {
-  return `<div class="inspector-section first-section inspector-empty-copy"><span class="empty-mark">&#9675;</span><p>${escapeHtml(message)}</p></div>`;
-}
-
-function truncationNotice(truncated: boolean): string {
-  return truncated ? `<p class="truncation-note">Preview is bounded; the full tool output remains available.</p>` : "";
-}
-
-function detail(label: string, value: string, monospace = false): string {
-  return `<div><dt>${escapeHtml(label)}</dt><dd class="${monospace ? "monospace" : ""}">${escapeHtml(value)}</dd></div>`;
-}
-
-function renderEmptyInspector(): string {
-  return `
-    <div class="inspector-empty">
-      <span class="empty-mark">+</span>
-      <p class="eyebrow">INSPECTOR</p>
-      <strong>No event selected</strong>
-    </div>`;
-}
-
-function buildTurnNumbers(records: readonly TrajectoryRecord[]): ReadonlyMap<string, number> {
-  const turns = new Map<string, number>();
-  let currentTurn = 0;
-  for (const record of records) {
-    if (record.kind === "user_input") {
-      currentTurn += 1;
+  function patchHtml(key: string, element: HTMLElement, nextHtml: string): boolean {
+    if (htmlCache.get(key) === nextHtml) {
+      return false;
     }
-    turns.set(record.id, currentTurn);
-  }
-  return turns;
-}
-
-function modeIncludes(record: TrajectoryRecord, mode: ViewMode): boolean {
-  return mode !== "calls" || record.lane === "tools";
-}
-
-function matchesQuery(record: TrajectoryRecord, query: string): boolean {
-  const normalizedQuery = query.trim().toLocaleLowerCase();
-  if (normalizedQuery.length === 0) {
+    htmlCache.set(key, nextHtml);
+    element.innerHTML = nextHtml;
     return true;
   }
-  return recordSearchText(record).toLocaleLowerCase().includes(normalizedQuery);
-}
 
-function recordSearchText(record: TrajectoryRecord): string {
-  const details = record.details.type === "tool"
-    ? `${record.details.tool.arguments_json} ${record.details.tool.output?.content ?? ""} ${record.details.tool.tool_name ?? ""}`
-    : record.details.type === "message" ? record.details.content : "";
-  return [record.label, record.summary ?? "", record.kind, record.status, details, record.diagnostic?.message ?? ""].join(" ");
-}
+  function ensureSessionSurface(): void {
+    if (currentSurface === "session") {
+      return;
+    }
+    currentSurface = "session";
+    htmlCache.delete("surface");
+    htmlCache.delete("summary");
+    htmlCache.delete("timeline");
+    htmlCache.delete("filter-controls");
+    htmlCache.delete("ledger-list");
+    htmlCache.delete("unread-pill");
+    htmlCache.delete("inspector");
 
-function recordTitle(record: TrajectoryRecord, toolSpecs: readonly ToolSpec[] = []): string {
-  const spec = resolveToolSpec(record, toolSpecs);
-  if (spec !== null) {
-    return spec.name;
+    surfaceSlot.innerHTML = `
+      <div data-region="summary"></div>
+      <div data-region="timeline"></div>
+      <div class="workspace-grid" data-region="workspace-grid">
+        <section class="ledger-panel" id="ledger-main" aria-label="Trajectory ledger">
+          <div class="filter-bar">
+            <div class="filter-bar-row">
+              <div class="search-box">
+                <input
+                  type="search"
+                  class="search-input"
+                  data-action="search"
+                  placeholder="Search events, tools, args, errors... (/)"
+                  aria-label="Search trajectory events"
+                />
+                <span class="search-count" data-slot="search-count">0 / 0</span>
+                <button
+                  type="button"
+                  class="search-clear"
+                  data-action="clear-search"
+                  aria-label="Clear search"
+                  title="Clear search"
+                  hidden
+                >&times;</button>
+              </div>
+            </div>
+            <div data-region="filter-controls"></div>
+          </div>
+          <div class="ledger-list" role="listbox" aria-label="Trajectory events" data-region="ledger-list"></div>
+          <div data-region="unread-pill"></div>
+        </section>
+        <div
+          class="split-handle"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize inspector panel"
+          tabindex="0"
+          data-action="split-handle"
+        ></div>
+        <aside class="inspector-panel" aria-label="Record inspector" data-region="inspector"></aside>
+      </div>
+      <div class="drawer-backdrop" data-action="close-drawer"></div>`;
+
+    summarySlot = requireRegion(surfaceSlot, "summary");
+    timelineSlot = requireRegion(surfaceSlot, "timeline");
+    workspaceGridEl = requireRegion(surfaceSlot, "workspace-grid");
+    filterControlsSlot = requireRegion(surfaceSlot, "filter-controls");
+    searchInputEl = surfaceSlot.querySelector<HTMLInputElement>("[data-action='search']");
+    searchCountSlot = surfaceSlot.querySelector<HTMLElement>("[data-slot='search-count']");
+    searchClearBtn = surfaceSlot.querySelector<HTMLButtonElement>("[data-action='clear-search']");
+    ledgerListSlot = requireRegion(surfaceSlot, "ledger-list");
+    unreadPillSlot = requireRegion(surfaceSlot, "unread-pill");
+    inspectorSlot = requireRegion(surfaceSlot, "inspector");
+    drawerBackdropEl = surfaceSlot.querySelector<HTMLElement>(".drawer-backdrop");
   }
-  if (record.details.type === "tool" && record.details.tool.tool_name !== null) {
-    return record.details.tool.tool_name;
+
+  function render(state: ViewState, derived: DerivedTrajectory | null): void {
+    latestState = state;
+    patchHtml("topbar", topbarSlot, renderHeaderHtml(state));
+    patchHtml("reconnect", reconnectSlot, renderReconnectBannerHtml(state));
+    patchHtml("toast", toastSlot, renderToastHtml(state.toastMessage));
+
+    renderModalRegion(state);
+
+    if (state.route === "directory") {
+      currentSurface = "directory";
+      patchHtml("surface", surfaceSlot, renderSessionDirectoryHtml(state));
+      return;
+    }
+
+    if (state.snapshot === null) {
+      if (state.connection === "error" && state.errorMessage !== null) {
+        currentSurface = "error";
+        patchHtml("surface", surfaceSlot, renderFatalErrorHtml(state.sessionId, state.errorMessage));
+      } else {
+        currentSurface = "loading";
+        patchHtml("surface", surfaceSlot, renderLoadingHtml(state.sessionId));
+      }
+      return;
+    }
+
+    if (derived === null) {
+      return;
+    }
+
+    ensureSessionSurface();
+
+    if (summarySlot !== null) {
+      patchHtml("summary", summarySlot, renderSummaryHtml(state.snapshot, derived, state));
+    }
+    if (timelineSlot !== null) {
+      patchHtml("timeline", timelineSlot, renderTimelineHtml(derived, state));
+    }
+    if (workspaceGridEl !== null) {
+      workspaceGridEl.classList.toggle("is-wide", state.inspectorWide);
+      workspaceGridEl.style.setProperty("--inspector-width", `${state.inspectorSplitPercent}%`);
+    }
+    if (searchInputEl !== null && !searchComposing && searchInputEl.value !== state.filter.query) {
+      searchInputEl.value = state.filter.query;
+    }
+    if (searchCountSlot !== null) {
+      const countText = `${derived.visibleRecords.length} / ${derived.modeRecords.length}`;
+      if (searchCountSlot.textContent !== countText) {
+        searchCountSlot.textContent = countText;
+      }
+    }
+    if (searchClearBtn !== null) {
+      searchClearBtn.hidden = state.filter.query.length === 0;
+    }
+    if (filterControlsSlot !== null) {
+      patchHtml("filter-controls", filterControlsSlot, renderFilterControlsHtml(derived, state));
+    }
+    if (ledgerListSlot !== null) {
+      patchHtml("ledger-list", ledgerListSlot, renderLedgerListHtml(derived, state));
+    }
+    if (unreadPillSlot !== null) {
+      patchHtml("unread-pill", unreadPillSlot, renderUnreadPillHtml(state));
+    }
+    if (inspectorSlot !== null) {
+      inspectorSlot.classList.toggle("is-open", state.inspectorDrawerOpen);
+      const nextInspectorHtml = renderInspectorHtml(derived, state);
+      const sameTarget = lastInspectorRecordId === state.selectedRecordId
+        && lastInspectorTab === state.inspectorTab;
+      const previousBody = inspectorSlot.querySelector<HTMLElement>(".inspector-body");
+      const savedScrollTop = sameTarget && previousBody !== null ? previousBody.scrollTop : 0;
+
+      const changed = patchHtml("inspector", inspectorSlot, nextInspectorHtml);
+      if (changed && sameTarget && savedScrollTop > 0) {
+        const nextBody = inspectorSlot.querySelector<HTMLElement>(".inspector-body");
+        if (nextBody !== null) {
+          nextBody.scrollTop = savedScrollTop;
+        }
+      }
+      lastInspectorRecordId = state.selectedRecordId;
+      lastInspectorTab = state.inspectorTab;
+    }
+    if (drawerBackdropEl !== null) {
+      drawerBackdropEl.classList.toggle("is-open", state.inspectorDrawerOpen);
+    }
   }
-  return record.label;
-}
 
-function recordSubtitle(record: TrajectoryRecord, toolSpecs: readonly ToolSpec[] = []): string {
-  if (record.details.type === "tool") {
-    const spec = resolveToolSpec(record, toolSpecs);
-    return spec === null ? "tool schema unavailable" : spec.description;
+  function renderModalRegion(state: ViewState): void {
+    const nextModal = state.activeModal;
+    if (nextModal === null) {
+      if (currentModal !== null) {
+        currentModal = null;
+        htmlCache.delete("modal-results");
+        overlaysSlot.innerHTML = "";
+        const target = lastFocusBeforeModal;
+        lastFocusBeforeModal = null;
+        if (target !== null && target.isConnected) {
+          target.focus();
+        }
+      }
+      return;
+    }
+
+    if (currentModal !== nextModal) {
+      if (currentModal === null && document.activeElement instanceof HTMLElement) {
+        lastFocusBeforeModal = document.activeElement;
+      }
+      currentModal = nextModal;
+      htmlCache.delete("modal-results");
+      overlaysSlot.innerHTML = renderModalFrameHtml(nextModal, state);
+      const focusTarget = overlaysSlot.querySelector<HTMLElement>("input, button");
+      focusTarget?.focus();
+      return;
+    }
+
+    const resultsSlot = overlaysSlot.querySelector<HTMLElement>("[data-slot='modal-results']");
+    if (resultsSlot !== null) {
+      patchHtml("modal-results", resultsSlot, renderModalBodyHtml(nextModal, state));
+    }
   }
-  return record.summary ?? record.kind.replaceAll("_", " ");
-}
 
-function resolveToolSpec(record: TrajectoryRecord, toolSpecs: readonly ToolSpec[]): ToolSpec | null {
-  if (record.details.type !== "tool" || record.details.tool.tool_name === null) {
-    return null;
-  }
-  const toolName = record.details.tool.tool_name;
-  return toolSpecs.find((spec) => spec.name === toolName) ?? null;
-}
+  function bindDelegatedEvents(): void {
+    root.addEventListener("click", (event: MouseEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) {
+        return;
+      }
+      const actionEl = target.closest<HTMLElement>("[data-action]");
+      if (actionEl === null) {
+        return;
+      }
+      handleClickAction(actionEl, event);
+    });
 
-function sequenceLabel(record: TrajectoryRecord): string {
-  return record.end_sequence === null || record.end_sequence === record.start_sequence
-    ? `#${record.start_sequence}`
-    : `#${record.start_sequence} -> #${record.end_sequence}`;
-}
-
-function sequenceLabelForRange(start: WireInteger, end: WireInteger): string {
-  return start === end ? `#${start}` : `#${start} -> #${end}`;
-}
-
-function statusLabel(status: TrajectoryRecord["status"]): string {
-  return status.replaceAll("_", " ");
-}
-
-function connectionLabel(connection: ConnectionState): string {
-  return connection === "live" ? "LIVE" : connection.toUpperCase();
-}
-
-function formatTimestamp(timestamp: WireInteger): string {
-  const milliseconds = Number(timestamp);
-  if (!Number.isSafeInteger(milliseconds)) {
-    return `${timestamp} ms`;
-  }
-  return new Date(milliseconds).toLocaleString(undefined, {
-    dateStyle: "medium",
-    timeStyle: "medium",
-  });
-}
-
-function maxInteger(...values: readonly WireInteger[]): WireInteger {
-  return values.reduce((largest, value) => (value > largest ? value : largest), 0n);
-}
-
-function jsonPretty(value: JsonValue): string {
-  return JSON.stringify(value, null, 2) ?? "null";
-}
-
-
-function textPreview(value: string, limit: number): string {
-  const normalized = value.replace(/\s+/g, " ").trim();
-  return normalized.length > limit ? `${normalized.slice(0, Math.max(limit - 1, 1))}...` : normalized;
-}
-
-function bindActions(root: HTMLElement, dispatch: (action: ViewAction) => void): void {
-  bindRefresh(root, dispatch);
-  root.querySelectorAll<HTMLButtonElement>("[data-action='mode']").forEach((button) => {
-    button.addEventListener("click", () => {
-      const mode = button.dataset.mode;
-      if (mode === "sequence" || mode === "turns" || mode === "calls") {
-        dispatch({ type: "set_mode", mode });
+    root.addEventListener("compositionstart", (event: CompositionEvent) => {
+      if (event.target instanceof HTMLInputElement && event.target.dataset.action === "search") {
+        searchComposing = true;
       }
     });
-  });
-  root.querySelectorAll<HTMLButtonElement>("[data-action='tab']").forEach((button) => {
-    button.addEventListener("click", () => {
-      const tab = button.dataset.tab;
-      if (isInspectorTab(tab)) {
-        dispatch({ type: "set_tab", tab });
+
+    root.addEventListener("compositionend", (event: CompositionEvent) => {
+      if (event.target instanceof HTMLInputElement && event.target.dataset.action === "search") {
+        searchComposing = false;
+        dispatch({ type: "set_query", query: event.target.value });
       }
     });
-  });
-  root.querySelectorAll<HTMLButtonElement>("[data-ledger-record-id]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const recordId = button.dataset.ledgerRecordId;
-      if (recordId !== undefined) {
-        dispatch({ type: "select", recordId, focusLedger: false });
+
+    root.addEventListener("input", (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLInputElement)) {
+        return;
+      }
+      const action = target.dataset.action;
+      if (action === "search") {
+        if (!searchComposing) {
+          dispatch({ type: "set_query", query: target.value });
+        }
+      } else if (action === "prompt-search") {
+        dispatch({ type: "set_prompt_query", query: target.value });
+      } else if (action === "tools-search") {
+        dispatch({ type: "set_tool_catalog_query", query: target.value });
       }
     });
-  });
-  root.querySelectorAll<HTMLButtonElement>("[data-plot-record-id]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const recordId = button.dataset.plotRecordId;
-      if (recordId !== undefined) {
-        dispatch({ type: "select", recordId, focusLedger: true });
+
+    root.addEventListener("change", (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLSelectElement)) {
+        return;
+      }
+      const action = target.dataset.action;
+      if (action === "switch-session" && target.value.length > 0) {
+        dispatch({ type: "navigate_session", sessionId: target.value });
+      } else if (action === "select-tool") {
+        dispatch({ type: "set_tool_filter", toolName: target.value.length > 0 ? target.value : null });
+      } else if (action === "select-kind") {
+        handleKindSelectChange(target.value);
       }
     });
-  });
-  root.querySelector<HTMLButtonElement>("[data-action='clear-selection']")?.addEventListener(
-    "click",
-    () => dispatch({ type: "clear_selection" }),
-  );
-  root.querySelector<HTMLInputElement>("[data-action='search']")?.addEventListener(
-    "input",
-    (event: Event) => dispatch({ type: "set_query", query: (event.target as HTMLInputElement).value }),
-  );
+
+    root.addEventListener("submit", (event: SubmitEvent) => {
+      const target = event.target;
+      if (!(target instanceof HTMLFormElement) || target.dataset.action !== "open-session-form") {
+        return;
+      }
+      event.preventDefault();
+      const input = target.querySelector<HTMLInputElement>("input[name='sessionId']");
+      const rawId = input?.value.trim() ?? "";
+      if (rawId.length > 0) {
+        dispatch({ type: "navigate_session", sessionId: rawId });
+      }
+    });
+
+    bindSplitHandleEvents();
+    bindTooltipEvents();
+  }
+
+  function handleKindSelectChange(selectedValue: string): void {
+    const activeKinds = latestState?.filter.kinds ?? [];
+    for (const active of activeKinds) {
+      if (active !== selectedValue) {
+        dispatch({ type: "toggle_kind", kind: active });
+      }
+    }
+    if (isTrajectoryKind(selectedValue) && !activeKinds.includes(selectedValue)) {
+      dispatch({ type: "toggle_kind", kind: selectedValue });
+    }
+  }
+
+  function handleClickAction(el: HTMLElement, event: MouseEvent): void {
+    const action = el.dataset.action;
+    if (action === undefined) {
+      return;
+    }
+
+    switch (action) {
+      case "navigate-directory":
+        event.preventDefault();
+        dispatch({ type: "navigate_directory" });
+        return;
+      case "navigate-session": {
+        const sessionId = el.dataset.sessionId;
+        if (sessionId !== undefined && sessionId.length > 0) {
+          dispatch({ type: "navigate_session", sessionId });
+        }
+        return;
+      }
+      case "refresh":
+        dispatch({ type: "refresh" });
+        return;
+      case "cycle-theme":
+        dispatch({ type: "cycle_theme" });
+        return;
+      case "toggle-follow":
+        dispatch({ type: "toggle_follow_live" });
+        return;
+      case "jump-latest":
+        dispatch({ type: "jump_latest" });
+        return;
+      case "export-json":
+        dispatch({ type: "export_json" });
+        return;
+      case "export-markdown":
+        dispatch({ type: "export_markdown" });
+        return;
+      case "open-modal": {
+        const modal = el.dataset.modal;
+        if (modal === "prompt" || modal === "tools" || modal === "shortcuts") {
+          dispatch({ type: "open_modal", modal });
+        }
+        return;
+      }
+      case "close-modal":
+        dispatch({ type: "close_modal" });
+        return;
+      case "close-modal-backdrop":
+        if (event.target === el) {
+          dispatch({ type: "close_modal" });
+        }
+        return;
+      case "toggle-timeline":
+        dispatch({ type: "toggle_timeline" });
+        return;
+      case "set-timeline-scale": {
+        const scale = el.dataset.scale;
+        if (scale === "sequence" || scale === "time") {
+          dispatch({ type: "set_timeline_scale", scale });
+        }
+        return;
+      }
+      case "set-mode": {
+        const mode = el.dataset.mode;
+        if (isViewMode(mode)) {
+          dispatch({ type: "set_mode", mode });
+        }
+        return;
+      }
+      case "set-density": {
+        const density = el.dataset.density;
+        if (density === "compact" || density === "comfortable") {
+          dispatch({ type: "set_density", density });
+        }
+        return;
+      }
+      case "toggle-lane": {
+        const lane = el.dataset.lane;
+        if (isTrajectoryLane(lane)) {
+          dispatch({ type: "toggle_lane", lane });
+        }
+        return;
+      }
+      case "toggle-status": {
+        const status = el.dataset.status;
+        if (isTrajectoryStatus(status)) {
+          dispatch({ type: "toggle_status", status });
+        }
+        return;
+      }
+      case "toggle-errors":
+        dispatch({ type: "toggle_errors_only" });
+        return;
+      case "reset-filters":
+        dispatch({ type: "reset_filters" });
+        return;
+      case "clear-search":
+        dispatch({ type: "set_query", query: "" });
+        searchInputEl?.focus();
+        return;
+      case "toggle-turn": {
+        const turnKey = el.dataset.turnKey;
+        if (turnKey !== undefined) {
+          dispatch({ type: "toggle_turn_collapsed", turnKey });
+        }
+        return;
+      }
+      case "toggle-all-turns":
+        dispatch({ type: "set_all_turns_collapsed", collapsed: el.dataset.collapseAll === "true" });
+        return;
+      case "select-ledger": {
+        const recordId = el.dataset.recordId;
+        if (recordId !== undefined) {
+          dispatch({ type: "select", recordId, focusLedger: false, openDrawer: true });
+        }
+        return;
+      }
+      case "select-timeline": {
+        const recordId = el.dataset.recordId;
+        if (recordId !== undefined) {
+          dispatch({ type: "select", recordId, focusLedger: true, openDrawer: true });
+        }
+        return;
+      }
+      case "select-record": {
+        const recordId = el.dataset.recordId;
+        if (recordId !== undefined) {
+          dispatch({ type: "select", recordId, focusLedger: true, openDrawer: true });
+        }
+        return;
+      }
+      case "clear-selection":
+        dispatch({ type: "clear_selection" });
+        return;
+      case "close-drawer":
+        dispatch({ type: "set_inspector_drawer", open: false });
+        return;
+      case "toggle-inspector-wide":
+        dispatch({ type: "toggle_inspector_wide" });
+        return;
+      case "set-tab": {
+        const tab = el.dataset.tab;
+        if (isInspectorTab(tab)) {
+          dispatch({ type: "set_tab", tab });
+        }
+        return;
+      }
+      case "set-render-mode": {
+        const recordId = el.dataset.recordId;
+        const mode = el.dataset.renderMode;
+        if (recordId !== undefined && (mode === "rendered" || mode === "raw")) {
+          dispatch({ type: "set_record_render_mode", recordId, mode });
+        }
+        return;
+      }
+      case "set-json-mode": {
+        const recordId = el.dataset.recordId;
+        const mode = el.dataset.jsonMode;
+        if (recordId !== undefined && (mode === "tree" || mode === "raw")) {
+          dispatch({ type: "set_record_render_mode", recordId, mode: "raw" });
+          dispatch({ type: "set_record_json_mode", recordId, mode });
+        }
+        return;
+      }
+      case "load-tool-output": {
+        const toolCallId = el.dataset.toolCallId;
+        if (toolCallId !== undefined) {
+          dispatch({ type: "load_tool_output", toolCallId });
+        }
+        return;
+      }
+      case "download-tool-output": {
+        const toolCallId = el.dataset.toolCallId;
+        const kind = el.dataset.outputKind === "json" ? "json" : "text";
+        if (toolCallId !== undefined) {
+          triggerClientToolOutputDownload(toolCallId, kind);
+        }
+        return;
+      }
+      case "load-more":
+        dispatch({ type: "load_more_records" });
+        return;
+      case "copy-permalink": {
+        const recordId = el.dataset.recordId;
+        if (recordId !== undefined) {
+          dispatch({ type: "copy_permalink", recordId });
+        }
+        return;
+      }
+      case "copy-text": {
+        const text = el.dataset.copyText;
+        const label = el.dataset.copyLabel ?? "text";
+        if (text !== undefined) {
+          dispatch({ type: "copy_text", text, label });
+        }
+        return;
+      }
+      case "copy-prompt-block": {
+        const text = el.dataset.copyText;
+        if (text !== undefined) {
+          dispatch({ type: "copy_text", text, label: "prompt block" });
+        }
+        return;
+      }
+      case "copy-code": {
+        const codeEl = el.closest(".md-code-block")?.querySelector("pre code");
+        const text = codeEl?.textContent ?? "";
+        if (text.length > 0) {
+          dispatch({ type: "copy_text", text, label: "code snippet" });
+        }
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  function triggerClientToolOutputDownload(toolCallId: string, kind: "text" | "json"): void {
+    const loaded = latestState?.toolOutputs.get(toolCallId);
+    let content = loaded?.status === "loaded" ? loaded.output.content : null;
+    if (content === null && latestState?.snapshot !== null && latestState !== null) {
+      const record = latestState.snapshot.records.find((item) => item.tool_call_id === toolCallId);
+      if (record?.details.type === "tool" && record.details.tool.output !== null) {
+        content = record.details.tool.output.content;
+      }
+    }
+    if (content === null) {
+      return;
+    }
+    const ext = kind === "json" ? "json" : "txt";
+    const mime = kind === "json" ? "application/json;charset=utf-8" : "text/plain;charset=utf-8";
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${toolCallId.replace(/[^A-Za-z0-9._-]/g, "_")}.${ext}`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function bindSplitHandleEvents(): void {
+    let dragging = false;
+    let currentPercent = 44;
+
+    root.addEventListener("pointerdown", (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || target.dataset.action !== "split-handle") {
+        return;
+      }
+      if (workspaceGridEl === null) {
+        return;
+      }
+      dragging = true;
+      target.classList.add("is-dragging");
+      target.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    });
+
+    root.addEventListener("pointermove", (event: PointerEvent) => {
+      if (!dragging || workspaceGridEl === null) {
+        return;
+      }
+      const rect = workspaceGridEl.getBoundingClientRect();
+      if (rect.width <= 0) {
+        return;
+      }
+      const fromRight = rect.right - event.clientX;
+      currentPercent = Math.round(Math.min(68, Math.max(26, (fromRight / rect.width) * 100)));
+      workspaceGridEl.style.setProperty("--inspector-width", `${currentPercent}%`);
+    });
+
+    const endDrag = (event: PointerEvent): void => {
+      if (!dragging) {
+        return;
+      }
+      dragging = false;
+      const handle = root.querySelector<HTMLElement>("[data-action='split-handle']");
+      handle?.classList.remove("is-dragging");
+      if (handle !== null && handle.hasPointerCapture(event.pointerId)) {
+        handle.releasePointerCapture(event.pointerId);
+      }
+      dispatch({ type: "set_inspector_split", percent: currentPercent });
+    };
+
+    root.addEventListener("pointerup", endDrag);
+    root.addEventListener("pointercancel", endDrag);
+
+    root.addEventListener("keydown", (event: KeyboardEvent) => {
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || target.dataset.action !== "split-handle") {
+        return;
+      }
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        const base = latestState?.inspectorSplitPercent ?? 44;
+        const next = Math.min(68, Math.max(26, base + (event.key === "ArrowLeft" ? 4 : -4)));
+        dispatch({ type: "set_inspector_split", percent: next });
+      }
+    });
+  }
+
+  function bindTooltipEvents(): void {
+    const show = (target: Element): void => {
+      const host = target.closest<HTMLElement>("[data-tooltip-title]");
+      if (host === null) {
+        return;
+      }
+      const title = host.dataset.tooltipTitle ?? "";
+      const meta = host.dataset.tooltipMeta ?? "";
+      const body = host.dataset.tooltipBody ?? "";
+      tooltipEl.innerHTML = `
+        <strong>${escapeHtml(title)}</strong>
+        ${meta.length > 0 ? `<span class="muted">${escapeHtml(meta)}</span>` : ""}
+        ${body.length > 0 ? `<span>${escapeHtml(body)}</span>` : ""}`;
+      tooltipEl.hidden = false;
+      const rect = host.getBoundingClientRect();
+      const tipRect = tooltipEl.getBoundingClientRect();
+      const left = Math.min(
+        window.innerWidth - tipRect.width - 12,
+        Math.max(12, rect.left + rect.width / 2 - tipRect.width / 2),
+      );
+      const top = rect.top - tipRect.height - 10 >= 8
+        ? rect.top - tipRect.height - 10
+        : Math.min(window.innerHeight - tipRect.height - 12, rect.bottom + 10);
+      tooltipEl.style.left = `${left}px`;
+      tooltipEl.style.top = `${top}px`;
+    };
+
+    const hide = (): void => {
+      tooltipEl.hidden = true;
+    };
+
+    root.addEventListener("mouseover", (event: MouseEvent) => {
+      if (event.target instanceof Element) {
+        if (event.target.closest("[data-tooltip-title]") !== null) {
+          show(event.target);
+        } else {
+          hide();
+        }
+      }
+    });
+    root.addEventListener("focusin", (event: FocusEvent) => {
+      if (event.target instanceof Element && event.target.closest("[data-tooltip-title]") !== null) {
+        show(event.target);
+      }
+    });
+    root.addEventListener("focusout", hide);
+    root.addEventListener("mouseleave", hide);
+  }
+
+  return {
+    render,
+    focusSearch(): void {
+      searchInputEl?.focus();
+      searchInputEl?.select();
+    },
+    scrollRecordIntoView(recordId: string): void {
+      if (ledgerListSlot === null) {
+        return;
+      }
+      const row = Array.from(ledgerListSlot.querySelectorAll<HTMLElement>("[data-record-id]")).find(
+        (element) => element.dataset.recordId === recordId,
+      );
+      if (row === undefined) {
+        return;
+      }
+      const bounds = row.getBoundingClientRect();
+      const targetTop = window.scrollY + bounds.top - (window.innerHeight - bounds.height) / 2;
+      window.scrollTo({
+        left: window.scrollX,
+        top: Math.max(targetTop, 0),
+        behavior: "smooth",
+      });
+    },
+    scrollLedgerToBottom(): void {
+      const targetTop = document.documentElement.scrollHeight - window.innerHeight;
+      window.scrollTo({
+        left: window.scrollX,
+        top: Math.max(targetTop, 0),
+        behavior: "smooth",
+      });
+    },
+    isNearBottom(): boolean {
+      const remaining = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
+      return remaining <= 160;
+    },
+    announce(message: string): void {
+      announcerEl.textContent = "";
+      window.requestAnimationFrame(() => {
+        announcerEl.textContent = message;
+      });
+    },
+  };
 }
 
-function bindRefresh(root: HTMLElement, dispatch: (action: ViewAction) => void): void {
-  root.querySelectorAll<HTMLButtonElement>("[data-action='refresh']").forEach((button) => {
-    button.addEventListener("click", () => dispatch({ type: "refresh" }));
-  });
+function requireRegion(container: ParentNode, region: string): HTMLElement {
+  const element = container.querySelector<HTMLElement>(`[data-region='${region}']`);
+  if (element === null) {
+    throw new Error(`Missing view region: ${region}`);
+  }
+  return element;
+}
+
+function isViewMode(value: string | undefined): value is ViewMode {
+  return value === "turns" || value === "sequence" || value === "calls";
 }
 
 function isInspectorTab(value: string | undefined): value is InspectorTab {
-  if (value === undefined) {
-    return false;
-  }
-  for (const tab of inspectorTabs) {
-    if (tab === value) {
-      return true;
-    }
-  }
-  return false;
+  return value === "summary"
+    || value === "payload"
+    || value === "result"
+    || value === "schema"
+    || value === "timing";
 }
 
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>'"]/g, (character: string) => {
-    const entities: Readonly<Record<string, string>> = {
-      "&": "&amp;",
-      "<": "&lt;",
-      ">": "&gt;",
-      "'": "&#39;",
-      '"': "&quot;",
-    };
-    return entities[character] ?? character;
-  });
+function isTrajectoryLane(value: string | undefined): value is TrajectoryLane {
+  return value !== undefined && (TRAJECTORY_LANE_VALUES as readonly string[]).includes(value);
+}
+
+function isTrajectoryStatus(value: string | undefined): value is TrajectoryRecordStatus {
+  return value !== undefined && (TRAJECTORY_RECORD_STATUS_VALUES as readonly string[]).includes(value);
+}
+
+function isTrajectoryKind(value: string | undefined): value is TrajectoryRecordKind {
+  return value !== undefined && (TRAJECTORY_RECORD_KIND_VALUES as readonly string[]).includes(value);
 }
