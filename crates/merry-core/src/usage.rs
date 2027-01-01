@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub struct ModelUsage {
     pub input_tokens: u64,
     pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u64>,
     pub output_tokens: u64,
     pub reasoning_output_tokens: Option<u64>,
     pub total_tokens: u64,
@@ -36,10 +38,18 @@ impl ModelUsage {
         Self {
             input_tokens,
             cached_input_tokens,
+            cache_creation_input_tokens: None,
             output_tokens,
             reasoning_output_tokens,
             total_tokens,
         }
+    }
+
+    /// Attaches cache-creation input tokens if the provider reported them.
+    #[must_use]
+    pub const fn with_cache_creation_input_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.cache_creation_input_tokens = tokens;
+        self
     }
 
     /// Input token count.
@@ -52,6 +62,12 @@ impl ModelUsage {
     #[must_use]
     pub const fn cached_input_tokens(&self) -> Option<u64> {
         self.cached_input_tokens
+    }
+
+    /// Cache-creation input token count if the provider reported it.
+    #[must_use]
+    pub const fn cache_creation_input_tokens(&self) -> Option<u64> {
+        self.cache_creation_input_tokens
     }
 
     /// Output token count.
@@ -81,6 +97,10 @@ impl ModelUsage {
                 self.cached_input_tokens,
                 other.cached_input_tokens,
             )?,
+            cache_creation_input_tokens: checked_add_optional(
+                self.cache_creation_input_tokens,
+                other.cache_creation_input_tokens,
+            )?,
             output_tokens: self.output_tokens.checked_add(other.output_tokens)?,
             reasoning_output_tokens: checked_add_optional(
                 self.reasoning_output_tokens,
@@ -94,7 +114,9 @@ impl ModelUsage {
 fn checked_add_optional(left: Option<u64>, right: Option<u64>) -> Option<Option<u64>> {
     match (left, right) {
         (Some(left), Some(right)) => Some(Some(left.checked_add(right)?)),
-        (None, _) | (_, None) => Some(None),
+        (Some(left), None) => Some(Some(left)),
+        (None, Some(right)) => Some(Some(right)),
+        (None, None) => Some(None),
     }
 }
 

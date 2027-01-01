@@ -345,4 +345,47 @@ struct EventDecodingTests {
         #expect(String(decoding: handoffEncoded, as: UTF8.self).contains(#""handoff":true"#))
         #expect(try decoder.decode(PlanReviewDecision.self, from: handoffEncoded) == handoffApproved)
     }
+
+    @Test func decodesUsageWithOptionalCacheCreation() throws {
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+
+        let withCacheWriteJSON = """
+        {
+          "type": "usage_updated",
+          "usage": {
+            "total": {
+              "input_tokens": 1500,
+              "cached_input_tokens": 400,
+              "cache_creation_input_tokens": 800,
+              "output_tokens": 200,
+              "reasoning_output_tokens": null,
+              "total_tokens": 1700
+            },
+            "last": {
+              "input_tokens": 500,
+              "cached_input_tokens": null,
+              "output_tokens": 50,
+              "reasoning_output_tokens": null,
+              "total_tokens": 550
+            },
+            "context": null,
+            "compaction": null
+          },
+          "source": {"session_id": "s-1", "sequence": 9}
+        }
+        """
+        let event = try decoder.decode(RuntimeEvent.self, from: Data(withCacheWriteJSON.utf8))
+        guard case let .usageUpdated(usage, _) = event else {
+            Issue.record("Expected .usageUpdated, got \(event)")
+            return
+        }
+        #expect(usage.total.cacheCreationInputTokens == 800)
+        #expect(usage.last.cacheCreationInputTokens == nil)
+
+        let encodedWith = String(decoding: try encoder.encode(usage.total), as: UTF8.self)
+        #expect(encodedWith.contains(#""cache_creation_input_tokens":800"#))
+        let encodedWithout = String(decoding: try encoder.encode(usage.last), as: UTF8.self)
+        #expect(!encodedWithout.contains("cache_creation_input_tokens"))
+    }
 }

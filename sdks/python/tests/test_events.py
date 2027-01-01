@@ -429,3 +429,65 @@ def test_agent_run_state_changed_event_uses_canonical_wire_tag() -> None:
     )
     assert legacy.type is merry.EventType.UNKNOWN
     assert isinstance(legacy.payload, events.UnknownEventPayload)
+
+
+def test_usage_event_accepts_optional_cache_creation_tokens() -> None:
+    event = parse_event(
+        {
+            "type": "usage_updated",
+            "usage": {
+                "total": {
+                    "input_tokens": 1_500,
+                    "cached_input_tokens": 400,
+                    "cache_creation_input_tokens": 800,
+                    "output_tokens": 200,
+                    "reasoning_output_tokens": None,
+                    "total_tokens": 1_700,
+                },
+                "last": {
+                    "input_tokens": 500,
+                    "cached_input_tokens": None,
+                    "output_tokens": 50,
+                    "reasoning_output_tokens": None,
+                    "total_tokens": 550,
+                },
+                "context": None,
+                "compaction": None,
+            },
+            "source": {"session_id": "session-1", "sequence": 9},
+        }
+    )
+    assert event.type is merry.EventType.USAGE_UPDATED
+    assert isinstance(event.payload, events.UsageUpdatedPayload)
+    assert event.payload.usage.total.cache_creation_input_tokens == 800
+    assert event.payload.usage.last.cache_creation_input_tokens is None
+
+    with pytest.raises(ValueError, match="cache creation input tokens"):
+        merry.ModelUsage(10, None, 5, None, 15, cache_creation_input_tokens=-1)
+
+    with pytest.raises(TypeError, match="unsupported fields"):
+        parse_event(
+            {
+                "type": "usage_updated",
+                "usage": {
+                    "total": {
+                        "input_tokens": 10,
+                        "cached_input_tokens": None,
+                        "output_tokens": 5,
+                        "reasoning_output_tokens": None,
+                        "total_tokens": 15,
+                        "unexpected_tokens": 1,
+                    },
+                    "last": {
+                        "input_tokens": 10,
+                        "cached_input_tokens": None,
+                        "output_tokens": 5,
+                        "reasoning_output_tokens": None,
+                        "total_tokens": 15,
+                    },
+                    "context": None,
+                    "compaction": None,
+                },
+                "source": {"session_id": "session-1", "sequence": 10},
+            }
+        )

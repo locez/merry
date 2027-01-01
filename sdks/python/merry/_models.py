@@ -314,6 +314,7 @@ class ModelUsage:
     output_tokens: int
     reasoning_output_tokens: int | None
     total_tokens: int
+    cache_creation_input_tokens: int | None = None
 
     def __post_init__(self) -> None:
         _validate_u64("input tokens", self.input_tokens)
@@ -321,6 +322,9 @@ class ModelUsage:
         _validate_u64("output tokens", self.output_tokens)
         _validate_optional_u64("reasoning output tokens", self.reasoning_output_tokens)
         _validate_u64("total tokens", self.total_tokens)
+        _validate_optional_u64(
+            "cache creation input tokens", self.cache_creation_input_tokens
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -619,6 +623,7 @@ def _parse_model_usage(value: object) -> ModelUsage:
             "reasoning_output_tokens",
             "total_tokens",
         },
+        optional={"cache_creation_input_tokens"},
     )
     return ModelUsage(
         input_tokens=_required_int(data, "input_tokens"),
@@ -626,6 +631,7 @@ def _parse_model_usage(value: object) -> ModelUsage:
         output_tokens=_required_int(data, "output_tokens"),
         reasoning_output_tokens=_optional_int(data, "reasoning_output_tokens"),
         total_tokens=_required_int(data, "total_tokens"),
+        cache_creation_input_tokens=_optional_int(data, "cache_creation_input_tokens"),
     )
 
 

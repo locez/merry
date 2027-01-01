@@ -32,6 +32,7 @@ public struct EventDiagnostic: Sendable, Equatable, Hashable, Codable {
 public struct ModelUsage: Sendable, Equatable, Hashable, Codable {
     public let inputTokens: UInt64
     public let cachedInputTokens: UInt64?
+    public let cacheCreationInputTokens: UInt64?
     public let outputTokens: UInt64
     public let reasoningOutputTokens: UInt64?
     public let totalTokens: UInt64
@@ -39,12 +40,14 @@ public struct ModelUsage: Sendable, Equatable, Hashable, Codable {
     public init(
         inputTokens: UInt64,
         cachedInputTokens: UInt64? = nil,
+        cacheCreationInputTokens: UInt64? = nil,
         outputTokens: UInt64,
         reasoningOutputTokens: UInt64? = nil,
         totalTokens: UInt64
     ) {
         self.inputTokens = inputTokens
         self.cachedInputTokens = cachedInputTokens
+        self.cacheCreationInputTokens = cacheCreationInputTokens
         self.outputTokens = outputTokens
         self.reasoningOutputTokens = reasoningOutputTokens
         self.totalTokens = totalTokens
@@ -53,6 +56,7 @@ public struct ModelUsage: Sendable, Equatable, Hashable, Codable {
     private enum CodingKeys: String, CodingKey {
         case inputTokens = "input_tokens"
         case cachedInputTokens = "cached_input_tokens"
+        case cacheCreationInputTokens = "cache_creation_input_tokens"
         case outputTokens = "output_tokens"
         case reasoningOutputTokens = "reasoning_output_tokens"
         case totalTokens = "total_tokens"

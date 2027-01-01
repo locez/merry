@@ -25,7 +25,8 @@ fn record_model_usage_accumulates_total_and_replaces_last() {
 
     let first = session
         .record_model_usage(
-            ModelUsage::with_details(10, Some(6), 4, None, 14),
+            ModelUsage::with_details(10, Some(6), 4, None, 14)
+                .with_cache_creation_input_tokens(Some(3)),
             context,
             compaction,
         )
@@ -40,12 +41,34 @@ fn record_model_usage_accumulates_total_and_replaces_last() {
     assert_eq!(first.sequence, 0);
     assert_eq!(second.sequence, 1);
     assert_eq!(usage.total.input_tokens, 13);
-    assert_eq!(usage.total.cached_input_tokens, None);
+    assert_eq!(usage.total.cached_input_tokens, Some(6));
+    assert_eq!(usage.total.cache_creation_input_tokens, Some(3));
     assert_eq!(usage.total.output_tokens, 6);
-    assert_eq!(usage.total.reasoning_output_tokens, None);
+    assert_eq!(usage.total.reasoning_output_tokens, Some(1));
     assert_eq!(usage.total.total_tokens, 19);
     assert_eq!(usage.last, ModelUsage::with_details(3, None, 2, Some(1), 5));
     assert_eq!(usage.context, None);
     assert_eq!(usage.compaction, None);
     assert_eq!(session.usage(), Some(usage));
+}
+
+#[test]
+fn record_subagent_usage_preserves_optional_counts_when_parent_has_none() {
+    let mut session = SessionState::new(session_id());
+    session
+        .record_model_usage(ModelUsage::new(100, 20), None, None)
+        .expect("parent turn records");
+    let child_delta = ModelUsage::with_details(50, Some(30), 10, Some(4), 60)
+        .with_cache_creation_input_tokens(Some(15));
+    let event = session
+        .record_subagent_usage(child_delta)
+        .expect("subagent rollup records");
+
+    let RuntimeJournalPayload::SessionUsageUpdated { usage } = event.payload else {
+        panic!("expected usage update");
+    };
+    assert_eq!(usage.total.cached_input_tokens, Some(30));
+    assert_eq!(usage.total.cache_creation_input_tokens, Some(15));
+    assert_eq!(usage.total.reasoning_output_tokens, Some(4));
+    assert_eq!(usage.subagent_total, Some(child_delta));
 }

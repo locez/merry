@@ -90,6 +90,12 @@ pub struct WebAgentUsage {
     /// Cached prompt token count, if reported.
     #[serde(serialize_with = "serialize_optional_u64_as_string")]
     pub cached_input_tokens: Option<u64>,
+    /// Cache-creation prompt token count, if reported.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_u64_as_string"
+    )]
+    pub cache_creation_input_tokens: Option<u64>,
     /// Output token count.
     #[serde(serialize_with = "serialize_u64_as_string")]
     pub output_tokens: u64,
@@ -106,6 +112,7 @@ impl From<ModelUsage> for WebAgentUsage {
         Self {
             input_tokens: usage.input_tokens,
             cached_input_tokens: usage.cached_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
             output_tokens: usage.output_tokens,
             reasoning_output_tokens: usage.reasoning_output_tokens,
             total_tokens: usage.total_tokens,
@@ -706,10 +713,25 @@ mod tests {
         assert_eq!(wire["active_agents"], 1);
         assert_eq!(wire["agents"][0]["elapsed_ms"], "9007199254740993");
         assert_eq!(wire["agents"][0]["usage"]["total_tokens"], "1500");
+        assert!(
+            wire["agents"][0]["usage"]
+                .get("cache_creation_input_tokens")
+                .is_none()
+        );
         assert_eq!(
             wire["agents"][0]["children"][0]["parent_agent_id"],
             "agent-1"
         );
         assert_eq!(wire["agents"][0]["children"][0]["depth"], 2);
+
+        let with_cache_write = serde_json::to_value(WebAgentUsage::from(
+            ModelUsage::with_details(1_200, Some(400), 300, None, 1_500)
+                .with_cache_creation_input_tokens(Some(9_007_199_254_740_993)),
+        ))
+        .expect("usage serializes");
+        assert_eq!(
+            with_cache_write["cache_creation_input_tokens"],
+            "9007199254740993"
+        );
     }
 }

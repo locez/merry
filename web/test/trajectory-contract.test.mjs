@@ -320,6 +320,7 @@ test("decodes multi-level WebAgentTree with lossless WireInteger usage and nulla
   assert.equal(tree.agents.length, 2);
   assert.equal(tree.agents[0].elapsed_ms, 1820n);
   assert.equal(tree.agents[0].usage?.total_tokens, 5090n);
+  assert.equal(tree.agents[0].usage?.cache_creation_input_tokens, null);
   assert.equal(tree.agents[0].children[0].agent_id, "agent-1.1");
   assert.equal(tree.agents[0].children[0].elapsed_ms, 9007199254740995n);
   assert.equal(tree.agents[0].children[0].usage?.cached_input_tokens, null);
@@ -327,6 +328,28 @@ test("decodes multi-level WebAgentTree with lossless WireInteger usage and nulla
     code: "subagent_timeout",
     message: "exceeded turn timeout",
   });
+
+  const withCacheWrite = decodeAgentTree({
+    session_id: "sess-cache-write",
+    total_agents: 1,
+    active_agents: 0,
+    agents: [
+      makeWireAgentNode({
+        usage: {
+          input_tokens: "4200",
+          cached_input_tokens: "1600",
+          cache_creation_input_tokens: "9007199254740997",
+          output_tokens: "890",
+          reasoning_output_tokens: null,
+          total_tokens: "5090",
+        },
+      }),
+    ],
+  });
+  assert.equal(
+    withCacheWrite.agents[0].usage?.cache_creation_input_tokens,
+    9007199254740997n,
+  );
 });
 
 test("rejects malformed WebAgentTree payloads strictly", () => {
@@ -378,6 +401,15 @@ test("rejects malformed WebAgentTree payloads strictly", () => {
       agents: [makeWireAgentNode({ usage: { input_tokens: 10, cached_input_tokens: null, output_tokens: "1", reasoning_output_tokens: null, total_tokens: "11" } })],
     }),
     /usage\.input_tokens must be a non-negative integer string/,
+  );
+  assert.throws(
+    () => decodeAgentTree({
+      session_id: "s",
+      total_agents: 1,
+      active_agents: 0,
+      agents: [makeWireAgentNode({ usage: { input_tokens: "10", cached_input_tokens: null, cache_creation_input_tokens: 5, output_tokens: "1", reasoning_output_tokens: null, total_tokens: "11" } })],
+    }),
+    /usage\.cache_creation_input_tokens must be a non-negative integer string/,
   );
   assert.throws(
     () => decodeAgentTree({

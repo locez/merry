@@ -152,3 +152,70 @@ fn compaction_lifecycle_events_round_trip_as_low_noise_public_events() {
         })
     );
 }
+
+#[test]
+fn checked_add_accumulates_mixed_optional_and_cache_creation() {
+    let cold_turn = ModelUsage::with_details(1_500, None, 200, None, 1_700)
+        .with_cache_creation_input_tokens(Some(1_200));
+    let warm_turn = ModelUsage::with_details(1_500, Some(1_200), 300, Some(100), 1_800);
+    let mixed_turn = ModelUsage::with_details(1_600, Some(1_200), 250, Some(50), 1_850)
+        .with_cache_creation_input_tokens(Some(300));
+
+    let after_two = cold_turn
+        .checked_add(warm_turn)
+        .expect("mixed optional usage should accumulate");
+    assert_eq!(after_two.input_tokens(), 3_000);
+    assert_eq!(after_two.cached_input_tokens(), Some(1_200));
+    assert_eq!(after_two.cache_creation_input_tokens(), Some(1_200));
+    assert_eq!(after_two.reasoning_output_tokens(), Some(100));
+    assert_eq!(after_two.total_tokens(), 3_500);
+
+    let after_three = after_two
+        .checked_add(mixed_turn)
+        .expect("third turn should accumulate");
+    assert_eq!(after_three.cached_input_tokens(), Some(2_400));
+    assert_eq!(after_three.cache_creation_input_tokens(), Some(1_500));
+    assert_eq!(after_three.reasoning_output_tokens(), Some(150));
+
+    let zero_plus_cold = ModelUsage::new(0, 0)
+        .checked_add(cold_turn)
+        .expect("zero base preserves optional counts");
+    assert_eq!(zero_plus_cold, cold_turn);
+
+    let none_plus_none = ModelUsage::new(10, 5)
+        .checked_add(ModelUsage::new(20, 10))
+        .expect("none plus none stays none");
+    assert_eq!(none_plus_none.cached_input_tokens(), None);
+    assert_eq!(none_plus_none.cache_creation_input_tokens(), None);
+    assert_eq!(none_plus_none.reasoning_output_tokens(), None);
+
+    assert_json_round_trip(&cold_turn);
+    assert_eq!(
+        serde_json::to_value(cold_turn).expect("usage serializes")["cache_creation_input_tokens"],
+        json!(1_200)
+    );
+    let legacy: ModelUsage = serde_json::from_value(json!({
+        "input_tokens": 100,
+        "cached_input_tokens": null,
+        "output_tokens": 20,
+        "reasoning_output_tokens": null,
+        "total_tokens": 120
+    }))
+    .expect("legacy usage without cache_creation_input_tokens deserializes");
+    assert_eq!(legacy.cache_creation_input_tokens(), None);
+}
+
+#[test]
+fn checked_add_overflow_returns_none() {
+    let cached_max = ModelUsage::with_details(1, Some(u64::MAX), 1, None, 2);
+    let cached_one = ModelUsage::with_details(1, Some(1), 1, None, 2);
+    assert_eq!(cached_max.checked_add(cached_one), None);
+
+    let creation_max = ModelUsage::new(1, 1).with_cache_creation_input_tokens(Some(u64::MAX));
+    let creation_one = ModelUsage::new(1, 1).with_cache_creation_input_tokens(Some(1));
+    assert_eq!(creation_max.checked_add(creation_one), None);
+
+    let reasoning_max = ModelUsage::with_details(1, None, 1, Some(u64::MAX), 2);
+    let reasoning_one = ModelUsage::with_details(1, None, 1, Some(1), 2);
+    assert_eq!(reasoning_max.checked_add(reasoning_one), None);
+}

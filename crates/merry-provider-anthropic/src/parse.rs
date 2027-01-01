@@ -361,6 +361,9 @@ impl UsageAccumulator {
             self.output_tokens,
             None,
             total_tokens,
+        )
+        .with_cache_creation_input_tokens(
+            (self.cache_creation_input_tokens > 0).then_some(self.cache_creation_input_tokens),
         ))
     }
 }
@@ -474,8 +477,40 @@ mod tests {
             _ => panic!("completion expected"),
         };
         assert_eq!(completed.finish_reason(), FinishReason::ToolCalls);
-        assert_eq!(completed.usage().expect("usage").input_tokens, 13);
-        assert_eq!(completed.usage().expect("usage").total_tokens, 18);
+        let usage = completed.usage().expect("usage");
+        assert_eq!(usage.input_tokens, 13);
+        assert_eq!(usage.cached_input_tokens(), Some(3));
+        assert_eq!(usage.cache_creation_input_tokens(), None);
+        assert_eq!(usage.total_tokens, 18);
+    }
+
+    #[test]
+    fn anthropic_parse_preserves_cache_creation_tokens() {
+        let lines = [
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_creation_input_tokens":800,"cache_read_input_tokens":200,"output_tokens":0}}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Ok"}}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":50}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ];
+        let mut parser = AnthropicStreamParser::new();
+        let mut events = Vec::new();
+        for line in lines {
+            events.extend(parser.parse_sse_line(line).expect("line should parse"));
+        }
+        parser.finish().expect("stream should complete");
+        let completed = events
+            .iter()
+            .find_map(|event| match event {
+                ModelEvent::Completed { response } => Some(response),
+                _ => None,
+            })
+            .expect("completion expected");
+        let usage = completed.usage().expect("usage");
+        assert_eq!(usage.input_tokens, 1100);
+        assert_eq!(usage.cached_input_tokens(), Some(200));
+        assert_eq!(usage.cache_creation_input_tokens(), Some(800));
+        assert_eq!(usage.output_tokens, 50);
+        assert_eq!(usage.total_tokens, 1150);
     }
 
     #[test]

@@ -87,6 +87,7 @@ export const WEB_AGENT_STATUS_VALUES = [
 export type WebAgentStatus = (typeof WEB_AGENT_STATUS_VALUES)[number];
 
 export const WEB_AGENT_USAGE_FIELDS = [
+  "cache_creation_input_tokens",
   "cached_input_tokens",
   "input_tokens",
   "output_tokens",
@@ -140,6 +141,7 @@ export interface Capabilities {
 export interface WebAgentUsage {
   readonly input_tokens: WireInteger;
   readonly cached_input_tokens: WireInteger | null;
+  readonly cache_creation_input_tokens: WireInteger | null;
   readonly output_tokens: WireInteger;
   readonly reasoning_output_tokens: WireInteger | null;
   readonly total_tokens: WireInteger;
@@ -330,6 +332,10 @@ function decodeAgentUsage(value: unknown, field: string): WebAgentUsage {
   return {
     input_tokens: readU64(object.input_tokens, `${field}.input_tokens`),
     cached_input_tokens: readNullableU64(object.cached_input_tokens, `${field}.cached_input_tokens`),
+    cache_creation_input_tokens: readNullableU64(
+      object.cache_creation_input_tokens,
+      `${field}.cache_creation_input_tokens`,
+    ),
     output_tokens: readU64(object.output_tokens, `${field}.output_tokens`),
     reasoning_output_tokens: readNullableU64(
       object.reasoning_output_tokens,
