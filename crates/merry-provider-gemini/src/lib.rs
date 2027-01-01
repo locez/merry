@@ -114,6 +114,7 @@ impl GeminiProviderConfig {
         };
         let capabilities = ModelCapabilities::new(true, true, true, true, None, None)
             .expect("static valid")
+            .with_reasoning_input_replay(true)
             .with_structured_output(true)
             .with_json_object(true)
             .with_media(media);

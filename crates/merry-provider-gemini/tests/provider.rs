@@ -74,6 +74,7 @@ fn config_defaults_redaction_and_model_card() {
     assert_eq!(c.base_url(), "https://generativelanguage.googleapis.com");
     assert_eq!(c.model().map(ModelName::as_str), Some("gemini-2.5-pro"));
     assert_eq!(c.thinking_budget(), Some(2048));
+    assert!(c.capabilities().replays_reasoning_input());
     let m = c.capabilities().media();
     let md = m.input_modalities;
     assert!(md.text && md.image && md.audio && md.video && md.pdf);
@@ -517,4 +518,210 @@ async fn gemini_labels_multi_image_user_messages_and_tool_results_without_text_i
         "Attached media for fc_multi: <image name=a.png>, <image name=b.png>"
     );
     assert_eq!(tool_user_parts[2]["functionResponse"]["id"], "fc_text");
+}
+
+async fn spawn_capture(sse: &'static str) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let sh = Arc::clone(&seen);
+    let app = Router::new().route(
+        "/v1beta/models/{action}",
+        post(move |b: Bytes| {
+            let sh = Arc::clone(&sh);
+            async move {
+                sh.lock().unwrap().push(serde_json::from_slice(&b).unwrap());
+                ([("content-type", "text/event-stream")], sse)
+            }
+        }),
+    );
+    (spawn(app).await, seen)
+}
+
+fn call_and_result(id: &str, name: &str, out: &str) -> (ModelToolCall, ModelToolResult) {
+    let cid = ModelToolCallId::new(id).unwrap();
+    let c = ModelToolCall::new(
+        cid.clone(),
+        ToolName::new(name).unwrap(),
+        ToolArguments::new(Map::new()),
+    );
+    let r = ModelToolResult::succeeded(cid, ModelToolResultContent::text(out).unwrap());
+    (c, r)
+}
+
+#[tokio::test]
+async fn gemini_replays_persisted_thought_signature_without_in_memory_cache_and_maps_gemini3_thinking_level()
+ {
+    let fc_sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_persist\",\"name\":\"lookup\",\"args\":{}},\"thoughtSignature\":\"sig_durable_1\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+    let ok_sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+    let (b1, _) = spawn_capture(fc_sse).await;
+    let ev1 = all_ev(&prov(&b1), u_req("gemini-3-pro", txt("find"))).await;
+    let Some(Ok(Ev::Completed { response })) = ev1.last() else {
+        panic!("turn 1 incomplete")
+    };
+    assert_eq!(
+        response.reasoning_replay(),
+        &[ReasoningReplayBlock::ToolCallSignature {
+            call_id: ModelToolCallId::new("fc_persist").unwrap(),
+            signature: "sig_durable_1".into(),
+        }]
+    );
+
+    // Fresh provider simulates cold restart (empty ThoughtSignatureCache).
+    let (b2, seen) = spawn_capture(ok_sse).await;
+    let cold = prov(&b2);
+    let (call, tr) = call_and_result("fc_persist", "lookup", "found");
+    let replay =
+        ModelReasoning::with_replay_blocks("", response.reasoning_replay().to_vec()).unwrap();
+    let req = ModelRequest::new_with_input_and_stable_prefix(
+        mn("gemini-3-pro"),
+        vec![
+            Item::Message(msg(Role::User, txt("find"))),
+            Item::Reasoning(replay),
+            Item::ToolCall(call),
+            Item::ToolResult(tr),
+        ],
+        vec![],
+        Default::default(),
+        0,
+    )
+    .unwrap();
+    let _ = all_ev(&cold, req).await;
+
+    let cases = [
+        (
+            "gemini-3-flash",
+            "minimal",
+            json!({ "includeThoughts": true, "thinkingLevel": "MINIMAL" }),
+        ),
+        (
+            "gemini-3-pro",
+            "low",
+            json!({ "includeThoughts": true, "thinkingLevel": "LOW" }),
+        ),
+        (
+            "gemini-3.1-pro-preview",
+            "medium",
+            json!({ "includeThoughts": true, "thinkingLevel": "MEDIUM" }),
+        ),
+        (
+            "models/gemini-3-pro",
+            "xhigh",
+            json!({ "includeThoughts": true, "thinkingLevel": "HIGH" }),
+        ),
+        (
+            "gemini-2.5-pro",
+            "medium",
+            json!({ "includeThoughts": true, "thinkingBudget": 8192 }),
+        ),
+    ];
+    for (model, effort, _) in &cases {
+        let g = GenerationConfig::default()
+            .with_reasoning_effort(Some(ReasoningEffort::new(effort).unwrap()));
+        let r = ModelRequest::new(mn(model), vec![msg(Role::User, txt("hi"))], vec![], g).unwrap();
+        let _ = all_ev(&cold, r).await;
+    }
+    let cfg = GeminiProviderConfig::new(KEY)
+        .unwrap()
+        .with_base_url(&b2)
+        .unwrap()
+        .with_thinking_budget(Some(2048));
+    let g = GenerationConfig::default()
+        .with_reasoning_effort(Some(ReasoningEffort::new("high").unwrap()));
+    let r = ModelRequest::new(
+        mn("gemini-3-pro"),
+        vec![msg(Role::User, txt("hi"))],
+        vec![],
+        g,
+    )
+    .unwrap();
+    let _ = all_ev(&GeminiProvider::new(cfg).unwrap(), r).await;
+
+    let cap = seen.lock().unwrap().clone();
+    assert_eq!(
+        cap[0]["contents"][1]["parts"][0]["thoughtSignature"],
+        "sig_durable_1"
+    );
+    for (i, (_, _, expected)) in cases.iter().enumerate() {
+        assert_eq!(&cap[i + 1]["generationConfig"]["thinkingConfig"], expected);
+    }
+    assert_eq!(
+        cap[6]["generationConfig"]["thinkingConfig"],
+        json!({ "includeThoughts": true, "thinkingBudget": 2048 })
+    );
+}
+
+#[tokio::test]
+async fn cross_provider_replay_ignores_foreign_reasoning_blocks() {
+    let ok_sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+    let (base, seen) = spawn_capture(ok_sse).await;
+    let (c_foreign, r_foreign) = call_and_result("fc_foreign", "read", "r1");
+    let (c_gem, r_gem) = call_and_result("fc_gem", "write", "r2");
+    let foreign_only = ModelReasoning::with_replay_blocks(
+        "foreign reasoning text",
+        vec![
+            ReasoningReplayBlock::SignedThinking {
+                text: "anth".into(),
+                signature: "sig_anth".into(),
+            },
+            ReasoningReplayBlock::RedactedThinking {
+                data: "redacted_payload".into(),
+            },
+            ReasoningReplayBlock::EncryptedReasoning {
+                id: Some("rs_1".into()),
+                summary: vec!["oai".into()],
+                encrypted_content: "enc_oai".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let mixed = ModelReasoning::with_replay_blocks(
+        "",
+        vec![
+            ReasoningReplayBlock::EncryptedReasoning {
+                id: None,
+                summary: vec![],
+                encrypted_content: "enc_oai_2".into(),
+            },
+            ReasoningReplayBlock::ToolCallSignature {
+                call_id: c_gem.id().clone(),
+                signature: "sig_gem_2".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let req = ModelRequest::new_with_input_and_stable_prefix(
+        mn("gemini-2.5-pro"),
+        vec![
+            Item::Message(msg(Role::User, txt("start"))),
+            Item::Reasoning(foreign_only),
+            Item::ToolCall(c_foreign),
+            Item::ToolResult(r_foreign),
+            Item::Reasoning(mixed),
+            Item::ToolCall(c_gem),
+            Item::ToolResult(r_gem),
+        ],
+        vec![],
+        Default::default(),
+        0,
+    )
+    .unwrap();
+    let evs = all_ev(&prov(&base), req).await;
+    assert!(matches!(
+        evs.last(),
+        Some(Ok(Ev::Completed { response })) if response.finish_reason() == FinishReason::Stop
+    ));
+
+    let body = seen.lock().unwrap()[0].clone();
+    let raw = body.to_string();
+    for leaked in [
+        "foreign reasoning text",
+        "sig_anth",
+        "redacted_payload",
+        "enc_oai",
+    ] {
+        assert!(!raw.contains(leaked), "leaked {leaked}");
+    }
+    let contents = body["contents"].as_array().unwrap();
+    assert_eq!(contents.len(), 5);
+    assert!(contents[1]["parts"][0].get("thoughtSignature").is_none());
+    assert_eq!(contents[3]["parts"][0]["thoughtSignature"], "sig_gem_2");
 }

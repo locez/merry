@@ -7,7 +7,7 @@ use merry_llm::{
     FinishDetail, FinishReason, ModelContentPart, ModelEvent, ModelInputItem as Item, ModelMedia,
     ModelMediaSource as Src, ModelMessageRole as Role, ModelOutput, ModelOutputProgress,
     ModelRequest, ModelResponse, ModelResponseFormat as Fmt, ModelToolCall, ModelToolCallId,
-    ModelToolResultContent, OutputProgressTracker, ProviderErrorKind as Kind,
+    ModelToolResultContent, OutputProgressTracker, ProviderErrorKind as Kind, ReasoningReplayBlock,
     StreamOutputKind as SK, ToolArguments, ToolChoice, Usage, provider_support as ps,
 };
 use serde::Serialize;
@@ -131,10 +131,18 @@ fn render_contents<'a>(
     sigs: &Mutex<ThoughtSignatureCache>,
     has_files: &mut bool,
 ) -> Result<Vec<Content<'a>>, Err> {
-    let (mut names, mut out) = (HashMap::new(), Vec::<Content<'a>>::new());
+    let (mut names, mut replay_sigs, mut out) =
+        (HashMap::new(), HashMap::new(), Vec::<Content<'a>>::new());
     for item in input {
         let (role, parts) = match item {
-            Item::Reasoning(_) => continue,
+            Item::Reasoning(r) => {
+                for b in r.replay_blocks() {
+                    if let ReasoningReplayBlock::ToolCallSignature { call_id, signature } = b {
+                        replay_sigs.insert(call_id.as_str(), signature.as_str());
+                    }
+                }
+                continue;
+            }
             Item::Message(m) => {
                 let role = if matches!(m.role(), Role::Assistant) {
                     "model"
@@ -165,7 +173,9 @@ fn render_contents<'a>(
                 names.insert(id, name);
                 let args = c.arguments().as_object();
                 let mut p = json!({ "functionCall": { "id": id, "name": name, "args": args } });
-                if let Some(sig) = sigs.lock().ok().and_then(|s| s.get(id)) {
+                if let Some(sig) = replay_sigs.get(id) {
+                    p["thoughtSignature"] = (*sig).into();
+                } else if let Some(sig) = sigs.lock().ok().and_then(|s| s.get(id)) {
                     p["thoughtSignature"] = sig.into();
                 }
                 ("model", vec![Part::Raw(p)])
@@ -282,25 +292,39 @@ fn render_gen_cfg(cfg: &GeminiProviderConfig, req: &ModelRequest) -> Result<Opti
             m.insert("responseModalities".into(), json!(mods));
         }
     }
-    let budget = cfg.thinking_budget().or_else(|| {
+    let budget_tc = |b: u32| match b {
+        0 => json!({ "thinkingBudget": 0 }),
+        b => json!({ "includeThoughts": true, "thinkingBudget": b }),
+    };
+    let tc = cfg.thinking_budget().map(budget_tc).or_else(|| {
         let eff = req.generation().reasoning_effort()?.as_str().trim();
-        match eff.to_ascii_lowercase().as_str() {
-            "none" | "off" => Some(0),
-            "minimal" | "low" => Some(1_024),
-            "medium" => Some(8_192),
-            "high" | "max" | "xhigh" => Some(24_576),
-            s => s.parse().ok(),
+        let lvl = |l: &str| json!({ "includeThoughts": true, "thinkingLevel": l });
+        match (
+            is_gemini_3(req.model().as_str()),
+            eff.to_ascii_lowercase().as_str(),
+        ) {
+            (true, "minimal") => Some(lvl("MINIMAL")),
+            (true, "low") => Some(lvl("LOW")),
+            (true, "medium") => Some(lvl("MEDIUM")),
+            (true, "high" | "max" | "xhigh" | "ultra") => Some(lvl("HIGH")),
+            (_, "none" | "off") => Some(budget_tc(0)),
+            (_, "minimal" | "low") => Some(budget_tc(1_024)),
+            (_, "medium") => Some(budget_tc(8_192)),
+            (_, "high" | "max" | "xhigh" | "ultra") => Some(budget_tc(24_576)),
+            (_, s) => s.parse().ok().map(budget_tc),
         }
     });
-    if let Some(b) = budget {
-        let tc = if b > 0 {
-            json!({ "includeThoughts": true, "thinkingBudget": b })
-        } else {
-            json!({ "thinkingBudget": 0 })
-        };
+    if let Some(tc) = tc {
         m.insert("thinkingConfig".into(), tc);
     }
     Ok((!m.is_empty()).then_some(Value::Object(m)))
+}
+
+fn is_gemini_3(model: &str) -> bool {
+    let id = model.strip_prefix("models/").unwrap_or(model).as_bytes();
+    id.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"gemini-3"))
+        && id.get(8).is_none_or(|b| matches!(b, b'-' | b'.'))
 }
 
 fn clean_node(node: &mut Value, defs: &Map<String, Value>, depth: usize) {
@@ -390,6 +414,7 @@ pub(crate) struct GeminiStreamOutcome {
     text: String,
     media: Vec<ModelMedia>,
     calls: Vec<ModelToolCall>,
+    replay_blocks: Vec<ReasoningReplayBlock>,
     finish: Option<(FinishReason, Option<FinishDetail>)>,
     usage: Option<Usage>,
 }
@@ -406,7 +431,9 @@ impl GeminiStreamOutcome {
         }
         out.extend(self.media.drain(..).map(ModelOutput::media));
         out.extend(self.calls.drain(..).map(ModelOutput::tool_call));
-        Ok(ModelResponse::new(out, reason, self.usage).with_finish_detail(detail))
+        Ok(ModelResponse::new(out, reason, self.usage)
+            .with_finish_detail(detail)
+            .with_reasoning_replay(std::mem::take(&mut self.replay_blocks)))
     }
 }
 
@@ -503,10 +530,18 @@ impl GeminiStreamParser {
                 ToolArguments::try_from(val).map_err(|e| Err::InvalidToolCall(e.to_string()))?;
             self.progress.observe(SK::Content, name.as_str(), at);
             self.progress.observe(SK::Content, &args_s, at);
-            if let Some(sig) = part["thoughtSignature"].as_str().filter(|s| !s.is_empty())
-                && let Ok(mut c) = self.sigs.lock()
+            if let Some(sig) = part["thoughtSignature"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
             {
-                c.insert(cid, sig.into());
+                if let Ok(mut c) = self.sigs.lock() {
+                    c.insert(cid, sig.into());
+                }
+                out.replay_blocks
+                    .push(ReasoningReplayBlock::ToolCallSignature {
+                        call_id: id.clone(),
+                        signature: sig.into(),
+                    });
             }
             let call = ModelToolCall::new(id, name, args);
             out.calls.push(call.clone());
