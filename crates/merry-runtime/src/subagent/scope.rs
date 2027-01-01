@@ -329,9 +329,13 @@ impl ChildWorkspaceScope {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| ".".to_owned());
         let cwd_boundary_rule = if self.working_dir.is_some() {
-            "\n- Run commands inside `working_dir`; do not `cd` out to the parent workspace root to edit or test."
+            let prefix = working_dir.trim_end_matches('/');
+            format!(
+                "\n- Relative tool `path`s (`read_file`, `apply_patch`) and `run_process` `cwd` are already resolved relative to `working_dir`: pass e.g. `src/lib.rs`, `cwd: \".\"` or omit `cwd`; do not repeat the `{prefix}/` prefix.\n\
+- Run commands inside `working_dir`; do not `cd` out to the parent workspace root to edit or test."
+            )
         } else {
-            ""
+            String::new()
         };
         let write_rule = if self.writable {
             if self.working_dir.is_some() {

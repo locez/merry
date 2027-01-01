@@ -424,3 +424,65 @@ fn closing_the_runtime_publishes_one_terminal_trajectory_event() {
     assert!(receiver.try_recv().is_err());
     assert!(observability.snapshot().is_closed());
 }
+
+fn retry_attempt(attempt: usize, max_attempts: usize) -> RuntimeJournalPayload {
+    RuntimeJournalPayload::ModelRetryAttemptStarted {
+        attempt,
+        max_attempts,
+    }
+}
+
+#[test]
+fn normal_turn_attempt_one_emits_no_model_retry_record() {
+    use RuntimeJournalPayload as P;
+    let sid = SessionId::new("no-retry").expect("sid");
+    let obs = RuntimeObservability::new(sid.clone(), Vec::new());
+    let out = P::AssistantOutputRecorded { text: "ok".into() };
+    let evs = [P::StepStarted, retry_attempt(1, 3), out, P::StepCompleted];
+    for (i, p) in evs.into_iter().enumerate() {
+        obs.observe_journal_event(&RuntimeJournalEvent::new(sid.clone(), i as u64 + 1, p));
+    }
+    let snap = obs.snapshot();
+    assert!(snap.records().len() == 1 && snap.records()[0].label() != "Model retry");
+}
+
+#[test]
+fn model_retry_lifecycle_transitions_without_stuck_running_records() {
+    use {RuntimeJournalPayload as P, TrajectoryRecordStatus as S};
+    let sid = SessionId::new("retry-lifecycle").expect("sid");
+    let obs = RuntimeObservability::new(sid.clone(), Vec::new());
+    let emit = |s, p| obs.observe_journal_event(&RuntimeJournalEvent::new(sid.clone(), s, p));
+    let diag = || merry_core::ErrorInfo::new("err", "boom").expect("diag");
+    let sched = |m, k: &str| P::ModelRetryScheduled {
+        attempt: 1,
+        next_attempt: 2,
+        max_attempts: m,
+        delay_ms: 50,
+        error_kind: k.into(),
+    };
+    let ex = P::ModelRetryExhausted {
+        attempts_run: 2,
+        max_attempts: 2,
+        error_kind: "rate_limited".into(),
+    };
+    emit(1, sched(3, "unavailable"));
+    assert_eq!(obs.snapshot().records()[0].status(), S::Running);
+    emit(2, retry_attempt(2, 3));
+    assert!(obs.snapshot().records()[0].summary() == Some("Retrying model request (2/3)"));
+    emit(3, P::AssistantOutputRecorded { text: "ok".into() });
+    emit(4, sched(2, "rate_limited"));
+    emit(5, ex);
+    emit(6, sched(0, "quota_exceeded"));
+    emit(7, P::Failed { diagnostic: diag() });
+    emit(8, sched(3, "unavailable"));
+    emit(9, P::Cancelled { diagnostic: diag() });
+    let (mut got, mut has_diag) = (Vec::new(), false);
+    for r in obs.snapshot().records() {
+        assert_ne!(r.status(), S::Running);
+        if r.label() == "Model retry" {
+            got.push(r.status());
+            has_diag |= r.diagnostic().is_some();
+        }
+    }
+    assert!(has_diag && got == [S::Completed, S::Failed, S::Failed, S::Cancelled]);
+}

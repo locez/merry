@@ -3,8 +3,8 @@
 use crate::trajectory::{
     RuntimeObservability,
     records::{
-        compaction_record, lifecycle_failure_record, lifecycle_record, merge_tool_result, record,
-        tool_call_record, truncate_summary,
+        compaction_record, lifecycle_failure_record, merge_tool_result, record, tool_call_record,
+        truncate_summary,
     },
 };
 use merry_core::{
@@ -31,11 +31,13 @@ impl RuntimeObservability {
         assistant_text: Option<&str>,
         tool_output: Option<&ToolOutputPreview>,
     ) {
+        use {RuntimeJournalPayload as P, TrajectoryRecordStatus as S};
         if matches!(&event.payload, RuntimeJournalPayload::StepStarted) {
             self.publish_pending_inputs(event.sequence);
         }
         match &event.payload {
             RuntimeJournalPayload::AssistantOutputRecorded { text } => {
+                self.update_retry(S::Completed, None, event.sequence);
                 let identity = format!("assistant-{}", event.sequence);
                 let Some(mut record) = record(
                     "assistant",
@@ -55,12 +57,14 @@ impl RuntimeObservability {
             }
             RuntimeJournalPayload::ToolCallPending { call }
             | RuntimeJournalPayload::BridgeToolCallRequested { call } => {
+                self.update_retry(S::Completed, None, event.sequence);
                 self.publish(
                     tool_call_record(call, event.sequence, 0, TrajectoryRecordStatus::Pending),
                     event.sequence,
                 );
             }
             RuntimeJournalPayload::ToolCallBatchPending { batch } => {
+                self.update_retry(S::Completed, None, event.sequence);
                 for (index, call) in batch.calls().iter().enumerate() {
                     self.publish(
                         tool_call_record(
@@ -89,6 +93,7 @@ impl RuntimeObservability {
                 checkpoint_id,
                 covered_history_item_count,
             } => {
+                self.update_retry(S::Completed, None, event.sequence);
                 let Some(mut record) = self.active_compaction_record() else {
                     return;
                 };
@@ -99,6 +104,7 @@ impl RuntimeObservability {
                 self.publish(Some(record), event.sequence);
             }
             RuntimeJournalPayload::Cancelled { diagnostic } => {
+                self.update_retry(S::Cancelled, None, event.sequence);
                 self.publish(
                     lifecycle_failure_record(
                         "cancelled",
@@ -111,6 +117,11 @@ impl RuntimeObservability {
                 );
             }
             RuntimeJournalPayload::Failed { diagnostic } => {
+                let retry = self.lock_state().active_retry.take();
+                if let Some(mut rec) = retry {
+                    rec.fail(diagnostic.clone(), event.sequence);
+                    self.publish(Some(rec), event.sequence);
+                }
                 if diagnostic.code().starts_with("auto_compaction") {
                     self.publish_active_compaction_failure(diagnostic, event.sequence);
                 }
@@ -125,16 +136,37 @@ impl RuntimeObservability {
                     event.sequence,
                 );
             }
-            RuntimeJournalPayload::ModelRetryAttemptStarted { attempt, .. } => self.publish(
-                lifecycle_record(
-                    &format!("retry-{attempt}"),
-                    "Model retry",
-                    TrajectoryRecordStatus::Running,
-                    event.sequence,
-                ),
-                event.sequence,
-            ),
-            RuntimeJournalPayload::StepStarted | RuntimeJournalPayload::StepCompleted => {}
+            P::ModelRetryAttemptStarted {
+                attempt,
+                max_attempts,
+            } if *attempt > 1 => {
+                let tag = retry_tag(*attempt, *max_attempts);
+                let s = format!("Retrying model request ({tag})");
+                self.update_retry(S::Running, Some(s), event.sequence);
+            }
+            P::ModelRetryScheduled {
+                next_attempt,
+                max_attempts,
+                delay_ms,
+                error_kind,
+                ..
+            } => {
+                let tag = retry_tag(*next_attempt, *max_attempts);
+                let s = format!("Retry {tag} ({error_kind}, {delay_ms}ms)");
+                self.update_retry(S::Running, Some(s), event.sequence);
+            }
+            P::ModelRetryExhausted {
+                attempts_run,
+                max_attempts,
+                error_kind,
+            } => {
+                let tag = retry_tag(*attempts_run, *max_attempts);
+                let s = format!("Model retry exhausted ({tag}, {error_kind})");
+                self.update_retry(S::Failed, Some(s), event.sequence);
+            }
+            P::FinalOutputRecorded { .. } | P::AssistantMediaProduced { .. } | P::StepCompleted => {
+                self.update_retry(S::Completed, None, event.sequence)
+            }
             _ => {}
         }
     }
@@ -195,5 +227,12 @@ impl RuntimeObservability {
         record.set_summary(Some("Context checkpoint failed".to_owned()));
         record.fail(diagnostic.clone(), sequence);
         self.publish(Some(record), sequence);
+    }
+}
+
+fn retry_tag(attempt: usize, max_attempts: usize) -> String {
+    match max_attempts {
+        0 => format!("quota wait #{attempt}"),
+        max => format!("{attempt}/{max}"),
     }
 }

@@ -32,6 +32,7 @@ struct ProjectionState {
     next_turn_id: u64,
     active_turn_id: Option<TrajectoryTurnId>,
     active_parent_id: Option<TrajectoryRecordId>,
+    active_retry: Option<TrajectoryRecord>,
 }
 
 impl RuntimeObservability {
@@ -46,6 +47,7 @@ impl RuntimeObservability {
                 next_turn_id: 1,
                 active_turn_id: None,
                 active_parent_id: None,
+                active_retry: None,
             }),
             updates,
         })
@@ -114,6 +116,26 @@ impl RuntimeObservability {
                     && record.status() == TrajectoryRecordStatus::Running
             })
             .cloned()
+    }
+
+    fn update_retry(&self, status: TrajectoryRecordStatus, summary: Option<String>, seq: u64) {
+        let mut state = self.lock_state();
+        let rec = state.active_retry.take().or_else(|| {
+            summary.as_ref()?;
+            records::lifecycle_record("retry", "Model retry", status, seq)
+        });
+        if let Some(mut rec) = rec {
+            if let Some(s) = summary {
+                rec.set_summary(Some(s));
+            }
+            if status == TrajectoryRecordStatus::Running {
+                state.active_retry = Some(rec.clone());
+            } else {
+                rec.finish(status, seq);
+            }
+            drop(state);
+            self.publish(Some(rec), seq);
+        }
     }
 
     fn publish_session_closed(&self) {
