@@ -18,7 +18,7 @@ use crate::{
             ToolCallPromptProjection, ToolResultPromptProjection, TranscriptItem, TranscriptItemId,
         },
     },
-    token_estimate::{BYTES_PER_TOKEN, ReasoningTokenAccounting, estimate_text_tokens},
+    token_estimate::{BYTES_PER_TOKEN, ReasoningTokenAccounting, estimate_reasoning_tokens},
 };
 use merry_core::ToolCallId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -387,15 +387,17 @@ fn projected_reasoning_tokens_for_turn(turn: &ModelTurn<'_>) -> Result<u64, Runt
     let items = turn.items();
     let mut total = 0_u64;
     for (index, item) in items.iter().enumerate() {
-        let TranscriptItem::AssistantReasoning { text, .. } = item else {
-            continue;
-        };
-        if items[index + 1..]
-            .iter()
-            .any(|other| other.is_visible_assistant_output())
+        if let TranscriptItem::AssistantReasoning {
+            text,
+            replay_blocks,
+            ..
+        } = item
+            && items[index + 1..]
+                .iter()
+                .any(|other| other.is_visible_assistant_output())
         {
             total = total
-                .checked_add(estimate_text_tokens(text))
+                .checked_add(estimate_reasoning_tokens(text, replay_blocks))
                 .ok_or_else(|| RuntimeError::from(CompactionError::BudgetOverflow))?;
         }
     }

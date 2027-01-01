@@ -42,6 +42,7 @@ pub(crate) enum PersistedTranscriptItem {
         id: u64,
         model_turn_id: ModelTurnId,
         text: String,
+        replay_blocks: Vec<merry_llm::ReasoningReplayBlock>,
     },
     ToolCall {
         id: u64,
@@ -117,10 +118,12 @@ impl From<&TranscriptItem> for PersistedTranscriptItem {
                 id,
                 model_turn_id,
                 text,
+                replay_blocks,
             } => Self::AssistantReasoning {
                 id: id.as_u64(),
                 model_turn_id: *model_turn_id,
                 text: text.to_string(),
+                replay_blocks: replay_blocks.clone(),
             },
             TranscriptItem::ToolCall {
                 id,
@@ -188,10 +191,12 @@ impl TryFrom<PersistedTranscriptItem> for TranscriptItem {
                 id,
                 model_turn_id,
                 text,
+                replay_blocks,
             } => Self::AssistantReasoning {
                 id: TranscriptItemId::new(id),
                 model_turn_id,
                 text: text.into(),
+                replay_blocks,
             },
             PersistedTranscriptItem::ToolCall {
                 id,

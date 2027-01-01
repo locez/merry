@@ -392,15 +392,48 @@ fn session_records_user_tool_result_assistant_and_second_user_in_transcript_orde
     );
 }
 
-#[test]
-fn provider_transcript_projection_skips_blank_assistant_items_and_compiles() {
-    use crate::session::TranscriptItemSnapshot;
+fn compile_provider_request(session: &SessionState) -> merry_llm::ModelRequest {
     use crate::step::{
         DynamicContextSlots, StablePrefixParts, StepInput, StepModelRequestParts,
         compile_step_model_request,
     };
     use crate::{ContextCompiler, PromptProfile};
     use merry_llm::{GenerationConfig, ModelName};
+
+    let snapshot = session.provider_transcript_snapshot();
+    let context = ContextCompiler::new()
+        .compile(&session.context_snapshot())
+        .expect("context compiles");
+    let model = ModelName::new("test/model").expect("valid model name");
+    let input = StepInput::user_text("next question").expect("valid step input");
+    compile_step_model_request(StepModelRequestParts {
+        input: &input,
+        model: &model,
+        stable_prefix: StablePrefixParts {
+            prompt_profile: &PromptProfile::default(),
+            progress_commentary: false,
+            skill_catalog: None,
+            global_instructions: None,
+            project_rules: None,
+        },
+        dynamic_slots: DynamicContextSlots {
+            memory_context: None,
+            task_anchor: None,
+            plan_control: None,
+            context: &context,
+        },
+        transcript: &snapshot,
+        tool_specs: Vec::new(),
+        generation_config: GenerationConfig::default(),
+        response_format: None,
+        resolved_media: None,
+    })
+    .expect("request compilation succeeds")
+}
+
+#[test]
+fn provider_transcript_projection_skips_blank_assistant_items_and_compiles() {
+    use crate::session::TranscriptItemSnapshot;
 
     let mut session = SessionState::new(session_id());
 
@@ -417,6 +450,7 @@ fn provider_transcript_projection_skips_blank_assistant_items_and_compiles() {
             Vec::new(),
             vec![call.clone()],
             Some("turn 1 thought".to_owned()),
+            Vec::new(),
         )
         .expect("turn 1 tool call response");
     session
@@ -457,44 +491,108 @@ fn provider_transcript_projection_skips_blank_assistant_items_and_compiles() {
     let snapshot = session.provider_transcript_snapshot();
     assert!(snapshot.iter().all(|item| match item {
         TranscriptItemSnapshot::AssistantText { text, .. } => !text.trim().is_empty(),
-        TranscriptItemSnapshot::AssistantReasoning { text } => text == "turn 1 thought",
+        TranscriptItemSnapshot::AssistantReasoning { text, .. } => text == "turn 1 thought",
         _ => true,
     }));
     assert!(snapshot.iter().any(|item| matches!(
         item,
-        TranscriptItemSnapshot::AssistantReasoning { text } if text == "turn 1 thought"
+        TranscriptItemSnapshot::AssistantReasoning { text, .. } if text == "turn 1 thought"
     )));
     assert!(snapshot.iter().any(|item| matches!(
         item,
         TranscriptItemSnapshot::AssistantText { text, .. } if text == "final answer"
     )));
 
-    let context = ContextCompiler::new()
-        .compile(&session.context_snapshot())
-        .expect("context compiles");
-    let model = ModelName::new("test/model").expect("valid model name");
-    let input = StepInput::user_text("next question").expect("valid step input");
-    compile_step_model_request(StepModelRequestParts {
-        input: &input,
-        model: &model,
-        stable_prefix: StablePrefixParts {
-            prompt_profile: &PromptProfile::default(),
-            progress_commentary: false,
-            skill_catalog: None,
-            global_instructions: None,
-            project_rules: None,
+    let _ = compile_provider_request(&session);
+}
+
+#[test]
+fn provider_transcript_projection_preserves_replay_only_reasoning_and_token_estimates() {
+    use crate::token_estimate::{
+        ReasoningTokenAccounting, estimate_model_input_tokens, estimate_reasoning_tokens,
+        estimate_text_tokens,
+    };
+    use merry_llm::{ModelInputItem, ModelToolCallId, ReasoningReplayBlock};
+
+    let mut session = SessionState::new(session_id());
+    let call = pending_tool_call("call-replay-only");
+    let blocks = vec![
+        ReasoningReplayBlock::SignedThinking {
+            text: "short note".to_owned(),
+            signature: "S".repeat(400),
         },
-        dynamic_slots: DynamicContextSlots {
-            memory_context: None,
-            task_anchor: None,
-            plan_control: None,
-            context: &context,
+        ReasoningReplayBlock::RedactedThinking {
+            data: "R".repeat(400),
         },
-        transcript: &snapshot,
-        tool_specs: Vec::new(),
-        generation_config: GenerationConfig::default(),
-        response_format: None,
-        resolved_media: None,
-    })
-    .expect("request compilation succeeds after skipping legacy blank assistant items");
+        ReasoningReplayBlock::EncryptedReasoning {
+            id: Some("rs_1".to_owned()),
+            summary: vec!["brief sum".to_owned()],
+            encrypted_content: "E".repeat(400),
+        },
+        ReasoningReplayBlock::ToolCallSignature {
+            call_id: ModelToolCallId::new(call.id().as_str()).expect("valid call id"),
+            signature: "G".repeat(400),
+        },
+    ];
+
+    let turn1 = session.begin_model_turn().expect("turn 1 begins");
+    session
+        .record_user_message_body(turn1, "run tool")
+        .expect("turn 1 user");
+    session
+        .record_model_tool_call_response(
+            turn1,
+            None,
+            Vec::new(),
+            vec![call.clone()],
+            None,
+            blocks.clone(),
+        )
+        .expect("turn 1 replay-only tool call");
+    session
+        .submit_tool_result(
+            ToolCallResult::succeeded(call.id().clone()),
+            ToolOutput::text("done"),
+        )
+        .expect("turn 1 result");
+
+    let turn2 = session.begin_model_turn().expect("turn 2 begins");
+    session
+        .record_user_message_body(turn2, "follow up")
+        .expect("turn 2 user");
+    session
+        .record_assistant_text_output(turn2, "reply".to_owned(), Some("   ".to_owned()))
+        .expect("turn 2 blank reasoning");
+    session
+        .close_model_response(turn2, false)
+        .expect("turn 2 closes");
+
+    let request = compile_provider_request(&session);
+    let reasoning_items: Vec<_> = request
+        .input()
+        .iter()
+        .filter(|item| matches!(item, ModelInputItem::Reasoning(_)))
+        .cloned()
+        .collect();
+    assert_eq!(reasoning_items.len(), 1);
+    let ModelInputItem::Reasoning(reasoning) = &reasoning_items[0] else {
+        unreachable!();
+    };
+    assert_eq!(reasoning.text(), "");
+    assert_eq!(reasoning.replay_blocks(), blocks.as_slice());
+
+    let expected = estimate_text_tokens("short note") + estimate_text_tokens("brief sum");
+    assert_eq!(
+        estimate_model_input_tokens(&reasoning_items, ReasoningTokenAccounting::Include),
+        expected
+    );
+    assert_eq!(
+        estimate_model_input_tokens(&reasoning_items, ReasoningTokenAccounting::Exclude),
+        0
+    );
+    // Avoid double-counting when visible text mirrors SignedThinking.text.
+    assert_eq!(
+        estimate_reasoning_tokens("short note", &blocks[..1]),
+        estimate_text_tokens("short note")
+    );
 }

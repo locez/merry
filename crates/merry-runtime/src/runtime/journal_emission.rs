@@ -35,16 +35,21 @@ async fn stage_turn_media(
     }
 }
 
+pub(super) struct AssistantTextCommit {
+    pub(super) text: Option<String>,
+    pub(super) media: Vec<merry_llm::ModelMedia>,
+    pub(super) reasoning: Option<String>,
+    pub(super) replay_blocks: Vec<merry_llm::ReasoningReplayBlock>,
+}
+
 pub(super) async fn send_assistant_text_output_completed_events(
     inner: &RuntimeInner,
     sender: &mpsc::Sender<RuntimeJournalEventBatch>,
     token: &CancellationToken,
     turn_id: ModelTurnId,
-    text: Option<String>,
-    media: Vec<merry_llm::ModelMedia>,
-    reasoning: Option<String>,
+    commit: AssistantTextCommit,
 ) -> bool {
-    let staged_media = match stage_turn_media(inner, sender, token, turn_id, &media).await {
+    let staged_media = match stage_turn_media(inner, sender, token, turn_id, &commit.media).await {
         Ok(staged) => staged,
         Err(failed_sent) => return failed_sent,
     };
@@ -57,7 +62,13 @@ pub(super) async fn send_assistant_text_output_completed_events(
             return false;
         }
         session
-            .record_assistant_output(turn_id, text, staged_media, reasoning)
+            .record_assistant_output(
+                turn_id,
+                commit.text,
+                staged_media,
+                commit.reasoning,
+                commit.replay_blocks,
+            )
             .and_then(|mut events| {
                 session.close_model_response(turn_id, false)?;
                 events.push(session.record_step_completed());
@@ -84,6 +95,7 @@ pub(super) struct ToolCallResponseCommit {
     pub(super) media: Vec<merry_llm::ModelMedia>,
     pub(super) calls: Vec<PendingToolCall>,
     pub(super) reasoning: Option<String>,
+    pub(super) replay_blocks: Vec<merry_llm::ReasoningReplayBlock>,
 }
 
 pub(super) async fn send_model_tool_call_response_events(
@@ -113,6 +125,7 @@ pub(super) async fn send_model_tool_call_response_events(
             staged_media,
             response.calls,
             response.reasoning,
+            response.replay_blocks,
         )
     };
     match events {

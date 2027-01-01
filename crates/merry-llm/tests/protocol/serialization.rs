@@ -8,7 +8,7 @@ use merry_llm::{
     ModelMessageRole, ModelName, ModelOutput, ModelReasoning, ModelRequest, ModelResponse,
     ModelResponseFormat, ModelStructuredOutputFormat, ModelToolCall, ModelToolCallId,
     ModelToolContinuation, ModelToolResult, ModelToolResultContent, ParallelToolCalls,
-    ReasoningEffort, ToolArguments, Usage,
+    ReasoningEffort, ReasoningReplayBlock, ToolArguments, Usage,
 };
 use serde_json::json;
 
@@ -79,6 +79,7 @@ fn schema_generation_compiles_for_public_protocol_types() {
     assert_schema_compiles::<ModelMessageRole>();
     assert_schema_compiles::<ModelMessage>();
     assert_schema_compiles::<ModelReasoning>();
+    assert_schema_compiles::<ReasoningReplayBlock>();
     assert_schema_compiles::<GenerationConfig>();
     assert_schema_compiles::<ParallelToolCalls>();
     assert_schema_compiles::<ModelStructuredOutputFormat>();
@@ -298,4 +299,86 @@ fn usage_total_and_optional_subcounts_are_provider_neutral() {
     assert_eq!(detailed.cached_input_tokens(), Some(8));
     assert_eq!(detailed.reasoning_output_tokens(), Some(2));
     assert_eq!(detailed.total_tokens(), 16);
+}
+
+#[test]
+fn model_reasoning_replay_blocks_round_trip_and_validate() {
+    let blocks = vec![
+        ReasoningReplayBlock::SignedThinking {
+            text: "check plan".to_owned(),
+            signature: "sig-anthropic-1".to_owned(),
+        },
+        ReasoningReplayBlock::RedactedThinking {
+            data: "opaque-redacted-payload".to_owned(),
+        },
+        ReasoningReplayBlock::EncryptedReasoning {
+            id: Some("rs_123".to_owned()),
+            summary: vec!["summary line".to_owned()],
+            encrypted_content: "enc-openai-payload".to_owned(),
+        },
+        ReasoningReplayBlock::ToolCallSignature {
+            call_id: ModelToolCallId::new("call-gemini-1").expect("valid call id"),
+            signature: "sig-gemini-1".to_owned(),
+        },
+    ];
+
+    let replay_only =
+        ModelReasoning::with_replay_blocks("", blocks.clone()).expect("replay-only reasoning");
+    assert_eq!(replay_only.text(), "");
+    assert_eq!(replay_only.replay_blocks(), blocks.as_slice());
+    assert_json_round_trip(&replay_only);
+
+    let response = ModelResponse::new(vec![ModelOutput::text("ok")], FinishReason::Stop, None)
+        .with_reasoning_replay(blocks.clone());
+    assert_eq!(response.reasoning_replay(), blocks.as_slice());
+    assert_json_round_trip(&response);
+
+    assert!(ModelReasoning::with_replay_blocks("", Vec::new()).is_err());
+    assert!(ModelReasoning::with_replay_blocks("   ", Vec::new()).is_err());
+
+    for invalid in [
+        ReasoningReplayBlock::SignedThinking {
+            text: "t".to_owned(),
+            signature: "  ".to_owned(),
+        },
+        ReasoningReplayBlock::RedactedThinking {
+            data: String::new(),
+        },
+        ReasoningReplayBlock::EncryptedReasoning {
+            id: Some(" ".to_owned()),
+            summary: Vec::new(),
+            encrypted_content: "enc".to_owned(),
+        },
+        ReasoningReplayBlock::EncryptedReasoning {
+            id: None,
+            summary: Vec::new(),
+            encrypted_content: "  ".to_owned(),
+        },
+        ReasoningReplayBlock::ToolCallSignature {
+            call_id: ModelToolCallId::new("call-1").expect("valid call id"),
+            signature: String::new(),
+        },
+    ] {
+        assert!(invalid.validate().is_err());
+        assert!(ModelReasoning::with_replay_blocks("ok", vec![invalid.clone()]).is_err());
+        let raw = serde_json::to_value(&invalid).expect("serializes");
+        assert!(serde_json::from_value::<ReasoningReplayBlock>(raw).is_err());
+    }
+    assert!(
+        serde_json::from_value::<ReasoningReplayBlock>(json!({
+            "type": "redacted_thinking",
+            "data": "ok",
+            "extra": true
+        }))
+        .is_err()
+    );
+
+    let filtered = ModelResponse::new(vec![ModelOutput::text("ok")], FinishReason::Stop, None)
+        .with_reasoning_replay(vec![
+            ReasoningReplayBlock::RedactedThinking {
+                data: "  ".to_owned(),
+            },
+            blocks[1].clone(),
+        ]);
+    assert_eq!(filtered.reasoning_replay(), &[blocks[1].clone()]);
 }

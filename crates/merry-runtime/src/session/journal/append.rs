@@ -614,10 +614,12 @@ fn journal_item_from_transcript(
             id,
             model_turn_id,
             text,
+            replay_blocks,
         } => JournalItem::AssistantReasoning {
             id: id.as_u64(),
             model_turn_id: *model_turn_id,
             text: text.to_string(),
+            replay_blocks: replay_blocks.clone(),
         },
         TranscriptItem::ToolCall {
             id,

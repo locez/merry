@@ -1,6 +1,6 @@
 //! Provider-neutral model responses.
 
-use crate::{ModelMedia, ModelToolCall, Usage};
+use crate::{ModelMedia, ModelToolCall, ReasoningReplayBlock, Usage};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -93,6 +93,8 @@ pub struct ModelResponse {
     finish_detail: Option<FinishDetail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reasoning_replay: Vec<ReasoningReplayBlock>,
 }
 
 impl ModelResponse {
@@ -109,6 +111,7 @@ impl ModelResponse {
             usage,
             finish_detail: None,
             reasoning: None,
+            reasoning_replay: Vec::new(),
         }
     }
 
@@ -123,6 +126,14 @@ impl ModelResponse {
     #[must_use]
     pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
         self.reasoning = reasoning.filter(|text| !text.trim().is_empty());
+        self
+    }
+
+    /// Returns a copy with validated opaque reasoning replay blocks.
+    #[must_use]
+    pub fn with_reasoning_replay(mut self, mut blocks: Vec<ReasoningReplayBlock>) -> Self {
+        blocks.retain(|block| block.validate().is_ok());
+        self.reasoning_replay = blocks;
         self
     }
 
@@ -162,5 +173,11 @@ impl ModelResponse {
     #[must_use]
     pub fn reasoning(&self) -> Option<&str> {
         self.reasoning.as_deref()
+    }
+
+    /// Validated opaque reasoning blocks that must accompany these outputs when replayed.
+    #[must_use]
+    pub fn reasoning_replay(&self) -> &[ReasoningReplayBlock] {
+        &self.reasoning_replay
     }
 }

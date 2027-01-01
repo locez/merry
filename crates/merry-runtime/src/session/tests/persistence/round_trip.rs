@@ -408,6 +408,7 @@ async fn session_state_round_trip_preserves_reasoning_and_hides_orphaned_final_o
             Vec::new(),
             vec![final_call.clone()],
             Some("Format the final JSON payload.".to_owned()),
+            Vec::new(),
         )
         .expect("final tool call with reasoning records");
     session
@@ -433,25 +434,25 @@ async fn session_state_round_trip_preserves_reasoning_and_hides_orphaned_final_o
     let full = loaded.full_transcript_snapshot();
     assert!(full.iter().any(|item| matches!(
         item,
-        crate::session::TranscriptItemSnapshot::AssistantReasoning { text }
+        crate::session::TranscriptItemSnapshot::AssistantReasoning { text, .. }
             if text == "Think through the explanation."
     )));
     assert!(full.iter().any(|item| matches!(
         item,
-        crate::session::TranscriptItemSnapshot::AssistantReasoning { text }
+        crate::session::TranscriptItemSnapshot::AssistantReasoning { text, .. }
             if text == "Format the final JSON payload."
     )));
 
     let provider = loaded.provider_transcript_snapshot();
     assert!(provider.iter().any(|item| matches!(
         item,
-        crate::session::TranscriptItemSnapshot::AssistantReasoning { text }
+        crate::session::TranscriptItemSnapshot::AssistantReasoning { text, .. }
             if text == "Think through the explanation."
     )));
     assert!(
         !provider.iter().any(|item| matches!(
             item,
-            crate::session::TranscriptItemSnapshot::AssistantReasoning { text }
+            crate::session::TranscriptItemSnapshot::AssistantReasoning { text, .. }
                 if text == "Format the final JSON payload."
         )),
         "reasoning for a hidden final-output turn without commentary must not leak into provider history"
@@ -498,5 +499,139 @@ async fn session_state_load_rejects_blank_persisted_assistant_reasoning() {
             .to_string()
             .contains("stored assistant reasoning is blank"),
         "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
+async fn journal_replay_preserves_reasoning_replay_blocks_and_legacy_records() {
+    use merry_llm::{ModelToolCallId, ReasoningReplayBlock};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = FileSessionStore::new(temp.path());
+    let mut session = SessionState::new(session_id());
+
+    let call = pending_tool_call("call-replay-1");
+    let turn1_blocks = vec![
+        ReasoningReplayBlock::RedactedThinking {
+            data: "opaque-redacted-1".to_owned(),
+        },
+        ReasoningReplayBlock::ToolCallSignature {
+            call_id: ModelToolCallId::new(call.id().as_str()).expect("valid call id"),
+            signature: "gemini-thought-sig-1".to_owned(),
+        },
+    ];
+    let turn1 = session.begin_model_turn().expect("turn 1 begins");
+    session
+        .record_user_message_body(turn1, "Inspect file")
+        .expect("turn 1 user");
+    session
+        .record_model_tool_call_response(
+            turn1,
+            None,
+            Vec::new(),
+            vec![call.clone()],
+            None,
+            turn1_blocks.clone(),
+        )
+        .expect("turn 1 replay-only tool call response");
+    session
+        .submit_tool_result(
+            ToolCallResult::succeeded(call.id().clone()),
+            ToolOutput::text("ok"),
+        )
+        .expect("turn 1 tool result");
+
+    let turn2_blocks = vec![
+        ReasoningReplayBlock::SignedThinking {
+            text: "verify output".to_owned(),
+            signature: "anthropic-sig-2".to_owned(),
+        },
+        ReasoningReplayBlock::EncryptedReasoning {
+            id: Some("rs_2".to_owned()),
+            summary: vec!["verified".to_owned()],
+            encrypted_content: "openai-enc-2".to_owned(),
+        },
+    ];
+    let turn2 = session.begin_model_turn().expect("turn 2 begins");
+    session
+        .record_user_message_body(turn2, "Summarize")
+        .expect("turn 2 user");
+    session
+        .record_assistant_output(
+            turn2,
+            Some("All good.".to_owned()),
+            Vec::new(),
+            Some("verify output".to_owned()),
+            turn2_blocks.clone(),
+        )
+        .expect("turn 2 assistant output");
+    session
+        .close_model_response(turn2, false)
+        .expect("turn 2 closes");
+
+    session.save_to(&store).await.expect("session saves");
+    let loaded = SessionState::load_from(&store, &session_id())
+        .await
+        .expect("session loads");
+
+    let provider = loaded.provider_transcript_snapshot();
+    assert!(provider.iter().any(|item| matches!(
+        item,
+        crate::session::TranscriptItemSnapshot::AssistantReasoning { text, replay_blocks }
+            if text.is_empty() && replay_blocks == &turn1_blocks
+    )));
+    assert!(provider.iter().any(|item| matches!(
+        item,
+        crate::session::TranscriptItemSnapshot::AssistantReasoning { text, replay_blocks }
+            if text == "verify output" && replay_blocks == &turn2_blocks
+    )));
+    // UI/SDK projection stays strictly text-only (no ciphertext/signature leakage).
+    let projected: Vec<_> = loaded
+        .full_transcript_snapshot()
+        .into_iter()
+        .map(crate::SessionTranscriptItem::from)
+        .collect();
+    assert!(projected.iter().any(|item| matches!(
+        item,
+        crate::SessionTranscriptItem::AssistantReasoning { text } if text.is_empty()
+    )));
+    assert!(projected.iter().any(|item| matches!(
+        item,
+        crate::SessionTranscriptItem::AssistantReasoning { text } if text == "verify output"
+    )));
+
+    // Legacy v1 record without `replay_blocks` key loads cleanly.
+    let journal_path = store.journal_path(&session_id());
+    let original = std::fs::read_to_string(&journal_path).expect("journal reads");
+    let legacy = original.replace(
+        &format!(
+            ",\"replay_blocks\":{}",
+            serde_json::to_string(&turn2_blocks).expect("serialize blocks")
+        ),
+        "",
+    );
+    assert_ne!(legacy, original);
+    std::fs::write(&journal_path, &legacy).expect("legacy journal writes");
+    let legacy_loaded = SessionState::load_from(&store, &session_id())
+        .await
+        .expect("legacy v1 journal without replay_blocks loads");
+    assert!(
+        legacy_loaded
+            .provider_transcript_snapshot()
+            .iter()
+            .any(|item| matches!(
+                item,
+                crate::session::TranscriptItemSnapshot::AssistantReasoning { text, replay_blocks }
+                    if text == "verify output" && replay_blocks.is_empty()
+            ))
+    );
+
+    // Invalid replay block in journal fails closed.
+    let corrupted = original.replace("opaque-redacted-1", "   ");
+    std::fs::write(&journal_path, corrupted).expect("corrupted journal writes");
+    assert!(
+        SessionState::load_from(&store, &session_id())
+            .await
+            .is_err()
     );
 }

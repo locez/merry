@@ -101,6 +101,8 @@ pub(super) enum JournalItem {
         id: u64,
         model_turn_id: ModelTurnId,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replay_blocks: Vec<merry_llm::ReasoningReplayBlock>,
     },
     ToolCall {
         id: u64,

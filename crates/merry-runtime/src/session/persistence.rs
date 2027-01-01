@@ -341,8 +341,12 @@ impl SessionState {
                     }
                 }
                 TranscriptItem::AssistantText { .. } => {}
-                TranscriptItem::AssistantReasoning { text, .. } => {
-                    if text.trim().is_empty() {
+                TranscriptItem::AssistantReasoning {
+                    text,
+                    replay_blocks,
+                    ..
+                } => {
+                    if text.trim().is_empty() && replay_blocks.is_empty() {
                         return Err(invalid_document("stored assistant reasoning is blank"));
                     }
                 }

@@ -483,9 +483,12 @@ fn model_input_from_transcript_snapshot(
             };
             Ok(ModelInputItem::Message(ModelMessage::new(role, content)?))
         }
-        TranscriptItemSnapshot::AssistantReasoning { text } => {
-            Ok(ModelInputItem::Reasoning(ModelReasoning::new(text)?))
-        }
+        TranscriptItemSnapshot::AssistantReasoning {
+            text,
+            replay_blocks,
+        } => Ok(ModelInputItem::Reasoning(
+            ModelReasoning::with_replay_blocks(text, replay_blocks.clone())?,
+        )),
         TranscriptItemSnapshot::ToolCall { call } => Ok(ModelInputItem::ToolCall(
             model_tool_call_from_pending(call)?,
         )),

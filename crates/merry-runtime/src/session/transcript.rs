@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{RuntimeError, StoredMediaRef, compaction::CompactionError};
 use merry_core::{ArtifactId, PendingToolCall, ToolCallId, ToolCallResult, ToolOutput};
+use merry_llm::ReasoningReplayBlock;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -144,6 +145,7 @@ pub(crate) enum TranscriptItem {
         id: TranscriptItemId,
         model_turn_id: ModelTurnId,
         text: Arc<str>,
+        replay_blocks: Vec<ReasoningReplayBlock>,
     },
     ToolCall {
         id: TranscriptItemId,
@@ -198,6 +200,7 @@ pub(crate) enum TranscriptItemSnapshot {
     },
     AssistantReasoning {
         text: String,
+        replay_blocks: Vec<ReasoningReplayBlock>,
     },
     ToolCall {
         call: PendingToolCall,
@@ -264,8 +267,13 @@ impl TranscriptItem {
                 text: text.to_string(),
                 media: media.clone(),
             },
-            Self::AssistantReasoning { text, .. } => TranscriptItemSnapshot::AssistantReasoning {
+            Self::AssistantReasoning {
+                text,
+                replay_blocks,
+                ..
+            } => TranscriptItemSnapshot::AssistantReasoning {
                 text: text.to_string(),
+                replay_blocks: replay_blocks.clone(),
             },
             Self::ToolCall { call, .. } => TranscriptItemSnapshot::ToolCall { call: call.clone() },
             Self::ToolResult {
@@ -426,6 +434,7 @@ impl Transcript {
         &mut self,
         model_turn_id: ModelTurnId,
         text: Arc<str>,
+        replay_blocks: Vec<ReasoningReplayBlock>,
     ) -> Result<TranscriptItemId, RuntimeError> {
         self.ensure_model_turn_in_progress(model_turn_id)?;
         let id = self.allocate_id()?;
@@ -433,6 +442,7 @@ impl Transcript {
             id,
             model_turn_id,
             text,
+            replay_blocks,
         });
         Ok(id)
     }
@@ -752,9 +762,11 @@ impl SessionState {
                     {
                         None
                     }
-                    TranscriptItem::AssistantReasoning { text, .. } if text.trim().is_empty() => {
-                        None
-                    }
+                    TranscriptItem::AssistantReasoning {
+                        text,
+                        replay_blocks,
+                        ..
+                    } if text.trim().is_empty() && replay_blocks.is_empty() => None,
                     TranscriptItem::AssistantReasoning { model_turn_id, .. }
                         if !turn_has_visible_assistant_output(
                             &visible_items[index + 1..],

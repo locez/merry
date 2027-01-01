@@ -4,6 +4,7 @@ use crate::StoredMediaRef;
 use merry_core::{MediaKind, MimeType};
 use merry_llm::{
     ModelCapabilities, ModelContent, ModelInputItem, ModelMedia, ModelRequest, ModelResponseFormat,
+    ReasoningReplayBlock,
 };
 
 mod calibration;
@@ -89,6 +90,20 @@ pub(crate) const fn estimate_utf8_tokens(bytes: u64) -> u64 {
     bytes.div_ceil(BYTES_PER_TOKEN)
 }
 
+pub(crate) fn estimate_reasoning_tokens(text: &str, replay_blocks: &[ReasoningReplayBlock]) -> u64 {
+    let replay_tokens: u64 = replay_blocks
+        .iter()
+        .map(|block| match block {
+            ReasoningReplayBlock::SignedThinking { text, .. } => estimate_text_tokens(text),
+            ReasoningReplayBlock::EncryptedReasoning { summary, .. } => {
+                summary.iter().map(|s| estimate_text_tokens(s)).sum()
+            }
+            _ => 0,
+        })
+        .sum();
+    estimate_text_tokens(text).max(replay_tokens)
+}
+
 fn estimate_model_input_item_tokens(
     item: &ModelInputItem,
     reasoning_accounting: ReasoningTokenAccounting,
@@ -96,7 +111,9 @@ fn estimate_model_input_item_tokens(
     match item {
         ModelInputItem::Message(message) => estimate_model_content_tokens(message.content()),
         ModelInputItem::Reasoning(reasoning) => match reasoning_accounting {
-            ReasoningTokenAccounting::Include => estimate_text_tokens(reasoning.text()),
+            ReasoningTokenAccounting::Include => {
+                estimate_reasoning_tokens(reasoning.text(), reasoning.replay_blocks())
+            }
             ReasoningTokenAccounting::Exclude => 0,
         },
         ModelInputItem::ToolCall(call) => {

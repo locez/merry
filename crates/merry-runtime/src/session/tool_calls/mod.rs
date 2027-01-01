@@ -112,6 +112,7 @@ impl SessionState {
         media: Vec<crate::StoredMediaRef>,
         calls: Vec<PendingToolCall>,
         reasoning: Option<String>,
+        replay_blocks: Vec<merry_llm::ReasoningReplayBlock>,
     ) -> Result<Vec<RuntimeJournalEvent>, ErrorInfo> {
         let tool_payload = if calls.len() == 1 {
             RuntimeJournalPayload::ToolCallPending {
@@ -142,9 +143,10 @@ impl SessionState {
         }
 
         let mut transcript = self.transcript.clone();
-        if let Some(reasoning) = reasoning {
+        if reasoning.is_some() || !replay_blocks.is_empty() {
+            let text = reasoning.as_deref().unwrap_or_default().into();
             transcript
-                .push_assistant_reasoning(turn_id, reasoning.into())
+                .push_assistant_reasoning(turn_id, text, replay_blocks)
                 .map_err(|error| tool_response_diagnostic("assistant_reasoning_record", error))?;
         }
         if commentary.is_some() || !media.is_empty() {

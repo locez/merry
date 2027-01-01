@@ -255,7 +255,7 @@ async fn archive_rotates_exports_markdown_with_time_range_pages_transcript_and_e
             ToolCallArguments::new(args),
         );
         session
-            .record_model_tool_call_response(t1, None, Vec::new(), vec![call], None)
+            .record_model_tool_call_response(t1, None, Vec::new(), vec![call], None, Vec::new())
             .expect("tool call records and awaits tool results");
         let result =
             ToolCallResult::new(old_call_id.clone(), ToolCallResultStatus::Succeeded, None)
@@ -393,7 +393,7 @@ async fn archive_rotates_exports_markdown_with_time_range_pages_transcript_and_e
             .record_user_message_body(t3, "Third turn stays active")
             .expect("turn 3 user records");
         session
-            .record_assistant_output(t3, None, vec![assistant_media], None)
+            .record_assistant_output(t3, None, vec![assistant_media], None, Vec::new())
             .expect("turn 3 assistant media records");
         session
             .close_model_response(t3, false)

@@ -24,10 +24,12 @@ impl SessionState {
         text: Option<String>,
         media: Vec<StoredMediaRef>,
         reasoning: Option<String>,
+        replay_blocks: Vec<merry_llm::ReasoningReplayBlock>,
     ) -> Result<Vec<RuntimeJournalEvent>, RuntimeError> {
         let mut transcript = self.transcript.clone();
-        if let Some(reasoning_text) = reasoning {
-            transcript.push_assistant_reasoning(turn_id, reasoning_text.into())?;
+        if reasoning.is_some() || !replay_blocks.is_empty() {
+            let text = reasoning.as_deref().unwrap_or_default().into();
+            transcript.push_assistant_reasoning(turn_id, text, replay_blocks)?;
         }
         transcript.push_assistant_text(
             turn_id,
@@ -50,7 +52,7 @@ impl SessionState {
         text: String,
         reasoning: Option<String>,
     ) -> Result<RuntimeJournalEvent, RuntimeError> {
-        self.record_assistant_output(turn_id, Some(text), Vec::new(), reasoning)
+        self.record_assistant_output(turn_id, Some(text), Vec::new(), reasoning, Vec::new())
             .map(|mut events| events.pop().expect("text output produces one event"))
     }
 

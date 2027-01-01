@@ -12,7 +12,9 @@ use crate::{
 pub use generation::{GenerationConfig, ParallelToolCalls, ReasoningEffort, ToolChoice};
 pub use hashing::{RequestContentHash, ToolProfileHash};
 use merry_core::ToolSpec;
-pub use message::{ModelInputItem, ModelMessage, ModelMessageRole, ModelReasoning};
+pub use message::{
+    ModelInputItem, ModelMessage, ModelMessageRole, ModelReasoning, ReasoningReplayBlock,
+};
 pub use response_format::{ModelResponseFormat, ModelStructuredOutputFormat};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};

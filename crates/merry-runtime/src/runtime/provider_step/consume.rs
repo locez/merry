@@ -3,9 +3,9 @@
 use super::super::{
     RuntimeInner, diagnostic_from_text,
     journal_emission::{
-        RateEventDelivery, ToolCallResponseCommit, send_assistant_text_output_completed_events,
-        send_model_output_rate_event, send_model_tool_call_response_events,
-        send_model_usage_updated_event, send_normal_event,
+        AssistantTextCommit, RateEventDelivery, ToolCallResponseCommit,
+        send_assistant_text_output_completed_events, send_model_output_rate_event,
+        send_model_tool_call_response_events, send_model_usage_updated_event, send_normal_event,
     },
     model_output::{
         DIAGNOSTIC_MODEL_TOOL_CALL_MIXED_OUTPUT, diagnostic_from_model_error,
@@ -177,6 +177,8 @@ pub(super) async fn consume_model_stream(
                     .reasoning()
                     .filter(|text| !text.trim().is_empty())
                     .map(str::to_owned);
+                let replay_blocks = response.reasoning_replay().to_vec();
+                saw_reasoning |= reasoning.is_some() || !replay_blocks.is_empty();
                 let has_media =
                     !streamed_media.is_empty() || response.output_media().next().is_some();
                 match response.finish_reason() {
@@ -204,7 +206,7 @@ pub(super) async fn consume_model_stream(
                                     (Some(ModelOutput::Text { .. }), None) => {
                                         "model stop output text must not be blank"
                                     }
-                                    (None, None) if reasoning.is_some() || saw_reasoning => {
+                                    (None, None) if saw_reasoning => {
                                         "model stopped after reasoning without returning any text output"
                                     }
                                     (None, None) => {
@@ -226,9 +228,12 @@ pub(super) async fn consume_model_stream(
                             sender,
                             token,
                             turn_id,
-                            text,
-                            streamed_media,
-                            reasoning,
+                            AssistantTextCommit {
+                                text,
+                                media: streamed_media,
+                                reasoning,
+                                replay_blocks,
+                            },
                         )
                         .await
                         {
@@ -274,6 +279,7 @@ pub(super) async fn consume_model_stream(
                                         media: streamed_media,
                                         calls,
                                         reasoning,
+                                        replay_blocks,
                                     },
                                 )
                                 .await;

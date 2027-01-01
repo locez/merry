@@ -675,10 +675,12 @@ fn transcript_item_from_journal(item: JournalItem) -> Result<TranscriptItem, Ses
             id,
             model_turn_id,
             text,
+            replay_blocks,
         } => TranscriptItem::AssistantReasoning {
             id: TranscriptItemId::new(id),
             model_turn_id,
             text: text.into(),
+            replay_blocks,
         },
         JournalItem::ToolCall {
             id,
