@@ -19,6 +19,8 @@ pub(crate) struct ResponsesRequest<'a> {
     pub(crate) max_output_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning: Option<ResponsesReasoning<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) include: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) service_tier: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,6 +41,14 @@ pub(crate) struct ResponsesReasoning<'a> {
 pub(crate) enum ResponsesInputItem<'a> {
     Message(ResponsesMessageInputItem<'a>),
     AssistantMessage(ResponsesAssistantMessageInputItem<'a>),
+    Reasoning {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<&'a str>,
+        summary: Vec<ResponsesReasoningSummaryItem<'a>>,
+        encrypted_content: &'a str,
+    },
     FunctionCall(ResponsesFunctionCallInputItem<'a>),
     FunctionCallOutput(ResponsesFunctionCallOutputInputItem<'a>),
 }
@@ -65,6 +75,25 @@ impl<'a> ResponsesInputItem<'a> {
         content: Vec<ResponsesInputContent<'a>>,
     ) -> Self {
         Self::Message(ResponsesMessageInputItem { role, content })
+    }
+
+    pub(crate) fn reasoning(
+        id: Option<&'a str>,
+        summary: &'a [String],
+        encrypted_content: &'a str,
+    ) -> Self {
+        let summary = summary
+            .iter()
+            .map(|t| ResponsesReasoningSummaryItem::SummaryText {
+                text: Cow::Borrowed(t),
+            })
+            .collect();
+        Self::Reasoning {
+            kind: "reasoning",
+            id,
+            summary,
+            encrypted_content,
+        }
     }
 
     pub(crate) fn function_call(call_id: &'a str, name: &'a str, arguments: String) -> Self {
@@ -308,9 +337,31 @@ pub(crate) enum ResponsesStreamEvent {
     Other,
 }
 
+fn null_as_empty_vec<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub(crate) enum ResponsesReasoningSummaryItem<'a> {
+    #[serde(rename = "summary_text")]
+    SummaryText { text: Cow<'a, str> },
+    #[serde(other, skip_serializing)]
+    Other,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 pub(crate) enum ResponsesStreamOutputItem {
+    #[serde(rename = "reasoning")]
+    Reasoning {
+        id: Option<String>,
+        #[serde(default, deserialize_with = "null_as_empty_vec")]
+        summary: Vec<ResponsesReasoningSummaryItem<'static>>,
+        encrypted_content: Option<String>,
+    },
     #[serde(rename = "function_call")]
     FunctionCall {
         call_id: Option<String>,

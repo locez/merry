@@ -483,7 +483,10 @@ impl OpenAiProviderConfig {
 }
 
 fn default_replays_reasoning_input(protocol: OpenAiProtocol, base_url: &str) -> bool {
-    matches!(protocol, OpenAiProtocol::ChatCompletions) && !is_official_openai_base_url(base_url)
+    match protocol {
+        OpenAiProtocol::Responses => true,
+        OpenAiProtocol::ChatCompletions => !is_official_openai_base_url(base_url),
+    }
 }
 
 fn is_official_openai_base_url(base_url: &str) -> bool {

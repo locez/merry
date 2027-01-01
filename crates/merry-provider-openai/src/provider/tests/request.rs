@@ -386,13 +386,16 @@ fn chat_completions_reasoning_replay_defaults_by_protocol_and_host() {
         .expect("valid protocol");
     assert!(!official_chat.capabilities().replays_reasoning_input());
 
+    let official_responses = OpenAiProviderConfig::new("sk-openai").expect("valid config");
+    assert!(official_responses.capabilities().replays_reasoning_input());
+
     let responses = OpenAiProviderConfig::new("sk-deepseek")
         .expect("valid config")
         .with_base_url("https://api.deepseek.com/v1")
         .expect("valid base url")
         .with_protocol(OpenAiProtocol::Responses)
         .expect("valid protocol");
-    assert!(!responses.capabilities().replays_reasoning_input());
+    assert!(responses.capabilities().replays_reasoning_input());
 
     let request = ModelRequest::new_with_input_and_stable_prefix(
         ModelName::new("deepseek-reasoner").expect("valid model"),

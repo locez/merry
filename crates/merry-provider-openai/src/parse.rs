@@ -5,15 +5,15 @@ use crate::{
     image::finish_output_media,
     siwc_error::{format_stream_error_message, openai_error_kind_from_metadata},
     wire::{
-        ResponsesIncompleteDetails, ResponsesResponse, ResponsesStreamEvent,
-        ResponsesStreamOutputItem, ResponsesUsage,
+        ResponsesIncompleteDetails, ResponsesReasoningSummaryItem, ResponsesResponse,
+        ResponsesStreamEvent, ResponsesStreamOutputItem, ResponsesUsage,
     },
 };
 use merry_core::{MediaKind, ToolName};
 use merry_llm::{
     FinishDetail, FinishReason, ModelEvent, ModelMedia, ModelOutput, ModelOutputProgress,
     ModelResponse, ModelToolCall, ModelToolCallId, OutputProgressTracker, ProviderErrorKind,
-    StreamOutputKind, ToolArguments, Usage,
+    ReasoningReplayBlock, StreamOutputKind, ToolArguments, Usage,
     provider_support::{bounded_provider_metadata, extract_retry_after_from_json_value},
 };
 use serde::Deserialize;
@@ -36,12 +36,14 @@ pub(crate) struct ResponsesStreamParser {
     aggregate_text: String,
     aggregate_reasoning: String,
     aggregate_reasoning_summary: String,
+    reasoning_replay: Vec<ReasoningReplayBlock>,
     tool_call_buffers: BTreeMap<u64, StreamToolCallBuffer>,
     tool_calls: Vec<ModelToolCall>,
     media: Vec<ModelMedia>,
     completed: bool,
     output: OutputProgressTracker,
     saw_reasoning: bool,
+    saw_reasoning_summary_delta: bool,
 }
 
 impl ResponsesStreamParser {
@@ -172,6 +174,7 @@ impl ResponsesStreamParser {
                     Ok(Vec::new())
                 } else {
                     if !delta.is_empty() {
+                        self.saw_reasoning_summary_delta = true;
                         self.aggregate_reasoning_summary.push_str(&delta);
                     }
                     Ok(reasoning_delta_event(delta))
@@ -218,6 +221,39 @@ impl ResponsesStreamParser {
                 Ok(Vec::new())
             }
             ResponsesStreamEvent::OutputItemDone { output_index, item } => match item {
+                ResponsesStreamOutputItem::Reasoning {
+                    id,
+                    summary,
+                    encrypted_content,
+                } => {
+                    let summary: Vec<String> = summary
+                        .into_iter()
+                        .filter_map(|p| match p {
+                            ResponsesReasoningSummaryItem::SummaryText { text } => {
+                                Some(text.into_owned())
+                            }
+                            ResponsesReasoningSummaryItem::Other => None,
+                        })
+                        .collect();
+                    if !self.saw_reasoning && !self.saw_reasoning_summary_delta {
+                        for text in summary.iter().filter(|t| !t.trim().is_empty()) {
+                            let buf = &mut self.aggregate_reasoning_summary;
+                            if !buf.is_empty() {
+                                buf.push_str("\n\n");
+                            }
+                            buf.push_str(text);
+                        }
+                    }
+                    if let Some(enc) = encrypted_content.filter(|c| !c.trim().is_empty()) {
+                        self.reasoning_replay
+                            .push(ReasoningReplayBlock::EncryptedReasoning {
+                                id: id.filter(|id| !id.trim().is_empty()),
+                                summary,
+                                encrypted_content: enc,
+                            });
+                    }
+                    Ok(Vec::new())
+                }
                 ResponsesStreamOutputItem::ImageGenerationCall {
                     result: Some(encoded),
                     output_format,
@@ -318,12 +354,13 @@ impl ResponsesStreamParser {
                 Ok(())
             }
             ResponsesStreamOutputItem::ImageGenerationCall { .. }
+            | ResponsesStreamOutputItem::Reasoning { .. }
             | ResponsesStreamOutputItem::Other => Ok(()),
         }
     }
 
     fn completed_response(
-        &self,
+        &mut self,
         response: ResponsesResponse,
         fallback_status: &'static str,
     ) -> Result<ModelResponse, OpenAiProviderError> {
@@ -340,20 +377,19 @@ impl ResponsesStreamParser {
                 (!self.aggregate_reasoning_summary.trim().is_empty())
                     .then(|| self.aggregate_reasoning_summary.clone())
             });
-        if !self.tool_calls.is_empty() {
-            return Ok(
-                ModelResponse::new(self.stream_outputs(), FinishReason::ToolCalls, usage)
-                    .with_reasoning(reasoning),
-            );
-        }
-        let (finish_reason, finish_detail) = parse_terminal_finish(
-            response.status.as_deref().or(Some(fallback_status)),
-            response.incomplete_details.as_ref(),
-        )?;
+        let (finish_reason, finish_detail) = if !self.tool_calls.is_empty() {
+            (FinishReason::ToolCalls, None)
+        } else {
+            parse_terminal_finish(
+                response.status.as_deref().or(Some(fallback_status)),
+                response.incomplete_details.as_ref(),
+            )?
+        };
         Ok(
             ModelResponse::new(self.stream_outputs(), finish_reason, usage)
                 .with_finish_detail(finish_detail)
-                .with_reasoning(reasoning),
+                .with_reasoning(reasoning)
+                .with_reasoning_replay(std::mem::take(&mut self.reasoning_replay)),
         )
     }
 
