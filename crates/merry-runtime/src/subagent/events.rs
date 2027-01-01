@@ -378,6 +378,10 @@ pub(crate) fn usage_delta(previous: Option<ModelUsage>, current: ModelUsage) -> 
     let sub_opt =
         |cur: Option<u64>, old: Option<u64>| cur.map(|c| c.saturating_sub(old.unwrap_or(0)));
     let cached_input_tokens = sub_opt(current.cached_input_tokens, prev.cached_input_tokens);
+    let cache_creation_input_tokens = sub_opt(
+        current.cache_creation_input_tokens,
+        prev.cache_creation_input_tokens,
+    );
     let reasoning_output_tokens = sub_opt(
         current.reasoning_output_tokens,
         prev.reasoning_output_tokens,
@@ -385,13 +389,16 @@ pub(crate) fn usage_delta(previous: Option<ModelUsage>, current: ModelUsage) -> 
     if input_tokens == 0 && output_tokens == 0 && total_tokens == 0 {
         return None;
     }
-    Some(ModelUsage::with_details(
-        input_tokens,
-        cached_input_tokens,
-        output_tokens,
-        reasoning_output_tokens,
-        total_tokens,
-    ))
+    Some(
+        ModelUsage::with_details(
+            input_tokens,
+            cached_input_tokens,
+            output_tokens,
+            reasoning_output_tokens,
+            total_tokens,
+        )
+        .with_cache_creation_input_tokens(cache_creation_input_tokens),
+    )
 }
 
 /// Persists the final subagent snapshot into the parent session store before
@@ -742,5 +749,38 @@ impl SubagentManager {
             Ok(loaded) => loaded.transcript_items(),
             Err(_) => Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usage_delta;
+    use merry_core::ModelUsage;
+
+    #[test]
+    fn usage_delta_propagates_incremental_cache_creation_tokens() {
+        let turn1 = ModelUsage::with_details(1_000, None, 100, None, 1_100)
+            .with_cache_creation_input_tokens(Some(800));
+        let first_delta = usage_delta(None, turn1).expect("first turn produces delta");
+        assert_eq!(first_delta, turn1);
+
+        let turn2_total = turn1
+            .checked_add(
+                ModelUsage::with_details(1_200, Some(800), 150, Some(40), 1_350)
+                    .with_cache_creation_input_tokens(Some(250)),
+            )
+            .expect("cumulative usage adds cleanly");
+        let second_delta =
+            usage_delta(Some(turn1), turn2_total).expect("second turn produces delta");
+        assert_eq!(second_delta.input_tokens(), 1_200);
+        assert_eq!(second_delta.cached_input_tokens(), Some(800));
+        assert_eq!(second_delta.cache_creation_input_tokens(), Some(250));
+        assert_eq!(second_delta.reasoning_output_tokens(), Some(40));
+        assert_eq!(second_delta.total_tokens(), 1_350);
+
+        let none_prev = ModelUsage::new(100, 20);
+        let none_curr = ModelUsage::new(200, 40);
+        let none_delta = usage_delta(Some(none_prev), none_curr).expect("delta present");
+        assert_eq!(none_delta.cache_creation_input_tokens(), None);
     }
 }
