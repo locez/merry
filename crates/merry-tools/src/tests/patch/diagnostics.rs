@@ -72,9 +72,9 @@ fn apply_patch_preimage_miss_reports_an_unfindable_hunk_line() {
 }
 
 #[test]
-fn apply_patch_preimage_miss_reports_crlf_as_the_match_cause() {
-    let temp = TempWorkspace::new("patch-preimage-crlf");
-    temp.write_text("note.txt", "alpha\r\nold\r\nomega\r\n");
+fn apply_patch_preimage_miss_reports_mixed_line_endings_as_the_match_cause() {
+    let temp = TempWorkspace::new("patch-preimage-mixed-crlf");
+    temp.write_text("note.txt", "alpha\r\nold\r\nomega\n");
     let tools = tools_for(temp.path());
     let patch = "*** Begin Patch
 *** Update File: note.txt
@@ -99,11 +99,11 @@ fn apply_patch_preimage_miss_reports_crlf_as_the_match_cause() {
         .to_owned();
     assert_eq!(
         message,
-        "workspace patch preimage was not found; all 1 hunk line(s) match at line 2, but the file uses CRLF line endings and this tool matches bytes exactly; convert the file to LF first (for example with a process command) or edit it without apply_patch"
+        "workspace patch preimage was not found; all 1 hunk line(s) match at line 2, but the file has mixed LF and CRLF line endings and this tool matches bytes exactly; normalize the file's line endings first or edit it without apply_patch"
     );
     assert_eq!(
         read_text(&temp.path().join("note.txt")),
-        "alpha\r\nold\r\nomega\r\n"
+        "alpha\r\nold\r\nomega\n"
     );
 }
 

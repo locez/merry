@@ -205,6 +205,26 @@ fn patch_success_artifact_json_shape_remains_unchanged() {
 }
 
 #[test]
+fn patch_model_body_renders_moved_files_with_and_without_diff_lines() {
+    let temp = TempWorkspace::new("model-patch-move");
+    temp.write_text("pure.txt", "one\ntwo\n");
+    temp.write_text("edit.txt", "one\nold\nthree\n");
+    let tools = tools_for(temp.path());
+    let outcome = patch_text_outcome(
+        &tools,
+        "*** Begin Patch\n*** Update File: pure.txt\n*** Move to: dir/pure_moved.txt\n*** Update File: edit.txt\n*** Move to: dir/edit_moved.txt\n@@\n-old\n+new\n*** End Patch",
+    );
+    assert_eq!(outcome.status(), ToolCallResultStatus::Succeeded);
+    assert_eq!(
+        model_body(&outcome),
+        "Applied patch:\nmoved pure.txt -> dir/pure_moved.txt (2 -> 2 lines)\nmoved edit.txt -> dir/edit_moved.txt (3 -> 3 lines)\n   2 - old\n   2 + new"
+    );
+    let payload = json_content(&outcome);
+    assert_eq!(payload["changes"][0]["moved_to"], "dir/pure_moved.txt");
+    assert_eq!(payload["changes"][1]["moved_to"], "dir/edit_moved.txt");
+}
+
+#[test]
 fn failed_model_body_preserves_exact_error_path_and_applicable_guidance() {
     let temp = TempWorkspace::new("model-failure");
     temp.write_text("note.txt", "current\n");

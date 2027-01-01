@@ -5,7 +5,7 @@
 //! between the writer and a reader in another crate. The model receives a
 //! separate operation summary.
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,17 +21,25 @@ pub struct WorkspacePatchSuccess {
 }
 
 impl WorkspacePatchSuccess {
-    pub(crate) fn model_text(&self, model_paths: &[String]) -> String {
+    pub(crate) fn model_text(&self, model_paths: &[(String, Option<String>)]) -> String {
         let notice = |n: usize| format!("... (+{n} more diff lines omitted)");
         let mut text = "Applied patch:".to_owned();
         let (mut total_diff, mut reserved) = (0usize, text.chars().count());
         let mut entries = Vec::with_capacity(self.changes.len());
-        for (change, display) in self.changes.iter().zip(model_paths) {
+        for (change, (display, moved_display)) in self.changes.iter().zip(model_paths) {
+            let dest = moved_display.as_deref().or(change.moved_to.as_deref());
             let (op, lines) = match change.op {
                 WorkspacePatchOperationKind::Add => ("added", change.lines.as_slice()),
-                WorkspacePatchOperationKind::Update => ("updated", change.lines.as_slice()),
+                WorkspacePatchOperationKind::Update => (
+                    if dest.is_some() { "moved" } else { "updated" },
+                    change.lines.as_slice(),
+                ),
                 WorkspacePatchOperationKind::Delete => ("deleted", [].as_slice()),
                 WorkspacePatchOperationKind::Unknown => ("changed", [].as_slice()),
+            };
+            let target = match dest {
+                Some(dest) => Cow::Owned(format!("{display} -> {dest}")),
+                None => Cow::Borrowed(display.as_str()),
             };
             let (b, a, ign) = (
                 change.lines_before,
@@ -39,9 +47,9 @@ impl WorkspacePatchSuccess {
                 change.ignored_context_hunks,
             );
             let header = if ign > 0 {
-                format!("{op} {display} ({b} -> {a} lines) (ignored {ign} context-only hunks)")
+                format!("{op} {target} ({b} -> {a} lines) (ignored {ign} context-only hunks)")
             } else {
-                format!("{op} {display} ({b} -> {a} lines)")
+                format!("{op} {target} ({b} -> {a} lines)")
             };
             reserved += 1 + header.chars().count();
             total_diff += lines
@@ -107,6 +115,9 @@ fn format_diff_line(line: &WorkspacePatchSuccessLine) -> Option<String> {
 pub struct WorkspacePatchSuccessChange {
     /// Workspace-relative path using `/` separators.
     pub path: String,
+    /// Destination path when the file was renamed via `*** Move to:`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
     /// File operation that produced this change.
     pub op: WorkspacePatchOperationKind,
     pub hunks: usize,
@@ -186,6 +197,7 @@ mod tests {
             tool: "apply_patch".to_owned(),
             changes: vec![WorkspacePatchSuccessChange {
                 path: "dir/note.txt".to_owned(),
+                moved_to: Some("dir/renamed.txt".to_owned()),
                 op: WorkspacePatchOperationKind::Update,
                 hunks: 1,
                 lines_before: 3,
@@ -255,6 +267,7 @@ mod tests {
             tool: "apply_patch".to_owned(),
             changes: vec![WorkspacePatchSuccessChange {
                 path: "gone.txt".to_owned(),
+                moved_to: None,
                 op: WorkspacePatchOperationKind::Delete,
                 hunks: 0,
                 lines_before: 4,

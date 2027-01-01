@@ -145,3 +145,47 @@ fn apply_patch_executor_reports_old_and_new_line_numbers_after_prior_hunk_delta(
         ])
     );
 }
+
+#[test]
+fn apply_patch_preserves_crlf_across_unanchored_and_anchored_hunks() {
+    let temp = TempWorkspace::new("patch-crlf-preserve");
+    temp.write_text("note.txt", "alpha\r\nold\r\nomega\r\n");
+    temp.write_text("no_eol.txt", "alpha\r\nold\r\nomega");
+    temp.write_text(
+        "anchored.py",
+        "class A:\r\n  def f(self):\r\n    x = 1\r\nclass B:\r\n  def f(self):\r\n    x = 1\r\n",
+    );
+    let tools = tools_for(temp.path());
+
+    let out = patch_text_outcome(
+        &tools,
+        "*** Begin Patch\n*** Update File: note.txt\n@@\n-old\n+newer\n+extra\n*** Update File: no_eol.txt\n@@\n alpha\n-old\n+new\n*** Update File: anchored.py\n@@ class B:\n@@\n   def f(self):\n@@\n-    x = 1\n+    x = 2\n*** End Patch",
+    );
+
+    assert_eq!(out.status(), ToolCallResultStatus::Succeeded);
+    assert_eq!(
+        fs::read(temp.path().join("note.txt")).expect("read note.txt"),
+        b"alpha\r\nnewer\r\nextra\r\nomega\r\n"
+    );
+    assert_eq!(
+        fs::read(temp.path().join("no_eol.txt")).expect("read no_eol.txt"),
+        b"alpha\r\nnew\r\nomega"
+    );
+    assert_eq!(
+        fs::read(temp.path().join("anchored.py")).expect("read anchored.py"),
+        b"class A:\r\n  def f(self):\r\n    x = 1\r\nclass B:\r\n  def f(self):\r\n    x = 2\r\n"
+    );
+    let evidence = match out.execution_evidence().expect("execution evidence") {
+        ActionExecutionEvidence::WorkspacePatch(e) => e,
+        ActionExecutionEvidence::ProcessAction(_) => panic!("expected workspace patch evidence"),
+    };
+    assert_eq!(evidence.changes()[0].preimage_bytes(), "old\r\n".len());
+    assert_eq!(
+        evidence.changes()[0].replacement_bytes(),
+        "newer\r\nextra\r\n".len()
+    );
+    assert_eq!(
+        evidence.changes()[0].file_fingerprint_after(),
+        &stable_content_fingerprint(b"alpha\r\nnewer\r\nextra\r\nomega\r\n")
+    );
+}

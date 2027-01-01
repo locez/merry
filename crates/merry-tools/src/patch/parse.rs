@@ -23,6 +23,7 @@ const END_STANDARD: &str = "*** End Patch";
 const ADD_PREFIX: &str = "*** Add File: ";
 const UPDATE_PREFIX: &str = "*** Update File: ";
 const DELETE_PREFIX: &str = "*** Delete File: ";
+const MOVE_TO_PREFIX: &str = "*** Move to: ";
 
 /// Longest patch line preview embedded in a parse error.
 const PREVIEW_CHARS: usize = 96;
@@ -171,9 +172,10 @@ pub(super) fn parse_apply_patch(
             SectionKind::Add => WorkspacePatchOperation::Add {
                 lines: parse_apply_patch_add_lines(&lines, &mut index, &path, end)?,
             },
-            SectionKind::Update => WorkspacePatchOperation::Update {
-                hunks: parse_apply_patch_update_hunks(&lines, &mut index, &path, end)?,
-            },
+            SectionKind::Update => {
+                let (move_to, hunks) = parse_apply_patch_update(&lines, &mut index, &path, end)?;
+                WorkspacePatchOperation::Update { move_to, hunks }
+            }
             SectionKind::Delete => {
                 parse_apply_patch_delete_section(&lines, &mut index, &path, end)?;
                 WorkspacePatchOperation::Delete
@@ -194,9 +196,21 @@ pub(super) fn parse_apply_patch(
             // plan that still fails as a whole when any hunk misses.
             Some(existing) => match (&mut files[existing].operation, operation) {
                 (
-                    WorkspacePatchOperation::Update { hunks },
-                    WorkspacePatchOperation::Update { hunks: additional },
-                ) => hunks.extend(additional),
+                    WorkspacePatchOperation::Update { move_to, hunks },
+                    WorkspacePatchOperation::Update {
+                        move_to: add_move,
+                        hunks: additional,
+                    },
+                ) => {
+                    if move_to.is_some() && add_move.is_some() {
+                        let m = format!(
+                            "workspace patch moves `{path}` more than once; use at most one `*** Move to:` directive per file"
+                        );
+                        return Err(WorkspacePatchParseError::syntax(m, Some(path)));
+                    }
+                    *move_to = move_to.take().or(add_move);
+                    hunks.extend(additional);
+                }
                 (WorkspacePatchOperation::Add { .. }, WorkspacePatchOperation::Add { .. }) => {
                     return Err(WorkspacePatchParseError::syntax(
                         format!(
@@ -224,6 +238,23 @@ pub(super) fn parse_apply_patch(
         ));
     }
 
+    for f in &files {
+        let WorkspacePatchOperation::Update {
+            move_to: Some(d),
+            hunks,
+        } = &f.operation
+        else {
+            continue;
+        };
+        if d == &f.path && !hunks.iter().any(WorkspacePatchHunk::has_edit) {
+            let m = format!(
+                "workspace patch moves `{}` to the same path with no edits, so nothing would change",
+                f.path
+            );
+            return Err(WorkspacePatchParseError::noop(m, Some(f.path.clone())));
+        }
+    }
+
     if !files.iter().any(WorkspacePatchFile::has_edit) {
         return Err(WorkspacePatchParseError::noop(
             "workspace patch contains no `+` or `-` lines, so nothing would change. Send the added or removed lines as `+`/`-` hunk lines to edit the file, or use `read_file` when you only need to inspect the current content",
@@ -235,7 +266,7 @@ pub(super) fn parse_apply_patch(
     }
 
     for file in &mut files {
-        if let WorkspacePatchOperation::Update { hunks } = &mut file.operation {
+        if let WorkspacePatchOperation::Update { hunks, .. } = &mut file.operation {
             let (mut merged, mut carry, mut trailing) = (Vec::new(), Vec::new(), 0);
             for mut h in std::mem::take(hunks) {
                 carry.append(&mut h.anchors);
@@ -243,7 +274,7 @@ pub(super) fn parse_apply_patch(
                     (h.anchors, trailing) = (std::mem::take(&mut carry), 0);
                     merged.push(h);
                 } else {
-                    carry.push(PatchAnchor::ContextLines(h.old_text(true)));
+                    carry.push(PatchAnchor::ContextLines(h.old_text(true, "\n")));
                     trailing += 1;
                 }
             }
@@ -255,18 +286,53 @@ pub(super) fn parse_apply_patch(
     Ok(WorkspacePatch { files })
 }
 
-pub(super) fn parse_apply_patch_update_hunks(
+fn parse_move_to_header(line: &str) -> Option<&str> {
+    line.strip_prefix(MOVE_TO_PREFIX)
+        .or_else(|| (line == MOVE_TO_PREFIX.trim_end()).then_some(""))
+}
+
+fn reject_non_update_move_to(line: &str, path: &str) -> Result<(), WorkspacePatchParseError> {
+    if parse_move_to_header(line).is_some() {
+        let m = "workspace patch `*** Move to:` is only valid immediately after `*** Update File:`";
+        return Err(WorkspacePatchParseError::syntax(m, Some(path.to_owned())));
+    }
+    Ok(())
+}
+
+fn parse_apply_patch_update(
     lines: &[&str],
     index: &mut usize,
     path: &str,
     end: &str,
-) -> Result<Vec<WorkspacePatchHunk>, WorkspacePatchParseError> {
-    let mut hunks = Vec::new();
-    let mut current = Vec::new();
-    let mut anc = Vec::new();
+) -> Result<(Option<String>, Vec<WorkspacePatchHunk>), WorkspacePatchParseError> {
+    let move_to =
+        if let Some(raw) = patch_line(lines.get(*index).copied()).and_then(parse_move_to_header) {
+            let dest = raw.trim();
+            if dest.is_empty() {
+                let m = "workspace patch *** Move to: directive must name a destination path";
+                return Err(WorkspacePatchParseError::syntax(m, Some(path.to_owned())));
+            }
+            *index += 1;
+            Some(dest.to_owned())
+        } else {
+            None
+        };
+    let (mut hunks, mut current, mut anc) = (Vec::new(), Vec::new(), Vec::new());
     while let Some(line) = patch_line(lines.get(*index).copied()) {
         if line == end || SectionKind::from_header(line).is_some() {
             break;
+        }
+        if parse_move_to_header(line).is_some() {
+            let msg = if move_to.is_some() {
+                format!(
+                    "workspace patch update section for `{path}` contains duplicate `*** Move to:` directives"
+                )
+            } else {
+                format!(
+                    "workspace patch `*** Move to:` directive for `{path}` must appear immediately after `*** Update File:`"
+                )
+            };
+            return Err(WorkspacePatchParseError::syntax(msg, Some(path.to_owned())));
         }
         if line.trim().is_empty() && current.is_empty() {
             *index += 1;
@@ -309,7 +375,7 @@ pub(super) fn parse_apply_patch_update_hunks(
         return Err(WorkspacePatchParseError::syntax(msg, Some(path.to_owned())));
     }
 
-    if hunks.is_empty() {
+    if move_to.is_none() && hunks.is_empty() {
         return Err(WorkspacePatchParseError::syntax(
             format!(
                 "workspace patch update section for `{path}` contains no hunk lines; send `@@` followed by context, `+`, or `-` lines"
@@ -317,7 +383,7 @@ pub(super) fn parse_apply_patch_update_hunks(
             Some(path.to_owned()),
         ));
     }
-    Ok(hunks)
+    Ok((move_to, hunks))
 }
 
 fn parse_apply_patch_add_lines(
@@ -331,6 +397,7 @@ fn parse_apply_patch_add_lines(
         if line == end || SectionKind::from_header(line).is_some() {
             break;
         }
+        reject_non_update_move_to(line, path)?;
 
         // Tolerate model formatting whitespace; an intentional empty file line
         // still uses a `+` prefix and is preserved in `contents`.
@@ -381,6 +448,7 @@ fn parse_apply_patch_delete_section(
         if line == end || SectionKind::from_header(line).is_some() {
             return Ok(());
         }
+        reject_non_update_move_to(line, path)?;
         if line.trim().is_empty() {
             *index += 1;
             continue;

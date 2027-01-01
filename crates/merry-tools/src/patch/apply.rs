@@ -1,11 +1,12 @@
 use std::{
     fs,
     io::{self, Seek, SeekFrom, Write},
+    path::Path,
 };
 
 use merry_runtime::{
     ActionExecutionEvidence, ToolExecutionError, ToolExecutionOutcome,
-    WorkspacePatchChangeEvidence, WorkspacePatchExecutionEvidence,
+    WorkspacePatchExecutionEvidence,
 };
 
 #[cfg(test)]
@@ -25,7 +26,7 @@ use super::{
         WorkspacePatchFileMode, WorkspacePatchFilePlan, WorkspacePatchPlan,
         read_patch_preimage_for_path,
     },
-    types::{count_file_lines, stable_content_fingerprint},
+    types::count_file_lines,
 };
 
 pub(super) fn execute_apply_patch_plan(
@@ -55,24 +56,23 @@ pub(super) fn execute_apply_patch_plan(
             Err(PatchFileWriteError::Cancelled) => return Err(ToolExecutionError::Cancelled),
         };
         let lines_after = count_file_lines(&content_after);
-        evidence_changes.push(
-            WorkspacePatchChangeEvidence::new(
-                relative_display.clone(),
-                change.preimage_bytes,
-                change.replacement_bytes,
-                change.bytes_before,
-                content_after.len(),
-                stable_content_fingerprint(change.content_before.as_bytes()),
-                stable_content_fingerprint(content_after.as_bytes()),
-            )
+        change
+            .push_change_evidence_for(&content_after, &mut evidence_changes)
             .map_err(|error| {
                 ToolExecutionError::infrastructure(format!(
                     "workspace patch execution evidence was invalid: {error}"
                 ))
-            })?,
-        );
+            })?;
+        let (moved_to, moved_model) = match &change.move_to {
+            Some(d) => (
+                Some(d.relative.display.clone()),
+                Some(d.relative.model_display().to_owned()),
+            ),
+            None => (None, None),
+        };
         written_changes.push(WorkspacePatchSuccessChange {
             path: relative_display,
+            moved_to,
             op: operation,
             hunks: change.hunks,
             lines_before,
@@ -82,7 +82,7 @@ pub(super) fn execute_apply_patch_plan(
             ignored_context_hunks,
             lines: change.lines,
         });
-        model_paths.push(model_display);
+        model_paths.push((model_display, moved_model));
     }
 
     let evidence =
@@ -114,6 +114,9 @@ enum PatchFileWriteError {
 /// file to verify its preimage and then unlinks it, so it opens read-only:
 /// removal needs write permission on the parent directory, not on the file.
 fn open_planned_patch_file(plan: &WorkspacePatchFilePlan) -> Result<fs::File, DomainError> {
+    if plan.move_to.is_some() {
+        return open_file_for_read(&plan.path);
+    }
     match plan.mode {
         WorkspacePatchFileMode::CreateNew => open_file_for_patch_create_new(&plan.path),
         WorkspacePatchFileMode::UpdateExisting => open_file_for_patch(&plan.path),
@@ -147,8 +150,9 @@ fn execute_apply_patch_file_plan(
     // Re-read the preimage immediately before the mutation. This closes the
     // window between planning and acting: an edit, replacement, or removal that
     // landed after the plan was built must fail here instead of overwriting or
-    // unlinking bytes the caller never saw. Updates and deletes share it so a
-    // stale delete cannot report evidence for content it did not remove.
+    // unlinking bytes the caller never saw. Updates, moves, and deletes share
+    // it so a stale delete or move cannot report evidence for content it did
+    // not remove.
     if plan.mode != WorkspacePatchFileMode::CreateNew {
         match read_bounded(&mut file, plan.max_read_bytes, is_cancelled) {
             Ok(bytes) if bytes == plan.content_before.as_bytes() => {}
@@ -175,68 +179,69 @@ fn execute_apply_patch_file_plan(
         drop(file);
         return delete_apply_patch_file(plan, relative_display);
     }
-    if file.seek(SeekFrom::Start(0)).is_err() {
-        return Err(PatchFileWriteError::Outcome(Box::new(failed_outcome(
-            APPLY_PATCH_TOOL,
-            ERROR_WRITE_FAILED,
-            "could not seek workspace file",
-            Some(relative_display),
-        ))));
+    if let Some(dest) = &plan.move_to {
+        drop(file);
+        if is_cancelled() {
+            return Err(PatchFileWriteError::Cancelled);
+        }
+        let dest_display = dest.relative.display.clone();
+        let dest_file = open_file_for_patch_create_new(&dest.path).map_err(|error| {
+            PatchFileWriteError::Outcome(Box::new(failed_outcome(
+                APPLY_PATCH_TOOL,
+                error.code,
+                error.message,
+                Some(dest_display.clone()),
+            )))
+        })?;
+        let content_after =
+            write_and_verify_patch_file(dest_file, &dest.path, &plan.replacement, dest_display)?;
+        delete_apply_patch_file(plan, relative_display)?;
+        return Ok(content_after);
     }
-    if file.write_all(plan.replacement.as_bytes()).is_err() {
-        return Err(PatchFileWriteError::Outcome(Box::new(failed_outcome(
+    write_and_verify_patch_file(file, &plan.path, &plan.replacement, relative_display)
+}
+
+fn write_and_verify_patch_file(
+    mut file: fs::File,
+    target_path: &Path,
+    replacement: &str,
+    display: String,
+) -> Result<String, PatchFileWriteError> {
+    let fail = |code, msg: &str| {
+        PatchFileWriteError::Outcome(Box::new(failed_outcome(
             APPLY_PATCH_TOOL,
-            ERROR_WRITE_FAILED,
-            "could not write workspace file",
-            Some(relative_display),
-        ))));
-    }
-    if file.set_len(plan.replacement.len() as u64).is_err() {
-        return Err(PatchFileWriteError::Outcome(Box::new(failed_outcome(
-            APPLY_PATCH_TOOL,
-            ERROR_WRITE_FAILED,
-            "could not truncate workspace file",
-            Some(relative_display),
-        ))));
-    }
-    if file.sync_all().is_err() {
-        return Err(PatchFileWriteError::Outcome(Box::new(failed_outcome(
-            APPLY_PATCH_TOOL,
-            ERROR_WRITE_FAILED,
-            "could not sync workspace file",
-            Some(relative_display),
-        ))));
-    }
+            code,
+            msg,
+            Some(display.clone()),
+        )))
+    };
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| fail(ERROR_WRITE_FAILED, "could not seek workspace file"))?;
+    file.write_all(replacement.as_bytes())
+        .map_err(|_| fail(ERROR_WRITE_FAILED, "could not write workspace file"))?;
+    file.set_len(replacement.len() as u64)
+        .map_err(|_| fail(ERROR_WRITE_FAILED, "could not truncate workspace file"))?;
+    file.sync_all()
+        .map_err(|_| fail(ERROR_WRITE_FAILED, "could not sync workspace file"))?;
     drop(file);
 
     #[cfg(test)]
-    maybe_run_patch_test_after_write_hook(&plan.path);
+    maybe_run_patch_test_after_write_hook(target_path);
 
     let content_after =
-        match read_patch_preimage_for_path(&plan.path, plan.replacement.len(), &|| false) {
+        match read_patch_preimage_for_path(target_path, replacement.len(), &|| false) {
             Ok(content) => content,
-            Err(BlockingToolError::Domain(error)) => {
-                return Err(PatchFileWriteError::Outcome(Box::new(failed_outcome(
-                    APPLY_PATCH_TOOL,
-                    error.code,
-                    error.message,
-                    Some(relative_display),
-                ))));
-            }
+            Err(BlockingToolError::Domain(error)) => return Err(fail(error.code, &error.message)),
             Err(BlockingToolError::Cancelled) => {
                 unreachable!("post-write readback is not cancellable")
             }
         };
-
-    if content_after != plan.replacement {
-        return Err(PatchFileWriteError::Outcome(Box::new(failed_outcome(
-            APPLY_PATCH_TOOL,
+    if content_after != replacement {
+        return Err(fail(
             ERROR_WRITE_FAILED,
             "workspace patch verification failed after write",
-            Some(relative_display),
-        ))));
+        ));
     }
-
     Ok(content_after)
 }
 

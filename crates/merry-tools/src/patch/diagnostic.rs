@@ -106,8 +106,13 @@ pub(super) fn describe_preimage_miss(content: &str, old_text: &str, base_line: u
                 "; the hunk's first line matches at line {}, but {clause}",
                 base_line + start
             ),
+            None if content.contains("\r\n") => format!(
+                "; all {} hunk line(s) match at line {}, but the file has mixed LF and CRLF line endings and this tool matches bytes exactly; normalize the file's line endings first or edit it without apply_patch",
+                hunk_lines.len(),
+                base_line + start
+            ),
             None if content.contains('\r') => format!(
-                "; all {} hunk line(s) match at line {}, but the file uses CRLF line endings and this tool matches bytes exactly; convert the file to LF first (for example with a process command) or edit it without apply_patch",
+                "; all {} hunk line(s) match at line {}, but the file contains bare carriage return (`\\r`) line endings and this tool matches bytes exactly; normalize the file's line endings first or edit it without apply_patch",
                 hunk_lines.len(),
                 base_line + start
             ),

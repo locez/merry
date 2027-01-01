@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::errors::{
     BlockingToolError, DomainError, ERROR_PATCH_SYNTAX, ERROR_PREIMAGE_ABSENT,
     ERROR_PREIMAGE_AMBIGUOUS,
@@ -31,21 +33,35 @@ pub(super) struct WorkspacePatchFile {
 }
 
 impl WorkspacePatchFile {
-    /// Reports whether this file section changes any content.
+    /// Reports whether this file section changes any content or path.
     pub(super) fn has_edit(&self) -> bool {
         match &self.operation {
             WorkspacePatchOperation::Add { .. } | WorkspacePatchOperation::Delete => true,
-            WorkspacePatchOperation::Update { hunks } => {
-                hunks.iter().any(WorkspacePatchHunk::has_edit)
+            WorkspacePatchOperation::Update { move_to, hunks } => {
+                move_to.as_deref().is_some_and(|dest| dest != self.path)
+                    || hunks.iter().any(WorkspacePatchHunk::has_edit)
             }
         }
+    }
+
+    pub(super) fn target_paths(&self) -> impl Iterator<Item = &str> {
+        let dest = match &self.operation {
+            WorkspacePatchOperation::Update { move_to, .. } => move_to.as_deref(),
+            _ => None,
+        };
+        std::iter::once(self.path.as_str()).chain(dest)
     }
 }
 
 #[derive(Debug)]
 pub(super) enum WorkspacePatchOperation {
-    Add { lines: Vec<String> },
-    Update { hunks: Vec<WorkspacePatchHunk> },
+    Add {
+        lines: Vec<String>,
+    },
+    Update {
+        move_to: Option<String>,
+        hunks: Vec<WorkspacePatchHunk>,
+    },
     Delete,
 }
 
@@ -71,23 +87,25 @@ impl WorkspacePatchHunk {
         })
     }
 
-    pub(super) fn old_text(&self, trailing_newline: bool) -> String {
+    pub(super) fn old_text(&self, trailing_newline: bool, line_ending: &str) -> String {
         collect_patch_hunk_text(
             self.lines.iter().filter_map(|line| match line {
                 WorkspacePatchLine::Context(text) | WorkspacePatchLine::Remove(text) => Some(text),
                 WorkspacePatchLine::Add(_) => None,
             }),
             trailing_newline,
+            line_ending,
         )
     }
 
-    pub(super) fn new_text(&self, trailing_newline: bool) -> String {
+    pub(super) fn new_text(&self, trailing_newline: bool, line_ending: &str) -> String {
         collect_patch_hunk_text(
             self.lines.iter().filter_map(|line| match line {
                 WorkspacePatchLine::Context(text) | WorkspacePatchLine::Add(text) => Some(text),
                 WorkspacePatchLine::Remove(_) => None,
             }),
             trailing_newline,
+            line_ending,
         )
     }
 }
@@ -107,20 +125,30 @@ pub(super) struct WorkspacePatchReplacement {
     pub(super) lines: Vec<WorkspacePatchSuccessLine>,
 }
 
+fn is_pure_crlf(s: &str) -> bool {
+    let b = s.as_bytes();
+    s.contains("\r\n")
+        && !b.iter().enumerate().any(|(i, &c)| {
+            (c == b'\n' && (i == 0 || b[i - 1] != b'\r'))
+                || (c == b'\r' && b.get(i + 1) != Some(&b'\n'))
+        })
+}
+
 pub(super) fn build_patch_replacement(
     content: &str,
     hunks: &[WorkspacePatchHunk],
 ) -> Result<WorkspacePatchReplacement, BlockingToolError> {
     let mut replacement = content.to_owned();
     let trailing_newline = content.ends_with('\n');
+    let le = if is_pure_crlf(content) { "\r\n" } else { "\n" };
     let mut preimage_bytes = 0usize;
     let mut replacement_bytes = 0usize;
     let mut lines = Vec::new();
     let mut applied_line_delta = 0i64;
 
     for hunk in hunks {
-        let old_text = hunk.old_text(trailing_newline);
-        let new_text = hunk.new_text(trailing_newline);
+        let old_text = hunk.old_text(trailing_newline, le);
+        let new_text = hunk.new_text(trailing_newline, le);
         if old_text.is_empty() {
             return Err(DomainError::new(
                 ERROR_PATCH_SYNTAX,
@@ -128,8 +156,14 @@ pub(super) fn build_patch_replacement(
             )
             .into());
         }
-        let result =
-            build_replacement(&replacement, &old_text, &new_text, hunk, applied_line_delta)?;
+        let result = build_replacement(
+            &replacement,
+            &old_text,
+            &new_text,
+            hunk,
+            le,
+            applied_line_delta,
+        )?;
         replacement = result.text;
         preimage_bytes = preimage_bytes.saturating_add(old_text.len());
         replacement_bytes = replacement_bytes.saturating_add(new_text.len());
@@ -170,16 +204,15 @@ pub(super) fn build_new_file_replacement(lines: &[String]) -> WorkspacePatchRepl
 fn collect_patch_hunk_text<'a>(
     lines: impl Iterator<Item = &'a String>,
     trailing_newline: bool,
+    line_ending: &str,
 ) -> String {
     let mut output = String::new();
-    let mut count = 0usize;
     for line in lines {
         output.push_str(line);
-        output.push('\n');
-        count += 1;
+        output.push_str(line_ending);
     }
-    if count > 0 && !trailing_newline {
-        output.pop();
+    if !output.is_empty() && !trailing_newline {
+        output.truncate(output.len() - line_ending.len());
     }
     output
 }
@@ -194,12 +227,13 @@ fn build_replacement(
     old_text: &str,
     new_text: &str,
     hunk: &WorkspacePatchHunk,
+    le: &str,
     applied_line_delta: i64,
 ) -> Result<SingleHunkReplacement, BlockingToolError> {
     let Some(start) = (if hunk.anchors.is_empty() {
         content.find(old_text)
     } else {
-        Some(locate_anchored(content, old_text, &hunk.anchors)?)
+        Some(locate_anchored(content, old_text, &hunk.anchors, le)?)
     }) else {
         return Err(DomainError::new(
             ERROR_PREIMAGE_ABSENT,
@@ -240,9 +274,14 @@ fn build_replacement(
     })
 }
 
-fn locate_anchored(c: &str, old: &str, anchors: &[PatchAnchor]) -> Result<usize, DomainError> {
+fn locate_anchored(
+    c: &str,
+    old: &str,
+    anchors: &[PatchAnchor],
+    le: &str,
+) -> Result<usize, DomainError> {
     let (ln, err) = (|b| line_number_at_byte(c, b), DomainError::new);
-    let pick = |kind, from, al: Option<usize>, hits: &[(usize, usize)], miss, far| {
+    let pick = |kind, from, al: Option<usize>, hits: &[(usize, usize)], miss: &str, far| {
         let fl = ln(from);
         if hits.is_empty() {
             let d = describe_preimage_miss(&c[from..], miss, fl);
@@ -276,23 +315,33 @@ fn locate_anchored(c: &str, old: &str, anchors: &[PatchAnchor]) -> Result<usize,
             (Some((_, _, e)), _) => e,
         };
         let (h, miss, hdr) = match a {
-            PatchAnchor::Header(h) => (find_header(c, h, f), h.as_str(), true),
-            PatchAnchor::ContextLines(t) => (find_aligned(c, t, f, 5), t.as_str(), false),
+            PatchAnchor::Header(h) => (find_header(c, h, f), Cow::Borrowed(h.as_str()), true),
+            PatchAnchor::ContextLines(t) => {
+                let text = if le == "\r\n" {
+                    Cow::Owned(t.replace('\n', "\r\n"))
+                } else {
+                    Cow::Borrowed(t.as_str())
+                };
+                (find_aligned(c, &text, le, f, 5), text, false)
+            }
         };
-        let (s, e) = pick("anchor", f, prev.map(|p| ln(p.1)), &h, miss, h.len() == 1)?;
+        let (s, e) = pick("anchor", f, prev.map(|p| ln(p.1)), &h, &miss, h.len() == 1)?;
         prev = Some((hdr, s, e));
     }
     let (hdr, start, end) = prev.expect("anchors non-empty");
     let search = if hdr { start } else { end };
-    let hits = find_aligned(c, old, search, 5);
-    let far = hits.len() == 1 && find_aligned(c, old, 0, 2).len() == 1;
+    let hits = find_aligned(c, old, le, search, 5);
+    let far = hits.len() == 1 && find_aligned(c, old, le, 0, 2).len() == 1;
     pick("preimage", search, Some(ln(start)), &hits, old, far).map(|(p, _)| p)
 }
 
 fn find_header(c: &str, h: &str, from: usize) -> Vec<(usize, usize)> {
     let (trim, mut ex, mut lo, mut pos) = (h.trim_matches([' ', '\t']), vec![], vec![], from);
     for raw in c[from..].split_inclusive('\n') {
-        let (line, end) = (raw.strip_suffix('\n').unwrap_or(raw), pos + raw.len());
+        let line = raw
+            .strip_suffix('\n')
+            .map_or(raw, |l| l.strip_suffix('\r').unwrap_or(l));
+        let end = pos + raw.len();
         ex.extend((line == h).then_some((pos, end)));
         lo.extend((line.trim_matches([' ', '\t']) == trim).then_some((pos, end)));
         pos = end;
@@ -303,14 +352,15 @@ fn find_header(c: &str, h: &str, from: usize) -> Vec<(usize, usize)> {
     lo
 }
 
-fn find_aligned(c: &str, n: &str, mut pos: usize, lim: usize) -> Vec<(usize, usize)> {
-    let (mut out, b, nl) = (Vec::new(), c.as_bytes(), n.ends_with('\n'));
+fn find_aligned(c: &str, n: &str, le: &str, mut pos: usize, lim: usize) -> Vec<(usize, usize)> {
+    let (mut out, b, nl) = (Vec::new(), c.as_bytes(), n.ends_with(le));
     while out.len() < lim
         && let Some(r) = c.get(pos..).and_then(|s| s.find(n))
     {
         let (s, e) = (pos + r, pos + r + n.len());
-        if (s == 0 || b[s - 1] == b'\n') && (nl || e == b.len() || b[e] == b'\n') {
-            pos = e + usize::from(!nl && b.get(e) == Some(&b'\n'));
+        let has_le = !nl && b.get(e..).is_some_and(|r| r.starts_with(le.as_bytes()));
+        if (s == 0 || b[s - 1] == b'\n') && (nl || e == b.len() || has_le) {
+            pos = e + usize::from(has_le) * le.len();
             out.push((s, pos));
         } else {
             pos = c[s..].find('\n').map_or(b.len() + 1, |o| s + o + 1);

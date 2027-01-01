@@ -160,3 +160,67 @@ fn apply_patch_rejects_a_hunk_without_an_anchor_line() {
     );
     assert_eq!(read_text(&temp.path().join("note.txt")), "alpha\nbeta\n");
 }
+
+#[test]
+fn apply_patch_rejects_invalid_and_noop_move_to_directives() {
+    let temp = TempWorkspace::new("patch-move-grammar");
+    temp.write_text("note.txt", "alpha\nbeta\n");
+    let tools = tools_for(temp.path());
+    let cases = [
+        (
+            "*** Begin Patch\n*** Update File: note.txt\n*** Move to:\n*** End Patch",
+            ERROR_PATCH_SYNTAX,
+            "destination path",
+        ),
+        (
+            "*** Begin Patch\n*** Update File: note.txt\n*** Move to: a.txt\n*** Move to: b.txt\n*** End Patch",
+            ERROR_PATCH_SYNTAX,
+            "duplicate `*** Move to:`",
+        ),
+        (
+            "*** Begin Patch\n*** Update File: note.txt\n*** Move to: a.txt\n*** Update File: note.txt\n*** Move to: b.txt\n*** End Patch",
+            ERROR_PATCH_SYNTAX,
+            "more than once",
+        ),
+        (
+            "*** Begin Patch\n*** Update File: note.txt\n@@\n-alpha\n+ALPHA\n*** Move to: a.txt\n*** End Patch",
+            ERROR_PATCH_SYNTAX,
+            "immediately after `*** Update File:`",
+        ),
+        (
+            "*** Begin Patch\n*** Add File: new.txt\n*** Move to: a.txt\n+hi\n*** End Patch",
+            ERROR_PATCH_SYNTAX,
+            "only valid immediately after `*** Update File:`",
+        ),
+        (
+            "*** Begin Patch\n*** Delete File: note.txt\n*** Move to: a.txt\n*** End Patch",
+            ERROR_PATCH_SYNTAX,
+            "only valid immediately after `*** Update File:`",
+        ),
+        (
+            "*** Begin Patch\n*** Update File: note.txt\n*** Move to: note.txt\n*** End Patch",
+            ERROR_PATCH_NOOP,
+            "same path with no edits",
+        ),
+        (
+            "*** Begin Patch\n*** Update File: note.txt\n*** Move to: ./note.txt\n*** End Patch",
+            ERROR_PATCH_NOOP,
+            "same path with no edits",
+        ),
+    ];
+
+    for (patch, code, expected_fragment) in cases {
+        let out = patch_text_outcome(&tools, patch);
+        assert_eq!(out.status(), ToolCallResultStatus::Failed, "patch: {patch}");
+        let diag = out.diagnostic().expect("diagnostic");
+        assert_eq!(diag.code(), code, "patch: {patch}");
+        assert!(
+            diag.message().contains(expected_fragment),
+            "expected `{expected_fragment}` in `{}`",
+            diag.message()
+        );
+    }
+    assert_eq!(read_text(&temp.path().join("note.txt")), "alpha\nbeta\n");
+    assert!(!temp.path().join("a.txt").exists());
+    assert!(!temp.path().join("new.txt").exists());
+}
