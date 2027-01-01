@@ -56,24 +56,27 @@ pub(super) async fn send_assistant_text_output_completed_events(
     let Some(permit) = reserve_normal_event_slot(sender, token).await else {
         return false;
     };
-    let events = {
+    let events: Result<Vec<_>, crate::RuntimeError> = {
         let mut session = inner.session.lock().await;
         if token.is_cancelled() {
             return false;
         }
-        session
-            .record_assistant_output(
+        let res = if commit.text.is_some() || !staged_media.is_empty() {
+            session.record_assistant_output(
                 turn_id,
                 commit.text,
                 staged_media,
                 commit.reasoning,
                 commit.replay_blocks,
             )
-            .and_then(|mut events| {
-                session.close_model_response(turn_id, false)?;
-                events.push(session.record_step_completed());
-                Ok(events)
-            })
+        } else {
+            Ok(Vec::new())
+        };
+        res.and_then(|mut events| {
+            session.close_model_response(turn_id, false)?;
+            events.push(session.record_step_completed());
+            Ok(events)
+        })
     };
     let Some(batch) = events.ok().and_then(RuntimeJournalEventBatch::from_events) else {
         drop(permit);

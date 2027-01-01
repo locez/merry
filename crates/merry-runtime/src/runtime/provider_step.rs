@@ -45,21 +45,26 @@ async fn has_unresolved_pending_tool_calls(inner: &RuntimeInner) -> bool {
     )
 }
 
+pub(crate) type LengthTruncationNotice = (Option<merry_llm::FinishDetail>, bool);
+pub(crate) type LengthRecoveryTx = tokio::sync::oneshot::Sender<LengthTruncationNotice>;
+
 pub(super) struct ProviderStepControl<'a> {
     token: &'a CancellationToken,
     active_permit: &'a ActiveStepPermit,
     rate_sender: &'a RuntimeRateUpdateSender,
     step_sequence: u64,
     compaction_user_context: Option<String>,
+    length_recovery: Option<LengthRecoveryTx>,
 }
 
 impl<'a> ProviderStepControl<'a> {
-    pub(super) const fn new(
+    pub(super) fn new(
         token: &'a CancellationToken,
         active_permit: &'a ActiveStepPermit,
         rate_sender: &'a RuntimeRateUpdateSender,
         step_sequence: u64,
         compaction_user_context: Option<String>,
+        length_recovery: Option<LengthRecoveryTx>,
     ) -> Self {
         Self {
             token,
@@ -67,6 +72,7 @@ impl<'a> ProviderStepControl<'a> {
             rate_sender,
             step_sequence,
             compaction_user_context,
+            length_recovery,
         }
     }
 }
@@ -74,12 +80,13 @@ impl<'a> ProviderStepControl<'a> {
 pub(super) async fn run_provider_step(
     inner: &Arc<RuntimeInner>,
     sender: &mpsc::Sender<RuntimeJournalEventBatch>,
-    control: ProviderStepControl<'_>,
+    mut control: ProviderStepControl<'_>,
     input: StepInput,
     generation_config: GenerationConfig,
     resolved_final_output: Option<crate::final_output::ResolvedFinalOutputContract>,
     provider_config: ModelProviderConfig,
 ) {
+    let mut length_recovery = control.length_recovery.take();
     let ProviderStepControl {
         token,
         step_sequence,
@@ -340,6 +347,7 @@ pub(super) async fn run_provider_step(
                         request_token_observation,
                         resolved_final_output: resolved_final_output.clone(),
                         allow_file_not_found_retry: allow_404_retry,
+                        length_recovery: &mut length_recovery,
                     },
                 )
                 .await

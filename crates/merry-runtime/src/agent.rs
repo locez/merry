@@ -94,6 +94,8 @@ pub struct AgentConfig {
     pub doom_loop_nudge_threshold: Option<u32>,
     /// Consecutive failing tool-call threshold before aborting with `doom_loop_detected`.
     pub doom_loop_abort_threshold: Option<u32>,
+    /// Maximum bounded continuations on `FinishReason::Length` (`0` disables).
+    pub max_length_continuations: u32,
 }
 
 impl Default for AgentConfig {
@@ -106,6 +108,7 @@ impl Default for AgentConfig {
             structured_output_retry_policy: StructuredOutputRetryPolicy::default(),
             doom_loop_nudge_threshold: Some(DEFAULT_DOOM_LOOP_NUDGE_THRESHOLD),
             doom_loop_abort_threshold: Some(DEFAULT_DOOM_LOOP_ABORT_THRESHOLD),
+            max_length_continuations: config::DEFAULT_MAX_LENGTH_CONTINUATIONS,
         }
     }
 }
@@ -119,6 +122,7 @@ impl AgentConfig {
             .with_structured_output_retry_policy(config.structured_output_retry_policy());
         agent_config.doom_loop_nudge_threshold = config.doom_loop_nudge_threshold();
         agent_config.doom_loop_abort_threshold = config.doom_loop_abort_threshold();
+        agent_config.max_length_continuations = config.max_length_continuations();
         if let Some(contract) = config.final_output_contract().cloned() {
             agent_config = agent_config.with_final_output_contract(contract);
         }

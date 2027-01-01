@@ -11,14 +11,14 @@ use super::{
 use crate::{
     CitationCompactionPolicy, CompactionOutcome, FinalOutput, RuntimeError, StepContext, StepInput,
     final_output::{ResolvedStructuredOutputMode, parse_and_validate_native_final_output},
-    runtime::sync_retry_wait_guard,
+    runtime::{LengthTruncationNotice, sync_retry_wait_guard},
 };
 use futures_util::StreamExt;
 use merry_core::{AgentRunState, ErrorInfo, PendingToolCall, RuntimeJournalEvent, ToolCallId};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) enum ModelPhaseOutcome {
-    StepEvents(Vec<RuntimeJournalEvent>),
+    StepEvents(Vec<RuntimeJournalEvent>, Option<LengthTruncationNotice>),
     EarlyFinish {
         status: AgentLoopStatus,
         final_output: Option<String>,
@@ -120,6 +120,7 @@ pub(crate) async fn run_model_step_phase(
 ) -> Result<ModelPhaseOutcome, AgentError> {
     if !input.user_messages_for_history().is_empty() {
         actor.loop_guard.reset();
+        actor.length_continuations_used = 0;
         if let Some(event) = actor
             .runtime
             .activate_pending_plan_mode_for_prompt()
@@ -155,7 +156,7 @@ pub(crate) async fn run_model_step_phase(
                 final_output,
             } => {
                 if actor.has_stop_signal() {
-                    return Ok(ModelPhaseOutcome::StepEvents(Vec::new()));
+                    return Ok(ModelPhaseOutcome::StepEvents(Vec::new(), None));
                 }
                 return Ok(ModelPhaseOutcome::EarlyFinish {
                     status,
@@ -165,7 +166,7 @@ pub(crate) async fn run_model_step_phase(
         };
 
     if actor.has_stop_signal() {
-        return Ok(ModelPhaseOutcome::StepEvents(Vec::new()));
+        return Ok(ModelPhaseOutcome::StepEvents(Vec::new(), None));
     }
 
     actor.phase_token = Some(phase_token.clone());
@@ -188,7 +189,7 @@ pub(crate) async fn run_model_step_phase(
         .await?;
         if actor.has_stop_signal() {
             actor.phase_token = None;
-            return Ok(ModelPhaseOutcome::StepEvents(Vec::new()));
+            return Ok(ModelPhaseOutcome::StepEvents(Vec::new(), None));
         }
         if let Err(source) = compaction {
             actor.phase_token = None;
@@ -202,9 +203,13 @@ pub(crate) async fn run_model_step_phase(
     if let Some(resolved) = actor.resolved_final_output.clone() {
         step_context = step_context.with_resolved_final_output(resolved);
     }
+    let (length_tx, length_rx) = (actor.length_continuations_used
+        < actor.config.max_length_continuations)
+        .then(tokio::sync::oneshot::channel)
+        .unzip();
     let mut stream = actor
         .runtime
-        .step_with_active_permit(input, step_context, actor.loop_permit.clone())
+        .step_with_active_permit(input, step_context, actor.loop_permit.clone(), length_tx)
         .map_err(|source| {
             actor.phase_token = None;
             AgentError::Runtime { source }
@@ -243,7 +248,8 @@ pub(crate) async fn run_model_step_phase(
     stream.shutdown().await;
     actor.phase_token = None;
     loop_result?;
-    Ok(ModelPhaseOutcome::StepEvents(step_events))
+    let length_truncated = length_rx.and_then(|mut rx| rx.try_recv().ok());
+    Ok(ModelPhaseOutcome::StepEvents(step_events, length_truncated))
 }
 
 async fn defer_final_output_call(

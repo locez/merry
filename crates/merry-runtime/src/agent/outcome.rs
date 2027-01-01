@@ -112,6 +112,7 @@ impl AgentActor {
         self.active_budget = budget;
         self.model_turns_run = 0;
         self.structured_output_retries = 0;
+        self.length_continuations_used = 0;
         self.retained_events.clear();
         self.deferred_user_input = None;
         self.pending_notification_acks.clear();
@@ -283,6 +284,24 @@ impl AgentActor {
                 self.run_tool_wave_and_pick_next(calls, clock).await
             }
             StepOutcome::ToolResultRecorded => self.pick_post_tool_input().await,
+            StepOutcome::LengthTruncated {
+                finish_detail,
+                had_output,
+            } => {
+                if let Some(reason) = self.continuation_budget_blocked().await {
+                    return Ok(PhaseControl::finish(self.finish_blocked(reason).await));
+                }
+                self.length_continuations_used = self.length_continuations_used.saturating_add(1);
+                tracing::debug!(detail = ?finish_detail, had_output, "length continuation");
+                let prompt = if had_output {
+                    "Your previous response was cut off at the output length limit. Continue seamlessly from where you stopped without repeating prior text."
+                } else {
+                    "Your previous response hit the output length limit before producing visible output. Respond concisely and directly."
+                };
+                Ok(PhaseControl::NextStep(StepInput::loop_control_text(
+                    prompt,
+                )?))
+            }
             StepOutcome::Completed => self.handle_completed_step(assistant_text, clock).await,
         }
     }

@@ -168,6 +168,7 @@ pub(crate) struct AgentActor {
     pub(crate) turn_baseline_tokens: u64,
     pub(crate) model_turns_run: usize,
     pub(crate) structured_output_retries: usize,
+    pub(crate) length_continuations_used: u32,
     pub(crate) retained_events: Vec<RuntimeJournalEvent>,
     pub(crate) deferred_user_input: Option<StepInput>,
     pub(crate) pending_notification_acks: Vec<(SubagentId, u64)>,
@@ -223,6 +224,7 @@ impl AgentActor {
             turn_baseline_tokens: 0,
             model_turns_run: 0,
             structured_output_retries: 0,
+            length_continuations_used: 0,
             retained_events: Vec::new(),
             deferred_user_input: None,
             pending_notification_acks: Vec::new(),
@@ -507,13 +509,14 @@ impl AgentActor {
         while let Some(input) = next_input.take() {
             apply_phase_control!(self.check_pre_step_stop().await?);
 
-            let step_events = match Box::pin(run_model_step_phase(self, input, &mut clock)).await? {
-                ModelPhaseOutcome::StepEvents(events) => events,
-                ModelPhaseOutcome::EarlyFinish {
-                    status,
-                    final_output,
-                } => return Ok(self.finish_turn(status, final_output, None).await),
-            };
+            let (step_events, truncated) =
+                match Box::pin(run_model_step_phase(self, input, &mut clock)).await? {
+                    ModelPhaseOutcome::StepEvents(events, truncated) => (events, truncated),
+                    ModelPhaseOutcome::EarlyFinish {
+                        status,
+                        final_output,
+                    } => return Ok(self.finish_turn(status, final_output, None).await),
+                };
             apply_phase_control!(self.resolve_post_phase_stop().await?);
             if let Some(reason) = self.token_budget_overrun(false).await {
                 return self
@@ -525,7 +528,8 @@ impl AgentActor {
             }
 
             self.loop_guard.observe_journal_events(&step_events);
-            let outcome = classify_step_events(&step_events, self.resolved_final_output.as_ref());
+            let outcome =
+                classify_step_events(&step_events, self.resolved_final_output.as_ref(), truncated);
             if !self.pending_notification_acks.is_empty() {
                 let acks = std::mem::take(&mut self.pending_notification_acks);
                 if step_outcome_acknowledges_notifications(&outcome) {

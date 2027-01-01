@@ -9,6 +9,7 @@ use thiserror::Error;
 pub const DEFAULT_AGENT_LOOP_MAX_MODEL_TURNS: usize = 128;
 pub(crate) const DEFAULT_DOOM_LOOP_NUDGE_THRESHOLD: u32 = 3;
 pub(crate) const DEFAULT_DOOM_LOOP_ABORT_THRESHOLD: u32 = 5;
+pub(crate) const DEFAULT_MAX_LENGTH_CONTINUATIONS: u32 = 2;
 
 /// Stable runtime-assigned identifier for one pending queued agent input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -78,6 +79,7 @@ pub struct AgentLoopConfig {
     structured_output_retry_policy: StructuredOutputRetryPolicy,
     doom_loop_nudge_threshold: Option<u32>,
     doom_loop_abort_threshold: Option<u32>,
+    max_length_continuations: u32,
 }
 
 impl AgentLoopConfig {
@@ -93,6 +95,7 @@ impl AgentLoopConfig {
             structured_output_retry_policy: StructuredOutputRetryPolicy::default(),
             doom_loop_nudge_threshold: Some(DEFAULT_DOOM_LOOP_NUDGE_THRESHOLD),
             doom_loop_abort_threshold: Some(DEFAULT_DOOM_LOOP_ABORT_THRESHOLD),
+            max_length_continuations: DEFAULT_MAX_LENGTH_CONTINUATIONS,
         })
     }
 
@@ -155,6 +158,19 @@ impl AgentLoopConfig {
     #[must_use]
     pub const fn doom_loop_abort_threshold(&self) -> Option<u32> {
         self.doom_loop_abort_threshold
+    }
+
+    /// Sets the maximum bounded continuations after `FinishReason::Length` (`0` disables).
+    #[must_use]
+    pub const fn with_max_length_continuations(mut self, max: u32) -> Self {
+        self.max_length_continuations = max;
+        self
+    }
+
+    /// Returns the maximum bounded continuations after `FinishReason::Length`.
+    #[must_use]
+    pub const fn max_length_continuations(&self) -> u32 {
+        self.max_length_continuations
     }
 }
 

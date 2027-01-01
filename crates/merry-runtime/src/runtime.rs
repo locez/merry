@@ -42,6 +42,7 @@ mod plan_tool_execution;
 mod process_execution;
 mod provider_request;
 mod provider_step;
+pub(crate) use self::provider_step::LengthTruncationNotice;
 mod provider_stream;
 mod session_access;
 mod session_topic;
@@ -128,7 +129,7 @@ impl Runtime {
     ) -> Result<RuntimeJournalEventStream, RuntimeError> {
         let active_permit = self.acquire_active_step_permit()?;
 
-        self.step_with_active_permit(input, context, active_permit)
+        self.step_with_active_permit(input, context, active_permit, None)
     }
 
     /// Starts a runtime step and returns the raw ordered journal stream.

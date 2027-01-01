@@ -27,7 +27,7 @@ use merry_llm::{FinishReason, ModelEvent, ModelEventStream, ModelOutput, ModelRe
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub(super) struct ModelStreamRun {
+pub(super) struct ModelStreamRun<'a> {
     pub(super) stream: ModelEventStream,
     pub(super) retry_event_receiver: mpsc::Receiver<ModelRetryEvent>,
     pub(super) turn_id: ModelTurnId,
@@ -35,6 +35,7 @@ pub(super) struct ModelStreamRun {
     pub(super) request_token_observation: RequestTokenObservation,
     pub(super) resolved_final_output: Option<crate::final_output::ResolvedFinalOutputContract>,
     pub(super) allow_file_not_found_retry: bool,
+    pub(super) length_recovery: &'a mut Option<super::LengthRecoveryTx>,
 }
 
 /// Returns `Some(error)` when a retryable/rollbackable error occurred before any output streamed.
@@ -43,7 +44,7 @@ pub(super) async fn consume_model_stream(
     sender: &mpsc::Sender<RuntimeJournalEventBatch>,
     rate_sender: &RuntimeRateUpdateSender,
     token: &CancellationToken,
-    run: ModelStreamRun,
+    run: ModelStreamRun<'_>,
 ) -> Option<merry_llm::ModelError> {
     let ModelStreamRun {
         mut stream,
@@ -53,6 +54,7 @@ pub(super) async fn consume_model_stream(
         request_token_observation,
         resolved_final_output,
         allow_file_not_found_retry,
+        length_recovery,
     } = run;
     let mut commentary_text = String::new();
     let mut output_rate = OutputRateTracker::default();
@@ -294,6 +296,37 @@ pub(super) async fn consume_model_stream(
                         return None;
                     }
                     FinishReason::Length | FinishReason::Blocked | FinishReason::Error => {
+                        let outputs = response.outputs();
+                        let has_tool = !streamed_tool_calls.is_empty()
+                            || outputs
+                                .iter()
+                                .any(|o| matches!(o, ModelOutput::ToolCall { .. }));
+                        if response.finish_reason() == FinishReason::Length
+                            && !has_tool
+                            && let Some(tx) = length_recovery.take()
+                        {
+                            let text = tool_call_commentary_text(outputs, &commentary_text);
+                            streamed_media.extend(
+                                response.output_media().skip(streamed_media.len()).cloned(),
+                            );
+                            let had_output = text.is_some() || !streamed_media.is_empty();
+                            let commit = AssistantTextCommit {
+                                text,
+                                media: streamed_media,
+                                reasoning,
+                                replay_blocks,
+                            };
+                            if send_assistant_text_output_completed_events(
+                                inner, sender, token, turn_id, commit,
+                            )
+                            .await
+                            {
+                                let _ = tx.send((response.finish_detail(), had_output));
+                            } else {
+                                cancel_model_turn(inner, sender, turn_id).await;
+                            }
+                            return None;
+                        }
                         let (code, msg) = match response.finish_reason() {
                             FinishReason::Length => (
                                 "model_length",

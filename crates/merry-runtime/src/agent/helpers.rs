@@ -41,6 +41,10 @@ impl TurnEphemeralState {
 /// Classification of the journal events emitted by one model step.
 pub(crate) enum StepOutcome {
     Completed,
+    LengthTruncated {
+        finish_detail: Option<merry_llm::FinishDetail>,
+        had_output: bool,
+    },
     Failed(ErrorInfo),
     Cancelled(ErrorInfo),
     ToolResultRecorded,
@@ -89,6 +93,7 @@ pub(crate) fn partition_tool_waves(calls: Vec<PendingLoopToolCall>) -> Vec<Pendi
 pub(crate) fn classify_step_events(
     events: &[RuntimeJournalEvent],
     resolved_final_output: Option<&ResolvedFinalOutputContract>,
+    length_truncated: Option<crate::runtime::LengthTruncationNotice>,
 ) -> StepOutcome {
     let bridge_call_ids = events
         .iter()
@@ -148,6 +153,12 @@ pub(crate) fn classify_step_events(
 
     if completed {
         if pending.is_empty() {
+            if let Some((finish_detail, had_output)) = length_truncated {
+                return StepOutcome::LengthTruncated {
+                    finish_detail,
+                    had_output,
+                };
+            }
             if resolved_final_output
                 .is_some_and(|resolved| resolved.mode() == ResolvedStructuredOutputMode::Tool)
             {

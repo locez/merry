@@ -23,6 +23,7 @@ impl Runtime {
         input: StepInput,
         context: StepContext,
         active_permit: ActiveStepPermit,
+        length_recovery: Option<provider_step::LengthRecoveryTx>,
     ) -> Result<RuntimeJournalEventStream, RuntimeError> {
         let (
             parent_token,
@@ -77,6 +78,7 @@ impl Runtime {
                     input,
                     producer_context,
                     active_permit,
+                    length_recovery,
                 )
                 .await;
             }
@@ -98,6 +100,7 @@ async fn run_step(
     input: StepInput,
     context: StepContext,
     active_permit: ActiveStepPermit,
+    length_recovery: Option<provider_step::LengthRecoveryTx>,
 ) {
     let (token, generation_config, _, resolved_final_output, compaction_user_context) =
         context.into_parts();
@@ -169,6 +172,7 @@ async fn run_step(
             &rate,
             step_started.sequence,
             compaction_user_context,
+            length_recovery,
         ),
         input,
         generation_config,
