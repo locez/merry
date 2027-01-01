@@ -50,7 +50,14 @@ pub(super) enum WorkspacePatchOperation {
 }
 
 #[derive(Debug)]
+pub(super) enum PatchAnchor {
+    Header(String),
+    ContextLines(String),
+}
+
+#[derive(Debug)]
 pub(super) struct WorkspacePatchHunk {
+    pub(super) anchors: Vec<PatchAnchor>,
     pub(super) lines: Vec<WorkspacePatchLine>,
 }
 
@@ -189,19 +196,23 @@ fn build_replacement(
     hunk: &WorkspacePatchHunk,
     applied_line_delta: i64,
 ) -> Result<SingleHunkReplacement, BlockingToolError> {
-    let Some(start) = content.find(old_text) else {
+    let Some(start) = (if hunk.anchors.is_empty() {
+        content.find(old_text)
+    } else {
+        Some(locate_anchored(content, old_text, &hunk.anchors)?)
+    }) else {
         return Err(DomainError::new(
             ERROR_PREIMAGE_ABSENT,
             format!(
                 "workspace patch preimage was not found{}",
-                describe_preimage_miss(content, old_text)
+                describe_preimage_miss(content, old_text, 1)
             ),
         )
         .into());
     };
 
     let after_start = start + old_text.len();
-    if content[after_start..].contains(old_text) {
+    if hunk.anchors.is_empty() && content[after_start..].contains(old_text) {
         return Err(DomainError::new(
             ERROR_PREIMAGE_AMBIGUOUS,
             format!(
@@ -227,6 +238,85 @@ fn build_replacement(
         text: replacement,
         lines: success_lines_for_hunk(old_start_line, new_start_line, hunk),
     })
+}
+
+fn locate_anchored(c: &str, old: &str, anchors: &[PatchAnchor]) -> Result<usize, DomainError> {
+    let (ln, err) = (|b| line_number_at_byte(c, b), DomainError::new);
+    let pick = |kind, from, al: Option<usize>, hits: &[(usize, usize)], miss, far| {
+        let fl = ln(from);
+        if hits.is_empty() {
+            let d = describe_preimage_miss(&c[from..], miss, fl);
+            let m = format!("patch {kind} not found{d}");
+            return Err(err(ERROR_PREIMAGE_ABSENT, m));
+        }
+        let mut near = hits.to_vec();
+        near.retain(|&(s, _)| al.is_none() || ln(s) <= fl + 30);
+        match near.as_slice() {
+            [only] => Ok(*only),
+            [_, ..] => {
+                let ls: Vec<_> = near.iter().take(5).map(|&(s, _)| ln(s)).collect();
+                let m = format!("patch {kind} matched at lines {ls:?}");
+                Err(err(ERROR_PREIMAGE_AMBIGUOUS, m))
+            }
+            [] if far => Ok(hits[0]),
+            [] => {
+                let (a, n) = (al.unwrap_or(1), ln(hits[0].0));
+                let m = format!(
+                    "not found within 30 lines of anchor at line {a}; next match is at line {n}"
+                );
+                Err(err(ERROR_PREIMAGE_ABSENT, m))
+            }
+        }
+    };
+    let mut prev: Option<(bool, usize, usize)> = None;
+    for a in anchors {
+        let f = match (prev, a) {
+            (None, _) => 0,
+            (Some((true, s, _)), PatchAnchor::ContextLines(_)) => s,
+            (Some((_, _, e)), _) => e,
+        };
+        let (h, miss, hdr) = match a {
+            PatchAnchor::Header(h) => (find_header(c, h, f), h.as_str(), true),
+            PatchAnchor::ContextLines(t) => (find_aligned(c, t, f, 5), t.as_str(), false),
+        };
+        let (s, e) = pick("anchor", f, prev.map(|p| ln(p.1)), &h, miss, h.len() == 1)?;
+        prev = Some((hdr, s, e));
+    }
+    let (hdr, start, end) = prev.expect("anchors non-empty");
+    let search = if hdr { start } else { end };
+    let hits = find_aligned(c, old, search, 5);
+    let far = hits.len() == 1 && find_aligned(c, old, 0, 2).len() == 1;
+    pick("preimage", search, Some(ln(start)), &hits, old, far).map(|(p, _)| p)
+}
+
+fn find_header(c: &str, h: &str, from: usize) -> Vec<(usize, usize)> {
+    let (trim, mut ex, mut lo, mut pos) = (h.trim_matches([' ', '\t']), vec![], vec![], from);
+    for raw in c[from..].split_inclusive('\n') {
+        let (line, end) = (raw.strip_suffix('\n').unwrap_or(raw), pos + raw.len());
+        ex.extend((line == h).then_some((pos, end)));
+        lo.extend((line.trim_matches([' ', '\t']) == trim).then_some((pos, end)));
+        pos = end;
+    }
+    if h != trim && !ex.is_empty() {
+        return ex;
+    }
+    lo
+}
+
+fn find_aligned(c: &str, n: &str, mut pos: usize, lim: usize) -> Vec<(usize, usize)> {
+    let (mut out, b, nl) = (Vec::new(), c.as_bytes(), n.ends_with('\n'));
+    while out.len() < lim
+        && let Some(r) = c.get(pos..).and_then(|s| s.find(n))
+    {
+        let (s, e) = (pos + r, pos + r + n.len());
+        if (s == 0 || b[s - 1] == b'\n') && (nl || e == b.len() || b[e] == b'\n') {
+            pos = e + usize::from(!nl && b.get(e) == Some(&b'\n'));
+            out.push((s, pos));
+        } else {
+            pos = c[s..].find('\n').map_or(b.len() + 1, |o| s + o + 1);
+        }
+    }
+    out
 }
 
 fn success_lines_for_hunk(

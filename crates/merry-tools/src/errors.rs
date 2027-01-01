@@ -169,6 +169,13 @@ struct FailureRecovery {
     path_contract: &'static str,
 }
 
+pub(crate) fn file_not_found_message(relative: &crate::path::ValidatedToolPath) -> String {
+    let Some((wd, s)) = &relative.duplicate_working_dir_prefix else {
+        return "workspace file was not found".to_owned();
+    };
+    format!("workspace file was not found (working_dir `{wd}` already applied; retry with `{s}`)")
+}
+
 pub(crate) fn failed_outcome(
     tool: &'static str,
     code: &'static str,

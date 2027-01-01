@@ -65,7 +65,7 @@ fn patch_model_body_keeps_ignored_hunk_warning() {
     let tools = tools_for(temp.path());
     let outcome = patch_text_outcome(
         &tools,
-        "*** Begin Patch\n*** Update File: note.txt\n@@\n one\n@@\n-old\n+new\n*** End Patch",
+        "*** Begin Patch\n*** Update File: note.txt\n@@\n-old\n+new\n@@\n one\n*** End Patch",
     );
     assert_eq!(outcome.status(), ToolCallResultStatus::Succeeded);
     assert_eq!(

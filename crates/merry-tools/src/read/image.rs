@@ -122,11 +122,10 @@ pub struct WorkspaceReadImageSuccess {
 }
 
 impl WorkspaceReadImageSuccess {
-    fn model_text(&self) -> String {
+    fn model_text(&self, display_path: &str) -> String {
         if self.resized {
             format!(
-                "{}: {} image ({}x{} resized to {}x{}, {} bytes source, {} bytes PNG attached)",
-                self.path,
+                "{display_path}: {} image ({}x{} resized to {}x{}, {} bytes source, {} bytes PNG attached)",
                 self.source_format,
                 self.source_width,
                 self.source_height,
@@ -137,13 +136,8 @@ impl WorkspaceReadImageSuccess {
             )
         } else {
             format!(
-                "{}: {} image ({}x{}, {} bytes source, {} bytes attached)",
-                self.path,
-                self.source_format,
-                self.width,
-                self.height,
-                self.source_bytes,
-                self.png_bytes
+                "{display_path}: {} image ({}x{}, {} bytes source, {} bytes attached)",
+                self.source_format, self.width, self.height, self.source_bytes, self.png_bytes
             )
         }
     }
@@ -241,8 +235,9 @@ pub(super) fn read_resolved_image(
     )?;
 
     let attached_byte_len = normalized.bytes.len();
+    let model_path = relative.model_display();
     let mut media_input =
-        UserMediaInput::from_bytes(&relative.display, normalized.mime_type, normalized.bytes)
+        UserMediaInput::from_bytes(model_path, normalized.mime_type, normalized.bytes)
             .map_err(|error| DomainError::new(ERROR_INVALID_IMAGE, error.to_string()))?;
     media_input.width = Some(normalized.width);
     media_input.height = Some(normalized.height);
@@ -271,7 +266,7 @@ pub(super) fn read_resolved_image(
     Ok(ToolExecutionOutcome::succeeded_json(
         serde_json::to_string(&payload).expect("read_file image envelope serializes"),
     )
-    .with_model_text(payload.model_text())
+    .with_model_text(payload.model_text(model_path))
     .with_media_item(media_input))
 }
 

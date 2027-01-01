@@ -38,12 +38,14 @@ pub(super) fn execute_apply_patch_plan(
 
     let mut written_changes = Vec::with_capacity(plan.changes.len());
     let mut evidence_changes = Vec::with_capacity(plan.changes.len());
+    let mut model_paths = Vec::with_capacity(plan.changes.len());
 
     for change in plan.changes {
         if is_cancelled() {
             return Err(ToolExecutionError::Cancelled);
         }
         let relative_display = change.relative.display.clone();
+        let model_display = change.relative.model_display().to_owned();
         let operation = change.mode.operation_kind();
         let ignored_context_hunks = change.ignored_context_hunks;
         let lines_before = change.lines_before;
@@ -80,6 +82,7 @@ pub(super) fn execute_apply_patch_plan(
             ignored_context_hunks,
             lines: change.lines,
         });
+        model_paths.push(model_display);
     }
 
     let evidence =
@@ -96,7 +99,7 @@ pub(super) fn execute_apply_patch_plan(
     Ok(ToolExecutionOutcome::succeeded_json(
         serde_json::to_string(&payload).expect("workspace patch success envelope serializes"),
     )
-    .with_model_text(payload.model_text())
+    .with_model_text(payload.model_text(&model_paths))
     .with_execution_evidence(ActionExecutionEvidence::WorkspacePatch(evidence)))
 }
 

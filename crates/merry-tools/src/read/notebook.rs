@@ -333,7 +333,7 @@ impl NotebookRenderState<'_> {
                 *cell_img_idx += 1;
                 let label = format!(
                     "{}#cell={cell_num}-img={cell_img_idx}",
-                    self.relative.display
+                    self.relative.model_display()
                 );
                 if let Ok(mut input) =
                     UserMediaInput::from_bytes(&label, normalized.mime_type, normalized.bytes)

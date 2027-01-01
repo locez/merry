@@ -44,11 +44,10 @@ const MAX_PDF_PAGE_PNG_BYTES: usize = 1024 * 1024;
 /// Maximum pixel area per rendered PDF page (~1.5 Mpx for sharp text + bounded vision tokens).
 const MAX_PDF_PAGE_PIXELS: u64 = 1_572_864;
 
-fn pdf_pages_model_text(payload: &WorkspaceReadPdfPagesSuccess) -> String {
+fn pdf_pages_model_text(payload: &WorkspaceReadPdfPagesSuccess, display_path: &str) -> String {
     let pages_label = format_page_list(&payload.rendered_pages);
     format!(
-        "{}: PDF rendered {} of {} pages ({pages_label}, {} bytes PNG attached)",
-        payload.path,
+        "{display_path}: PDF rendered {} of {} pages ({pages_label}, {} bytes PNG attached)",
         payload.rendered_pages.len(),
         payload.total_pages,
         payload.total_png_bytes
@@ -97,8 +96,8 @@ pub(super) fn read_resolved_pdf(
 
     match request.format {
         PdfReadFormat::Image => {
-            let attached =
-                render_pages(&relative.display, pages, &page_indices, None, is_cancelled)?;
+            let model_path = relative.model_display();
+            let attached = render_pages(model_path, pages, &page_indices, None, is_cancelled)?;
             let total_png_bytes = attached
                 .iter()
                 .filter_map(|m| m.inline_bytes().map(<[u8]>::len))
@@ -116,7 +115,7 @@ pub(super) fn read_resolved_pdf(
             Ok(ToolExecutionOutcome::succeeded_json(
                 serde_json::to_string(&payload).expect("read_file pdf envelope serializes"),
             )
-            .with_model_text(pdf_pages_model_text(&payload))
+            .with_model_text(pdf_pages_model_text(&payload, model_path))
             .with_media(attached))
         }
         PdfReadFormat::Text => {

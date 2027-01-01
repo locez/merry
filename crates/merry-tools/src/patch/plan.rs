@@ -17,7 +17,7 @@ use crate::{
         BlockingToolError, DomainError, ERROR_FILE_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
         ERROR_FILE_TOO_LARGE, ERROR_INVALID_ARGUMENTS, ERROR_NOT_FILE, ERROR_NOT_UTF8,
         ERROR_PATH_DENIED, ERROR_PROPOSAL_MISMATCH, ERROR_READ_FAILED, PathValidationError,
-        WORKSPACE_PATCH_PLAN_CHANGED_MESSAGE, failed_outcome,
+        WORKSPACE_PATCH_PLAN_CHANGED_MESSAGE, failed_outcome, file_not_found_message,
     },
     external_tree::ExternalWriteKind,
     file::{decode_utf8, read_bounded},
@@ -471,7 +471,7 @@ fn resolve_existing_patch_path(
             Ok((relative, path))
         }
         Ok(None) => Err(WorkspacePatchFilePlanError::Domain {
-            error: DomainError::new(ERROR_FILE_NOT_FOUND, "workspace file was not found"),
+            error: DomainError::new(ERROR_FILE_NOT_FOUND, file_not_found_message(&relative)),
             path: relative.display,
         }),
         Err(error) => Err(WorkspacePatchFilePlanError::Domain {

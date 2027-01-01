@@ -52,13 +52,16 @@ pub(super) fn line_number_at_byte(content: &str, byte_index: usize) -> usize {
 ///
 /// The result starts with `"; "` so callers can append it to their own message,
 /// and is empty when the hunk has no usable lines.
-pub(super) fn describe_preimage_miss(content: &str, old_text: &str) -> String {
+pub(super) fn describe_preimage_miss(content: &str, old_text: &str, base_line: usize) -> String {
     let hunk_lines = old_text.lines().collect::<Vec<_>>();
     let Some(first) = hunk_lines.first().copied() else {
         return String::new();
     };
     let content_lines = content.lines().collect::<Vec<_>>();
     if content_lines.is_empty() {
+        if base_line > 1 {
+            return "; no lines remain after the anchor".to_owned();
+        }
         return "; the target file is empty".to_owned();
     }
 
@@ -86,7 +89,7 @@ pub(super) fn describe_preimage_miss(content: &str, old_text: &str) -> String {
         // matches the hunk most closely, not merely the first look-alike line.
         let mut best: Option<(usize, usize, Option<String>)> = None;
         for start in exact_starts {
-            let divergence = first_divergence(&content_lines, &hunk_lines, start);
+            let divergence = first_divergence(&content_lines, &hunk_lines, start, base_line);
             let matched = divergence
                 .as_ref()
                 .map_or(hunk_lines.len(), |(offset, _)| *offset);
@@ -101,26 +104,27 @@ pub(super) fn describe_preimage_miss(content: &str, old_text: &str) -> String {
         return match divergence {
             Some(clause) => format!(
                 "; the hunk's first line matches at line {}, but {clause}",
-                start + 1
+                base_line + start
             ),
-            None => format!(
+            None if content.contains('\r') => format!(
                 "; all {} hunk line(s) match at line {}, but the file uses CRLF line endings and this tool matches bytes exactly; convert the file to LF first (for example with a process command) or edit it without apply_patch",
                 hunk_lines.len(),
-                start + 1
+                base_line + start
             ),
+            None => format!("; line {} differs in line endings", base_line + start),
         };
     }
 
     if let Some(index) = trailing_whitespace_start {
         return format!(
             "; a line matching the hunk's first line is at line {} but differs in trailing whitespace",
-            index + 1
+            base_line + index
         );
     }
     if let Some(index) = whitespace_start {
         return format!(
             "; a line matching the hunk's first line is at line {} but differs in leading or trailing whitespace",
-            index + 1
+            base_line + index
         );
     }
 
@@ -128,7 +132,7 @@ pub(super) fn describe_preimage_miss(content: &str, old_text: &str) -> String {
         Some((index, line)) => format!(
             "; the hunk's first line \"{}\" was not found; line {} is the closest match: \"{}\"",
             single_line_preview(first, PREVIEW_CHARS),
-            index + 1,
+            base_line + index,
             single_line_preview(line, PREVIEW_CHARS),
         ),
         None => format!(
@@ -179,6 +183,7 @@ fn first_divergence(
     content_lines: &[&str],
     hunk_lines: &[&str],
     start: usize,
+    base_line: usize,
 ) -> Option<(usize, String)> {
     for (offset, hunk_line) in hunk_lines.iter().enumerate().skip(1) {
         match content_lines.get(start + offset) {
@@ -188,7 +193,7 @@ fn first_divergence(
                     offset,
                     format!(
                         "line {} differs: the patch has \"{}\" but the file has \"{}\"",
-                        start + offset + 1,
+                        base_line + start + offset,
                         single_line_preview(hunk_line, PREVIEW_CHARS),
                         single_line_preview(line, PREVIEW_CHARS),
                     ),
@@ -199,7 +204,7 @@ fn first_divergence(
                     offset,
                     format!(
                         "the hunk runs past the end of the file, which has {} line(s)",
-                        content_lines.len()
+                        base_line - 1 + content_lines.len()
                     ),
                 ));
             }

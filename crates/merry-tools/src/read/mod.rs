@@ -22,7 +22,7 @@ use crate::{
     errors::{
         BlockingToolError, DomainError, ERROR_FILE_NOT_FOUND, ERROR_FILE_TOO_LARGE,
         ERROR_INVALID_ARGUMENTS, ERROR_INVALID_DOCUMENT, ERROR_NOT_FILE, ERROR_READ_FAILED,
-        failed_outcome,
+        failed_outcome, file_not_found_message,
     },
     file::read_bounded,
     path::{
@@ -159,21 +159,18 @@ struct ReadTextSuccess<'a> {
 }
 
 impl ReadTextSuccess<'_> {
-    fn model_text(&self) -> String {
+    fn model_text(&self, p: &str) -> String {
         let Some(end_line) = self.end_line else {
             return if self.start_line == 1 {
-                format!("{}: empty file", self.path)
+                format!("{p}: empty file")
             } else {
                 format!(
-                    "{}: no lines returned from line {} (past end of file)",
-                    self.path, self.start_line
+                    "{p}: no lines returned from line {} (past end of file)",
+                    self.start_line
                 )
             };
         };
-        let mut text = format!(
-            "{}:{}-{end_line}\n{}",
-            self.path, self.start_line, self.content
-        );
+        let mut text = format!("{p}:{}-{end_line}\n{}", self.start_line, self.content);
         if self.truncated {
             if !text.ends_with('\n') {
                 text.push('\n');
@@ -248,7 +245,7 @@ fn read_file_blocking_checked(
             return Ok(failed_outcome(
                 READ_FILE_TOOL,
                 ERROR_FILE_NOT_FOUND,
-                "workspace file was not found",
+                file_not_found_message(&relative),
                 Some(relative.display),
             ));
         }
@@ -349,10 +346,7 @@ fn resolve_read_path(
         return Ok(None);
     }
 
-    let resource_relative = if state.default_working_dir.is_some()
-        && !Path::new(raw_path).is_absolute()
-        && merry_core::host_paths::expand_home_tilde_path(raw_path).is_none()
-    {
+    let resource_relative = if state.default_working_dir.is_some() {
         match crate::path::validate_workspace_path_argument(raw_path, &state.root, None) {
             Ok(candidate) if !candidate.components.iter().any(|c| c == "..") => candidate,
             Ok(_) | Err(_) => return Ok(None),
@@ -551,16 +545,17 @@ pub(super) fn read_media_file(
     max_mib: u64,
 ) -> Result<ToolExecutionOutcome, BlockingToolError> {
     let (kind, p, m) = (mime.media_kind().as_str(), &rel.display, mime.as_str());
+    let mp = rel.model_display();
     if bytes > max_mib * 1024 * 1024 {
         let msg = format!("{kind} file exceeds the {max_mib} MiB limit");
         return Err(DomainError::new(ERROR_FILE_TOO_LARGE, msg).into());
     }
     validate_media_magic_bytes(&mime, sniff)
         .map_err(|e| DomainError::new(ERROR_INVALID_DOCUMENT, format!("invalid {m}: {e}")))?;
-    let media = UserMediaInput::from_file_path(p, path, Some(mime.clone()))
+    let media = UserMediaInput::from_file_path(mp, path, Some(mime.clone()))
         .map_err(|e| DomainError::new(ERROR_INVALID_DOCUMENT, e.to_string()))?;
     let body = serde_json::json!({"ok":true,"tool":READ_FILE_TOOL,"kind":kind,"path":p,"mime_type":m,"bytes":bytes});
-    let text = format!("{p}: {kind} ({m}, {bytes} bytes attached)");
+    let text = format!("{mp}: {kind} ({m}, {bytes} bytes attached)");
     Ok(ToolExecutionOutcome::succeeded_json(body.to_string())
         .with_model_text(text)
         .with_media_item(media))
@@ -630,7 +625,7 @@ pub(super) fn slice_text_outcome(
     ToolExecutionOutcome::succeeded_json(
         serde_json::to_string(&payload).expect("read_file success envelope serializes"),
     )
-    .with_model_text(payload.model_text())
+    .with_model_text(payload.model_text(relative.model_display()))
 }
 
 fn read_resolved_text(
@@ -691,5 +686,5 @@ fn read_resolved_text(
     Ok(ToolExecutionOutcome::succeeded_json(
         serde_json::to_string(&payload).expect("read_file success envelope serializes"),
     )
-    .with_model_text(payload.model_text()))
+    .with_model_text(payload.model_text(relative.model_display())))
 }

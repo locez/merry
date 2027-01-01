@@ -16,16 +16,16 @@ pub struct WorkspacePatchSuccess {
 }
 
 impl WorkspacePatchSuccess {
-    pub(crate) fn model_text(&self) -> String {
+    pub(crate) fn model_text(&self, model_paths: &[String]) -> String {
         let mut text = "Applied patch:".to_owned();
-        for change in &self.changes {
+        for (change, display) in self.changes.iter().zip(model_paths) {
             let operation = match change.op {
                 WorkspacePatchOperationKind::Add => "added",
                 WorkspacePatchOperationKind::Update => "updated",
                 WorkspacePatchOperationKind::Delete => "deleted",
                 WorkspacePatchOperationKind::Unknown => "changed",
             };
-            text.push_str(&format!("\n{operation} {}", change.path));
+            text.push_str(&format!("\n{operation} {display}"));
             if change.ignored_context_hunks > 0 {
                 text.push_str(&format!(
                     " (ignored {} context-only hunks)",

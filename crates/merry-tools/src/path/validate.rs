@@ -24,6 +24,8 @@ pub(crate) struct ValidatedToolPath {
     pub(crate) components: Vec<String>,
     /// Normalized form reported in results and diagnostics.
     pub(crate) display: String,
+    model_display: Option<String>,
+    pub(crate) duplicate_working_dir_prefix: Option<(String, String)>,
 }
 
 impl ValidatedToolPath {
@@ -68,6 +70,10 @@ impl ValidatedToolPath {
     #[must_use]
     pub(crate) fn relative_spelling(&self) -> Option<&str> {
         self.anchored.is_none().then_some(self.display.as_str())
+    }
+
+    pub(crate) fn model_display(&self) -> &str {
+        self.model_display.as_deref().unwrap_or(&self.display)
     }
 }
 
@@ -149,6 +155,7 @@ pub(crate) fn validate_workspace_path_argument(
             None => text.to_owned(),
         }
     };
+    let mut in_wd = !requested.is_absolute() && default_working_dir.is_some_and(|d| !d.is_empty());
     for component in Path::new(relative_text.as_ref()).components() {
         match component {
             Component::Normal(value) => {
@@ -171,6 +178,7 @@ pub(crate) fn validate_workspace_path_argument(
                 Some(last) if last == ".." => components.push("..".to_owned()),
                 Some(_) => {
                     components.pop();
+                    in_wd &= default_working_dir.is_none_or(|d| components.len() >= d.len());
                 }
                 // `clamp` marks an absolute argument anchored at the filesystem
                 // root, where `..` above the anchor still names the anchor.
@@ -194,10 +202,23 @@ pub(crate) fn validate_workspace_path_argument(
     } else {
         reported(&components.join("/"))
     };
+    let (model_display, duplicate_working_dir_prefix) = match default_working_dir {
+        Some(d) if !d.is_empty() && anchored.is_none() && components.starts_with(d) => {
+            let tail = &components[d.len()..];
+            let md = tail.join("/");
+            let md = if md.is_empty() { ".".into() } else { md };
+            let dup = (in_wd && tail.len() > d.len() && tail.starts_with(d))
+                .then(|| (d.join("/"), tail[d.len()..].join("/")));
+            (Some(md), dup)
+        }
+        _ => (None, None),
+    };
     Ok(ValidatedToolPath {
         anchored,
         components,
         display,
+        model_display,
+        duplicate_working_dir_prefix,
     })
 }
 

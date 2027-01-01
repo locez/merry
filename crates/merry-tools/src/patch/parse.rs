@@ -11,7 +11,7 @@ use crate::errors::{ERROR_PATCH_NOOP, ERROR_PATCH_SYNTAX};
 use super::{
     diagnostic::single_line_preview,
     types::{
-        WorkspacePatch, WorkspacePatchFile, WorkspacePatchHunk, WorkspacePatchLine,
+        PatchAnchor, WorkspacePatch, WorkspacePatchFile, WorkspacePatchHunk, WorkspacePatchLine,
         WorkspacePatchOperation,
     },
 };
@@ -234,15 +234,20 @@ pub(super) fn parse_apply_patch(
         ));
     }
 
-    // Context-only hunks describe the caller's belief about unchanged lines,
-    // not edits. Once the envelope is known to contain a real edit they are
-    // anchored by the edited hunks anyway, so they are dropped and counted
-    // instead of silently disappearing.
     for file in &mut files {
         if let WorkspacePatchOperation::Update { hunks } = &mut file.operation {
-            let before = hunks.len();
-            hunks.retain(WorkspacePatchHunk::has_edit);
-            file.ignored_context_hunks = before - hunks.len();
+            let (mut merged, mut carry, mut trailing) = (Vec::new(), Vec::new(), 0);
+            for mut h in std::mem::take(hunks) {
+                carry.append(&mut h.anchors);
+                if h.has_edit() {
+                    (h.anchors, trailing) = (std::mem::take(&mut carry), 0);
+                    merged.push(h);
+                } else {
+                    carry.push(PatchAnchor::ContextLines(h.old_text(true)));
+                    trailing += 1;
+                }
+            }
+            (file.ignored_context_hunks, *hunks) = (trailing, merged);
         }
     }
     files.retain(WorkspacePatchFile::has_edit);
@@ -258,6 +263,7 @@ pub(super) fn parse_apply_patch_update_hunks(
 ) -> Result<Vec<WorkspacePatchHunk>, WorkspacePatchParseError> {
     let mut hunks = Vec::new();
     let mut current = Vec::new();
+    let mut anc = Vec::new();
     while let Some(line) = patch_line(lines.get(*index).copied()) {
         if line == end || SectionKind::from_header(line).is_some() {
             break;
@@ -266,8 +272,12 @@ pub(super) fn parse_apply_patch_update_hunks(
             *index += 1;
             continue;
         }
-        if line.starts_with("@@") {
-            push_apply_patch_hunk(&mut hunks, &mut current);
+        if let Some(after) = line.strip_prefix("@@") {
+            push_apply_patch_hunk(&mut hunks, &mut anc, &mut current);
+            if !is_unified_diff_range(after) && !after.trim().is_empty() {
+                let h = after.strip_prefix(' ').unwrap_or(after).into();
+                anc.push(PatchAnchor::Header(h));
+            }
             *index += 1;
             continue;
         }
@@ -293,7 +303,11 @@ pub(super) fn parse_apply_patch_update_hunks(
         }
         *index += 1;
     }
-    push_apply_patch_hunk(&mut hunks, &mut current);
+    push_apply_patch_hunk(&mut hunks, &mut anc, &mut current);
+    if !anc.is_empty() {
+        let msg = format!("update section for `{path}` has a trailing `@@` anchor with no hunk");
+        return Err(WorkspacePatchParseError::syntax(msg, Some(path.to_owned())));
+    }
 
     if hunks.is_empty() {
         return Err(WorkspacePatchParseError::syntax(
@@ -389,14 +403,26 @@ fn parse_apply_patch_delete_section(
 /// drop them next to real edits or to report a patch that changes nothing.
 fn push_apply_patch_hunk(
     hunks: &mut Vec<WorkspacePatchHunk>,
+    pending_anchors: &mut Vec<PatchAnchor>,
     current: &mut Vec<WorkspacePatchLine>,
 ) {
     if current.is_empty() {
         return;
     }
     hunks.push(WorkspacePatchHunk {
+        anchors: std::mem::take(pending_anchors),
         lines: std::mem::take(current),
     });
+}
+
+fn is_unified_diff_range(s: &str) -> bool {
+    let mut p = s.split_ascii_whitespace();
+    let d = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
+    let ok = |t: Option<&str>, c| {
+        t.and_then(|t| t.strip_prefix(c))
+            .is_some_and(|r| r.split_once(',').map_or(d(r), |(a, b)| d(a) && d(b)))
+    };
+    s.starts_with(" -") && ok(p.next(), '-') && ok(p.next(), '+') && p.next() == Some("@@")
 }
 
 fn patch_line(line: Option<&str>) -> Option<&str> {

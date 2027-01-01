@@ -316,3 +316,64 @@ fn default_working_dir_preserves_readonly_resource_roots_without_parent_traversa
         );
     }
 }
+
+#[test]
+fn duplicate_working_dir_prefix_hints_on_missing_file_without_rewriting() {
+    let temp = TempWorkspace::new("dup-working-dir-hint");
+    temp.write_text("crates/foo/src/lib.rs", "pub fn hi() {}\n");
+    temp.write_text("crates/foo/crates/foo/nested.txt", "nested\n");
+    let cfg = WorkspaceToolsConfig::new(temp.path().to_path_buf())
+        .with_default_working_dir(Some(PathBuf::from("crates/foo")));
+    let tools = WorkspaceTools::new(cfg).expect("tools");
+    let dup = "crates/foo/src/lib.rs";
+    let (r, p) = (
+        read_outcome(&tools, dup),
+        patch_outcome(&tools, dup, "hi", "bye"),
+    );
+    for (out, tool) in [(r, READ_FILE_TOOL), (p, APPLY_PATCH_TOOL)] {
+        let p = Some("crates/foo/crates/foo/src/lib.rs");
+        assert_failed_json_for_tool(&out, tool, ERROR_FILE_NOT_FOUND, p, temp.path());
+        let m = out.diagnostic().expect("diag").message();
+        assert!(m.contains("crates/foo") && m.contains("src/lib.rs"), "{m}");
+    }
+    let nested = read_outcome(&tools, "crates/foo/nested.txt");
+    assert_eq!(json_content(&nested)["content"], "nested\n");
+    let abs = temp.path().join("crates/foo/crates/foo/src/lib.rs");
+    let a = abs.to_str().unwrap();
+    for p in ["src/missing.rs", "../foo/crates/foo/src/lib.rs", a] {
+        let out = read_outcome(&tools, p);
+        let m = out.diagnostic().unwrap().message();
+        assert_eq!(m, "workspace file was not found");
+    }
+}
+
+#[test]
+fn working_dir_model_display_strips_prefix_while_preserving_root_relative_contracts() {
+    let (temp, ro) = (TempWorkspace::new("wd-model"), TempWorkspace::new("wd-ro"));
+    let lib = "crates/foo/src/lib.rs";
+    temp.write_text("Cargo.toml", "[workspace]\n");
+    temp.write_text(lib, "N: u32 = 1\n");
+    ro.write_text("my-skill/SKILL.md", "# Skill\n");
+    ro.write_text("crates/foo/SKILL.md", "# Rooted\n");
+    let cfg = WorkspaceToolsConfig::new(temp.path().to_path_buf())
+        .with_default_working_dir(Some(PathBuf::from("crates/foo")))
+        .with_readonly_resource_roots(vec![ro.path().to_path_buf()]);
+    let tools = WorkspaceTools::new(cfg).expect("tools");
+    let model = |o: &ToolExecutionOutcome| o.model_content().expect("m").as_str().to_owned();
+    let rd = |p| read_outcome(&tools, p);
+    let read = rd("src/lib.rs");
+    assert_eq!(json_content(&read)["path"], lib);
+    assert!(model(&read).starts_with("src/lib.rs:1-1\n"));
+    let patch = patch_outcome(&tools, "src/lib.rs", "N: u32 = 1", "N: u32 = 2");
+    assert_eq!(model(&patch), "Applied patch:\nupdated src/lib.rs");
+    assert_eq!(json_content(&patch)["changes"][0]["path"], lib);
+    let ev = patch.execution_evidence();
+    assert!(
+        matches!(ev, Some(ActionExecutionEvidence::WorkspacePatch(e)) if e.relative_path() == lib)
+    );
+    assert!(model(&rd("../../Cargo.toml")).starts_with("Cargo.toml:1-1\n"));
+    assert!(model(&rd("my-skill/SKILL.md")).starts_with("my-skill/SKILL.md:1-1"));
+    let abs_ro = rd(temp.path().join("crates/foo/SKILL.md").to_str().unwrap());
+    assert_eq!(json_content(&abs_ro)["path"], "crates/foo/SKILL.md");
+    assert!(model(&abs_ro).starts_with("crates/foo/SKILL.md:1-1\n"));
+}
