@@ -21,7 +21,7 @@ use crate::{
 use merry_core::SessionId;
 use merry_llm::{ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
     sync::Arc,
@@ -61,6 +61,7 @@ pub struct RuntimeBuilder {
     coordinator_plan_tools: bool,
     session_handoff_supported: bool,
     initial_context_summaries: BTreeMap<String, String>,
+    retired_context_summaries: BTreeSet<String>,
     skill_catalog: Option<SkillCatalog>,
     global_instructions: Option<GlobalInstructions>,
     project_rules: Option<ProjectRules>,
@@ -131,6 +132,7 @@ impl RuntimeBuilder {
             coordinator_plan_tools: false,
             session_handoff_supported: false,
             initial_context_summaries: BTreeMap::new(),
+            retired_context_summaries: BTreeSet::new(),
             skill_catalog: None,
             global_instructions: None,
             project_rules: None,
@@ -439,6 +441,9 @@ impl RuntimeBuilder {
             self = self.default_model_retry_policy(policy);
         }
         self.progress_commentary = parts.progress_commentary;
+        for id in parts.retired_context_summaries {
+            self = self.retire_context_summary(&id);
+        }
         for (id, text) in parts.initial_context_summaries {
             self = self.initial_context_summary(&id, &text);
         }
@@ -512,18 +517,23 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Reconciles deterministic runtime context without emitting observable events.
+    /// Reconciles deterministic construction-owned context without emitting events.
     ///
-    /// This is for startup-owned facts such as a compact project capability
-    /// summary. The supplied id becomes the current construction-owned seed on
-    /// both new and resumed sessions; construction seeds omitted from this
-    /// builder are left untouched. It is not a substitute for runtime artifacts
-    /// produced during a step, and repeated builder ids are replaced before
-    /// build-time validation.
+    /// Repeated builder ids replace earlier entries before build-time validation;
+    /// omitted seeds stay untouched unless retired via [`Self::retire_context_summary`].
     #[must_use]
     pub fn initial_context_summary(mut self, id: &str, text: &str) -> Self {
+        self.retired_context_summaries.remove(id);
         self.initial_context_summaries
             .insert(id.to_owned(), text.to_owned());
+        self
+    }
+
+    /// Retires a previously persisted construction context seed on session resume.
+    #[must_use]
+    pub fn retire_context_summary(mut self, id: &str) -> Self {
+        self.initial_context_summaries.remove(id);
+        self.retired_context_summaries.insert(id.to_owned());
         self
     }
 

@@ -102,6 +102,7 @@ pub(crate) struct ResolvedAgentSpec {
     pub(crate) permission: ResolvedPermissionSpec,
     pub(crate) permission_actor: PermissionActor,
     pub(crate) full_coding: bool,
+    pub(crate) headless: bool,
     pub(crate) coordinator_plan_tools: bool,
     pub(crate) session_handoff_supported: bool,
     pub(crate) allowed_tools: Option<Vec<ToolName>>,
@@ -273,6 +274,7 @@ impl ResolvedAgentSpec {
             permission: ResolvedPermissionSpec::Inherited(parent_env.permission_governance.clone()),
             permission_actor,
             full_coding: true,
+            headless: false,
             coordinator_plan_tools: false,
             session_handoff_supported: false,
             deny_trusted_external: !child_workspace_writable,
@@ -431,6 +433,9 @@ pub(crate) fn assemble_coding_runtime(
     }
     if let Some(launcher) = spec.host.browser_process_launcher.clone() {
         profile_builder = profile_builder.browser_process_launcher(launcher);
+    }
+    if spec.headless {
+        profile_builder = profile_builder.headless();
     }
     if let Some(prompt_profile) = spec.prompt_profile_override {
         profile_builder = profile_builder.prompt_profile(prompt_profile);

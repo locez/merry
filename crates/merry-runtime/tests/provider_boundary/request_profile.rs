@@ -485,3 +485,69 @@ async fn ledger_and_artifact_changes_do_not_change_project_rules_stable_hash() {
         "ledger/artifact changes must not alter project-rules stable prefix"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn headless_and_command_generation_profiles_use_private_reasoning_and_scoped_contracts() {
+    let headless_provider = ScriptedModelProvider::new(vec![vec![Ok(completed_event())]]);
+    let headless_runtime = Runtime::builder(session_id("provider-headless-profile"))
+        .prompt_profile(merry_runtime::PromptProfile::headless())
+        .model_provider(Arc::new(headless_provider.clone()), model_name())
+        .build()
+        .expect("headless runtime builds");
+    collect_step(&headless_runtime, "Fix build.").await;
+    let headless_req = &headless_provider.recorded_requests()[0];
+    let headless_prefix = headless_req
+        .stable_prefix_messages()
+        .iter()
+        .map(|m| m.content().as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(headless_req.stable_prefix_message_count(), 1);
+    assert!(headless_prefix.contains("unattended headless run"));
+    assert!(headless_prefix.contains(merry_runtime::UNTRUSTED_DATA_OPEN_PREFIX));
+    assert!(headless_prefix.contains(merry_runtime::UNTRUSTED_DATA_CLOSE_PREFIX));
+    for forbidden in [
+        "merry_reasoning_language",
+        "waits for agreement",
+        "Ask first",
+        "ask the user to confirm",
+        "until the user replies",
+    ] {
+        assert!(
+            !headless_prefix.contains(forbidden),
+            "headless prompt must omit interactive clause {forbidden:?}"
+        );
+    }
+
+    let cmd_provider = ScriptedModelProvider::new(vec![vec![Ok(completed_event())]]);
+    let cmd_runtime = Runtime::builder(session_id("provider-cmd-gen-profile"))
+        .prompt_profile(merry_runtime::PromptProfile::for_command_generation())
+        .model_provider(Arc::new(cmd_provider.clone()), model_name())
+        .build()
+        .expect("cmd-gen runtime builds");
+    collect_step(&cmd_runtime, "List rust files.").await;
+    let cmd_req = &cmd_provider.recorded_requests()[0];
+    let cmd_prefix = cmd_req
+        .stable_prefix_messages()
+        .iter()
+        .map(|m| m.content().as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(cmd_req.stable_prefix_message_count(), 1);
+    assert!(cmd_prefix.contains("`read_file`"));
+    assert!(cmd_prefix.contains("`cmd_check_command`"));
+    assert!(cmd_prefix.contains(merry_runtime::UNTRUSTED_DATA_OPEN_PREFIX));
+    for forbidden in [
+        "apply_patch",
+        "run_process",
+        "browser_tab",
+        "spawn_subagents",
+        "Plan Mode",
+        "merry_reasoning_language",
+    ] {
+        assert!(
+            !cmd_prefix.contains(forbidden),
+            "command-generation prompt must not mention {forbidden:?}"
+        );
+    }
+}

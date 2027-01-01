@@ -165,6 +165,58 @@ async fn resumed_runtime_replaces_changed_construction_context_seed() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn resumed_runtime_retires_persisted_construction_context_seed() {
+    const LEGACY_TEXT: &str = "legacy persisted project capability sentinel";
+    const OTHER_TEXT: &str = "retained summary sentinel";
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = FileSessionStore::new(temp.path());
+    let id = session_id("runtime-resume-retires-legacy-seed");
+    let mut legacy = SessionState::new(id.clone());
+    legacy
+        .record_context_entry(crate::ContextEntry::summary(
+            crate::ContextSummary::new("project-capabilities", LEGACY_TEXT).expect("summary"),
+        ))
+        .expect("legacy seed records");
+    legacy
+        .record_context_entry(crate::ContextEntry::summary(
+            crate::ContextSummary::new("other-summary", OTHER_TEXT).expect("summary"),
+        ))
+        .expect("other summary records");
+    legacy.save_to(&store).await.expect("legacy session saves");
+
+    let raw_before = tokio::fs::read_to_string(temp.path().join(id.as_str()).join("journal.jsonl"))
+        .await
+        .expect("journal reads");
+    assert!(raw_before.contains(LEGACY_TEXT));
+
+    let resumed = Runtime::builder(id.clone())
+        .retire_context_summary("project-capabilities")
+        .resume_from_store(store.clone())
+        .await
+        .expect("runtime resumes and retires legacy seed");
+    let snapshot = ContextCompiler::new()
+        .compile(&resumed.context_snapshot().await)
+        .expect("context compiles")
+        .to_snapshot();
+    assert!(!snapshot.contains("summary:project-capabilities"));
+    assert!(!snapshot.contains(LEGACY_TEXT));
+    assert!(snapshot.contains(OTHER_TEXT));
+
+    resumed.save_session().await.expect("resumed session saves");
+    let resumed_again = Runtime::builder(id)
+        .resume_from_store(store)
+        .await
+        .expect("second resume succeeds");
+    let snapshot_again = ContextCompiler::new()
+        .compile(&resumed_again.context_snapshot().await)
+        .expect("context compiles")
+        .to_snapshot();
+    assert!(!snapshot_again.contains(LEGACY_TEXT));
+    assert!(snapshot_again.contains(OTHER_TEXT));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn resumed_runtime_keeps_prose_checkpoint_summary() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = FileSessionStore::new(temp.path());

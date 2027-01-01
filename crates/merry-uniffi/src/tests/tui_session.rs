@@ -445,8 +445,8 @@ async fn tui_session_propagates_host_runner_extra_commands_into_model_capabiliti
         .join("\n");
 
     assert!(
-        prompt_text.contains("Coding file capabilities:"),
-        "expected project-capabilities in model request: {prompt_text}"
+        prompt_text.contains("<merry_project_capabilities>"),
+        "expected merry_project_capabilities in model request: {prompt_text}"
     );
     assert!(
         prompt_text.contains(

@@ -26,23 +26,6 @@ use std::{
 use thiserror::Error;
 
 const PROJECT_CAPABILITY_CONTEXT_ID: &str = "project-capabilities";
-const CODING_WORKSPACE_CAPABILITY_SUMMARY: &str = concat!(
-    "Coding file capabilities:\n",
-    "- `read_file` reads local files (UTF-8 text within configured line/byte limits, images, PDFs, audio, video, Office docs, and `.ipynb`). A path is relative to the workspace root (also resolving read-only skill/resource roots), `~/...`, or absolute—every spelling including dot-prefixed components is accepted, and a path outside the workspace triggers runtime permission admission where the sandbox decides reachability.\n",
-    "- `apply_patch` is the only file-edit tool: one `*** Begin Patch` envelope with `*** Add File:`, `*** Update File:`, or `*** Delete File:` sections, at most one Add or Delete section per file (repeated `*** Update File:` sections for one file merge into a single change), and localized hunks instead of whole-file content. Every hunk must match the current file bytes exactly and uniquely; when one does not, the failure names the closest line and the first difference, so re-read that line before retrying. Runtime admission, write scope, forbidden paths, and current-file preimages are enforced before writes. A section path is relative to the workspace root, `~/...`, or absolute: an absolute or `~/...` path inside the workspace root and the matching relative path address the same file, and a path outside the workspace is governed by runtime permission admission and the sandbox.\n",
-    "- `run_process` is the discovery and verification lane when configured. The environment facts below report available search tools.\n",
-    "- Process execution runs through Merry runtime policy and the configured sandbox/profile, so filesystem and network access may be intentionally restricted: filesystem access defaults to the current workspace (plus OS/toolchain baselines), while paths outside the workspace (including `~/...` and sibling directories) and outbound network are isolated by default; environment and host IPC access may also be intentionally restricted. Network is withheld from every action that does not request it, so a command that reaches a remote service needs `network: true` in the same call's `permissions`. Paths and host integrations enabled by trusted global configuration are already available to actions. If a command needs access that is still missing, such as network, an external path (`permissions.paths` accepts exact absolute paths and `~/...`), or an unconfigured endpoint, put all minimum required capabilities in that same `run_process` call under `permissions`; runtime reviews before executing the exact command through the permissioned backend.\n",
-    "- If a capability is discovered only after a sandboxed failure, call `request_permissions` for that exact action before retrying it. Approved paths and host integrations remain available for later actions in this runtime session; network access must be requested again for every action that needs it.\n",
-    "- Linux Unix sockets are filesystem paths. If a host resource is not represented by a named integration, request its exact socket/file path through `requested.paths`; the sandbox must already expose the path.\n",
-    "- `request_permissions` must name the exact planned action and request only the minimum needed capability; the runtime may approve, deny, or fail the request.",
-);
-
-const WEB_CAPABILITY_SUMMARY: &str = concat!(
-    "Coding web and browser verification capabilities:\n",
-    "- `web_fetch` fetches static HTTP/HTTPS pages, JSON endpoints, and docs with SSRF protection and extracts bounded Markdown. An SSRF refusal is final for that URL.\n",
-    "- `browser_tab` drives one lazy session-scoped headless Chromium tab (`open` of http(s) or a `data:text/html` / `data:text/plain` document, `click`, `fill`, `press`, `evaluate`, `snapshot` with PNG screenshot, `console`, `resize`, `close`) with SSRF protection. A failed open does not start a session.\n",
-    "- `browser_network` inspects HTTP/XHR/fetch requests captured after a successful `browser_tab` open (`list`, `details`).",
-);
 
 #[derive(Clone)]
 pub(crate) enum WorkspaceProcessRunnerConfig {
@@ -201,6 +184,24 @@ impl WorkspaceCodingProfileBuilder {
         self
     }
 
+    pub(crate) fn project_capabilities_block_text(&self) -> String {
+        let extra_commands = match &self.process_runner {
+            Some(WorkspaceProcessRunnerConfig::ReadOnly(runner)) => runner.extra_commands(),
+            Some(
+                WorkspaceProcessRunnerConfig::ReadOnlySession(s)
+                | WorkspaceProcessRunnerConfig::Accepted(s),
+            ) => s.runner().extra_commands(),
+            None => Vec::new(),
+        };
+        let search_tools = SearchToolAvailability::probe_action_path(&extra_commands);
+        tracing::debug!(event = "coding.search_tools.probe", availability = ?search_tools);
+        let facts = search_tools.summary_line();
+        match project_capability_summary_for_root(&self.root) {
+            Some(summary) => format!("{summary}\n{facts}"),
+            None => facts,
+        }
+    }
+
     pub(crate) fn apply_to_runtime_profile(
         self,
         mut builder: RuntimeProfileBuilder,
@@ -256,40 +257,11 @@ impl WorkspaceCodingProfileBuilder {
             config = config.with_external_tree_policy(Arc::new(DurableMemoryTreePolicy(memory)));
         }
         builder = builder.session_permissions(session_permissions);
-        let project_summary = project_capability_summary_for_root(config.root());
         let workspace_tools = WorkspaceTools::new(config)?;
-
-        // The environment facts name what this host actually provides so the
-        // static summary can keep asking for modern search tools without
-        // promising a tool the sandbox does not have.
-        let extra_commands = match &self.process_runner {
-            Some(WorkspaceProcessRunnerConfig::ReadOnly(runner)) => runner.extra_commands(),
-            Some(
-                WorkspaceProcessRunnerConfig::ReadOnlySession(session)
-                | WorkspaceProcessRunnerConfig::Accepted(session),
-            ) => session.runner().extra_commands(),
-            None => Vec::new(),
-        };
-        let search_tools = SearchToolAvailability::probe_action_path(&extra_commands);
-        tracing::debug!(
-            event = "coding.search_tools.probe",
-            availability = ?search_tools,
-            "coding profile probed action-PATH search tools"
-        );
-        let environment_facts = search_tools.summary_line();
-        let mut summary_sections = vec![CODING_WORKSPACE_CAPABILITY_SUMMARY.to_owned()];
-        if self.enable_web_tools {
-            summary_sections.push(WEB_CAPABILITY_SUMMARY.to_owned());
-        }
-        if let Some(project_summary) = project_summary {
-            summary_sections.push(project_summary);
-        }
-        summary_sections.push(environment_facts);
-        let capability_summary = summary_sections.join("\n");
         builder = builder
             .model_retry_policy(ModelRetryPolicy::coding_agent_default())
             .progress_commentary(true)
-            .initial_context_summary(PROJECT_CAPABILITY_CONTEXT_ID, &capability_summary);
+            .retire_context_summary(PROJECT_CAPABILITY_CONTEXT_ID);
 
         if self.enable_patch_tool {
             builder = builder.allow_low_risk_apply_patches();
@@ -337,7 +309,7 @@ impl WorkspaceCodingProfileBuilder {
 
             let process_tool = process_command_tool(
                 ToolName::new(CODING_LOOP_PROCESS_TOOL)?,
-                "Run one shell command through Merry's configured process runner. Provide command as one JSON string; omit cwd for the current workspace directory, or use null or a workspace-relative directory such as \".\". Do not add a bash field or pass argv. The runtime validates command and cwd byte/control-character limits. Workspace files and directories are writable in the sandbox. Paths and host integrations enabled by trusted global configuration are already available; paths outside the workspace (including ~/... directories under $HOME), .git, network, and anything not configured remain restricted and may require a reviewed capability. Network is never granted implicitly: a command that reaches a remote service, such as one that authenticates, installs, downloads, or publishes, must include network in this call's permissions. When a command reads or writes paths outside the workspace (absolute or ~/...) or needs another missing capability, include the minimum capabilities in permissions and runtime will review before running this exact command. If the need is discovered only after failure, use request_permissions for the exact same action before retrying it. Network access must be requested again for each action that needs it. Linux Unix sockets can be requested as exact filesystem paths when no named integration applies. Set background to true with a short display_name for long-lived processes such as a web API, dev server, daemon, watcher, or GUI that should keep running after this call; Merry retains it until stopped or the session ends. The default waits until the command exits or hits timeout_secs (default 120s, configurable up to 3600s — set a larger timeout_secs for intentionally slow finite commands like full builds or test suites); if timeout_secs elapses while still running, Merry does NOT kill the process and instead retains it in the background with an id and partial output so you can inspect progress with read_background_process or stop it with stop_background_process. Do not use `&`, setsid, nohup, or a systemd unit instead of background. A background result includes an id. read_background_process lists retained commands or reads incremental new output from this session's cursor (pass wait_secs to wait for output, wait_for_exit: true to wait until exit, or mode: \"tail\" for the latest tail), and stop_background_process stops that process group. When large foreground or background output spills to a saved log file under /tmp, inspect that file directly via run_process with rg, tail, sed, or head instead of polling blindly.",
+                "Run one shell command through Merry's configured process runner. Pass command as one string (never argv or a bash field); omit cwd or use \".\"/null for the workspace root. Workspace files and paths/host integrations enabled by trusted global config are already available; external paths, .git writes, network, and unconfigured integrations require permissions on this call (or request_permissions after a failure; Linux Unix sockets use exact paths; network is never granted implicitly and must be requested per action). Use background: true with display_name for long-lived services instead of shell `&`/setsid/nohup, and inspect/stop retained processes via read_background_process / stop_background_process.",
             )?;
             builder = builder
                 .register_tool(process_tool)

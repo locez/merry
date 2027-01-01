@@ -17,6 +17,25 @@ use std::{
 
 const NO_EXTRA_COMMANDS: [&str; 0] = [];
 
+fn project_capabilities_block(profile: &crate::CodingAgentProfile) -> String {
+    let runtime_profile = profile.runtime_profile();
+    assert!(
+        runtime_profile
+            .initial_context_summaries()
+            .get("project-capabilities")
+            .is_none(),
+        "project-capabilities must live in stable_blocks, not initial_context_summaries"
+    );
+    runtime_profile
+        .prompt_profile()
+        .stable_blocks()
+        .iter()
+        .find(|block| block.tag() == "merry_project_capabilities")
+        .expect("profile should include merry_project_capabilities stable block")
+        .text()
+        .to_owned()
+}
+
 struct ExtraCommandsRunner {
     commands: Vec<String>,
 }
@@ -165,14 +184,9 @@ fn coding_profile_reports_search_tool_availability_for_this_host() {
     let profile = coding_agent(temp.path())
         .build()
         .expect("coding-agent profile should build");
-    let summary = profile
-        .runtime_profile()
-        .initial_context_summaries()
-        .get("project-capabilities")
-        .expect("profile should seed the project capability summary")
-        .clone();
+    let summary = project_capabilities_block(&profile);
 
-    assert!(summary.contains("Coding file capabilities:"), "{summary}");
+    assert!(!summary.contains("Coding file capabilities:"), "{summary}");
     assert!(summary.contains("Action PATH search tools:"), "{summary}");
 }
 
@@ -411,12 +425,7 @@ fn coding_profile_hash_normalizes_runner_extra_commands_and_tracks_changes() {
         .read_only_process_runner(Arc::clone(&runner_unsorted))
         .build()
         .expect("read-only coding-agent profile should build");
-    let capabilities = read_only_profile
-        .runtime_profile()
-        .initial_context_summaries()
-        .get("project-capabilities")
-        .expect("project-capabilities summary")
-        .clone();
+    let capabilities = project_capabilities_block(&read_only_profile);
     assert!(
         capabilities
             .contains("Host shell extra commands (not managed by `PATH`): `acmd`, `rg`, `zcmd`."),
@@ -435,12 +444,7 @@ fn coding_profile_hash_normalizes_runner_extra_commands_and_tracks_changes() {
         .read_only_process_session(read_only_session)
         .build()
         .expect("read-only session coding-agent profile should build");
-    let session_capabilities = read_only_session_profile
-        .runtime_profile()
-        .initial_context_summaries()
-        .get("project-capabilities")
-        .expect("project-capabilities summary")
-        .clone();
+    let session_capabilities = project_capabilities_block(&read_only_session_profile);
     assert!(
         session_capabilities
             .contains("Host shell extra commands (not managed by `PATH`): `acmd`, `rg`, `zcmd`."),

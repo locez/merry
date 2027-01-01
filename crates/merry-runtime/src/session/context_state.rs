@@ -42,6 +42,12 @@ impl SessionState {
         Ok(())
     }
 
+    pub(crate) fn remove_construction_context_seed(&mut self, id: &str) {
+        self.context_entries
+            .retain(|entry| entry.as_summary().id() != id);
+        self.construction_context_ids.remove(id);
+    }
+
     pub(crate) fn set_global_instructions(&mut self, global_instructions: GlobalInstructions) {
         self.global_instructions = Some(global_instructions);
     }

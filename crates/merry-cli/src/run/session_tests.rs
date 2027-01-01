@@ -350,3 +350,50 @@ async fn resuming_a_saved_session_id_is_not_a_collision() {
         .await
         .expect("resuming is how an existing session id is meant to be reused");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn headless_session_builder_uses_private_headless_profile_with_cached_capabilities() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("mkdir workspace");
+    let provider = completing_provider("headless answer");
+    let session = crate::coding::build_coding_session_builder(
+        headless_input(
+            "run-headless-profile",
+            &workspace,
+            Arc::new(provider.clone()),
+        ),
+        crate::coding::CodingPermissionPolicy::default(),
+        merry::permissions::PermissionReviewRules::default(),
+        None,
+    )
+    .expect("builder should construct")
+    .headless()
+    .build()
+    .expect("headless coding session should build");
+
+    let mut output = Vec::new();
+    let status = write_agent_loop_output(
+        &session.handle(),
+        "summarize workspace",
+        session.loop_config(),
+        GenerationConfig::default(),
+        &mut output,
+    )
+    .await
+    .expect("headless turn should run");
+    assert_eq!(status, RunExitStatus::Completed);
+
+    let req = &provider.recorded_requests()[0];
+    let stable: String = req
+        .stable_prefix_messages()
+        .iter()
+        .map(|m| m.content().as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(stable.contains("unattended headless run"));
+    assert!(stable.contains("<merry_project_capabilities>"));
+    assert!(!stable.contains("<merry_reasoning_language>"));
+    assert!(!stable.contains("Plan Mode"));
+    assert!(!stable.contains("handoff_session"));
+}

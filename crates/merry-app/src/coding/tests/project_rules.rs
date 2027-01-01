@@ -64,7 +64,8 @@ async fn coding_projects_root_agents_in_the_stable_prefix() {
         .map(|message| message.content().as_text())
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(request.stable_prefix_message_count(), 5);
+    assert_eq!(request.stable_prefix_message_count(), 6);
+    assert!(stable_text.contains("<merry_project_capabilities>"));
     assert!(
         request
             .stable_prefix_messages()
@@ -346,10 +347,9 @@ async fn resumed_coding_replaces_stale_project_capability_seed() {
         .join("\n");
     assert_eq!(
         request_text.matches("summary:project-capabilities").count(),
-        1
+        0
     );
-    assert!(request_text.contains("Coding file capabilities:"));
-    assert!(request_text.contains("Cargo.toml is present"));
+    assert!(!request_text.contains("Coding file capabilities:"));
     assert!(!request_text.contains(OLD_LANGUAGE_RULE));
     assert!(!request_text.contains(OLD_AGENTS_CAPABILITY));
 
@@ -359,6 +359,18 @@ async fn resumed_coding_replaces_stale_project_capability_seed() {
         .map(|message| message.content().as_text())
         .collect::<Vec<_>>()
         .join("\n");
+    assert!(stable_text.contains("<merry_project_capabilities>"));
+    assert!(stable_text.contains("Cargo.toml is present"));
     assert_eq!(stable_text.matches(CURRENT_RULE.trim()).count(), 1);
     assert!(!stable_text.contains(OLD_RULE.trim()));
+
+    assert!(request.turn_volatile_input().is_empty());
+    let dynamic_text = request
+        .dynamic_messages()
+        .iter()
+        .map(|message| message.content().as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!dynamic_text.contains("project-capabilities"));
+    assert!(!dynamic_text.contains("Cargo.toml is present"));
 }

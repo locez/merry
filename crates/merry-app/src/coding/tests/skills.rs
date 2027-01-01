@@ -89,12 +89,12 @@ async fn projects_skill_metadata_without_body() {
     assert!(stable_text.contains("Use for demo tasks."));
     assert!(stable_text.contains("demo/SKILL.md"));
     assert!(stable_text.contains("$skill-name"));
+    assert!(stable_text.contains("<merry_project_capabilities>"));
+    assert!(stable_text.contains("<merry_coding_policy>"));
     assert!(request_text.contains("read_file"));
-    assert!(request_text.contains("Coding file capabilities"));
-    assert!(request_text.contains("user's current input language"));
-    assert!(request_text.contains("configured sandbox/profile"));
-    assert!(request_text.contains("network access may be intentionally restricted"));
-    assert!(request_text.contains("call `request_permissions` for that exact action"));
+    assert!(stable_text.contains("user's current input language"));
+    assert!(stable_text.contains("starts with no network access"));
+    assert!(stable_text.contains("`request_permissions`"));
     assert!(!stable_text.contains("body sentinel"));
 }
 

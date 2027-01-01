@@ -257,6 +257,13 @@ impl CodingSessionBuilder {
         self
     }
 
+    /// Configures this coding session for unattended headless execution with private reasoning.
+    #[must_use]
+    pub fn headless(mut self) -> Self {
+        self.input = self.input.headless();
+        self
+    }
+
     /// Builds an in-memory or pre-configured [`CodingSession`] without
     /// acquiring a new reservation from a store.
     pub fn build(self) -> Result<CodingSession, CodingRuntimeBuildError> {

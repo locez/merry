@@ -111,6 +111,9 @@ impl RuntimeBuilder {
                 &scope_text,
             )?;
         }
+        for id in self.retired_context_summaries {
+            session.remove_construction_context_seed(&id);
+        }
         for (id, text) in self.initial_context_summaries {
             session.reconcile_construction_context_seed(&id, &text)?;
         }

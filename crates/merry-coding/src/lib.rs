@@ -23,7 +23,8 @@ mod tests;
 
 pub use media_processor::PdfRasterizingMediaProcessor;
 pub use policy_prompt::{
-    CODING_AGENT_POLICY_PROMPT, builtin_subagent_role_instructions, coding_subagent_policy_prompt,
+    CODING_AGENT_POLICY_PROMPT, HEADLESS_CODING_AGENT_POLICY_PROMPT,
+    builtin_subagent_role_instructions, coding_subagent_policy_prompt,
 };
 pub use profile_hash::CodingAgentProfileHash;
 pub use project_rules::{
@@ -235,6 +236,7 @@ pub struct CodingAgentProfileBuilder {
     global_instructions: Option<GlobalInstructions>,
     project_rules: Option<ProjectRules>,
     task_anchor: Option<TaskAnchor>,
+    headless: bool,
     prompt_profile_override: Option<PromptProfile>,
     tools: Vec<Tool>,
     registered_tools: Vec<RegisteredTool>,
@@ -253,6 +255,7 @@ impl CodingAgentProfileBuilder {
             global_instructions: None,
             project_rules: None,
             task_anchor: None,
+            headless: false,
             prompt_profile_override: None,
             tools: Vec::new(),
             registered_tools: Vec::new(),
@@ -263,6 +266,13 @@ impl CodingAgentProfileBuilder {
     #[must_use]
     pub fn workspace_root(&self) -> &std::path::Path {
         &self.workspace.root
+    }
+
+    /// Configures this profile for unattended headless runs with private reasoning.
+    #[must_use]
+    pub fn headless(mut self) -> Self {
+        self.headless = true;
+        self
     }
 
     /// Replaces the default main-agent prompt profile with a custom profile
@@ -515,6 +525,7 @@ impl CodingAgentProfileBuilder {
             global_instructions,
             project_rules,
             task_anchor,
+            headless,
             prompt_profile_override,
             tools,
             registered_tools,
@@ -526,11 +537,19 @@ impl CodingAgentProfileBuilder {
             .map(DurableMemory::instructions);
         let mut prompt_profile = match prompt_profile_override {
             Some(profile) => profile,
+            None if headless => PromptProfile::headless().with_stable_block(PromptBlock::new(
+                "merry_coding_policy",
+                HEADLESS_CODING_AGENT_POLICY_PROMPT,
+            )?)?,
             None => PromptProfile::default().with_stable_block(PromptBlock::new(
                 "merry_coding_policy",
                 CODING_AGENT_POLICY_PROMPT,
             )?)?,
         };
+        prompt_profile = prompt_profile.with_stable_block(PromptBlock::new(
+            "merry_project_capabilities",
+            workspace.project_capabilities_block_text(),
+        )?)?;
         if let Some(instructions) = memory_instructions {
             prompt_profile = prompt_profile
                 .with_stable_block(PromptBlock::new("merry_memory", instructions)?)?;

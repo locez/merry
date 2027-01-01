@@ -210,6 +210,7 @@ pub struct CodingRuntimeInput {
     /// When false, the workspace is read-only: `AGENTS.md` stays unloaded and
     /// `apply_patch` cannot write.
     workspace_writable: bool,
+    headless: bool,
     session_handoff_supported: bool,
     durable_memory: Option<Arc<DurableMemory>>,
     browser_process_launcher: Option<Arc<dyn BrowserProcessLauncher>>,
@@ -250,6 +251,7 @@ impl CodingRuntimeInput {
             subagents: CodingSubagentsConfig::default(),
             workspace_tool_limits: WorkspaceToolLimits::default(),
             workspace_writable: true,
+            headless: false,
             session_handoff_supported: false,
             durable_memory: None,
             browser_process_launcher: None,
@@ -260,6 +262,13 @@ impl CodingRuntimeInput {
             catalog_context_window: None,
             native_hooks: None,
         }
+    }
+
+    /// Configures this runtime for unattended headless execution with private reasoning.
+    #[must_use]
+    pub fn headless(mut self) -> Self {
+        self.headless = true;
+        self
     }
 
     /// Sets whether the workspace is writable (`false` keeps it read-only and
@@ -317,6 +326,7 @@ impl CodingRuntimeInput {
             subagents: CodingSubagentsConfig::default(),
             workspace_tool_limits: WorkspaceToolLimits::default(),
             workspace_writable: true,
+            headless: false,
             session_handoff_supported: false,
             durable_memory: None,
             browser_process_launcher: None,
@@ -651,6 +661,7 @@ impl CodingRuntimeBuilder {
             subagents,
             workspace_tool_limits,
             workspace_writable,
+            headless,
             session_handoff_supported,
             durable_memory,
             browser_process_launcher,
@@ -803,11 +814,13 @@ impl CodingRuntimeBuilder {
             },
             permission_actor: merry_runtime::PermissionActor::MainAgent,
             full_coding,
+            headless: full_coding && headless,
             coordinator_plan_tools: full_coding,
             session_handoff_supported: full_coding && session_handoff_supported,
             allowed_tools: None,
             deny_trusted_external: false,
-            prompt_profile_override: None,
+            prompt_profile_override: (!full_coding)
+                .then(merry_runtime::PromptProfile::for_command_generation),
             initial_context_summaries: Vec::new(),
             native_hooks,
             durable_memory_maintenance: true,

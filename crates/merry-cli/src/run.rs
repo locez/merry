@@ -611,6 +611,7 @@ async fn run_with_status(
         permission_review_rules,
         max_parallel_tool_calls,
     )?
+    .headless()
     .with_workspace_review_notes(workspace_permissions.review_notes.clone())
     .mcp_tools(mcp)
     .open(session_store.clone(), open_mode)

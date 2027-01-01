@@ -84,28 +84,22 @@ fn coding_agent_profile_owns_process_permission_and_patch_order() {
         process
             .spec()
             .description()
-            .contains("omit cwd for the current workspace directory")
-    );
-    assert!(
-        process
-            .spec()
-            .description()
-            .contains("runtime will review before running this exact command")
+            .contains("omit cwd or use \".\"/null for the workspace root")
     );
     assert!(process.spec().description().contains(
-        "Paths and host integrations enabled by trusted global configuration are already available"
+        "paths/host integrations enabled by trusted global config are already available"
     ));
     assert!(
         process
             .spec()
             .description()
-            .contains("Network is never granted implicitly")
+            .contains("network is never granted implicitly")
     );
     assert!(
         process
             .spec()
             .description()
-            .contains("Set background to true")
+            .contains("Use background: true")
     );
     assert!(
         process
@@ -113,15 +107,23 @@ fn coding_agent_profile_owns_process_permission_and_patch_order() {
             .description()
             .contains("read_background_process")
     );
-    assert!(process.spec().description().contains("wait_secs"));
-    assert!(process.spec().description().contains("wait_for_exit"));
     assert!(
         process
             .spec()
             .description()
+            .contains("stop_background_process")
+    );
+    // Parameter-level wait/log mechanics belong once in read_background_process, not duplicated here.
+    assert!(!process.spec().description().contains("wait_for_exit"));
+    let read_bg = &profile.registered_tools()[2];
+    assert!(read_bg.spec().description().contains("wait_secs"));
+    assert!(read_bg.spec().description().contains("wait_for_exit"));
+    assert!(
+        read_bg
+            .spec()
+            .description()
             .contains("rg, tail, sed, or head")
     );
-    let read_bg = &profile.registered_tools()[2];
     let read_bg_props = &read_bg.spec().input_schema().as_schema().as_value()["properties"];
     for field in [
         "process_id",
@@ -281,79 +283,49 @@ fn coding_agent_profile_owns_the_coding_prompt_and_hashes_its_exact_text() {
     let runtime_profile = profile.runtime_profile();
     let prompt = runtime_profile.prompt_profile();
 
-    assert_eq!(prompt.stable_blocks().len(), 1);
+    assert_eq!(prompt.stable_blocks().len(), 2);
     assert_eq!(prompt.stable_blocks()[0].tag(), "merry_coding_policy");
     assert_eq!(prompt.stable_blocks()[0].text(), CODING_AGENT_POLICY_PROMPT);
+    assert_eq!(
+        prompt.stable_blocks()[1].tag(),
+        "merry_project_capabilities"
+    );
     assert!(
-        prompt.stable_blocks()[0]
+        prompt.stable_blocks()[1]
             .text()
-            .contains("evidence-backed summary")
+            .contains("Action PATH search tools:")
     );
     assert!(
-        prompt.stable_blocks()[0]
-            .text()
-            .contains("same `run_process` call under `permissions`")
+        runtime_profile
+            .initial_context_summaries()
+            .get("project-capabilities")
+            .is_none()
     );
+    for expected in [
+        "evidence-backed summary",
+        "same `run_process` call under `permissions`",
+        "discovered after a failed sandboxed attempt",
+        "trusted global configuration",
+        "starts with no network access",
+        "modern search tools reported in `merry_project_capabilities`",
+        "do not delete coverage, weaken an assertion",
+        "Commit, push, merge, or publish only when the user asks",
+        "Subagent orchestration discipline (`spawn_subagents`, `send_subagent_message`",
+        "Prefer editing an existing file",
+        "Use `background: true`",
+        "`read_background_process`",
+        "spilled `/tmp` logs",
+    ] {
+        assert!(
+            prompt.stable_blocks()[0].text().contains(expected),
+            "coding policy missing {expected:?}"
+        );
+    }
+    assert!(!prompt.stable_blocks()[0].text().contains("`wait_secs`"));
     assert!(
-        prompt.stable_blocks()[0]
-            .text()
-            .contains("discovered after a failed sandboxed attempt")
-    );
-    assert!(
-        prompt.stable_blocks()[0]
-            .text()
-            .contains("already available to sandboxed commands")
-    );
-    assert!(
-        prompt.stable_blocks()[0]
-            .text()
-            .contains("starts with no network access")
-    );
-    assert!(
-        prompt.stable_blocks()[0]
-            .text()
-            .contains("preferring the installed modern search tools")
-    );
-    assert!(
-        prompt.stable_blocks()[0]
-            .text()
-            .contains("Do not delete coverage, weaken an assertion")
-    );
-    assert!(
-        prompt.stable_blocks()[0]
-            .text()
-            .contains("Commit, push, merge, or publish only when the user asks")
-    );
-    assert!(
-        prompt.stable_blocks()[0].text().contains(
-            "Subagent orchestration discipline (`spawn_subagents`, `send_subagent_message`"
-        )
-    );
-    assert!(
-        prompt.stable_blocks()[0]
-            .text()
-            .contains("Prefer editing an existing file")
-    );
-    assert!(
-        prompt.stable_blocks()[0]
-            .text()
-            .contains("Set `background` to true")
-    );
-    assert!(
-        prompt.stable_blocks()[0]
-            .text()
-            .contains("`read_background_process`")
-    );
-    assert!(prompt.stable_blocks()[0].text().contains("`wait_secs`"));
-    assert!(
-        prompt.stable_blocks()[0]
+        !prompt.stable_blocks()[0]
             .text()
             .contains("`wait_for_exit: true`")
-    );
-    assert!(
-        prompt.stable_blocks()[0]
-            .text()
-            .contains("saved `/tmp` log path")
     );
 }
 
@@ -377,14 +349,120 @@ fn coding_agent_profile_appends_memory_instructions_after_policy() {
     let runtime_profile = profile.runtime_profile();
     let blocks = runtime_profile.prompt_profile().stable_blocks();
 
-    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks.len(), 3);
     assert_eq!(blocks[0].tag(), "merry_coding_policy");
     assert_eq!(blocks[0].text(), CODING_AGENT_POLICY_PROMPT);
-    assert_eq!(blocks[1].tag(), "merry_memory");
-    assert!(blocks[1].text().contains("`read_file`"));
-    assert!(blocks[1].text().contains("`apply_patch`"));
-    assert!(blocks[1].text().contains("never read or edit MEMORY.md"));
+    assert_eq!(blocks[1].tag(), "merry_project_capabilities");
+    assert_eq!(blocks[2].tag(), "merry_memory");
+    assert!(blocks[2].text().contains("`read_file`"));
+    assert!(blocks[2].text().contains("`apply_patch`"));
+    assert!(blocks[2].text().contains("never read or edit MEMORY.md"));
     assert_ne!(without.profile_hash(), profile.profile_hash());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn headless_profile_uses_private_reasoning_omits_plan_prose_and_caches_capabilities() {
+    use merry_core::SessionId;
+    use merry_llm::{
+        FinishReason, ModelEvent, ModelName, ModelOutput, ModelResponse, testing::FakeModelProvider,
+    };
+    use merry_runtime::{ReasoningVisibility, StepContext, StepInput};
+
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    std::fs::write(
+        temp.path().join("Cargo.toml"),
+        "[package]\nname = \"headless-check\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Cargo.toml");
+
+    let interactive = coding_agent(temp.path()).build().expect("interactive");
+    let headless = coding_agent(temp.path())
+        .headless()
+        .build()
+        .expect("headless");
+    assert_eq!(
+        headless
+            .runtime_profile()
+            .prompt_profile()
+            .reasoning_visibility(),
+        ReasoningVisibility::Private
+    );
+    assert_ne!(interactive.profile_hash(), headless.profile_hash());
+    assert!(
+        interactive
+            .runtime_profile()
+            .prompt_profile()
+            .stable_blocks()[0]
+            .text()
+            .contains("Plan Mode")
+    );
+    assert!(
+        !headless.runtime_profile().prompt_profile().stable_blocks()[0]
+            .text()
+            .contains("Plan Mode")
+    );
+    assert!(
+        !headless.runtime_profile().prompt_profile().stable_blocks()[0]
+            .text()
+            .contains("handoff_session")
+    );
+
+    let provider = Arc::new(FakeModelProvider::new_turns(vec![vec![Ok(
+        ModelEvent::Completed {
+            response: ModelResponse::new(vec![ModelOutput::text("done")], FinishReason::Stop, None),
+        },
+    )]]));
+    let coding = crate::CodingRuntimeBuilder::new(
+        crate::CodingRuntimeInput::new(
+            SessionId::new("headless-stable-cap").expect("session id"),
+            temp.path(),
+            provider.clone(),
+            ModelName::new("test-model").expect("model"),
+            crate::tests::process_backend(),
+        )
+        .headless()
+        .with_automatic_compaction(merry_runtime::CompactionConfig::disabled())
+        .with_retry_policy(ModelRetryPolicy::disabled()),
+    )
+    .build()
+    .expect("headless runtime builds");
+
+    super::run_turn(
+        coding.runtime(),
+        StepInput::user_text("Check workspace.").expect("input"),
+        StepContext::default(),
+        coding.loop_config(),
+    )
+    .await
+    .expect("turn finishes");
+
+    let req = &provider.recorded_requests()[0];
+    let stable: String = req
+        .stable_prefix_messages()
+        .iter()
+        .map(|m| m.content().as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let volatile: String = req
+        .turn_volatile_input()
+        .iter()
+        .filter_map(|item| match item {
+            merry_llm::ModelInputItem::Message(m) => Some(m.content().as_text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(stable.contains("<merry_project_capabilities>"));
+    assert!(stable.contains("Cargo.toml is present"));
+    assert!(!volatile.contains("project-capabilities"));
+    assert!(!volatile.contains("merry_project_capabilities"));
+    assert!(!volatile.contains("Cargo.toml is present"));
+    assert!(!stable.contains("<merry_reasoning_language>"));
+    assert!(!stable.contains("Plan Mode"));
+    assert!(!stable.contains("handoff_session"));
+    assert!(!stable.contains("waits for agreement"));
+    assert!(!stable.contains("until the user replies"));
 }
 
 #[test]

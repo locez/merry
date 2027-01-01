@@ -99,18 +99,23 @@ async fn headless_runtime_uses_coding_agent_profile() {
     .expect("runtime step should complete");
 
     let request = provider.recorded_requests()[0].clone();
-    let request_text = request
-        .messages()
+    let stable_text = request
+        .stable_prefix_messages()
         .iter()
         .map(|message| message.content().as_text())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(request_text.contains("Coding file capabilities"));
+    assert!(stable_text.contains("<merry_project_capabilities>"));
+    assert!(stable_text.contains("starts with no network access"));
+    assert!(stable_text.contains("Action PATH search tools:"));
+    assert!(stable_text.contains("user's current input language"));
+    assert!(request.turn_volatile_input().is_empty());
     assert!(
-        request_text.contains("Network is withheld from every action that does not request it")
+        request
+            .dynamic_messages()
+            .iter()
+            .all(|msg| !msg.content().as_text().contains("project-capabilities"))
     );
-    assert!(request_text.contains("Action PATH search tools:"));
-    assert!(request_text.contains("user's current input language"));
     assert!(
         request
             .tools()

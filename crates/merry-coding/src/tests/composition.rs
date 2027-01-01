@@ -144,6 +144,30 @@ async fn command_generation_builder_is_read_only_even_with_full_policy_inputs() 
         result.status(),
         merry_runtime::AgentLoopStatus::Completed
     ));
+
+    let prompt_text = provider.recorded_requests()[0]
+        .stable_prefix_messages()
+        .iter()
+        .map(|msg| msg.content().as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(prompt_text.contains("<merry_command_generation_instructions>"));
+    assert!(prompt_text.contains("`read_file`"));
+    assert!(prompt_text.contains("`cmd_check_command`"));
+    for forbidden in [
+        "apply_patch",
+        "run_process",
+        "browser_tab",
+        "spawn_subagents",
+        "Plan Mode",
+        "merry_reasoning_language",
+        "merry_coding_policy",
+    ] {
+        assert!(
+            !prompt_text.contains(forbidden),
+            "command generation prompt must not mention {forbidden:?}"
+        );
+    }
 }
 
 #[test]
