@@ -9,7 +9,8 @@
 use crate::{
     CODING_LOOP_PROCESS_TOOL, CodingAgentProfile, CodingAgentProfileBuilder, CodingModelRoleConfig,
     CodingPermissionPolicy, CodingRuntimeBuildError, SubagentResolutionInput, SubagentRoleCatalog,
-    coding_agent, coding_subagent_policy_prompt, resolve_subagent_runtime,
+    coding_agent, coding_subagent_policy_prompt, project_rules::SubtreeProjectRulesHook,
+    resolve_subagent_runtime,
 };
 use merry_core::{HostPathPolicy, SessionId, SubagentId, ToolName};
 use merry_llm::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
@@ -341,7 +342,12 @@ pub(crate) fn assemble_coding_runtime(
     if spec.session_handoff_supported {
         builder = builder.session_handoff_supported(true);
     }
-    if let Some(hooks) = spec.native_hooks {
+    if spec.depth == 0 && spec.workspace_writable && spec.full_coding {
+        builder = builder.hooks(Arc::new(SubtreeProjectRulesHook::new(
+            spec.workspace_root.clone(),
+            spec.native_hooks,
+        )));
+    } else if let Some(hooks) = spec.native_hooks {
         builder = builder.hooks(hooks);
     }
     if let Some(allowed_tools) = spec.allowed_tools.as_ref() {
