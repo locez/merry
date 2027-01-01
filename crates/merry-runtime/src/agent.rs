@@ -8,6 +8,7 @@ mod config;
 mod handles;
 mod helpers;
 mod hooks;
+mod loop_guard;
 mod outcome;
 mod output;
 mod queue;
@@ -32,6 +33,7 @@ pub use self::turn::{AgentError, AgentTurnResult, InterruptReason, TurnBudget, T
 
 use self::{
     actor::{AgentActor, AgentActorInput, IdleMode},
+    config::{DEFAULT_DOOM_LOOP_ABORT_THRESHOLD, DEFAULT_DOOM_LOOP_NUDGE_THRESHOLD},
     hooks::ActiveHandoffs,
     run::AgentEventStreamParts,
     settings::apply_settings_to_runtime,
@@ -88,6 +90,10 @@ pub struct AgentConfig {
     pub final_output_contract: Option<FinalOutputContract>,
     /// Retry policy for structured final-output validation/decoding failures.
     pub structured_output_retry_policy: StructuredOutputRetryPolicy,
+    /// Consecutive failing tool-call threshold before injecting a loop-control nudge.
+    pub doom_loop_nudge_threshold: Option<u32>,
+    /// Consecutive failing tool-call threshold before aborting with `doom_loop_detected`.
+    pub doom_loop_abort_threshold: Option<u32>,
 }
 
 impl Default for AgentConfig {
@@ -98,6 +104,8 @@ impl Default for AgentConfig {
             capabilities: AgentCapabilities::default(),
             final_output_contract: None,
             structured_output_retry_policy: StructuredOutputRetryPolicy::default(),
+            doom_loop_nudge_threshold: Some(DEFAULT_DOOM_LOOP_NUDGE_THRESHOLD),
+            doom_loop_abort_threshold: Some(DEFAULT_DOOM_LOOP_ABORT_THRESHOLD),
         }
     }
 }
@@ -109,6 +117,8 @@ impl AgentConfig {
         let mut agent_config = Self::default()
             .with_budget(TurnBudget::default().with_max_model_turns(config.max_model_turns()))
             .with_structured_output_retry_policy(config.structured_output_retry_policy());
+        agent_config.doom_loop_nudge_threshold = config.doom_loop_nudge_threshold();
+        agent_config.doom_loop_abort_threshold = config.doom_loop_abort_threshold();
         if let Some(contract) = config.final_output_contract().cloned() {
             agent_config = agent_config.with_final_output_contract(contract);
         }

@@ -80,6 +80,15 @@ impl ScriptedToolExecutor {
         }
     }
 
+    pub(crate) fn from_outcomes(outcomes: Vec<ToolExecutionOutcome>) -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            response: ToolExecutorResponse::ScriptedOutcomes(Arc::new(Mutex::new(
+                outcomes.into_iter().rev().collect(),
+            ))),
+        }
+    }
+
     pub(crate) fn infrastructure_error(message: &str) -> Self {
         Self {
             calls: Arc::new(Mutex::new(Vec::new())),

@@ -16,6 +16,8 @@ mod final_output;
 mod host_actions;
 #[path = "agent_loop/mutation_admission.rs"]
 mod mutation_admission;
+#[path = "agent_loop/self_healing.rs"]
+mod self_healing;
 #[path = "agent_loop/stream_lifecycle.rs"]
 mod stream_lifecycle;
 #[path = "agent_loop/support/mod.rs"]

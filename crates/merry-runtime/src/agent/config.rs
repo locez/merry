@@ -7,6 +7,8 @@ use thiserror::Error;
 
 /// Generic SDK/runtime default for one top-level agent turn.
 pub const DEFAULT_AGENT_LOOP_MAX_MODEL_TURNS: usize = 128;
+pub(crate) const DEFAULT_DOOM_LOOP_NUDGE_THRESHOLD: u32 = 3;
+pub(crate) const DEFAULT_DOOM_LOOP_ABORT_THRESHOLD: u32 = 5;
 
 /// Stable runtime-assigned identifier for one pending queued agent input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -74,6 +76,8 @@ pub struct AgentLoopConfig {
     max_model_turns: NonZeroUsize,
     final_output_contract: Option<FinalOutputContract>,
     structured_output_retry_policy: StructuredOutputRetryPolicy,
+    doom_loop_nudge_threshold: Option<u32>,
+    doom_loop_abort_threshold: Option<u32>,
 }
 
 impl AgentLoopConfig {
@@ -87,6 +91,8 @@ impl AgentLoopConfig {
             max_model_turns,
             final_output_contract: None,
             structured_output_retry_policy: StructuredOutputRetryPolicy::default(),
+            doom_loop_nudge_threshold: Some(DEFAULT_DOOM_LOOP_NUDGE_THRESHOLD),
+            doom_loop_abort_threshold: Some(DEFAULT_DOOM_LOOP_ABORT_THRESHOLD),
         })
     }
 
@@ -124,16 +130,38 @@ impl AgentLoopConfig {
     pub fn structured_output_retry_policy(&self) -> StructuredOutputRetryPolicy {
         self.structured_output_retry_policy
     }
+
+    /// Sets the consecutive tool-failure threshold for injecting a loop-control nudge (`None` disables).
+    #[must_use]
+    pub const fn with_doom_loop_nudge_threshold(mut self, threshold: Option<u32>) -> Self {
+        self.doom_loop_nudge_threshold = threshold;
+        self
+    }
+
+    /// Returns the consecutive tool-failure threshold for injecting a loop-control nudge.
+    #[must_use]
+    pub const fn doom_loop_nudge_threshold(&self) -> Option<u32> {
+        self.doom_loop_nudge_threshold
+    }
+
+    /// Sets the consecutive tool-failure threshold for aborting the loop (`None` disables).
+    #[must_use]
+    pub const fn with_doom_loop_abort_threshold(mut self, threshold: Option<u32>) -> Self {
+        self.doom_loop_abort_threshold = threshold;
+        self
+    }
+
+    /// Returns the consecutive tool-failure threshold for aborting the loop.
+    #[must_use]
+    pub const fn doom_loop_abort_threshold(&self) -> Option<u32> {
+        self.doom_loop_abort_threshold
+    }
 }
 
 impl Default for AgentLoopConfig {
     fn default() -> Self {
-        Self {
-            max_model_turns: NonZeroUsize::new(DEFAULT_AGENT_LOOP_MAX_MODEL_TURNS)
-                .expect("default agent loop model-turn budget is non-zero"),
-            final_output_contract: None,
-            structured_output_retry_policy: StructuredOutputRetryPolicy::default(),
-        }
+        Self::new(DEFAULT_AGENT_LOOP_MAX_MODEL_TURNS)
+            .expect("default agent loop model-turn budget is non-zero")
     }
 }
 

@@ -119,6 +119,7 @@ pub(crate) async fn run_model_step_phase(
     clock: &mut ActiveBudgetClock,
 ) -> Result<ModelPhaseOutcome, AgentError> {
     if !input.user_messages_for_history().is_empty() {
+        actor.loop_guard.reset();
         if let Some(event) = actor
             .runtime
             .activate_pending_plan_mode_for_prompt()

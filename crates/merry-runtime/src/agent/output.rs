@@ -158,6 +158,7 @@ impl AgentActor {
         &mut self,
         events: Vec<RuntimeJournalEvent>,
     ) -> Result<(), AgentError> {
+        self.loop_guard.observe_journal_events(&events);
         for event in events {
             self.project_and_send_event(event).await?;
         }
@@ -168,6 +169,7 @@ impl AgentActor {
         &mut self,
         events: Vec<RuntimeJournalEvent>,
     ) -> bool {
+        self.loop_guard.observe_journal_events(&events);
         let mut output_open = true;
         for event in events {
             if !self.is_session_mode && !event.payload.is_transient() {

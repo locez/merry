@@ -105,6 +105,7 @@ impl AgentActor {
         self.drain_stale_handoff_commands();
         self.runtime.clear_pending_session_handoff();
         self.turn_ephemeral.clear();
+        self.loop_guard.reset();
         self.active_interrupt = None;
         self.budget_trip = None;
         self.effective_max_model_turns = budget.effective_max_model_turns();
@@ -340,19 +341,30 @@ impl AgentActor {
         if let Some(reason) = self.continuation_budget_blocked().await {
             return Ok(PhaseControl::finish(self.finish_blocked(reason).await));
         }
-        if self.runtime.has_subagent_completion_notifications().await
+        let mut next = if self.runtime.has_subagent_completion_notifications().await
             && let Some((notif, _text, ack_keys)) = peek_subagent_notification(&self.runtime).await
         {
             self.pending_notification_acks = ack_keys;
-            return Ok(PhaseControl::NextStep(notif));
-        }
-        if let Some(steer) = self
+            notif
+        } else if let Some(steer) = self
             .accept_pending_delivery(InputDelivery::NextBoundary)
             .await?
         {
             return Ok(PhaseControl::NextStep(steer));
+        } else {
+            StepInput::no_new_user_input()
+        };
+        match self.loop_guard.evaluate_after_tools() {
+            Ok(Some(p)) => {
+                next.append_loop_control_text(&p)?;
+                Ok(PhaseControl::NextStep(next))
+            }
+            Ok(None) => Ok(PhaseControl::NextStep(next)),
+            Err(diagnostic) => Ok(PhaseControl::finish(
+                self.finish_status(AgentLoopStatus::Failed { diagnostic })
+                    .await,
+            )),
         }
-        Ok(PhaseControl::NextStep(StepInput::no_new_user_input()))
     }
 
     async fn handle_final_output_outcome(

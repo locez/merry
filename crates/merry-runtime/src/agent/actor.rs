@@ -10,6 +10,7 @@ use super::{
         peek_subagent_notification,
     },
     hooks::{ActiveHandoffs, AfterStepOutcome, HookBridgeState, run_after_model_hook},
+    loop_guard::LoopGuard,
     outcome::PhaseControl,
     output::PendingSettlementKind,
     queue::AgentInputQueue,
@@ -153,6 +154,7 @@ pub(crate) struct AgentActor {
     pub(crate) hook_bridge: Option<HookBridgeState>,
     pub(crate) projector: RuntimeEventProjector,
     pub(crate) turn_ephemeral: TurnEphemeralState,
+    pub(crate) loop_guard: LoopGuard,
     pub(crate) phase_token: Option<CancellationToken>,
     pub(crate) active_steer_token: Option<CancellationToken>,
     pub(crate) active_interrupt: Option<InterruptRequest>,
@@ -178,6 +180,7 @@ impl AgentActor {
             .update_interactive_generation_config(input.generation_config.clone());
         let default_budget = input.config.default_budget.clone();
         let effective_max_model_turns = default_budget.effective_max_model_turns();
+        let loop_guard = LoopGuard::from_config(&input.config);
         Self {
             runtime: input.runtime,
             config: input.config,
@@ -206,6 +209,7 @@ impl AgentActor {
             }),
             projector: RuntimeEventProjector::new(),
             turn_ephemeral: TurnEphemeralState::default(),
+            loop_guard,
             phase_token: None,
             active_steer_token: None,
             active_interrupt: None,
@@ -520,6 +524,7 @@ impl AgentActor {
                     .await;
             }
 
+            self.loop_guard.observe_journal_events(&step_events);
             let outcome = classify_step_events(&step_events, self.resolved_final_output.as_ref());
             if !self.pending_notification_acks.is_empty() {
                 let acks = std::mem::take(&mut self.pending_notification_acks);
