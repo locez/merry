@@ -10,17 +10,14 @@ use thiserror::Error;
 /// Splits a per-stream byte budget into `(head_limit, tail_limit)` for
 /// bounded foreground head+tail capture.
 ///
-/// The head retains `min(limit / 8, 8 KiB)` bytes so initial headers remain
-/// visible, while the remaining budget preserves the latest tail where errors,
-/// panics, and summaries appear.
+/// The head retains `min(limit / 3, 16 KiB)` bytes (33% head up to 48 KiB;
+/// 16 KiB [25%] head + 48 KiB [75%] tail at 64 KiB) so initial headers and
+/// early diagnostics remain visible while the remaining budget preserves the
+/// latest tail where errors, panics, and summaries appear.
 #[must_use]
 pub const fn process_output_head_tail_split(limit: usize) -> (usize, usize) {
-    let quarter_half = limit / 8;
-    let head = if quarter_half < 8 * 1024 {
-        quarter_half
-    } else {
-        8 * 1024
-    };
+    let third = limit / 3;
+    let head = if third < 16 * 1024 { third } else { 16 * 1024 };
     let tail = limit - head;
     (head, tail)
 }
@@ -43,6 +40,8 @@ pub struct CapturedProcessStream {
     pub truncated: bool,
     /// Half-open byte range `(start, end)` omitted between head and tail, if any.
     pub omitted_range: Option<(u64, u64)>,
+    /// Count of newline-terminated lines omitted between head and tail, if known.
+    pub omitted_lines: Option<u64>,
     /// Path to the session log file containing spooled output, if written.
     pub log_path: Option<PathBuf>,
     /// Whether the session log file rotated into `<log_path>.prev`.
@@ -61,6 +60,7 @@ pub(in crate::process) struct NormalizedStream {
     pub(in crate::process) total_bytes: u64,
     pub(in crate::process) truncated: bool,
     pub(in crate::process) omitted_range: Option<(u64, u64)>,
+    pub(in crate::process) omitted_lines: Option<u64>,
     pub(in crate::process) log_path: Option<PathBuf>,
     pub(in crate::process) log_rotated: bool,
 }
@@ -113,6 +113,7 @@ impl NormalizedStream {
             total_bytes,
             truncated,
             omitted_range: stream.omitted_range,
+            omitted_lines: stream.omitted_lines,
             log_path: stream.log_path,
             log_rotated,
         })
@@ -183,6 +184,7 @@ impl ProcessRunnerOutput {
                 total_bytes: stdout_total,
                 truncated: stdout_truncated,
                 omitted_range: None,
+                omitted_lines: None,
                 log_path: None,
                 log_rotated: false,
             },
@@ -192,6 +194,7 @@ impl ProcessRunnerOutput {
                 total_bytes: stderr_total,
                 truncated: stderr_truncated,
                 omitted_range: None,
+                omitted_lines: None,
                 log_path: None,
                 log_rotated: false,
             },
@@ -324,6 +327,12 @@ impl ProcessRunnerOutput {
         self.stdout.omitted_range
     }
 
+    /// Returns the omitted line count between stdout head and tail, if recorded.
+    #[must_use]
+    pub const fn stdout_omitted_lines(&self) -> Option<u64> {
+        self.stdout.omitted_lines
+    }
+
     /// Returns the session log path for spooled stdout output, if written.
     #[must_use]
     pub fn stdout_log_path(&self) -> Option<&Path> {
@@ -394,6 +403,12 @@ impl ProcessRunnerOutput {
     #[must_use]
     pub const fn stderr_omitted_range(&self) -> Option<(u64, u64)> {
         self.stderr.omitted_range
+    }
+
+    /// Returns the omitted line count between stderr head and tail, if recorded.
+    #[must_use]
+    pub const fn stderr_omitted_lines(&self) -> Option<u64> {
+        self.stderr.omitted_lines
     }
 
     /// Returns the session log path for spooled stderr output, if written.
@@ -643,17 +658,21 @@ mod tests {
     }
 
     #[test]
-    fn head_tail_split_caps_head_at_eight_kib_and_preserves_total() {
+    fn head_tail_split_uses_third_up_to_sixteen_kib_and_preserves_total() {
         assert_eq!(process_output_head_tail_split(0), (0, 0));
-        assert_eq!(process_output_head_tail_split(7), (0, 7));
-        assert_eq!(process_output_head_tail_split(1024), (128, 896));
+        assert_eq!(process_output_head_tail_split(2), (0, 2));
+        assert_eq!(process_output_head_tail_split(1024), (341, 683));
+        assert_eq!(
+            process_output_head_tail_split(48 * 1024),
+            (16 * 1024, 32 * 1024)
+        );
         assert_eq!(
             process_output_head_tail_split(64 * 1024),
-            (8 * 1024, 56 * 1024)
+            (16 * 1024, 48 * 1024)
         );
         assert_eq!(
             process_output_head_tail_split(1024 * 1024),
-            (8 * 1024, 1024 * 1024 - 8 * 1024)
+            (16 * 1024, 1024 * 1024 - 16 * 1024)
         );
     }
 
@@ -669,6 +688,7 @@ mod tests {
                 total_bytes: 2,   // smaller than captured_len (9) -> clamped to 9
                 truncated: false, // tail_data present -> forced true
                 omitted_range: Some((4, 9)),
+                omitted_lines: Some(12),
                 log_path: Some(PathBuf::from("/tmp/merry-logs/p1-stdout.log")),
                 log_rotated: true,
             },
@@ -678,6 +698,7 @@ mod tests {
                 total_bytes: 100,
                 truncated: true,
                 omitted_range: Some((3, 100)),
+                omitted_lines: None,
                 log_path: Some(PathBuf::from("/tmp/merry-logs/p1-stderr.log")),
                 log_rotated: false,
             },
@@ -692,6 +713,7 @@ mod tests {
         assert_eq!(output.stdout_tail_text(), Some("tail\u{fffd}"));
         assert_eq!(output.stdout_tail_is_utf8(), Some(false));
         assert_eq!(output.stdout_omitted_range(), Some((4, 9)));
+        assert_eq!(output.stdout_omitted_lines(), Some(12));
         assert_eq!(
             output.stdout_log_path(),
             Some(Path::new("/tmp/merry-logs/p1-stdout.log"))
@@ -705,6 +727,7 @@ mod tests {
         assert_eq!(output.stderr_tail_data(), None);
         assert_eq!(output.stderr_tail_is_utf8(), None);
         assert_eq!(output.stderr_omitted_range(), Some((3, 100)));
+        assert_eq!(output.stderr_omitted_lines(), None);
         assert_eq!(
             output.stderr_log_path(),
             Some(Path::new("/tmp/merry-logs/p1-stderr.log"))

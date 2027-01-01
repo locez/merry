@@ -38,8 +38,8 @@ pub use contracts::{
 pub(crate) use output::STILL_RUNNING_GUIDANCE;
 pub(crate) use output::{
     NON_UTF8_GUIDANCE, OUTPUT_RECOVERY_GUIDANCE, SPOOLED_LOG_INSPECTION_GUIDANCE,
-    TRUNCATION_GUIDANCE, derived_process_model_text, recovery_guidance_for_output,
-    render_process_model_text, sanitize_process_output_for_journal,
+    TRUNCATION_GUIDANCE, collapse_carriage_returns, derived_process_model_text,
+    recovery_guidance_for_output, render_process_model_text, sanitize_process_output_for_journal,
 };
 pub use output::{ProcessOutputEnvelope, ProcessOutputStream};
 pub use session_permissions::{

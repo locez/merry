@@ -426,6 +426,7 @@ mod tests {
                 total_bytes: 120_000,
                 truncated: true,
                 omitted_range: Some((12, 119_969)),
+                omitted_lines: Some(3_200),
                 log_path: Some(std::path::PathBuf::from("/tmp/merry-logs/p1-stdout.log")),
                 log_rotated: true,
             },
@@ -435,6 +436,7 @@ mod tests {
                 total_bytes: 90_000,
                 truncated: true,
                 omitted_range: Some((13, 89_975)),
+                omitted_lines: None,
                 log_path: Some(std::path::PathBuf::from("/tmp/merry-logs/p1-stderr.log")),
                 log_rotated: false,
             },
@@ -444,7 +446,13 @@ mod tests {
         let live = render_process_model_text(&output, false);
         assert!(live.contains("build start\n"), "{live}");
         assert!(
-            live.contains("[... 119957 bytes omitted (bytes 12..119969 of 120000) ...]"),
+            live.contains(
+                "[... 3200 lines / 119957 bytes omitted (bytes 12..119969 of 120000) ...]"
+            ),
+            "{live}"
+        );
+        assert!(
+            live.contains("[... 89962 bytes omitted (bytes 13..89975 of 90000) ...]"),
             "{live}"
         );
         assert!(live.contains("error[E0308]: mismatched types\n"), "{live}");
@@ -483,5 +491,62 @@ mod tests {
             sandboxed_text.contains("permissions.paths"),
             "{sandboxed_text}"
         );
+    }
+
+    #[test]
+    fn carriage_return_progress_bars_collapse_in_model_text_while_preserving_crlf_and_raw_artifact()
+    {
+        let output = ProcessRunnerOutput::from_captured_streams(
+            &intent(),
+            ProcessExitStatus::Exited(0),
+            crate::CapturedProcessStream {
+                head_data: b"header\r\n10%\r50%\r100%\n".to_vec(),
+                tail_data: Some(b"frame1\rframe2\r\nsummary\r".to_vec()),
+                total_bytes: 500,
+                truncated: true,
+                omitted_range: Some((21, 477)),
+                omitted_lines: Some(9),
+                log_path: None,
+                log_rotated: false,
+            },
+            crate::CapturedProcessStream::default(),
+        )
+        .expect("captured output");
+
+        let live = model_text(&output);
+        assert!(
+            live.contains(
+                "stdout (truncated):\nheader\r\n100%\n[... 9 lines / 456 bytes omitted (bytes 21..477 of 500) ...]\nframe2\r\nsummary"
+            ),
+            "{live}"
+        );
+        assert!(!live.contains("10%"), "{live}");
+        assert!(!live.contains("frame1"), "{live}");
+
+        let content = result_content(
+            &intent(),
+            &output,
+            crate::ProcessPermissionProfileId::READ_ONLY,
+            None,
+            false,
+        );
+        // Raw artifact preserves original '\r' bytes verbatim.
+        assert!(content.full().as_str().contains(r"10%\r50%\r100%\n"));
+        assert!(content.full().as_str().contains(r"frame1\rframe2\r\n"));
+        // Journal replay matches live collapsed model text byte-for-byte.
+        let sanitized = crate::process::sanitize_process_output_for_journal(content.full());
+        assert_eq!(
+            crate::process::derived_process_model_text(sanitized.as_str()).as_deref(),
+            Some(live.as_str())
+        );
+
+        // Legacy envelope without `omitted_lines` falls back cleanly without "lines /".
+        let legacy = r#"{"kind":"process_action","status":{"kind":"exited","code":0},"stdout":{"text":"a\n","tail_text":"b\n","total_bytes":100,"truncated":true,"omitted_range":[2,98]}}"#;
+        let replayed = crate::process::derived_process_model_text(legacy).expect("legacy replay");
+        assert!(
+            replayed.contains("[... 96 bytes omitted (bytes 2..98 of 100) ...]"),
+            "{replayed}"
+        );
+        assert!(!replayed.contains("lines /"), "{replayed}");
     }
 }

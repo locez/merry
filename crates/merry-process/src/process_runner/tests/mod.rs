@@ -7,6 +7,7 @@ use merry_runtime::{PermissionRequest, PermissionedAction, ProcessActionIntent, 
 pub(crate) use sandbox_execution::fixture_root;
 
 mod capture;
+mod capture_hygiene;
 mod execution;
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 mod permissions;

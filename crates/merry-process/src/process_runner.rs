@@ -5,6 +5,7 @@
 
 mod background;
 pub(crate) mod capture;
+pub(crate) mod capture_decode;
 mod env_isolation;
 mod environment;
 mod execution;

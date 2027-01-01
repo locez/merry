@@ -167,3 +167,70 @@ fn process_envelope_distinguishes_explicit_background_from_foreground_wait_timeo
         serde_json::from_str(sanitized.as_str()).expect("sanitized envelope decodes");
     assert_eq!(after_sanitize.wait_timed_out_secs(), Some(45));
 }
+
+#[test]
+fn process_envelope_preserves_raw_carriage_returns_and_omitted_lines_backward_compat() {
+    let output = ProcessRunnerOutput::from_captured_streams(
+        &intent(),
+        ProcessExitStatus::Exited(0),
+        crate::CapturedProcessStream {
+            head_data: b"10%\r50%\r100%\n".to_vec(),
+            tail_data: Some(b"step 1\rstep 2\r\n".to_vec()),
+            total_bytes: 5_000,
+            truncated: true,
+            omitted_range: Some((13, 4_985)),
+            omitted_lines: Some(88),
+            log_path: None,
+            log_rotated: false,
+        },
+        crate::CapturedProcessStream::default(),
+    )
+    .expect("captured output");
+
+    let envelope = ProcessOutputEnvelope::new(&output, ProcessPermissionProfileId::READ_ONLY, None);
+    let value = serde_json::to_value(&envelope).expect("serialize");
+    // Raw artifact text must stay byte-verbatim without collapsing '\r'.
+    assert_eq!(value["stdout"]["text"], json!("10%\r50%\r100%\n"));
+    assert_eq!(value["stdout"]["tail_text"], json!("step 1\rstep 2\r\n"));
+    assert_eq!(value["stdout"]["omitted_lines"], json!(88));
+
+    // Legacy journal envelopes lacking `omitted_lines` continue decoding cleanly.
+    let legacy: ProcessOutputEnvelope<'_> = serde_json::from_value(json!({
+        "kind": "process_action",
+        "status": {"kind": "exited", "code": 0},
+        "stdout": {
+            "text": "head\n",
+            "tail_text": "tail\n",
+            "total_bytes": 1000,
+            "truncated": true,
+            "omitted_range": [5, 995],
+        },
+    }))
+    .expect("legacy envelope decodes");
+    assert_eq!(legacy.stdout().omitted_lines(), None);
+    assert_eq!(legacy.stdout().omitted_range(), Some((5, 995)));
+}
+
+#[test]
+fn collapse_carriage_returns_fast_paths_and_edge_cases() {
+    use crate::process::collapse_carriage_returns;
+    use std::borrow::Cow;
+
+    assert!(matches!(
+        collapse_carriage_returns("plain\noutput\n"),
+        Cow::Borrowed("plain\noutput\n")
+    ));
+    assert!(matches!(
+        collapse_carriage_returns("  first\r\nsecond\r\n"),
+        Cow::Borrowed("  first\r\nsecond\r\n")
+    ));
+    assert_eq!(collapse_carriage_returns("10%\r50%\r100%\n"), "100%\n");
+    assert_eq!(collapse_carriage_returns("10%\r50%\r100%\r\n"), "100%\r\n");
+    assert_eq!(collapse_carriage_returns("10%\r50%\r"), "50%");
+    assert_eq!(collapse_carriage_returns("\r\r\r"), "");
+    assert_eq!(collapse_carriage_returns("\r\n\r"), "\r\n");
+    assert_eq!(
+        collapse_carriage_returns("进度 10%\r进度 100%\n"),
+        "进度 100%\n"
+    );
+}

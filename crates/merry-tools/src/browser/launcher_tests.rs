@@ -235,6 +235,7 @@ async fn routes_chromium_through_runner_seeds_stderr_total_bytes_and_stops_on_sh
         total_bytes: 5_000,
         truncated: false,
         omitted_range: None,
+        omitted_lines: None,
         log_path: None,
         log_rotated: false,
     };
@@ -304,6 +305,7 @@ async fn folded_head_cut_never_fabricates_partial_ws_url_and_seeds_buffer_from_t
         total_bytes: 90_000,
         truncated: true,
         omitted_range: Some((44, 89_942)),
+        omitted_lines: None,
         log_path: None,
         log_rotated: false,
     };
@@ -336,6 +338,7 @@ async fn folded_head_cut_never_fabricates_partial_ws_url_and_seeds_buffer_from_t
         total_bytes: 70_000,
         truncated: true,
         omitted_range: Some((36, 69_936)),
+        omitted_lines: None,
         log_path: None,
         log_rotated: false,
     };

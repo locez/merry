@@ -1,6 +1,10 @@
 //! Bounded RAM head/tail capture, lazy `/tmp` log spilling with 2-file
 //! rotation, and pure-memory UTF-8 safe incremental window reading.
 
+use super::capture_decode::{
+    count_newlines, decode_forward_capped, decode_tail_capped, incomplete_utf8_suffix_len,
+    leading_split_utf8_skip, snap_head_to_newline, snap_tail_to_newline, split_dual_budget,
+};
 use merry_runtime::{
     BackgroundProcessState, BackgroundProcessSummary, BackgroundReadQuery, BackgroundReadRange,
     BackgroundReadResult, BackgroundReadStream, BackgroundStreamWindow, CapturedProcessStream,
@@ -168,6 +172,7 @@ struct CaptureState {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     total_written: u64,
+    total_lines: u64,
     eof: bool,
     log_path: Option<PathBuf>,
     log_rotated: bool,
@@ -199,6 +204,7 @@ impl CaptureState {
             }
         }
         self.total_written = self.total_written.saturating_add(bytes.len() as u64);
+        self.total_lines = self.total_lines.saturating_add(count_newlines(bytes));
     }
 
     fn contiguous_tail_start(&self) -> u64 {
@@ -328,6 +334,7 @@ impl StreamCapture {
                 total_bytes: total,
                 truncated: state.host_truncated,
                 omitted_range: None,
+                omitted_lines: None,
                 log_path: state.log_path.clone(),
                 log_rotated: state.log_rotated,
             };
@@ -339,7 +346,12 @@ impl StreamCapture {
         } else {
             0
         };
-        let head_len = raw_head - trim;
+        let utf8_head_len = raw_head - trim;
+        let head_len = if (utf8_head_len as u64) < total {
+            snap_head_to_newline(&state.head[..utf8_head_len])
+        } else {
+            utf8_head_len
+        };
         let min_tail = contig.max(head_len as u64);
         let raw_tail_len =
             tail_lim.min(usize::try_from(total.saturating_sub(min_tail)).unwrap_or(usize::MAX));
@@ -350,16 +362,29 @@ impl StreamCapture {
                 let lb = state.copy_range(lb_start, tail_start);
                 let raw_tail = state.copy_range(tail_start, total);
                 let skip = leading_split_utf8_skip(&lb, lb_start, &raw_tail, tail_start > 0);
-                raw_tail[skip..].to_vec()
+                let usable = &raw_tail[skip..];
+                let starts_on_line = skip == 0 && (tail_start == 0 || lb.last() == Some(&b'\n'));
+                let nl_skip = if starts_on_line {
+                    0
+                } else {
+                    snap_tail_to_newline(usable)
+                };
+                usable[nl_skip..].to_vec()
             })
             .filter(|v| !v.is_empty());
+        let head_data = state.head[..head_len].to_vec();
         let tail_len = tail_data.as_ref().map_or(0, Vec::len);
+        let omitted_newlines = state
+            .total_lines
+            .saturating_sub(count_newlines(&head_data))
+            .saturating_sub(tail_data.as_deref().map_or(0, count_newlines));
         CapturedProcessStream {
-            head_data: state.head[..head_len].to_vec(),
+            head_data,
             tail_data,
             total_bytes: total,
             truncated: true,
             omitted_range: Some((head_len as u64, total.saturating_sub(tail_len as u64))),
+            omitted_lines: (omitted_newlines > 0).then_some(omitted_newlines),
             log_path: state.log_path.clone(),
             log_rotated: state.log_rotated,
         }
@@ -811,155 +836,4 @@ async fn await_step(
         () = tokio::time::sleep_until(deadline) => false,
         () = notified => true,
     }
-}
-
-fn split_dual_budget(budget: usize, stdout_avail: u64, stderr_avail: u64) -> (usize, usize) {
-    let out = usize::try_from(stdout_avail)
-        .unwrap_or(usize::MAX)
-        .min(budget);
-    let err = usize::try_from(stderr_avail)
-        .unwrap_or(usize::MAX)
-        .min(budget);
-    if out + err <= budget {
-        return match (out, err) {
-            (_, 0) => (budget, 0),
-            (0, _) => (0, budget),
-            _ => {
-                let out_b = out + (budget - out - err) / 2;
-                (out_b, budget - out_b)
-            }
-        };
-    }
-    let floor = (budget / 3).max(4096_usize.min(budget / 2));
-    if err < floor {
-        (budget - err, err)
-    } else if out < budget - floor {
-        (out, budget - out)
-    } else {
-        (budget - floor, floor)
-    }
-}
-
-/// Scans ONLY the last `1..=3` bytes of `raw` for an incomplete trailing UTF-8 sequence.
-pub(crate) fn incomplete_utf8_suffix_len(raw: &[u8]) -> usize {
-    for back in 1..=raw.len().min(3) {
-        if matches!(
-            std::str::from_utf8(&raw[raw.len() - back..]),
-            Err(error) if error.valid_up_to() == 0 && error.error_len().is_none()
-        ) {
-            return back;
-        }
-    }
-    0
-}
-
-fn leading_split_utf8_skip(
-    lookbehind: &[u8],
-    lookbehind_start: u64,
-    slice: &[u8],
-    non_contiguous: bool,
-) -> usize {
-    if !non_contiguous || slice.is_empty() {
-        return 0;
-    }
-    let lb_len = lookbehind.len().min(3);
-    let tail_len = slice.len().min(3);
-    if lb_len > 0 {
-        let mut buf = [0u8; 6];
-        buf[..lb_len].copy_from_slice(&lookbehind[lookbehind.len() - lb_len..]);
-        buf[lb_len..lb_len + tail_len].copy_from_slice(&slice[..tail_len]);
-        let combined = &buf[..lb_len + tail_len];
-        let mut pos = 0;
-        for chunk in combined.utf8_chunks() {
-            let valid = chunk.valid();
-            if pos < lb_len && pos + valid.len() > lb_len {
-                for (idx, ch) in valid.char_indices() {
-                    let end = pos + idx + ch.len_utf8();
-                    if pos + idx < lb_len && end > lb_len {
-                        return end - lb_len;
-                    }
-                }
-            }
-            pos += valid.len() + chunk.invalid().len();
-        }
-        let inc = incomplete_utf8_suffix_len(combined);
-        if slice.len() < 3 && inc > 0 && combined.len() - inc < lb_len {
-            return tail_len;
-        }
-    }
-    if lb_len < 3 && lookbehind_start > 0 && lookbehind.iter().all(|&b| (b & 0xC0) == 0x80) {
-        return slice
-            .iter()
-            .take(3 - lb_len)
-            .take_while(|&&b| (b & 0xC0) == 0x80)
-            .count();
-    }
-    0
-}
-
-fn decode_forward_capped(effective: &[u8], budget: usize) -> (String, usize, bool) {
-    let (mut text, mut consumed, mut non_utf8) = (String::new(), 0_usize, false);
-    for chunk in effective.utf8_chunks() {
-        let valid = chunk.valid();
-        if !valid.is_empty() {
-            let rem = budget.saturating_sub(text.len());
-            if valid.len() <= rem {
-                text.push_str(valid);
-                consumed += valid.len();
-            } else {
-                let take = valid.floor_char_boundary(rem);
-                text.push_str(&valid[..take]);
-                consumed += take;
-                break;
-            }
-        }
-        let invalid = chunk.invalid();
-        if !invalid.is_empty() {
-            if text.len() + '\u{FFFD}'.len_utf8() > budget {
-                break;
-            }
-            text.push('\u{FFFD}');
-            consumed += invalid.len();
-            non_utf8 = true;
-        }
-    }
-    (text, consumed, non_utf8)
-}
-
-fn decode_tail_capped(usable: &[u8], budget: usize) -> (String, usize, bool) {
-    let rep = '\u{FFFD}'.len_utf8();
-    let total_dec: usize = usable
-        .utf8_chunks()
-        .map(|c| c.valid().len() + if c.invalid().is_empty() { 0 } else { rep })
-        .sum();
-    let (mut drop_dec, mut dropped_raw, mut non_utf8) =
-        (total_dec.saturating_sub(budget), 0_usize, false);
-    let mut text = String::with_capacity(total_dec.min(budget));
-    for chunk in usable.utf8_chunks() {
-        let valid = chunk.valid();
-        if !valid.is_empty() {
-            if drop_dec >= valid.len() {
-                drop_dec -= valid.len();
-                dropped_raw += valid.len();
-            } else if drop_dec > 0 {
-                let cut = valid.ceil_char_boundary(drop_dec);
-                dropped_raw += cut;
-                drop_dec = 0;
-                text.push_str(&valid[cut..]);
-            } else {
-                text.push_str(valid);
-            }
-        }
-        let invalid = chunk.invalid();
-        if !invalid.is_empty() {
-            if drop_dec > 0 {
-                drop_dec = drop_dec.saturating_sub(rep);
-                dropped_raw += invalid.len();
-            } else {
-                text.push('\u{FFFD}');
-                non_utf8 = true;
-            }
-        }
-    }
-    (text, dropped_raw, non_utf8)
 }

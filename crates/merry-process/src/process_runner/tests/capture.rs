@@ -3,8 +3,9 @@ use crate::process_runner::{BackgroundSupervisor, TokioProcessRunner};
 use crate::process_runner::{
     capture::{
         CaptureConfig, SessionLogDir, StreamCapture, drain_capture, execute_read_window,
-        incomplete_utf8_suffix_len, prev_log_path,
+        prev_log_path,
     },
+    capture_decode::incomplete_utf8_suffix_len,
     prune_exited_vec,
 };
 use merry_runtime::{
@@ -181,11 +182,12 @@ async fn drain_capture_inline_spill_rotation_fallback_and_tempdir_cleanup() {
     drop(writer);
     drain.await.expect("join").expect("drain ok");
     let folded = spill_cap.snapshot_captured(64);
-    assert!(folded.truncated && folded.omitted_range == Some((8, 48)));
-    assert_eq!(folded.head_data, vec![b'H'; 8]);
+    assert!(folded.truncated && folded.omitted_range == Some((21, 61)));
+    assert_eq!(folded.omitted_lines, None);
+    assert_eq!(folded.head_data, vec![b'H'; 21]);
     assert_eq!(
         folded.tail_data.as_deref(),
-        Some([vec![b'H'; 16], vec![b'T'; 40]].concat().as_slice())
+        Some([vec![b'H'; 3], vec![b'T'; 40]].concat().as_slice())
     );
     drop(spill_dir);
     assert!(!session_dir_path.exists(), "TempDir cleans up on Drop");
@@ -254,8 +256,8 @@ async fn drain_capture_inline_spill_rotation_fallback_and_tempdir_cleanup() {
     assert!(bad_cap.log_write_failed());
     let bad_snap = bad_cap.snapshot_captured(32);
     assert!(bad_snap.log_path.is_none() && !bad_snap.log_rotated && bad_snap.total_bytes == 264);
-    assert_eq!(bad_snap.head_data, vec![b'A'; 4]);
-    assert_eq!(bad_snap.tail_data.as_deref(), Some([b'Z'; 28].as_slice()));
+    assert_eq!(bad_snap.head_data, vec![b'A'; 10]);
+    assert_eq!(bad_snap.tail_data.as_deref(), Some([b'Z'; 22].as_slice()));
 
     // 5. Later write failure after rotation clears both log_path and stale log_rotated.
     let fail_after_rot = StreamCapture::new(16, 16);

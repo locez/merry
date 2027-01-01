@@ -272,12 +272,49 @@ fn output_looks_like_sandbox_denial(output: &ProcessRunnerOutput) -> bool {
     })
 }
 
+/// Collapses bare carriage-return (`\r`) progress-bar overwrites within each
+/// line for model-facing display while preserving `\r\n` line endings verbatim.
+pub(crate) fn collapse_carriage_returns(s: &str) -> Cow<'_, str> {
+    if !s.contains('\r') {
+        return Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let has_bare_cr = bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
+    if !has_bare_cr {
+        return Cow::Borrowed(s);
+    }
+
+    let mut out = String::with_capacity(s.len());
+    for line in s.split_inclusive('\n') {
+        let (body, ending) = if let Some(stripped) = line.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = line.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (line, "")
+        };
+        if body.contains('\r') {
+            if let Some(last) = body.rsplit('\r').find(|seg| !seg.is_empty()) {
+                out.push_str(last);
+            }
+        } else {
+            out.push_str(body);
+        }
+        out.push_str(ending);
+    }
+    Cow::Owned(out)
+}
+
 struct ModelTextStreamView<'a> {
     head_text: &'a str,
     tail_text: Option<&'a str>,
     truncated: bool,
     utf8: bool,
     omitted_range: Option<(u64, u64)>,
+    omitted_lines: Option<u64>,
     total_bytes: Option<u64>,
     log_path: Option<Cow<'a, str>>,
     log_rotated: bool,
@@ -292,6 +329,7 @@ impl<'a> ModelTextStreamView<'a> {
             truncated: stream.truncated,
             utf8: stream.head_utf8 && stream.tail_utf8.unwrap_or(true),
             omitted_range: stream.omitted_range,
+            omitted_lines: stream.omitted_lines,
             total_bytes: (stream.total_bytes > captured_u64).then_some(stream.total_bytes),
             log_path: stream
                 .log_path
@@ -308,6 +346,7 @@ impl<'a> ModelTextStreamView<'a> {
             truncated: stream.truncated,
             utf8: stream.utf8.unwrap_or(true) && stream.tail_utf8.unwrap_or(true),
             omitted_range: stream.omitted_range,
+            omitted_lines: stream.omitted_lines,
             total_bytes: stream.total_bytes,
             log_path: stream.log_path.as_deref().map(Cow::Borrowed),
             log_rotated: stream.log_rotated(),
@@ -366,29 +405,38 @@ fn append_model_stream(text: &mut String, name: &str, stream: &ModelTextStreamVi
         (false, false) => Cow::Owned(format!("{name} (non-UTF-8)")),
         (true, false) => Cow::Owned(format!("{name} (truncated, non-UTF-8)")),
     };
-    append_model_section(text, &label, stream.head_text);
+    let head = collapse_carriage_returns(stream.head_text);
+    append_model_section(text, &label, &head);
     if let Some(tail) = stream.tail_text {
-        if !stream.head_text.is_empty() && !stream.head_text.ends_with('\n') {
+        let tail = collapse_carriage_returns(tail);
+        if !head.is_empty() && !head.ends_with('\n') {
             text.push('\n');
         }
+        let lines_prefix = match stream.omitted_lines {
+            Some(lines) if lines > 0 => Cow::Owned(format!("{lines} lines / ")),
+            _ => Cow::Borrowed(""),
+        };
         match (stream.omitted_range, stream.total_bytes) {
             (Some((start, end)), Some(total)) => {
                 let omitted = end.saturating_sub(start);
                 text.push_str(&format!(
-                    "[... {omitted} bytes omitted (bytes {start}..{end} of {total}) ...]\n"
+                    "[... {lines_prefix}{omitted} bytes omitted (bytes {start}..{end} of {total}) ...]\n"
                 ));
             }
             (Some((start, end)), None) => {
                 let omitted = end.saturating_sub(start);
                 text.push_str(&format!(
-                    "[... {omitted} bytes omitted (bytes {start}..{end}) ...]\n"
+                    "[... {lines_prefix}{omitted} bytes omitted (bytes {start}..{end}) ...]\n"
                 ));
             }
-            (None, _) => {
-                text.push_str("[... middle output omitted ...]\n");
-            }
+            (None, _) => match stream.omitted_lines {
+                Some(lines) if lines > 0 => {
+                    text.push_str(&format!("[... {lines} lines omitted ...]\n"));
+                }
+                _ => text.push_str("[... middle output omitted ...]\n"),
+            },
         }
-        text.push_str(tail);
+        text.push_str(&tail);
     }
     if let Some(log_path) = stream.log_path.as_deref() {
         if !text.ends_with('\n') {
@@ -432,6 +480,8 @@ pub struct ProcessOutputStream<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     omitted_range: Option<(u64, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    omitted_lines: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     tail_utf8: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     log_path: Option<Cow<'a, str>>,
@@ -452,6 +502,7 @@ impl<'a> ProcessOutputStream<'a> {
                 .then(|| BASE64.encode(&stream.head_data)),
             tail_text: stream.tail_text.as_deref().map(Cow::Borrowed),
             omitted_range: stream.omitted_range,
+            omitted_lines: stream.omitted_lines,
             tail_utf8: stream.tail_utf8,
             log_path: stream
                 .log_path
@@ -501,6 +552,12 @@ impl<'a> ProcessOutputStream<'a> {
     #[must_use]
     pub const fn omitted_range(&self) -> Option<(u64, u64)> {
         self.omitted_range
+    }
+
+    /// Returns the omitted line count between head and tail, if recorded.
+    #[must_use]
+    pub const fn omitted_lines(&self) -> Option<u64> {
+        self.omitted_lines
     }
 
     /// Returns encoding validity of `tail_text()`, or `None` if absent.
@@ -618,6 +675,7 @@ mod tests {
                 total_bytes: 500,
                 truncated: true,
                 omitted_range: Some((5, 495)),
+                omitted_lines: Some(42),
                 log_path: Some(PathBuf::from("/tmp/merry-logs/p1-stdout.log")),
                 log_rotated: true,
             },
@@ -627,6 +685,7 @@ mod tests {
                 total_bytes: 5,
                 truncated: false,
                 omitted_range: None,
+                omitted_lines: None,
                 log_path: None,
                 log_rotated: false,
             },
@@ -646,6 +705,7 @@ mod tests {
                 "utf8": false,
                 "tail_text": "tail\u{fffd}",
                 "omitted_range": [5, 495],
+                "omitted_lines": 42,
                 "tail_utf8": false,
                 "log_path": "/tmp/merry-logs/p1-stdout.log",
                 "log_rotated": true,
@@ -667,6 +727,7 @@ mod tests {
         assert_eq!(decoded.stdout().total_bytes(), Some(500));
         assert_eq!(decoded.stdout().tail_text(), Some("tail\u{fffd}"));
         assert_eq!(decoded.stdout().omitted_range(), Some((5, 495)));
+        assert_eq!(decoded.stdout().omitted_lines(), Some(42));
         assert_eq!(decoded.stdout().tail_utf8(), Some(false));
         assert_eq!(
             decoded.stdout().log_path(),
@@ -678,6 +739,7 @@ mod tests {
         assert_eq!(decoded.stderr().total_bytes(), None);
         assert_eq!(decoded.stderr().tail_text(), None);
         assert_eq!(decoded.stderr().omitted_range(), None);
+        assert_eq!(decoded.stderr().omitted_lines(), None);
         assert_eq!(decoded.stderr().tail_utf8(), None);
         assert_eq!(decoded.stderr().log_path(), None);
         assert!(!decoded.stderr().log_rotated());

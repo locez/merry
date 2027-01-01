@@ -4,7 +4,7 @@ use super::BackgroundReadMode;
 use crate::{
     BackgroundProcessState, BackgroundProcessStop, BackgroundProcessSummary, BackgroundReadResult,
     BackgroundReadStream, BackgroundStreamWindow,
-    process::{NON_UTF8_GUIDANCE, SPOOLED_LOG_INSPECTION_GUIDANCE},
+    process::{NON_UTF8_GUIDANCE, SPOOLED_LOG_INSPECTION_GUIDANCE, collapse_carriage_returns},
 };
 
 pub(super) struct ReadFormatInput<'a> {
@@ -198,7 +198,7 @@ fn append_stream_window(
     } else {
         out.push_str(&format!("{name} ({}):\n", meta.join(", ")));
     }
-    out.push_str(&window.text);
+    out.push_str(&collapse_carriage_returns(&window.text));
 
     let log_path_shown = if let Some(path) = show_log_path {
         if !out.ends_with('\n') {

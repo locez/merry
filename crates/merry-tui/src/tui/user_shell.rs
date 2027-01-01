@@ -703,6 +703,7 @@ mod tests {
             total_bytes: 100_000,
             truncated: true,
             omitted_range: Some((5, 99_995)),
+            omitted_lines: None,
             log_path: Some(spool.clone()),
             log_rotated: false,
         };

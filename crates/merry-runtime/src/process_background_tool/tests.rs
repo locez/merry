@@ -739,3 +739,20 @@ async fn stop_preserves_control_state_list_prunes_cursors_and_missing_control_fa
         assert_eq!(status_diag(&ev.unwrap()), want);
     }
 }
+
+#[test]
+fn format_read_result_collapses_carriage_return_progress_and_preserves_crlf() {
+    let raw = "boot\r\n10%\r50%\r100%\nspin1\rspin2\r";
+    let len = raw.len() as u64;
+    let out = fmt_read(
+        &res1(row("bg-1", RUN, len, 0), 0, len, len, raw),
+        BackgroundReadMode::Delta,
+        BackgroundReadStream::Stdout,
+        false,
+    );
+    assert!(
+        out.contains("stdout:\nboot\r\n100%\nspin2"),
+        "expected collapsed progress with CRLF preserved, got: {out:?}"
+    );
+    assert!(!out.contains("10%") && !out.contains("spin1"), "{out:?}");
+}
