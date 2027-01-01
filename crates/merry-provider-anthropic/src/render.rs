@@ -11,8 +11,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use merry_core::{MediaKind, MimeType, ToolCallResultStatus};
 use merry_llm::{
     ModelContentPart, ModelInputItem, ModelMedia, ModelMediaSource as S, ModelMessageRole,
-    ModelRequest, ModelResponseFormat, ModelToolResult, ToolChoice,
-    provider_support::render_assistant_media_fallback_text,
+    ModelReasoning, ModelRequest, ModelResponseFormat, ModelToolResult, ReasoningReplayBlock as R,
+    ToolChoice, provider_support::render_assistant_media_fallback_text,
 };
 #[cfg(test)]
 use serde_json::Value;
@@ -172,7 +172,7 @@ fn render_messages<'a>(
     let has_volatile = volatile_offset < input.len();
     while index < input.len() {
         if has_volatile && index == volatile_offset {
-            pre_volatile_breakpoint = last_content_block_position(&messages);
+            pre_volatile_breakpoint = last_cacheable_block_position(&messages);
         }
         match &input[index] {
             ModelInputItem::Message(message) => {
@@ -205,7 +205,8 @@ fn render_messages<'a>(
                 }
                 index += 1;
             }
-            ModelInputItem::Reasoning(_) => {
+            ModelInputItem::Reasoning(reasoning) => {
+                append_reasoning_blocks(&mut messages, &mut pre_volatile_breakpoint, reasoning);
                 index += 1;
             }
             ModelInputItem::ToolCall(call) => {
@@ -244,7 +245,7 @@ fn render_messages<'a>(
     let breakpoint = if has_volatile {
         pre_volatile_breakpoint
     } else if messages.len() >= 2 || has_tools {
-        last_content_block_position(&messages)
+        last_cacheable_block_position(&messages)
     } else {
         None
     };
@@ -259,10 +260,58 @@ fn render_messages<'a>(
     Ok(messages)
 }
 
-fn last_content_block_position(messages: &[AnthropicMessage<'_>]) -> Option<(usize, usize)> {
-    let message_index = messages.len().checked_sub(1)?;
-    let block_index = messages[message_index].content.len().checked_sub(1)?;
-    Some((message_index, block_index))
+fn append_reasoning_blocks<'a>(
+    messages: &mut Vec<AnthropicMessage<'a>>,
+    breakpoint: &mut Option<(usize, usize)>,
+    reasoning: &'a ModelReasoning,
+) {
+    let blocks: Vec<B<'a>> = reasoning
+        .replay_blocks()
+        .iter()
+        .filter_map(|b| match b {
+            R::SignedThinking { text, signature } => Some(B::Thinking {
+                thinking: text,
+                signature,
+            }),
+            R::RedactedThinking { data } => Some(B::RedactedThinking { data }),
+            R::EncryptedReasoning { .. } | R::ToolCallSignature { .. } => None,
+        })
+        .collect();
+    if blocks.is_empty() {
+        return;
+    }
+    let Some(last) = messages
+        .last_mut()
+        .filter(|m| m.role == AnthropicMessageRole::Assistant)
+    else {
+        return append_blocks(messages, AnthropicMessageRole::Assistant, blocks);
+    };
+    let at = last
+        .content
+        .iter()
+        .position(B::supports_cache_control)
+        .unwrap_or(last.content.len());
+    let inserted = blocks.len();
+    last.content.splice(at..at, blocks);
+    if let Some((m, b)) = breakpoint
+        && *m + 1 == messages.len()
+        && at <= *b
+    {
+        *b += inserted;
+    }
+}
+
+fn last_cacheable_block_position(messages: &[AnthropicMessage<'_>]) -> Option<(usize, usize)> {
+    messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(msg_idx, msg)| {
+            msg.content
+                .iter()
+                .rposition(B::supports_cache_control)
+                .map(|block_idx| (msg_idx, block_idx))
+        })
 }
 
 fn render_content_part<'a>(

@@ -58,6 +58,13 @@ pub(crate) struct AnthropicMessage<'a> {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum AnthropicContentBlock<'a> {
+    Thinking {
+        thinking: &'a str,
+        signature: &'a str,
+    },
+    RedactedThinking {
+        data: &'a str,
+    },
     Text {
         text: Cow<'a, str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -90,6 +97,10 @@ pub(crate) enum AnthropicContentBlock<'a> {
 }
 
 impl AnthropicContentBlock<'_> {
+    pub(crate) fn supports_cache_control(&self) -> bool {
+        !matches!(self, Self::Thinking { .. } | Self::RedactedThinking { .. })
+    }
+
     pub(crate) fn set_cache_control(&mut self, cache_control: AnthropicCacheControl) {
         match self {
             Self::Text {
@@ -112,6 +123,7 @@ impl AnthropicContentBlock<'_> {
                 cache_control: slot,
                 ..
             } => *slot = Some(cache_control),
+            Self::Thinking { .. } | Self::RedactedThinking { .. } => {}
         }
     }
 }
@@ -222,9 +234,15 @@ pub(crate) struct AnthropicMessageStart {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum AnthropicContentBlockStart {
-    RedactedThinking,
+    RedactedThinking {
+        #[serde(default)]
+        data: String,
+    },
     Thinking {
+        #[serde(default)]
         thinking: String,
+        #[serde(default)]
+        signature: String,
     },
     Text {
         text: String,
@@ -243,6 +261,9 @@ pub(crate) enum AnthropicContentBlockStart {
 pub(crate) enum AnthropicContentBlockDelta {
     ThinkingDelta {
         thinking: String,
+    },
+    SignatureDelta {
+        signature: String,
     },
     TextDelta {
         text: String,

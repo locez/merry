@@ -1,9 +1,10 @@
 use super::*;
+use crate::parse::AnthropicStreamParser;
 use merry_core::{MimeType, ToolInputSchema, ToolName, ToolSpec};
 use merry_llm::{
-    GenerationConfig, ModelContent, ModelInputItem, ModelMedia, ModelMessage, ModelName,
-    ModelReasoning, ModelToolCall, ModelToolCallId, ModelToolResult, ModelToolResultContent,
-    ToolArguments, ToolChoice,
+    GenerationConfig, ModelContent, ModelEvent, ModelInputItem, ModelMedia, ModelMessage,
+    ModelName, ModelReasoning, ModelToolCall, ModelToolCallId, ModelToolResult,
+    ModelToolResultContent, ReasoningReplayBlock, ToolArguments, ToolChoice,
 };
 use schemars::Schema;
 use serde_json::json;
@@ -797,4 +798,192 @@ fn rejects_json_object_response_format_fail_closed_and_defaults_capabilities_con
     let err = render_anthropic_request(&config, &request)
         .expect_err("Anthropic must reject JsonObject fail-closed");
     assert!(err.to_string().contains("json_object"));
+}
+
+fn request_with_tools(input: Vec<ModelInputItem>, stable_prefix: usize) -> ModelRequest {
+    ModelRequest::new_with_input_and_stable_prefix(
+        ModelName::new("claude-sonnet-4-6").unwrap(),
+        input,
+        vec![tool_spec()],
+        GenerationConfig::default(),
+        stable_prefix,
+    )
+    .unwrap()
+}
+
+#[test]
+fn anthropic_streams_and_replays_signed_and_redacted_thinking_without_cache_control_on_thinking() {
+    use ReasoningReplayBlock as R;
+    let mut parser = AnthropicStreamParser::new();
+    let lines = [
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":0}}}"#,
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Plan: "}}"#,
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"search notes"}}"#,
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_"}}"#,
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"abc"}}"#,
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque_blob"}}"#,
+        r#"data: {"type":"content_block_stop","index":1}"#,
+        r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":"unsigned"}}"#,
+        r#"data: {"type":"content_block_stop","index":2}"#,
+        r#"data: {"type":"content_block_start","index":3,"content_block":{"type":"text","text":"Checking."}}"#,
+        r#"data: {"type":"content_block_stop","index":3}"#,
+        r#"data: {"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"call-1","name":"search","input":{}}}"#,
+        r#"data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"notes\"}"}}"#,
+        r#"data: {"type":"content_block_stop","index":4}"#,
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}"#,
+        r#"data: {"type":"message_stop"}"#,
+    ];
+    let events: Vec<_> = lines
+        .iter()
+        .flat_map(|l| parser.parse_sse_line(l).unwrap())
+        .collect();
+    parser.finish().unwrap();
+    let deltas: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            ModelEvent::ReasoningTextDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, ["Plan: ", "search notes", "unsigned"]);
+    let resp = events
+        .iter()
+        .find_map(|e| match e {
+            ModelEvent::Completed { response } => Some(response),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(resp.reasoning(), Some("Plan: search notesunsigned"));
+    let expected = [
+        R::SignedThinking {
+            text: "Plan: search notes".into(),
+            signature: "sig_abc".into(),
+        },
+        R::RedactedThinking {
+            data: "opaque_blob".into(),
+        },
+    ];
+    assert_eq!(resp.reasoning_replay(), expected);
+
+    let c1 = call("call-1", "notes");
+    let reasoning =
+        ModelReasoning::with_replay_blocks(resp.reasoning().unwrap(), expected.to_vec()).unwrap();
+    let rendered = render_request(&request_with_tools(
+        vec![
+            message(ModelMessageRole::System, "stable"),
+            message(ModelMessageRole::User, "Find notes"),
+            ModelInputItem::Reasoning(reasoning.clone()),
+            message(ModelMessageRole::Assistant, "Checking."),
+            ModelInputItem::ToolCall(c1.clone()),
+            ModelInputItem::ToolResult(result(&c1, "found")),
+        ],
+        1,
+    ));
+    assert!(rendered.get("thinking").is_none());
+    assert_eq!(
+        rendered["messages"][1]["content"],
+        json!([
+            {"type": "thinking", "thinking": "Plan: search notes", "signature": "sig_abc"},
+            {"type": "redacted_thinking", "data": "opaque_blob"},
+            {"type": "text", "text": "Checking."},
+            {"type": "tool_use", "id": "call-1", "name": "search", "input": {"query": "notes"}}
+        ])
+    );
+
+    let boundary = render_request(
+        &request_with_tools(
+            vec![
+                message(ModelMessageRole::User, "Find notes"),
+                ModelInputItem::Reasoning(reasoning),
+                message(ModelMessageRole::User, "<volatile/>"),
+            ],
+            0,
+        )
+        .with_segment_boundaries(0, 2)
+        .unwrap(),
+    );
+    assert_eq!(
+        boundary["messages"][0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    for b in boundary["messages"][1]["content"].as_array().unwrap() {
+        assert!(b.get("cache_control").is_none());
+    }
+    let mut blocks = [
+        B::Thinking {
+            thinking: "t",
+            signature: "s",
+        },
+        B::RedactedThinking { data: "d" },
+    ];
+    for b in &mut blocks {
+        b.set_cache_control(AnthropicCacheControl::ephemeral());
+        assert!(
+            serde_json::to_value(b)
+                .unwrap()
+                .get("cache_control")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn cross_provider_replay_ignores_foreign_reasoning_blocks() {
+    use ReasoningReplayBlock as R;
+    let enc = |id: Option<&str>, content: &str| R::EncryptedReasoning {
+        id: id.map(str::to_owned),
+        summary: vec![],
+        encrypted_content: content.into(),
+    };
+    let sig = |id, s: &str| R::ToolCallSignature {
+        call_id: ModelToolCallId::new(id).unwrap(),
+        signature: s.into(),
+    };
+    let foreign_only =
+        ModelReasoning::with_replay_blocks("oai", vec![enc(Some("rs_1"), "e1"), sig("c1", "g1")])
+            .unwrap();
+    let mixed = ModelReasoning::with_replay_blocks(
+        "",
+        vec![
+            enc(None, "e2"),
+            R::SignedThinking {
+                text: String::new(),
+                signature: "sig_only".into(),
+            },
+            sig("call-2", "g2"),
+            R::RedactedThinking {
+                data: "red_2".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let c2 = call("call-2", "q");
+    let rendered = render_request(&request_with_tools(
+        vec![
+            message(ModelMessageRole::User, "Turn 1"),
+            ModelInputItem::Reasoning(foreign_only),
+            message(ModelMessageRole::Assistant, "Reply 1"),
+            message(ModelMessageRole::User, "Turn 2"),
+            message(ModelMessageRole::Assistant, "Preface"),
+            ModelInputItem::Reasoning(mixed),
+            ModelInputItem::ToolCall(c2.clone()),
+            ModelInputItem::ToolResult(result(&c2, "ok")),
+        ],
+        0,
+    ));
+    assert_eq!(
+        rendered["messages"][1]["content"],
+        json!([{"type": "text", "text": "Reply 1"}])
+    );
+    assert_eq!(
+        rendered["messages"][3]["content"],
+        json!([
+            {"type": "thinking", "thinking": "", "signature": "sig_only"},
+            {"type": "redacted_thinking", "data": "red_2"},
+            {"type": "text", "text": "Preface"},
+            {"type": "tool_use", "id": "call-2", "name": "search", "input": {"query": "q"}}
+        ])
+    );
 }

@@ -8,14 +8,18 @@ use crate::{
 use merry_core::ToolName;
 use merry_llm::{
     FinishReason, ModelEvent, ModelOutput, ModelOutputProgress, ModelResponse, ModelToolCall,
-    ModelToolCallId, OutputProgressTracker, ProviderErrorKind, StreamOutputKind, ToolArguments,
-    Usage, provider_support::extract_retry_after_from_json_value,
+    ModelToolCallId, OutputProgressTracker, ProviderErrorKind, ReasoningReplayBlock,
+    StreamOutputKind, ToolArguments, Usage, provider_support::extract_retry_after_from_json_value,
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+#[derive(Default)]
 pub(crate) struct AnthropicStreamParser {
     aggregate_text: String,
+    aggregate_reasoning: String,
+    thinking_buffers: BTreeMap<u64, (String, String)>,
+    reasoning_replay: BTreeMap<u64, ReasoningReplayBlock>,
     tool_buffers: BTreeMap<u64, AnthropicToolBuffer>,
     tool_calls: BTreeMap<u64, ModelToolCall>,
     last_streamed_tool_index: Option<u64>,
@@ -27,16 +31,7 @@ pub(crate) struct AnthropicStreamParser {
 
 impl AnthropicStreamParser {
     pub(crate) fn new() -> Self {
-        Self {
-            aggregate_text: String::new(),
-            tool_buffers: BTreeMap::new(),
-            tool_calls: BTreeMap::new(),
-            last_streamed_tool_index: None,
-            finish_reason: None,
-            usage: UsageAccumulator::default(),
-            completed: false,
-            output: OutputProgressTracker::default(),
-        }
+        Self::default()
     }
 
     #[cfg(test)]
@@ -94,6 +89,7 @@ impl AnthropicStreamParser {
         if thinking.is_empty() {
             Vec::new()
         } else {
+            self.aggregate_reasoning.push_str(thinking);
             vec![ModelEvent::ReasoningTextDelta {
                 delta: thinking.to_owned(),
             }]
@@ -129,12 +125,27 @@ impl AnthropicStreamParser {
                 index,
                 content_block,
             } => match content_block {
-                AnthropicContentBlockStart::RedactedThinking => {
+                AnthropicContentBlockStart::RedactedThinking { data } => {
                     self.output.mark_incomplete_reasoning();
+                    self.reasoning_replay
+                        .insert(index, ReasoningReplayBlock::RedactedThinking { data });
                     Ok(Vec::new())
                 }
-                AnthropicContentBlockStart::Thinking { thinking } => {
-                    Ok(self.observe_thinking(&thinking, received_at))
+                AnthropicContentBlockStart::Thinking {
+                    thinking,
+                    signature,
+                } => {
+                    let events = self.observe_thinking(&thinking, received_at);
+                    if self
+                        .thinking_buffers
+                        .insert(index, (thinking, signature))
+                        .is_some()
+                    {
+                        return Err(AnthropicProviderError::protocol(
+                            "Anthropic stream repeated a thinking content block index",
+                        ));
+                    }
+                    Ok(events)
                 }
                 AnthropicContentBlockStart::Text { text } if !text.is_empty() => {
                     self.output
@@ -181,7 +192,16 @@ impl AnthropicStreamParser {
             },
             AnthropicStreamEvent::ContentBlockDelta { index, delta } => match delta {
                 AnthropicContentBlockDelta::ThinkingDelta { thinking } => {
+                    if let Some((text, _)) = self.thinking_buffers.get_mut(&index) {
+                        text.push_str(&thinking);
+                    }
                     Ok(self.observe_thinking(&thinking, received_at))
+                }
+                AnthropicContentBlockDelta::SignatureDelta { signature } => {
+                    if let Some((_, buffered_signature)) = self.thinking_buffers.get_mut(&index) {
+                        buffered_signature.push_str(&signature);
+                    }
+                    Ok(Vec::new())
                 }
                 AnthropicContentBlockDelta::TextDelta { text } if !text.is_empty() => {
                     self.output
@@ -207,6 +227,13 @@ impl AnthropicStreamParser {
                 }
             },
             AnthropicStreamEvent::ContentBlockStop { index } => {
+                if let Some((text, signature)) = self.thinking_buffers.remove(&index) {
+                    self.reasoning_replay.insert(
+                        index,
+                        ReasoningReplayBlock::SignedThinking { text, signature },
+                    );
+                    return Ok(Vec::new());
+                }
                 let Some(buffer) = self.tool_buffers.remove(&index) else {
                     return Ok(Vec::new());
                 };
@@ -243,6 +270,12 @@ impl AnthropicStreamParser {
                         "Anthropic message_stop arrived before a stop reason",
                     )
                 })?;
+                for (index, (text, signature)) in std::mem::take(&mut self.thinking_buffers) {
+                    self.reasoning_replay.insert(
+                        index,
+                        ReasoningReplayBlock::SignedThinking { text, signature },
+                    );
+                }
                 let mut outputs = Vec::new();
                 if !self.aggregate_text.is_empty() {
                     outputs.push(ModelOutput::text(&self.aggregate_text));
@@ -259,7 +292,9 @@ impl AnthropicStreamParser {
                         outputs,
                         finish_reason,
                         Some(self.usage.finish()?),
-                    ),
+                    )
+                    .with_reasoning(Some(self.aggregate_reasoning.clone()))
+                    .with_reasoning_replay(self.reasoning_replay.values().cloned().collect()),
                 }])
             }
             AnthropicStreamEvent::Error { error } => {

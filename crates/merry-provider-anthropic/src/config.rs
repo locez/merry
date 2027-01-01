@@ -99,7 +99,8 @@ impl AnthropicProviderConfig {
             })?,
             capabilities: ModelCapabilities::new(true, true, true, true, None, None)
                 .map(|caps| {
-                    caps.with_tool_choice_none_invalidates_messages_cache(true)
+                    caps.with_reasoning_input_replay(true)
+                        .with_tool_choice_none_invalidates_messages_cache(true)
                         .with_media(DEFAULT_MEDIA)
                 })
                 .map_err(|error| {
@@ -326,6 +327,7 @@ mod tests {
         assert_eq!(config.default_max_output_tokens().get(), 32_000);
         assert_eq!(config.provider_name().as_str(), "anthropic");
         assert!(config.capabilities().supports_parallel_tool_calls());
+        assert!(config.capabilities().replays_reasoning_input());
         let debug = format!("{config:?}");
         assert!(!debug.contains("sk-ant-test"));
         assert!(debug.contains("<redacted>"));
