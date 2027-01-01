@@ -62,6 +62,7 @@ pub(crate) use pdf::parse_page_range;
 pub use pdf_hayro::render_pdf_bytes_to_png_pages;
 
 const IMAGE_SNIFF_BYTES: usize = 512;
+const MAX_SINGLE_LINE_BYTES: usize = 16 * 1024;
 const READ_FILE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
@@ -511,7 +512,6 @@ fn read_resolved_file(
     let outcome = read_resolved_text(
         relative,
         file,
-        metadata.len(),
         options.start_line,
         options.max_lines,
         limits,
@@ -631,43 +631,48 @@ pub(super) fn slice_text_outcome(
 fn read_resolved_text(
     relative: &ValidatedToolPath,
     file: fs::File,
-    file_bytes: u64,
     start_line: usize,
     max_lines: usize,
     limits: &WorkspaceToolLimits,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<ToolExecutionOutcome, BlockingToolError> {
+    use bounded::{MAX_SKIP_SCAN_BYTES, ReadLineOutcome};
     if is_cancelled() {
         return Err(BlockingToolError::Cancelled);
     }
-    let byte_limit = u64::try_from(limits.max_read_bytes)
-        .map_err(|_| DomainError::new(ERROR_FILE_TOO_LARGE, "workspace read limit is too large"))?;
-    let mut reader = BufReader::new(file.take(byte_limit.saturating_add(1)));
-    let mut content = String::new();
-    let mut scanned_bytes = 0usize;
-    let mut selected_lines = 0usize;
-    let mut current_line = 0usize;
-    let mut truncated = false;
-    loop {
-        let line = bounded::read_line(
-            &mut reader,
-            limits.max_read_bytes - scanned_bytes,
-            is_cancelled,
-        )?;
-        if line.is_empty() {
+    let mut reader = BufReader::new(file);
+    let to_skip = start_line.saturating_sub(1);
+    bounded::skip_lines(&mut reader, to_skip, MAX_SKIP_SCAN_BYTES, is_cancelled)?;
+    let per_line_cap = limits.max_read_bytes.min(MAX_SINGLE_LINE_BYTES);
+    let (mut content, mut selected_lines, mut truncated) = (String::new(), 0usize, false);
+    while selected_lines < max_lines {
+        let remaining = limits.max_read_bytes.saturating_sub(content.len());
+        if selected_lines > 0 && remaining == 0 {
             break;
         }
-        scanned_bytes += line.len();
-        current_line = current_line.saturating_add(1);
-        if current_line < start_line {
-            continue;
+        let (line, line_truncated) =
+            match bounded::read_line_bounded(&mut reader, per_line_cap, is_cancelled)? {
+                ReadLineOutcome::Eof => break,
+                ReadLineOutcome::Complete(line) => (line, false),
+                ReadLineOutcome::Truncated {
+                    prefix,
+                    total_line_bytes: n,
+                } => (
+                    format!("{prefix}... [line truncated; {n} bytes total]\n"),
+                    true,
+                ),
+            };
+        if selected_lines > 0 && line.len() > remaining {
+            truncated = true;
+            break;
         }
         content.push_str(&line);
         selected_lines += 1;
-        if selected_lines == max_lines {
-            truncated = (scanned_bytes as u64) < file_bytes;
-            break;
-        }
+        truncated |= line_truncated;
+    }
+    let at_budget = selected_lines == max_lines || content.len() >= limits.max_read_bytes;
+    if !truncated && selected_lines > 0 && at_budget {
+        truncated = !bounded::fill_buf_checked(&mut reader, is_cancelled)?.is_empty();
     }
     if is_cancelled() {
         return Err(BlockingToolError::Cancelled);

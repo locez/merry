@@ -122,18 +122,26 @@ fn read_file_defaults_to_a_bounded_first_window() {
     );
 }
 
+fn tools_with_read_limits(
+    root: &std::path::Path,
+    max_read_bytes: usize,
+    max_read_lines: usize,
+) -> WorkspaceTools {
+    WorkspaceTools::new(WorkspaceToolsConfig::new(root.to_path_buf()).with_limits(
+        WorkspaceToolLimits {
+            max_read_bytes,
+            max_read_lines,
+            ..WorkspaceToolLimits::default()
+        },
+    ))
+    .expect("workspace tools should construct")
+}
+
 #[test]
 fn read_file_reads_a_range_from_a_file_larger_than_the_read_limit() {
     let temp = TempWorkspace::new("read-large-file-range");
     temp.write_text("large.txt", &"0123456789\n".repeat(20));
-    let tools = WorkspaceTools::new(
-        WorkspaceToolsConfig::new(temp.path().to_path_buf()).with_limits(WorkspaceToolLimits {
-            max_read_bytes: 32,
-            max_read_lines: 2,
-            ..WorkspaceToolLimits::default()
-        }),
-    )
-    .expect("workspace tools should construct");
+    let tools = tools_with_read_limits(temp.path(), 32, 2);
 
     let outcome = read_text_range_outcome(&tools, "large.txt", 1, 2);
     let payload = json_content(&outcome);
@@ -141,6 +149,91 @@ fn read_file_reads_a_range_from_a_file_larger_than_the_read_limit() {
     assert_eq!(outcome.status(), ToolCallResultStatus::Succeeded);
     assert_eq!(payload["lines"], 2);
     assert_eq!(payload["content"], "0123456789\n0123456789\n");
+}
+
+#[test]
+fn read_file_skips_past_max_read_bytes_without_charging_skipped_prefix() {
+    let temp = TempWorkspace::new("read-skip-past-limit");
+    let numbered: String = (1..=20).map(|n| format!("line-{n:02}----\n")).collect();
+    temp.write_text("tight.txt", &numbered);
+    let t = tools_with_read_limits(temp.path(), 32, 5);
+    let tight = json_content(&read_text_range_outcome(&t, "tight.txt", 15, 2));
+    assert_eq!(tight["start_line"], 15);
+    assert_eq!(tight["end_line"], 16);
+    assert_eq!(tight["truncated"], true);
+    assert_eq!(tight["content"], "line-15----\nline-16----\n");
+
+    let pad = "x".repeat(70);
+    let big: String = (1..=14_505)
+        .map(|n| format!("row-{n:05}-{pad}\n"))
+        .collect();
+    assert!(big.len() > 1024 * 1024);
+    temp.write_text("big.txt", &big);
+    let late = read_text_range_outcome(&tools_for(temp.path()), "big.txt", 14_500, 2);
+    assert_eq!(late.status(), ToolCallResultStatus::Succeeded);
+    let j = json_content(&late);
+    assert_eq!(j["start_line"], 14_500);
+    assert_eq!(j["end_line"], 14_501);
+    assert_eq!(j["truncated"], true);
+    assert!(j["content"].as_str().unwrap().starts_with("row-14500-"));
+}
+
+#[test]
+fn read_file_truncates_oversized_single_line_on_utf8_boundary() {
+    let temp = TempWorkspace::new("read-oversized-line");
+    // 2 ASCII + 6000 * 3-byte UTF-8 + '\n' = 18003 bytes; 16 KiB lands inside a char.
+    temp.write_text("min.txt", &format!("ab{}\ntail\n", "你".repeat(6_000)));
+    let out = read_outcome(&tools_for(temp.path()), "min.txt");
+    assert_eq!(out.status(), ToolCallResultStatus::Succeeded);
+    let j = json_content(&out);
+    let body = j["content"].as_str().unwrap();
+    assert_eq!(j["lines"], 2);
+    assert_eq!(j["truncated"], true);
+    assert!(body.contains("... [line truncated; 18003 bytes total]\ntail\n"));
+    assert_eq!(
+        body.split("... [line truncated;").next().unwrap().len(),
+        16_382
+    );
+
+    let tight = read_outcome(&tools_with_read_limits(temp.path(), 20, 10), "min.txt");
+    assert_eq!(tight.status(), ToolCallResultStatus::Succeeded);
+    let tj = json_content(&tight);
+    assert_eq!(tj["lines"], 1);
+    assert_eq!(tj["truncated"], true);
+    assert!(
+        tj["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("18003 bytes total]\n")
+    );
+}
+
+#[test]
+fn read_file_truncates_mid_range_at_max_read_bytes_with_continuation_hint() {
+    let temp = TempWorkspace::new("read-mid-range-byte-cap");
+    temp.write_text("five.txt", &"0123456789\n".repeat(5));
+    temp.write_text("exact.txt", &"0123456789\n".repeat(2));
+
+    let mid = read_text_range_outcome(
+        &tools_with_read_limits(temp.path(), 25, 5),
+        "five.txt",
+        1,
+        5,
+    );
+    assert_eq!(mid.status(), ToolCallResultStatus::Succeeded);
+    let mj = json_content(&mid);
+    assert_eq!(mj["lines"], 2);
+    assert_eq!(mj["end_line"], 2);
+    assert_eq!(mj["bytes"], 22);
+    assert_eq!(mj["truncated"], true);
+    let hint = "[truncated: more file content remains; read from line 3]";
+    assert!(mid.model_content().unwrap().as_str().ends_with(hint));
+
+    let exact_tools = tools_with_read_limits(temp.path(), 22, 5);
+    let exact = json_content(&read_text_range_outcome(&exact_tools, "exact.txt", 1, 5));
+    let full = json_content(&read_text_range_outcome(&exact_tools, "five.txt", 1, 5));
+    assert_eq!(exact["truncated"], false);
+    assert_eq!(full["truncated"], true);
 }
 
 #[test]
