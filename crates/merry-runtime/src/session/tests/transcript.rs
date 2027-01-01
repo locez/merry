@@ -587,12 +587,100 @@ fn provider_transcript_projection_preserves_replay_only_reasoning_and_token_esti
         expected
     );
     assert_eq!(
+        estimate_model_input_tokens(&reasoning_items, ReasoningTokenAccounting::ReplayBlocksOnly),
+        expected
+    );
+    assert_eq!(
         estimate_model_input_tokens(&reasoning_items, ReasoningTokenAccounting::Exclude),
         0
     );
     // Avoid double-counting when visible text mirrors SignedThinking.text.
     assert_eq!(
-        estimate_reasoning_tokens("short note", &blocks[..1]),
+        estimate_reasoning_tokens(
+            "short note",
+            &blocks[..1],
+            ReasoningTokenAccounting::Include
+        ),
         estimate_text_tokens("short note")
     );
+}
+
+#[test]
+fn compaction_window_planning_counts_only_replay_blocks_for_replay_blocks_only_providers() {
+    use crate::compaction::{CitationCompactionPolicy, CompactionError, CompactionWindowBudget};
+    use crate::token_estimate::ReasoningTokenAccounting;
+    use merry_llm::ReasoningReplayBlock;
+
+    let policy = CitationCompactionPolicy::default()
+        .with_retained_model_turns(1)
+        .expect("valid retained turns");
+    let budget = CompactionWindowBudget::new(64_000, 200, 0, 0, 128).expect("valid budget");
+    let push_text_turn = |session: &mut SessionState, user: &str, reasoning: Option<String>| {
+        let turn = session.begin_model_turn().expect("turn begins");
+        session.record_user_message_body(turn, user).expect("user");
+        session
+            .record_assistant_text_output(turn, "ok".to_owned(), reasoning)
+            .expect("assistant");
+        session.close_model_response(turn, false).expect("closes");
+    };
+
+    let mut plain_session = SessionState::new(session_id());
+    push_text_turn(&mut plain_session, "turn 1", None);
+    push_text_turn(&mut plain_session, "turn 2", Some("r".repeat(100 * 1024)));
+
+    assert!(
+        plain_session
+            .plan_compaction_window(
+                policy,
+                budget.with_reasoning_tokens(ReasoningTokenAccounting::ReplayBlocksOnly),
+            )
+            .expect("empty replay_blocks must count as 0 for ReplayBlocksOnly")
+            .is_some()
+    );
+    assert!(matches!(
+        plain_session.plan_compaction_window(
+            policy,
+            budget.with_reasoning_tokens(ReasoningTokenAccounting::Include),
+        ),
+        Err(RuntimeError::Compaction {
+            source: CompactionError::MinimumRawTurnCannotFit { .. }
+        })
+    ));
+
+    let mut replay_session = SessionState::new(session_id());
+    push_text_turn(&mut replay_session, "turn 1", None);
+    let t2 = replay_session.begin_model_turn().expect("t2");
+    replay_session
+        .record_user_message_body(t2, "turn 2")
+        .expect("t2 user");
+    let call = pending_tool_call("call-replay-block");
+    replay_session
+        .record_model_tool_call_response(
+            t2,
+            None,
+            Vec::new(),
+            vec![call.clone()],
+            None,
+            vec![ReasoningReplayBlock::SignedThinking {
+                text: "thought ".repeat(200),
+                signature: "sig-1".to_owned(),
+            }],
+        )
+        .expect("t2 tool call");
+    replay_session
+        .submit_tool_result(
+            ToolCallResult::succeeded(call.id().clone()),
+            ToolOutput::text("done"),
+        )
+        .expect("t2 tool result");
+
+    assert!(matches!(
+        replay_session.plan_compaction_window(
+            policy,
+            budget.with_reasoning_tokens(ReasoningTokenAccounting::ReplayBlocksOnly),
+        ),
+        Err(RuntimeError::Compaction {
+            source: CompactionError::MinimumRawTurnCannotFit { .. }
+        })
+    ));
 }

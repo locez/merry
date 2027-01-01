@@ -2,7 +2,7 @@ use crate::AnthropicProviderError;
 use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
     MediaCapabilities, ModelCapabilities, ModelCard, ModelModalities, ProviderExtraBody,
-    ProviderHeaders, ProviderTierSpec,
+    ProviderHeaders, ProviderTierSpec, ReasoningInputReplay,
     provider_support::{redact_secret, validate_required_config_text},
 };
 use serde::{Deserialize, Serialize};
@@ -99,7 +99,7 @@ impl AnthropicProviderConfig {
             })?,
             capabilities: ModelCapabilities::new(true, true, true, true, None, None)
                 .map(|caps| {
-                    caps.with_reasoning_input_replay(true)
+                    caps.with_reasoning_input_replay(ReasoningInputReplay::ReplayBlocksOnly)
                         .with_tool_choice_none_invalidates_messages_cache(true)
                         .with_media(DEFAULT_MEDIA)
                 })
@@ -328,6 +328,10 @@ mod tests {
         assert_eq!(config.provider_name().as_str(), "anthropic");
         assert!(config.capabilities().supports_parallel_tool_calls());
         assert!(config.capabilities().replays_reasoning_input());
+        assert_eq!(
+            config.capabilities().reasoning_input_replay(),
+            ReasoningInputReplay::ReplayBlocksOnly
+        );
         let debug = format!("{config:?}");
         assert!(!debug.contains("sk-ant-test"));
         assert!(debug.contains("<redacted>"));

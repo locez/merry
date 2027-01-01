@@ -75,6 +75,10 @@ fn config_defaults_redaction_and_model_card() {
     assert_eq!(c.model().map(ModelName::as_str), Some("gemini-2.5-pro"));
     assert_eq!(c.thinking_budget(), Some(2048));
     assert!(c.capabilities().replays_reasoning_input());
+    assert_eq!(
+        c.capabilities().reasoning_input_replay(),
+        ReasoningInputReplay::ReplayBlocksOnly
+    );
     let m = c.capabilities().media();
     let md = m.input_modalities;
     assert!(md.text && md.image && md.audio && md.video && md.pdf);

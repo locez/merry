@@ -233,44 +233,86 @@ fn request_context_budget_prefers_an_explicit_window_override() {
 
 #[test]
 fn request_context_budget_counts_reasoning_only_when_provider_replays_it() {
-    let request = ModelRequest::new_with_input_and_stable_prefix(
-        named_model("deepseek-reasoner"),
-        vec![
-            merry_llm::ModelInputItem::Reasoning(
-                merry_llm::ModelReasoning::new(&"thought ".repeat(200)).expect("valid reasoning"),
-            ),
-            merry_llm::ModelInputItem::Message(
-                ModelMessage::new(
-                    ModelMessageRole::Assistant,
-                    ModelContent::text("ok").expect("valid content"),
-                )
-                .expect("valid message"),
-            ),
-        ],
-        Vec::new(),
-        GenerationConfig::default(),
-        0,
-    )
-    .expect("valid request");
+    use merry_llm::{ReasoningInputReplay, ReasoningReplayBlock};
+
+    let reasoning_request = |model: &str, reasoning: merry_llm::ModelReasoning| {
+        ModelRequest::new_with_input_and_stable_prefix(
+            named_model(model),
+            vec![
+                merry_llm::ModelInputItem::Reasoning(reasoning),
+                merry_llm::ModelInputItem::Message(
+                    ModelMessage::new(
+                        ModelMessageRole::Assistant,
+                        ModelContent::text("ok").expect("valid content"),
+                    )
+                    .expect("valid message"),
+                ),
+            ],
+            Vec::new(),
+            GenerationConfig::default(),
+            0,
+        )
+        .expect("valid request")
+    };
+    let plain_request = reasoning_request(
+        "deepseek-reasoner",
+        merry_llm::ModelReasoning::new(&"thought ".repeat(200)).expect("valid reasoning"),
+    );
+    let block_request = reasoning_request(
+        "gpt-5.4",
+        merry_llm::ModelReasoning::with_replay_blocks(
+            "summary text",
+            vec![ReasoningReplayBlock::EncryptedReasoning {
+                id: Some("rs_1".to_owned()),
+                summary: vec!["encrypted summary ".repeat(40)],
+                encrypted_content: "opaque".to_owned(),
+            }],
+        )
+        .expect("valid replay reasoning"),
+    );
     let without_replay = ModelCapabilities::new(true, true, false, true, Some(64_000), None)
         .expect("valid capabilities");
-    let with_replay = without_replay.clone().with_reasoning_input_replay(true);
+    let with_plain_replay = without_replay
+        .clone()
+        .with_reasoning_input_replay(ReasoningInputReplay::PlainText);
+    let with_block_replay = without_replay
+        .clone()
+        .with_reasoning_input_replay(ReasoningInputReplay::ReplayBlocksOnly);
 
     let budget_without =
-        request_context_budget(&without_replay, &request, None, Default::default())
+        request_context_budget(&without_replay, &plain_request, None, Default::default())
             .expect("budget without replay");
-    let budget_with = request_context_budget(&with_replay, &request, None, Default::default())
-        .expect("budget with replay");
+    let budget_plain =
+        request_context_budget(&with_plain_replay, &plain_request, None, Default::default())
+            .expect("budget with plain replay");
+    let budget_blocks_plain =
+        request_context_budget(&with_block_replay, &plain_request, None, Default::default())
+            .expect("budget with block-only replay on plain reasoning");
+    let budget_blocks_present =
+        request_context_budget(&with_block_replay, &block_request, None, Default::default())
+            .expect("budget with block-only replay and replay block");
 
     assert_eq!(
         budget_without.reasoning_tokens,
         crate::token_estimate::ReasoningTokenAccounting::Exclude
     );
     assert_eq!(
-        budget_with.reasoning_tokens,
+        budget_plain.reasoning_tokens,
         crate::token_estimate::ReasoningTokenAccounting::Include
     );
+    assert_eq!(
+        budget_blocks_plain.reasoning_tokens,
+        crate::token_estimate::ReasoningTokenAccounting::ReplayBlocksOnly
+    );
+    assert_eq!(
+        budget_blocks_plain.dynamic_body_estimated_tokens,
+        budget_without.dynamic_body_estimated_tokens
+    );
     assert!(
-        budget_with.dynamic_body_estimated_tokens > budget_without.dynamic_body_estimated_tokens
+        budget_plain.dynamic_body_estimated_tokens > budget_without.dynamic_body_estimated_tokens
+    );
+    assert!(
+        budget_blocks_present.dynamic_body_estimated_tokens
+            > budget_without.dynamic_body_estimated_tokens
     );
 }

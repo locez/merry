@@ -8,7 +8,7 @@ use merry_llm::{
     ModelMessageRole, ModelName, ModelOutput, ModelReasoning, ModelRequest, ModelResponse,
     ModelResponseFormat, ModelStructuredOutputFormat, ModelToolCall, ModelToolCallId,
     ModelToolContinuation, ModelToolResult, ModelToolResultContent, ParallelToolCalls,
-    ReasoningEffort, ReasoningReplayBlock, ToolArguments, Usage,
+    ReasoningEffort, ReasoningInputReplay, ReasoningReplayBlock, ToolArguments, Usage,
 };
 use serde_json::json;
 
@@ -46,7 +46,12 @@ fn protocol_types_round_trip_through_json() {
     assert_json_round_trip(
         &ModelCapabilities::new(true, true, false, true, Some(8192), Some(2048))
             .expect("valid capabilities")
-            .with_reasoning_input_replay(true),
+            .with_reasoning_input_replay(ReasoningInputReplay::PlainText),
+    );
+    assert_json_round_trip(
+        &ModelCapabilities::new(true, true, false, true, Some(8192), Some(2048))
+            .expect("valid capabilities")
+            .with_reasoning_input_replay(ReasoningInputReplay::ReplayBlocksOnly),
     );
     assert_json_round_trip(&test_tool_call());
     assert_json_round_trip(&ModelOutput::text("hello"));
@@ -91,6 +96,65 @@ fn schema_generation_compiles_for_public_protocol_types() {
     assert_schema_compiles::<ModelResponse>();
     assert_schema_compiles::<ModelEvent>();
     assert_schema_compiles::<ModelCapabilities>();
+    assert_schema_compiles::<ReasoningInputReplay>();
+}
+
+#[test]
+fn model_capabilities_reasoning_replay_wire_compat_and_round_trip() {
+    let base = ModelCapabilities::new(true, true, false, true, Some(8192), Some(2048))
+        .expect("valid capabilities");
+    let default_json = serde_json::to_value(&base).expect("serialize default");
+    assert!(default_json.get("replays_reasoning_input").is_none());
+    assert!(default_json.get("reasoning_input_replay").is_none());
+
+    let blocks_only = base
+        .clone()
+        .with_reasoning_input_replay(ReasoningInputReplay::ReplayBlocksOnly);
+    let blocks_json = serde_json::to_value(&blocks_only).expect("serialize replay_blocks_only");
+    assert_eq!(blocks_json["replays_reasoning_input"], json!(true));
+    assert_eq!(
+        blocks_json["reasoning_input_replay"],
+        json!("replay_blocks_only")
+    );
+    let decoded_blocks: ModelCapabilities =
+        serde_json::from_value(blocks_json).expect("deserialize replay_blocks_only");
+    assert_eq!(
+        decoded_blocks.reasoning_input_replay(),
+        ReasoningInputReplay::ReplayBlocksOnly
+    );
+    assert!(decoded_blocks.replays_reasoning_input());
+
+    let legacy_true: ModelCapabilities = serde_json::from_value(json!({
+        "streaming": true,
+        "tool_calls": true,
+        "parallel_tool_calls": false,
+        "usage_reporting": true,
+        "max_input_tokens": 8192,
+        "max_output_tokens": 2048,
+        "replays_reasoning_input": true
+    }))
+    .expect("legacy replays_reasoning_input=true should deserialize");
+    assert_eq!(
+        legacy_true.reasoning_input_replay(),
+        ReasoningInputReplay::PlainText
+    );
+    assert!(legacy_true.replays_reasoning_input());
+
+    let legacy_false: ModelCapabilities = serde_json::from_value(json!({
+        "streaming": true,
+        "tool_calls": true,
+        "parallel_tool_calls": false,
+        "usage_reporting": true,
+        "max_input_tokens": 8192,
+        "max_output_tokens": 2048,
+        "replays_reasoning_input": false
+    }))
+    .expect("legacy replays_reasoning_input=false should deserialize");
+    assert_eq!(
+        legacy_false.reasoning_input_replay(),
+        ReasoningInputReplay::None
+    );
+    assert!(!legacy_false.replays_reasoning_input());
 }
 
 #[test]

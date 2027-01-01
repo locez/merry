@@ -4,7 +4,7 @@ use crate::StoredMediaRef;
 use merry_core::{MediaKind, MimeType};
 use merry_llm::{
     ModelCapabilities, ModelContent, ModelInputItem, ModelMedia, ModelRequest, ModelResponseFormat,
-    ReasoningReplayBlock,
+    ReasoningInputReplay, ReasoningReplayBlock,
 };
 
 mod calibration;
@@ -13,23 +13,25 @@ pub(crate) use calibration::{
     RequestTokenCalibration, RequestTokenObservation, TokenEstimateScale,
 };
 
-/// Whether replayed assistant reasoning items count toward estimated input tokens.
+/// How replayed assistant reasoning items count toward estimated input tokens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ReasoningTokenAccounting {
     /// Exclude reasoning items because the target provider drops them on the wire.
     #[default]
     Exclude,
-    /// Include reasoning items because the target provider replays them on the wire.
+    /// Include plain-text reasoning items because the target provider replays them on the wire.
     Include,
+    /// Count only structured replay blocks because the target provider never replays raw text.
+    ReplayBlocksOnly,
 }
 
 impl ReasoningTokenAccounting {
     #[must_use]
     pub(crate) const fn from_capabilities(capabilities: &ModelCapabilities) -> Self {
-        if capabilities.replays_reasoning_input() {
-            Self::Include
-        } else {
-            Self::Exclude
+        match capabilities.reasoning_input_replay() {
+            ReasoningInputReplay::None => Self::Exclude,
+            ReasoningInputReplay::PlainText => Self::Include,
+            ReasoningInputReplay::ReplayBlocksOnly => Self::ReplayBlocksOnly,
         }
     }
 }
@@ -90,18 +92,28 @@ pub(crate) const fn estimate_utf8_tokens(bytes: u64) -> u64 {
     bytes.div_ceil(BYTES_PER_TOKEN)
 }
 
-pub(crate) fn estimate_reasoning_tokens(text: &str, replay_blocks: &[ReasoningReplayBlock]) -> u64 {
-    let replay_tokens: u64 = replay_blocks
-        .iter()
-        .map(|block| match block {
-            ReasoningReplayBlock::SignedThinking { text, .. } => estimate_text_tokens(text),
-            ReasoningReplayBlock::EncryptedReasoning { summary, .. } => {
-                summary.iter().map(|s| estimate_text_tokens(s)).sum()
-            }
-            _ => 0,
-        })
-        .sum();
-    estimate_text_tokens(text).max(replay_tokens)
+pub(crate) fn estimate_reasoning_tokens(
+    text: &str,
+    replay_blocks: &[ReasoningReplayBlock],
+    accounting: ReasoningTokenAccounting,
+) -> u64 {
+    let replay_tokens = || -> u64 {
+        replay_blocks
+            .iter()
+            .map(|block| match block {
+                ReasoningReplayBlock::SignedThinking { text, .. } => estimate_text_tokens(text),
+                ReasoningReplayBlock::EncryptedReasoning { summary, .. } => {
+                    summary.iter().map(|s| estimate_text_tokens(s)).sum()
+                }
+                _ => 0,
+            })
+            .sum()
+    };
+    match accounting {
+        ReasoningTokenAccounting::Exclude => 0,
+        ReasoningTokenAccounting::ReplayBlocksOnly => replay_tokens(),
+        ReasoningTokenAccounting::Include => estimate_text_tokens(text).max(replay_tokens()),
+    }
 }
 
 fn estimate_model_input_item_tokens(
@@ -110,12 +122,11 @@ fn estimate_model_input_item_tokens(
 ) -> u64 {
     match item {
         ModelInputItem::Message(message) => estimate_model_content_tokens(message.content()),
-        ModelInputItem::Reasoning(reasoning) => match reasoning_accounting {
-            ReasoningTokenAccounting::Include => {
-                estimate_reasoning_tokens(reasoning.text(), reasoning.replay_blocks())
-            }
-            ReasoningTokenAccounting::Exclude => 0,
-        },
+        ModelInputItem::Reasoning(reasoning) => estimate_reasoning_tokens(
+            reasoning.text(),
+            reasoning.replay_blocks(),
+            reasoning_accounting,
+        ),
         ModelInputItem::ToolCall(call) => {
             estimate_text_tokens(call.name().as_str())
                 + estimate_text_tokens(
@@ -241,6 +252,86 @@ mod tests {
         assert_eq!(
             estimate_model_input_item_tokens(&item, ReasoningTokenAccounting::Include),
             text_tokens + (1_200_u64 * 800).div_ceil(750)
+        );
+    }
+
+    #[test]
+    fn reasoning_token_accounting_distinguishes_plain_text_and_replay_blocks_only() {
+        use super::estimate_reasoning_tokens;
+        use merry_llm::{
+            ModelCapabilities, ModelReasoning, ReasoningInputReplay, ReasoningReplayBlock,
+        };
+
+        let huge_text = "x".repeat(100 * 1024);
+        assert_eq!(
+            estimate_reasoning_tokens(&huge_text, &[], ReasoningTokenAccounting::ReplayBlocksOnly),
+            0
+        );
+        assert_eq!(
+            estimate_reasoning_tokens(&huge_text, &[], ReasoningTokenAccounting::Exclude),
+            0
+        );
+        assert_eq!(
+            estimate_reasoning_tokens(&huge_text, &[], ReasoningTokenAccounting::Include),
+            estimate_text_tokens(&huge_text)
+        );
+
+        let blocks = vec![
+            ReasoningReplayBlock::SignedThinking {
+                text: "signed thought".to_owned(),
+                signature: "S".repeat(1024),
+            },
+            ReasoningReplayBlock::EncryptedReasoning {
+                id: Some("rs_1".to_owned()),
+                summary: vec!["encrypted summary".to_owned()],
+                encrypted_content: "E".repeat(1024),
+            },
+        ];
+        let expected_replay =
+            estimate_text_tokens("signed thought") + estimate_text_tokens("encrypted summary");
+        assert_eq!(
+            estimate_reasoning_tokens(
+                &huge_text,
+                &blocks,
+                ReasoningTokenAccounting::ReplayBlocksOnly
+            ),
+            expected_replay
+        );
+        assert_eq!(
+            estimate_reasoning_tokens(&huge_text, &blocks, ReasoningTokenAccounting::Include),
+            estimate_text_tokens(&huge_text)
+        );
+
+        let item = ModelInputItem::Reasoning(
+            ModelReasoning::new(&huge_text).expect("valid plain-text reasoning"),
+        );
+        assert_eq!(
+            estimate_model_input_item_tokens(&item, ReasoningTokenAccounting::ReplayBlocksOnly),
+            0
+        );
+        assert_eq!(
+            estimate_model_input_item_tokens(&item, ReasoningTokenAccounting::Include),
+            estimate_text_tokens(&huge_text)
+        );
+
+        let base = ModelCapabilities::default();
+        assert_eq!(
+            ReasoningTokenAccounting::from_capabilities(&base),
+            ReasoningTokenAccounting::Exclude
+        );
+        assert_eq!(
+            ReasoningTokenAccounting::from_capabilities(
+                &base
+                    .clone()
+                    .with_reasoning_input_replay(ReasoningInputReplay::PlainText)
+            ),
+            ReasoningTokenAccounting::Include
+        );
+        assert_eq!(
+            ReasoningTokenAccounting::from_capabilities(
+                &base.with_reasoning_input_replay(ReasoningInputReplay::ReplayBlocksOnly)
+            ),
+            ReasoningTokenAccounting::ReplayBlocksOnly
         );
     }
 }

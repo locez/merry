@@ -15,7 +15,7 @@ use merry_llm::{
     ModelCatalogProvider, ModelError, ModelEvent, ModelEventStream, ModelFileStore,
     ModelModalities, ModelName, ModelProvider, ModelProviderFuture, ModelRequest,
     ModelStreamContext, ProviderErrorKind as Kind, ProviderExtraBody, ProviderHeaders,
-    ReasoningCapability, ResolvedHttpHeader, provider_support as ps,
+    ReasoningCapability, ReasoningInputReplay, ResolvedHttpHeader, provider_support as ps,
 };
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::Value;
@@ -114,7 +114,7 @@ impl GeminiProviderConfig {
         };
         let capabilities = ModelCapabilities::new(true, true, true, true, None, None)
             .expect("static valid")
-            .with_reasoning_input_replay(true)
+            .with_reasoning_input_replay(ReasoningInputReplay::ReplayBlocksOnly)
             .with_structured_output(true)
             .with_json_object(true)
             .with_media(media);

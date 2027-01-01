@@ -510,13 +510,16 @@ fn text_item(role: ModelMessageRole, text: &str) -> ModelInputItem {
 
 #[test]
 fn openai_responses_requests_and_replays_encrypted_reasoning_with_store_false() {
-    use merry_llm::{ModelEvent, ModelReasoning, ReasoningEffort, ReasoningReplayBlock};
+    use merry_llm::{
+        ModelEvent, ModelReasoning, ReasoningEffort, ReasoningInputReplay, ReasoningReplayBlock,
+    };
 
-    assert!(
+    assert_eq!(
         crate::OpenAiProviderConfig::new("sk-test")
             .unwrap()
             .capabilities()
-            .replays_reasoning_input()
+            .reasoning_input_replay(),
+        ReasoningInputReplay::ReplayBlocksOnly
     );
 
     let turn1 = ModelRequest::new_with_input_and_stable_prefix(

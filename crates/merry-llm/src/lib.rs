@@ -22,7 +22,7 @@ pub mod tool;
 pub mod usage;
 
 pub use auth::{AuthTokenError, BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh};
-pub use capability::{MediaCapabilities, ModelCapabilities};
+pub use capability::{MediaCapabilities, ModelCapabilities, ReasoningInputReplay};
 pub use content::{ModelContent, ModelContentPart, ModelMedia, ModelMediaSource, sha256_hex};
 pub use error::{ModelError, ProviderErrorKind};
 pub use event::ModelEvent;

@@ -2,7 +2,7 @@
 
 use crate::{ModelCard, ModelError, ModelModalities};
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Serialize};
 
 /// Multimodal input, files API, and inline payload limits declared by a provider/model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -45,9 +45,21 @@ impl MediaCapabilities {
     }
 }
 
+/// How outbound wire requests replay [`crate::ModelInputItem::Reasoning`] items:
+/// `None` drops them, `PlainText` sends `reasoning_content`, and `ReplayBlocksOnly`
+/// sends only structured [`crate::ReasoningReplayBlock`] items.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningInputReplay {
+    #[default]
+    None,
+    PlainText,
+    ReplayBlocksOnly,
+}
+
 /// Provider-neutral model capability flags.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(into = "ModelCapabilitiesWire", try_from = "ModelCapabilitiesWire")]
 pub struct ModelCapabilities {
     streaming: bool,
     tool_calls: bool,
@@ -55,15 +67,10 @@ pub struct ModelCapabilities {
     usage_reporting: bool,
     max_input_tokens: Option<u64>,
     max_output_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    replays_reasoning_input: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reasoning_input_replay: ReasoningInputReplay,
     tool_choice_none_invalidates_messages_cache: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     structured_output: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     json_object: bool,
-    #[serde(default, skip_serializing_if = "MediaCapabilities::is_default")]
     media: MediaCapabilities,
 }
 
@@ -93,7 +100,7 @@ impl ModelCapabilities {
             usage_reporting,
             max_input_tokens,
             max_output_tokens,
-            replays_reasoning_input: false,
+            reasoning_input_replay: ReasoningInputReplay::None,
             tool_choice_none_invalidates_messages_cache: false,
             structured_output: false,
             json_object: false,
@@ -144,17 +151,23 @@ impl ModelCapabilities {
         self
     }
 
+    /// How outbound wire requests replay [`crate::ModelInputItem::Reasoning`] items.
+    #[must_use]
+    pub const fn reasoning_input_replay(&self) -> ReasoningInputReplay {
+        self.reasoning_input_replay
+    }
+
     /// Whether this provider serializes [`crate::ModelInputItem::Reasoning`]
     /// into outbound wire requests.
     #[must_use]
     pub const fn replays_reasoning_input(&self) -> bool {
-        self.replays_reasoning_input
+        !matches!(self.reasoning_input_replay, ReasoningInputReplay::None)
     }
 
-    /// Returns a copy declaring whether outbound requests replay reasoning items.
+    /// Returns a copy declaring how outbound requests replay reasoning items.
     #[must_use]
-    pub const fn with_reasoning_input_replay(mut self, replays_reasoning_input: bool) -> Self {
-        self.replays_reasoning_input = replays_reasoning_input;
+    pub const fn with_reasoning_input_replay(mut self, mode: ReasoningInputReplay) -> Self {
+        self.reasoning_input_replay = mode;
         self
     }
 
@@ -234,7 +247,7 @@ impl Default for ModelCapabilities {
             usage_reporting: false,
             max_input_tokens: None,
             max_output_tokens: None,
-            replays_reasoning_input: false,
+            reasoning_input_replay: ReasoningInputReplay::None,
             tool_choice_none_invalidates_messages_cache: false,
             structured_output: false,
             json_object: false,
@@ -243,7 +256,7 @@ impl Default for ModelCapabilities {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ModelCapabilitiesWire {
     streaming: bool,
@@ -252,43 +265,67 @@ struct ModelCapabilitiesWire {
     usage_reporting: bool,
     max_input_tokens: Option<u64>,
     max_output_tokens: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     replays_reasoning_input: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_input_replay: Option<ReasoningInputReplay>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     tool_choice_none_invalidates_messages_cache: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     structured_output: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     json_object: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "MediaCapabilities::is_default")]
     media: MediaCapabilities,
 }
 
-impl<'de> Deserialize<'de> for ModelCapabilities {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let wire = ModelCapabilitiesWire::deserialize(deserializer)?;
+impl From<ModelCapabilities> for ModelCapabilitiesWire {
+    fn from(c: ModelCapabilities) -> Self {
+        let replays = c.replays_reasoning_input();
+        Self {
+            streaming: c.streaming,
+            tool_calls: c.tool_calls,
+            parallel_tool_calls: c.parallel_tool_calls,
+            usage_reporting: c.usage_reporting,
+            max_input_tokens: c.max_input_tokens,
+            max_output_tokens: c.max_output_tokens,
+            replays_reasoning_input: replays,
+            reasoning_input_replay: replays.then_some(c.reasoning_input_replay),
+            tool_choice_none_invalidates_messages_cache: c
+                .tool_choice_none_invalidates_messages_cache,
+            structured_output: c.structured_output,
+            json_object: c.json_object,
+            media: c.media,
+        }
+    }
+}
+
+impl TryFrom<ModelCapabilitiesWire> for ModelCapabilities {
+    type Error = ModelError;
+
+    fn try_from(w: ModelCapabilitiesWire) -> Result<Self, Self::Error> {
+        let replay = match w.reasoning_input_replay {
+            Some(mode) => mode,
+            None if w.replays_reasoning_input => ReasoningInputReplay::PlainText,
+            None => ReasoningInputReplay::None,
+        };
         Self::new(
-            wire.streaming,
-            wire.tool_calls,
-            wire.parallel_tool_calls,
-            wire.usage_reporting,
-            wire.max_input_tokens,
-            wire.max_output_tokens,
+            w.streaming,
+            w.tool_calls,
+            w.parallel_tool_calls,
+            w.usage_reporting,
+            w.max_input_tokens,
+            w.max_output_tokens,
         )
-        .map(|capabilities| {
-            capabilities
-                .with_reasoning_input_replay(wire.replays_reasoning_input)
+        .map(|c| {
+            c.with_reasoning_input_replay(replay)
                 .with_tool_choice_none_invalidates_messages_cache(
-                    wire.tool_choice_none_invalidates_messages_cache,
+                    w.tool_choice_none_invalidates_messages_cache,
                 )
-                .with_structured_output(wire.structured_output)
-                .with_json_object(wire.json_object)
-                .with_media(wire.media)
+                .with_structured_output(w.structured_output)
+                .with_json_object(w.json_object)
+                .with_media(w.media)
         })
-        .map_err(de::Error::custom)
     }
 }
 

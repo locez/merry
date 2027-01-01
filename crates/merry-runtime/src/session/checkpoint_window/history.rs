@@ -33,7 +33,8 @@ pub(super) struct ModelTurnHistory<'a> {
     pub(super) id: ModelTurnId,
     pub(super) status: ModelTurnStatus,
     pub(super) items: Vec<CompactionHistoryRecord<'a>>,
-    pub(super) projected_reasoning_tokens: u64,
+    plain_reasoning_tokens: u64,
+    replay_reasoning_tokens: u64,
 }
 
 /// JSON keys, the turn id, the status tag, and separators one payload turn adds.
@@ -89,12 +90,13 @@ impl ModelTurnHistory<'_> {
                 )
                 .ok_or_else(|| RuntimeError::from(CompactionError::BudgetOverflow))
         })?;
-        match reasoning_tokens {
-            ReasoningTokenAccounting::Include => base
-                .checked_add(self.projected_reasoning_tokens)
-                .ok_or_else(|| RuntimeError::from(CompactionError::BudgetOverflow)),
-            ReasoningTokenAccounting::Exclude => Ok(base),
-        }
+        let reasoning = match reasoning_tokens {
+            ReasoningTokenAccounting::Include => self.plain_reasoning_tokens,
+            ReasoningTokenAccounting::ReplayBlocksOnly => self.replay_reasoning_tokens,
+            ReasoningTokenAccounting::Exclude => 0,
+        };
+        base.checked_add(reasoning)
+            .ok_or_else(|| RuntimeError::from(CompactionError::BudgetOverflow))
     }
 
     pub(super) fn existing_archived_tool_call_ids(&self) -> BTreeSet<ToolCallId> {
@@ -152,12 +154,13 @@ impl SessionState {
             .into_iter()
             .filter(|turn| compacted_through.is_none_or(|boundary| turn.id() > boundary))
             .map(|turn| {
-                let projected_reasoning_tokens = projected_reasoning_tokens_for_turn(&turn)?;
+                let reasoning = |a| projected_reasoning_tokens_for_turn(&turn, a);
                 Ok(ModelTurnHistory {
                     id: turn.id(),
                     status: turn.status(),
                     items: self.history_items_for_model_turn(&turn, hidden_tool_exchanges)?,
-                    projected_reasoning_tokens,
+                    plain_reasoning_tokens: reasoning(ReasoningTokenAccounting::Include)?,
+                    replay_reasoning_tokens: reasoning(ReasoningTokenAccounting::ReplayBlocksOnly)?,
                 })
             })
             .collect()
@@ -383,7 +386,10 @@ impl SessionState {
     }
 }
 
-fn projected_reasoning_tokens_for_turn(turn: &ModelTurn<'_>) -> Result<u64, RuntimeError> {
+fn projected_reasoning_tokens_for_turn(
+    turn: &ModelTurn<'_>,
+    accounting: ReasoningTokenAccounting,
+) -> Result<u64, RuntimeError> {
     let items = turn.items();
     let mut total = 0_u64;
     for (index, item) in items.iter().enumerate() {
@@ -397,7 +403,7 @@ fn projected_reasoning_tokens_for_turn(turn: &ModelTurn<'_>) -> Result<u64, Runt
                 .any(|other| other.is_visible_assistant_output())
         {
             total = total
-                .checked_add(estimate_reasoning_tokens(text, replay_blocks))
+                .checked_add(estimate_reasoning_tokens(text, replay_blocks, accounting))
                 .ok_or_else(|| RuntimeError::from(CompactionError::BudgetOverflow))?;
         }
     }

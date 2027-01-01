@@ -360,6 +360,8 @@ fn provider_stream_span_uses_runtime_request_metadata_fields_without_prompt_text
 
 #[test]
 fn chat_completions_reasoning_replay_defaults_by_protocol_and_host() {
+    use merry_llm::ReasoningInputReplay;
+
     let deepseek_proto_first = OpenAiProviderConfig::new("sk-deepseek")
         .expect("valid config")
         .with_protocol(OpenAiProtocol::ChatCompletions)
@@ -371,6 +373,10 @@ fn chat_completions_reasoning_replay_defaults_by_protocol_and_host() {
             .capabilities()
             .replays_reasoning_input()
     );
+    assert_eq!(
+        deepseek_proto_first.capabilities().reasoning_input_replay(),
+        ReasoningInputReplay::PlainText
+    );
 
     let deepseek_url_first = OpenAiProviderConfig::new("sk-deepseek")
         .expect("valid config")
@@ -378,16 +384,27 @@ fn chat_completions_reasoning_replay_defaults_by_protocol_and_host() {
         .expect("valid base url")
         .with_protocol(OpenAiProtocol::ChatCompletions)
         .expect("valid protocol");
-    assert!(deepseek_url_first.capabilities().replays_reasoning_input());
+    assert_eq!(
+        deepseek_url_first.capabilities().reasoning_input_replay(),
+        ReasoningInputReplay::PlainText
+    );
 
     let official_chat = OpenAiProviderConfig::new("sk-openai")
         .expect("valid config")
         .with_protocol(OpenAiProtocol::ChatCompletions)
         .expect("valid protocol");
     assert!(!official_chat.capabilities().replays_reasoning_input());
+    assert_eq!(
+        official_chat.capabilities().reasoning_input_replay(),
+        ReasoningInputReplay::None
+    );
 
     let official_responses = OpenAiProviderConfig::new("sk-openai").expect("valid config");
     assert!(official_responses.capabilities().replays_reasoning_input());
+    assert_eq!(
+        official_responses.capabilities().reasoning_input_replay(),
+        ReasoningInputReplay::ReplayBlocksOnly
+    );
 
     let responses = OpenAiProviderConfig::new("sk-deepseek")
         .expect("valid config")
@@ -395,7 +412,10 @@ fn chat_completions_reasoning_replay_defaults_by_protocol_and_host() {
         .expect("valid base url")
         .with_protocol(OpenAiProtocol::Responses)
         .expect("valid protocol");
-    assert!(responses.capabilities().replays_reasoning_input());
+    assert_eq!(
+        responses.capabilities().reasoning_input_replay(),
+        ReasoningInputReplay::ReplayBlocksOnly
+    );
 
     let request = ModelRequest::new_with_input_and_stable_prefix(
         ModelName::new("deepseek-reasoner").expect("valid model"),
@@ -430,6 +450,21 @@ fn chat_completions_reasoning_replay_defaults_by_protocol_and_host() {
         .expect("renders");
     assert!(
         official_http.body_json()["messages"][0]
+            .get("reasoning_content")
+            .is_none()
+    );
+
+    let blocks_only_chat = official_chat.clone().with_capabilities(
+        official_chat
+            .capabilities()
+            .clone()
+            .with_reasoning_input_replay(ReasoningInputReplay::ReplayBlocksOnly),
+    );
+    let blocks_only_http =
+        build_openai_http_request(&blocks_only_chat, "sk-openai", &request, &context)
+            .expect("renders");
+    assert!(
+        blocks_only_http.body_json()["messages"][0]
             .get("reasoning_content")
             .is_none()
     );

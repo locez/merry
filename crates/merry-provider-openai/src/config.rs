@@ -4,7 +4,7 @@ use crate::OpenAiProviderError;
 use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
     BearerTokenProvider, MediaCapabilities, ModelCapabilities, ModelCard, ModelModalities,
-    ProviderExtraBody, ProviderHeaders, ProviderTierSpec,
+    ProviderExtraBody, ProviderHeaders, ProviderTierSpec, ReasoningInputReplay,
     provider_support::{redact_secret, validate_required_config_text},
 };
 use serde::{Deserialize, Serialize};
@@ -471,7 +471,7 @@ impl OpenAiProviderConfig {
             let mut media = *self.capabilities.media();
             media.supports_files_api = self.files_api_enabled();
             self.capabilities = std::mem::take(&mut self.capabilities)
-                .with_reasoning_input_replay(default_replays_reasoning_input(
+                .with_reasoning_input_replay(default_reasoning_replay(
                     self.protocol,
                     &self.base_url,
                 ))
@@ -482,10 +482,13 @@ impl OpenAiProviderConfig {
     }
 }
 
-fn default_replays_reasoning_input(protocol: OpenAiProtocol, base_url: &str) -> bool {
+fn default_reasoning_replay(protocol: OpenAiProtocol, base_url: &str) -> ReasoningInputReplay {
     match protocol {
-        OpenAiProtocol::Responses => true,
-        OpenAiProtocol::ChatCompletions => !is_official_openai_base_url(base_url),
+        OpenAiProtocol::Responses => ReasoningInputReplay::ReplayBlocksOnly,
+        OpenAiProtocol::ChatCompletions if is_official_openai_base_url(base_url) => {
+            ReasoningInputReplay::None
+        }
+        OpenAiProtocol::ChatCompletions => ReasoningInputReplay::PlainText,
     }
 }
 

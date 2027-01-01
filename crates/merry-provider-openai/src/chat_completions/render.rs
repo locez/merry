@@ -12,7 +12,7 @@ use merry_core::MediaKind;
 use merry_llm::{
     ModelCapabilities, ModelContentPart, ModelInputItem, ModelMedia, ModelMediaSource as S,
     ModelMessageRole, ModelRequest, ModelResponseFormat, ModelToolResult, ProviderExtraBody,
-    provider_support::render_assistant_media_fallback_text,
+    ReasoningInputReplay, provider_support::render_assistant_media_fallback_text,
 };
 #[cfg(test)]
 use serde_json::Value;
@@ -26,10 +26,9 @@ pub(crate) enum ReasoningReplay {
 
 impl ReasoningReplay {
     pub(crate) const fn from_capabilities(capabilities: &ModelCapabilities) -> Self {
-        if capabilities.replays_reasoning_input() {
-            Self::Enabled
-        } else {
-            Self::Disabled
+        match capabilities.reasoning_input_replay() {
+            ReasoningInputReplay::PlainText => Self::Enabled,
+            ReasoningInputReplay::None | ReasoningInputReplay::ReplayBlocksOnly => Self::Disabled,
         }
     }
 }
