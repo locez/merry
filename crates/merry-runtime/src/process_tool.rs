@@ -34,6 +34,7 @@ const DEFAULT_PROCESS_TOOL_STDERR_LIMIT_BYTES: usize = 64 * 1024;
     description = "Run a validated shell command through the runtime process policy."
 )]
 #[derive(Debug, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 struct ProcessCommandInput {
     #[schemars(
         description = "Shell command to execute. Newline and tab are allowed; other control characters are rejected. JSON strings must escape embedded control characters.",
@@ -427,6 +428,60 @@ mod tests {
                 .is_some_and(|description| description.contains("exact action"))
         );
         assert!(schema["properties"]["reason"]["description"].is_string());
+    }
+
+    #[test]
+    fn process_command_schema_denies_unknown_fields_and_reports_expected_keys() {
+        let tool = super::process_command_tool(
+            ToolName::new("run_process").expect("valid tool name"),
+            "Run a process.",
+        )
+        .expect("process command tool should build");
+        let schema = serde_json::to_value(tool.spec().input_schema().as_schema())
+            .expect("schema should serialize");
+        assert_eq!(schema["additionalProperties"], json!(false));
+
+        let validator = crate::tool_input_validation::CompiledToolInputValidator::compile(
+            tool.spec().input_schema(),
+        )
+        .expect("process tool schema compiles");
+        let bad_call = pending_call(json!({ "command": "echo hi", "timeout": 30 }));
+        let err = validator
+            .validate_call(&bad_call)
+            .expect_err("unknown field timeout must fail schema validation");
+        let payload = err.payload_for_call(&bad_call);
+
+        assert_eq!(payload["error"]["code"], "tool_input_schema_invalid");
+        assert!(
+            payload["error"]["violations"]
+                .as_array()
+                .expect("violations array")
+                .iter()
+                .any(|v| v["message"].as_str().is_some_and(|m| m.contains("timeout")))
+        );
+        assert_eq!(payload["expected"]["additional_properties"], json!(false));
+        assert_eq!(payload["expected"]["required"], json!(["command"]));
+        assert_eq!(
+            payload["expected"]["properties"],
+            json!({
+                "background": "boolean",
+                "command": "string",
+                "cwd": "string",
+                "display_name": "string",
+                "permissions": "object",
+                "reason": "string",
+                "timeout_secs": "integer",
+            })
+        );
+        let payload_msg = payload["error"]["message"].as_str().expect("error message");
+        assert!(payload_msg.contains("timeout_secs") && payload_msg.contains("command"));
+        let summary = err.message();
+        assert!(summary.contains("timeout_secs") && summary.contains("command"));
+
+        let good_call = pending_call(json!({ "command": "echo hi", "timeout_secs": 30 }));
+        validator
+            .validate_call(&good_call)
+            .expect("timeout_secs should pass schema validation");
     }
 
     #[test]

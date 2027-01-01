@@ -17,6 +17,7 @@ use crate::{
     },
     session_store::SessionStoreCommitPause,
     tool::{RegisteredTool, ToolActionKind, ToolExecutionContext, ToolExecutionOutcome},
+    tool_input_validation::{MAX_EXPECTED_PROPERTIES, MAX_TOOL_VALIDATION_ERROR_BYTES},
 };
 use merry_core::{
     PendingToolCall, RuntimeJournalPayload, ToolCallArguments, ToolCallId, ToolCallResultStatus,
@@ -108,19 +109,19 @@ async fn tool_execution_persists_trajectory_before_returning_events() {
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn registered_tool_arguments_are_validated_before_execution() {
+async fn execute_invalid_schema_call(
+    session_name: &str,
+    spec: ToolSpec,
+    arguments: serde_json::Value,
+) -> (merry_core::ToolCallResult, serde_json::Value, usize) {
     let executor = SuccessfulToolExecutor::new();
     let pending = PendingToolCall::new(
         ToolCallId::new("call-invalid-schema").expect("valid tool call id"),
-        ToolName::new("validated_tool").expect("valid tool name"),
-        ToolCallArguments::new(Default::default()),
+        spec.name().clone(),
+        ToolCallArguments::try_from(arguments).expect("valid JSON object arguments"),
     );
-    let runtime = Runtime::builder(session_id("runtime-tool-input-schema-invalid"))
-        .register_tool(RegisteredTool::read_only(
-            required_query_tool_spec("validated_tool"),
-            Arc::new(executor.clone()),
-        ))
+    let runtime = Runtime::builder(session_id(session_name))
+        .register_tool(RegisteredTool::read_only(spec, Arc::new(executor.clone())))
         .build()
         .expect("runtime should build");
     {
@@ -130,18 +131,30 @@ async fn registered_tool_arguments_are_validated_before_execution() {
             .record_test_tool_call_pending(pending.clone())
             .expect("pending call should record");
     }
-
     let events = runtime
         .execute_tool_call(pending.id(), ToolExecutionContext::default())
         .await
         .expect("invalid tool arguments should resolve as a failed tool result");
-
-    assert_eq!(executor.call_count(), 0);
     assert_eq!(
         event_kind_names_for_tool_execution(&events),
         ["ToolCallResolved"]
     );
-    let result = resolved_tool_result(&events);
+    assert!(runtime.pending_tool_calls().await.is_empty());
+    let result = resolved_tool_result(&events).clone();
+    let payload = resolved_artifact_json(&runtime, &result, "schema failure").await;
+    (result, payload, executor.call_count())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn registered_tool_arguments_are_validated_before_execution() {
+    let (result, payload, calls) = execute_invalid_schema_call(
+        "runtime-tool-input-schema-invalid",
+        required_query_tool_spec("validated_tool"),
+        json!({}),
+    )
+    .await;
+
+    assert_eq!(calls, 0);
     assert_eq!(result.status(), ToolCallResultStatus::Failed);
     assert_eq!(
         result
@@ -150,7 +163,6 @@ async fn registered_tool_arguments_are_validated_before_execution() {
             .code(),
         "tool_input_schema_invalid"
     );
-    let payload = resolved_artifact_json(&runtime, result, "schema failure").await;
     assert_eq!(payload["ok"], false);
     assert_eq!(payload["tool"], "validated_tool");
     assert_eq!(payload["error"]["code"], "tool_input_schema_invalid");
@@ -163,7 +175,140 @@ async fn registered_tool_arguments_are_validated_before_execution() {
                 .as_str()
                 .is_some_and(|message| message.contains("query")))
     );
-    assert!(runtime.pending_tool_calls().await.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tool_input_schema_invalid_enumerates_required_and_valid_properties() {
+    let schema = Schema::try_from(json!({
+        "type": "object",
+        "$defs": { "Mode": { "type": "string", "enum": ["a", "b"] } },
+        "properties": {
+            "query": { "type": "string" },
+            "mode": { "$ref": "#/$defs/Mode" },
+            "limit": { "type": ["integer", "null"] },
+            "dry_run": { "type": "boolean" },
+            "tags": { "type": "array", "items": { "type": "string" } },
+            "options": { "type": "object" },
+            "cwd": { "anyOf": [{ "type": "null" }, { "type": "string" }] }
+        },
+        "required": ["query", "mode"],
+        "additionalProperties": false
+    }))
+    .expect("schema is valid");
+    let spec = ToolSpec::new(
+        ToolName::new("rich_tool").expect("valid tool name"),
+        "Rich schema tool",
+        ToolInputSchema::new(schema).expect("valid tool schema"),
+    )
+    .expect("valid tool spec");
+
+    let (result, payload, calls) = execute_invalid_schema_call(
+        "runtime-tool-schema-enumerates",
+        spec.clone(),
+        json!({ "bogus": true }),
+    )
+    .await;
+
+    assert_eq!(calls, 0);
+    assert_eq!(result.status(), ToolCallResultStatus::Failed);
+    assert_eq!(payload["expected"]["required"], json!(["mode", "query"]));
+    assert_eq!(payload["expected"]["additional_properties"], json!(false));
+    assert_eq!(
+        payload["expected"]["properties"],
+        json!({
+            "cwd": "string",
+            "dry_run": "boolean",
+            "limit": "integer",
+            "mode": "enum(a|b)",
+            "options": "object",
+            "query": "string",
+            "tags": "array<string>",
+        })
+    );
+    let err_msg = payload["error"]["message"].as_str().expect("error message");
+    assert!(err_msg.contains("expected parameters:"), "{err_msg}");
+    assert!(err_msg.contains("query") && err_msg.contains("mode"));
+
+    let (_, type_payload, type_calls) = execute_invalid_schema_call(
+        "runtime-tool-schema-type-mismatch",
+        spec,
+        json!({ "query": "ok", "mode": "a", "limit": "wrong" }),
+    )
+    .await;
+    assert_eq!(type_calls, 0);
+    assert_eq!(
+        type_payload["expected"]["required"],
+        json!(["mode", "query"])
+    );
+    assert!(
+        !type_payload["error"]["message"]
+            .as_str()
+            .expect("error message")
+            .contains("expected parameters:")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tool_input_schema_summary_caps_large_mcp_schemas() {
+    let props: serde_json::Map<String, serde_json::Value> = (0..50)
+        .map(|i| (format!("param_{i:02}"), json!({ "type": "string" })))
+        .collect();
+    let spec = ToolSpec::new(
+        ToolName::new("large_mcp_tool").expect("valid tool name"),
+        "Large MCP schema tool",
+        ToolInputSchema::new(
+            Schema::try_from(json!({
+                "type": "object",
+                "properties": props,
+                "required": ["param_49", "param_48"]
+            }))
+            .expect("schema"),
+        )
+        .expect("tool input schema"),
+    )
+    .expect("tool spec");
+
+    let (_, payload, calls) =
+        execute_invalid_schema_call("runtime-tool-large-mcp-cap", spec, json!({})).await;
+    assert_eq!(calls, 0);
+    assert_eq!(payload["expected"]["additional_properties"], json!(true));
+    assert_eq!(
+        payload["expected"]["required"],
+        json!(["param_48", "param_49"])
+    );
+    let expected_props = payload["expected"]["properties"]
+        .as_object()
+        .expect("expected properties object");
+    assert_eq!(expected_props.len(), MAX_EXPECTED_PROPERTIES);
+    assert!(expected_props.contains_key("param_48") && expected_props.contains_key("param_49"));
+    assert!(payload.to_string().len() <= MAX_TOOL_VALIDATION_ERROR_BYTES);
+
+    // Pathological oversized property names still stay bounded by MAX_TOOL_VALIDATION_ERROR_BYTES.
+    let huge_props: serde_json::Map<String, serde_json::Value> = (0..32)
+        .map(|i| {
+            (
+                format!("k_{i:02}_{}", "x".repeat(180)),
+                json!({ "type": "string" }),
+            )
+        })
+        .collect();
+    let huge_spec = ToolSpec::new(
+        ToolName::new("oversized_mcp_tool").expect("valid tool name"),
+        "Oversized MCP schema tool",
+        ToolInputSchema::new(
+            Schema::try_from(json!({
+                "type": "object",
+                "properties": huge_props,
+                "required": ["missing_req"]
+            }))
+            .expect("schema"),
+        )
+        .expect("tool input schema"),
+    )
+    .expect("tool spec");
+    let (_, huge_payload, _) =
+        execute_invalid_schema_call("runtime-tool-oversized-cap", huge_spec, json!({})).await;
+    assert!(huge_payload.to_string().len() <= MAX_TOOL_VALIDATION_ERROR_BYTES);
 }
 
 #[test]
