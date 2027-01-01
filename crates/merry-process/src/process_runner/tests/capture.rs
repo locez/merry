@@ -794,6 +794,7 @@ async fn background_exit_eof_single_pipe_grandchild_lock_free_stop_and_cancel() 
     let stdin_res = crate::process_runner::execution::run_spawned_process_with_stdin(
         stdin_cmd,
         Some(vec![b'x'; 256 * 1024]),
+        None,
         ProcessActionIntent::new(
             vec![crate::tests::unix_bin("sleep"), "30".to_owned()],
             None,

@@ -22,7 +22,7 @@ pub fn action_process_path() -> OsString {
         .unwrap_or_else(|| OsString::from(ACTION_SANDBOX_PATH_FALLBACK))
 }
 
-pub(super) fn validate_os_string(value: &OsStr, label: &str) -> Result<(), ProcessRunnerError> {
+pub(crate) fn validate_os_string(value: &OsStr, label: &str) -> Result<(), ProcessRunnerError> {
     let Some(value) = value.to_str() else {
         return Err(ProcessRunnerError::infrastructure(format!(
             "{label} must be valid UTF-8"
@@ -70,6 +70,35 @@ pub(crate) fn process_current_dir(
     } else {
         root.join(cwd)
     }
+}
+
+pub(crate) async fn check_process_cwd(
+    i: &ProcessActionIntent,
+    cwd: &Path,
+    default_wd: Option<&Path>,
+) -> Result<Option<merry_runtime::ProcessRunnerOutput>, ProcessRunnerError> {
+    use std::io::ErrorKind as K;
+    let why = match tokio::fs::metadata(cwd).await {
+        Ok(m) if m.is_dir() => return Ok(None),
+        Err(e) if e.kind() == K::NotFound => "does not exist".into(),
+        Err(e) if e.kind() != K::NotADirectory => format!("is not accessible: {e}"),
+        _ => "is not a directory".into(),
+    };
+    let mut msg = format!("working directory `{}` {why}.", cwd.display());
+    if let Some(wd) = default_wd.filter(|w| !w.as_os_str().is_empty() && *w != Path::new("."))
+        && let Some(raw) = i.cwd().map(Path::new)
+        && let Ok(r) = raw.strip_prefix(".").unwrap_or(raw).strip_prefix(wd)
+    {
+        let p = r.components().next().map_or(Path::new("."), |_| r);
+        let (w, p) = (wd.display(), p.display());
+        msg += &format!(" Current working_dir is already '{w}'; pass cwd: \"{p}\" (or omit cwd).");
+    }
+    let lim = i.stderr_limit_bytes();
+    let s = &msg[..msg.floor_char_boundary(lim)];
+    let st = merry_runtime::ProcessExitStatus::FailedToStart;
+    let o = merry_runtime::ProcessRunnerOutput::new(i, st, "", false, s, msg.len() > lim);
+    o.map(Some)
+        .map_err(|e| ProcessRunnerError::infrastructure(e.to_string()))
 }
 
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
@@ -472,11 +501,7 @@ mod sandbox {
                 .as_ref()
                 .and_then(|value| value.to_str())
                 .map(|value| ("DBUS_SESSION_BUS_ADDRESS".to_owned(), value.to_owned())),
-            HostIntegration::GpgAgent => binding
-                .environment_value
-                .as_ref()
-                .and_then(|value| value.to_str())
-                .map(|value| ("GNUPGHOME".to_owned(), value.to_owned())),
+            HostIntegration::GpgAgent => None,
         }
     }
 

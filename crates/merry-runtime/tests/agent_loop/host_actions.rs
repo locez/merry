@@ -252,7 +252,7 @@ async fn agent_loop_process_command_tool_executes_and_continues() {
     let observed_intents = runner.observed_intents();
     assert_eq!(observed_intents.len(), 1);
     let intent = &observed_intents[0];
-    assert_eq!(intent.argv(), ["bash", "-lc", "rustc --version"]);
+    assert_eq!(intent.argv(), ["bash", "-c", "rustc --version"]);
     assert_eq!(intent.cwd(), None);
     assert_eq!(intent.env_policy(), ProcessEnvPolicy::Empty);
     assert!(intent.stdin_text().is_none());
@@ -326,7 +326,7 @@ async fn agent_loop_process_command_tool_executes_rg_files_and_continues() {
     let observed_intents = runner.observed_intents();
     assert_eq!(observed_intents.len(), 1);
     let intent = &observed_intents[0];
-    assert_eq!(intent.argv(), ["bash", "-lc", "rg --files"]);
+    assert_eq!(intent.argv(), ["bash", "-c", "rg --files"]);
     assert_eq!(intent.cwd(), None);
     assert_eq!(intent.env_policy(), ProcessEnvPolicy::Empty);
     assert!(intent.stdin_text().is_none());

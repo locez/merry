@@ -10,7 +10,7 @@ use merry::paths::{
 use merry::permissions::{
     CapabilityPolicy, HostIntegration, PathAccess, PathAccessRule, PathAccessRuleSource,
 };
-use merry::process::{GpgAgentSockets, ProcessEnvIsolation};
+use merry::process::{GpgAgentSockets, ProcessEnvIsolation, probe_login_shell_path};
 use merry::{CompactionConfig, HistoryRetention};
 use std::{
     env,
@@ -333,8 +333,10 @@ pub async fn prepared_action_process_backend_options_with_overrides(
     let base = action_process_backend_options(config, extra_denied_paths).map_err(unexpected)?;
     let options =
         apply_permission_layers_to_backend_options(base, workspace_permissions, overrides);
+    let with_lp = ActionProcessBackendOptions::with_login_shell_path;
     if !mode.uses_action_sandbox() {
-        return Ok(options);
+        let lp = probe_login_shell_path().await;
+        return Ok(lp.into_iter().fold(options, with_lp));
     }
     let paths = XdgPaths::from_env().map_err(unexpected)?;
     let home = config
@@ -343,10 +345,17 @@ pub async fn prepared_action_process_backend_options_with_overrides(
     let gpg_enabled = options
         .host_integrations()
         .contains(&HostIntegration::GpgAgent);
-    match GpgAgentSockets::discover(home, options.environment_overrides())
-        .await
-        .map_err(unexpected)?
-    {
+    let ov = options.environment_overrides();
+    let (init_len, g) = (ov.len(), GpgAgentSockets::discover(home, ov));
+    let (lp, gpg) = tokio::join!(probe_login_shell_path(), g);
+    let options = lp.into_iter().fold(options, with_lp);
+    let mut discovered = gpg.map_err(unexpected)?;
+    let eff = options.effective_environment_overrides();
+    if discovered.is_none() && eff.len() > init_len {
+        let retry = GpgAgentSockets::discover(home, &eff).await;
+        discovered = retry.map_err(unexpected)?;
+    }
+    match discovered {
         Some(sockets) => {
             if gpg_enabled {
                 sockets.validate_public_key_access().map_err(unexpected)?;

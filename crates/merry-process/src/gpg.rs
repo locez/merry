@@ -236,6 +236,119 @@ fn decode(value: &str) -> Result<PathBuf, ProcessRunnerError> {
     Ok(path)
 }
 
+#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
+pub(crate) use staging::*;
+
+#[cfg(not(all(feature = "sandbox", any(target_os = "linux", target_os = "macos"))))]
+pub(crate) struct StagedGpgHome;
+
+#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
+mod staging {
+    use super::*;
+    use std::fs::{self, OpenOptions, Permissions};
+    use std::io::Write;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct GpgStagingSpec {
+        pub(crate) tmp_root: PathBuf,
+        pub(crate) agent_socket: PathBuf,
+        pub(crate) keyrings: Vec<(String, PathBuf)>,
+        pub(crate) runtime_gnupg_dir: Option<PathBuf>,
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_runtime_gnupg_dir(blocked: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+        let uid = rustix::process::getuid().as_raw();
+        ["/run", "/var/run"].into_iter().find_map(|b| {
+            let d = PathBuf::from(format!("{b}/user/{uid}/gnupg"));
+            let m = fs::symlink_metadata(&d).ok()?;
+            (m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0 && !blocked(&d)).then_some(d)
+        })
+    }
+
+    pub(crate) struct StagedGpgHome {
+        pub(crate) dir: tempfile::TempDir,
+        pub(crate) runtime_dir: Option<PathBuf>,
+    }
+
+    impl StagedGpgHome {
+        pub(crate) fn create(spec: &GpgStagingSpec) -> Result<Self, ProcessRunnerError> {
+            let (inf, mut o) = (ProcessRunnerError::infrastructure, OpenOptions::new());
+            let err = |e: std::io::Error| inf(format!("GPG: {e}"));
+            let dir = tempfile::tempdir_in(&spec.tmp_root).map_err(err)?;
+            let p = dir.path();
+            fs::set_permissions(p, Permissions::from_mode(0o700)).map_err(err)?;
+            let sock = spec.agent_socket.to_str();
+            let sock = sock.ok_or_else(|| inf("bad GPG".into()))?;
+            let a = format!("%Assuan%\nsocket={sock}\n");
+            let ab = a.as_bytes();
+            o.write(true).create_new(true).mode(0o600);
+            let w = |f, b: &[u8]| o.open(f).and_then(|mut x| x.write_all(b)).map_err(err);
+            let cfg = b"no-autostart\nlock-never\nno-auto-check-trustdb\n";
+            w(p.join("gpg.conf"), cfg)?;
+            w(p.join("S.gpg-agent"), ab)?;
+            for (n, t) in &spec.keyrings {
+                symlink(t, p.join(n)).map_err(err)?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let runtime_dir = None;
+            #[cfg(target_os = "linux")]
+            let runtime_dir = spec.runtime_gnupg_dir.as_deref().and_then(|g| {
+                let d = g.join(format!("d.{}", gnupg_socketdir_hash(p.to_str()?)));
+                fs::DirBuilder::new().mode(0o700).create(&d).ok()?;
+                w(d.join("S.gpg-agent"), ab)
+                    .map_err(|_| fs::remove_dir_all(&d))
+                    .ok()?;
+                Some(d)
+            });
+            Ok(Self { dir, runtime_dir })
+        }
+    }
+
+    impl Drop for StagedGpgHome {
+        fn drop(&mut self) {
+            let _ = self.runtime_dir.take().map(fs::remove_dir_all);
+        }
+    }
+
+    /// GnuPG `d.<hash>` suffix (`zb32(sha1(homedir), 120)`), matching `common/homedir.c`.
+    #[cfg(target_os = "linux")]
+    pub(super) fn gnupg_socketdir_hash(homedir: &str) -> String {
+        use std::num::Wrapping as W;
+        const Z: &[u8; 32] = b"ybndrfg8ejkmcpqxot1uwisza345h769";
+        let t = homedir.trim_end_matches('/');
+        let data = if t.is_empty() { b"/" } else { t.as_bytes() };
+        let mut h = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0].map(W::<u32>);
+        let mut p = [data, &[0x80]].concat();
+        p.resize((p.len() + 8).div_ceil(64) * 64 - 8, 0);
+        p.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+        for blk in p.as_chunks::<64>().0 {
+            let (mut w, [mut a, mut b, mut c, mut d, mut e]) = ([0_u32; 80], h);
+            for i in 0..80 {
+                w[i] = match i {
+                    0..16 => u32::from_be_bytes(blk.as_chunks::<4>().0[i]),
+                    _ => (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1),
+                };
+                let (f, k) = match i / 20 {
+                    0 => ((b & c) | (!b & d), W(0x5A82_7999)),
+                    1 => (b ^ c ^ d, W(0x6ED9_EBA1)),
+                    2 => ((b & c) | (b & d) | (c & d), W(0x8F1B_BCDC)),
+                    _ => (b ^ c ^ d, W(0xCA62_C1D6)),
+                };
+                let t = W(a.0.rotate_left(5)) + f + e + k + W(w[i]);
+                (a, b, c, d, e) = (t, a, W(b.0.rotate_left(30)), c, d);
+            }
+            h.iter_mut().zip([a, b, c, d, e]).for_each(|(s, v)| *s += v);
+        }
+        let b = h[..4].iter().fold(0_u128, |v, x| (v << 32) | x.0 as u128);
+        let ch = |i| Z[((b >> (123 - i * 5)) as usize) & 31] as char;
+        (0..24).map(ch).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +455,32 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("timed out"));
+    }
+
+    #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn staged_gpg_home_and_hash() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (kr, rt) = (tmp.path().join("pubring.kbx"), tmp.path().join("rt"));
+        let _ = (std::fs::write(&kr, "pk"), std::fs::create_dir(&rt));
+        #[cfg(target_os = "linux")]
+        {
+            let h = staging::gnupg_socketdir_hash("/tmp/merry-gnupg-verify-hash-test///");
+            assert_eq!(h, "mwji6fq543keoazgy7xa93tk");
+        }
+        let spec = GpgStagingSpec {
+            tmp_root: tmp.path().into(),
+            agent_socket: tmp.path().join("S.gpg-agent"),
+            keyrings: vec![("pubring.kbx".into(), kr.clone())],
+            runtime_gnupg_dir: Some(rt),
+        };
+        let s = StagedGpgHome::create(&spec).unwrap();
+        let (p, rd) = (s.dir.path().to_path_buf(), s.runtime_dir.clone());
+        let m = |f: PathBuf| std::fs::symlink_metadata(f).unwrap().permissions().mode() & 0o777;
+        assert_eq!((m(p.clone()), m(p.join("S.gpg-agent"))), (0o700, 0o600));
+        assert_eq!(std::fs::read_link(p.join("pubring.kbx")).unwrap(), kr);
+        drop(s);
+        assert!(!p.exists() && rd.is_none_or(|d| !d.join("S.gpg-agent").exists()));
     }
 }

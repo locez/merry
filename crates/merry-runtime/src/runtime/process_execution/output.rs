@@ -221,7 +221,9 @@ mod tests {
         )
         .expect("output");
         assert!(!render_process_model_text(&eperm, false).contains("permissions.paths"));
-        assert!(render_process_model_text(&eperm, true).contains("permissions.paths"));
+        let g = render_process_model_text(&eperm, true);
+        assert!(g.contains("permissions.paths") && g.contains("permissions.host_integrations"));
+        assert!(g.contains("gpg-agent") && g.contains("ssh-agent") && g.contains("dbus"));
     }
 
     #[test]

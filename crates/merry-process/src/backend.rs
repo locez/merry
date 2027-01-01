@@ -124,7 +124,7 @@ impl LocalProcessBackend {
         shared_permissions: Option<ProcessSessionPermissions>,
     ) -> Result<Self, ProcessBackendError> {
         let workspace_root = workspace_root.into();
-        let environment_overrides = options.environment_overrides;
+        let environment_overrides = options.effective_environment_overrides();
         let env_isolation = options.env_isolation;
         let log_dir = shared_log_dir.unwrap_or_else(|| Arc::new(SessionLogDir::new()));
         let background = shared_background
@@ -171,6 +171,7 @@ impl LocalProcessBackend {
                 };
                 let runner = Arc::new(
                     TokioProcessRunner::new_at_workspace_root(default_cwd_root)
+                        .with_default_working_dir(default_working_dir)
                         .with_background(BackgroundSupervisor::with_log_dir(Arc::clone(&log_dir)))
                         .with_env_isolation(env_isolation.clone())?
                         .with_environment_overrides(environment_overrides.clone())?,
@@ -236,10 +237,11 @@ impl LocalProcessBackend {
         shared_permissions: Option<ProcessSessionPermissions>,
     ) -> Result<Self, ProcessBackendError> {
         let workspace_root = workspace_root.into();
+        let environment_overrides = options.effective_environment_overrides();
         let mut environment = WorkspaceProcessEnvironment::from_current_process()
             .with_host_integrations(options.host_integrations)
             .with_env_isolation(options.env_isolation)?
-            .with_overrides(options.environment_overrides)?
+            .with_overrides(environment_overrides)?
             .validate_for_workspace(&workspace_root)?;
         if let Some(sockets) = options.gpg_agent_sockets {
             environment = environment.with_gpg_agent_sockets(sockets);

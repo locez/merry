@@ -125,7 +125,7 @@ Environment variables starting with `MERRY_` (including `MERRY_API_KEY`,
 controls) are stripped by `merry-process` from every child process in both
 `--sandbox workspace` and `--sandbox off` modes, before spawning any sandbox
 helper or command. When `MERRY_API_KEY_FILE` is set, that file path is also
-added to the denied host path policy. Non-`MERRY_` workspace environment
+added to the denied host path policy. Sandboxed runs scrub `BASH_ENV`/`ENV` (unless overridden) for `bash -c`; login `PATH` is probed once at startup. Non-`MERRY_` workspace environment
 variables remain inherited normally.
 
 ## What Landlock cannot do
@@ -185,8 +185,6 @@ and `[global].instructions` are always loaded, including in read-only workspaces
 
 `ssh_agent`, `gpg_agent`, and `dbus` grant the validated socket for ordinary
 actions. SSH also grants existing `~/.ssh/known_hosts` and `known_hosts2`
-read-only. GnuPG also grants existing `pubring.kbx` and `pubring.gpg`
-read-only and sets `GNUPGHOME`. Private keys are not granted. A keyboxd
-database is reported instead of being opened.
+read-only. GnuPG grants `pubring.kbx`/`pubring.gpg` read-only and `S.gpg-agent` read-write, pointing `GNUPGHOME` at a per-command `0700` dir in `TMPDIR` (plus read-only Linux `d.<hash>/S.gpg-agent` when applicable) removed on exit. Private keys stay out; keyboxd databases are rejected.
 
 A host integration grants its socket only. Private keys stay out.

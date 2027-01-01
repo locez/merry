@@ -15,6 +15,7 @@ pub(super) async fn run_spawned_process(
     run_spawned_process_with_stdin(
         command,
         None,
+        None,
         intent,
         context,
         program_for_error,
@@ -26,6 +27,7 @@ pub(super) async fn run_spawned_process(
 pub(super) async fn run_spawned_process_with_stdin(
     mut command: tokio::process::Command,
     stdin_payload: Option<Vec<u8>>,
+    staged_gpg_home: Option<crate::gpg::StagedGpgHome>,
     intent: ProcessActionIntent,
     context: ProcessRunnerContext,
     program_for_error: String,
@@ -102,6 +104,7 @@ pub(super) async fn run_spawned_process_with_stdin(
             child,
             #[cfg(windows)]
             windows_job,
+            staged_gpg_home,
             stdout,
             stderr,
             program_for_error,

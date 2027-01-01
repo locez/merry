@@ -27,6 +27,7 @@ use std::{
 #[derive(Debug, Default, Clone)]
 pub struct TokioProcessRunner {
     cwd_root: Option<PathBuf>,
+    default_working_dir: Option<PathBuf>,
     environment_overrides: Vec<(OsString, OsString)>,
     env_isolation: ProcessEnvIsolation,
     background: BackgroundSupervisor,
@@ -38,6 +39,7 @@ impl TokioProcessRunner {
     pub fn new() -> Self {
         Self {
             cwd_root: None,
+            default_working_dir: None,
             environment_overrides: Vec::new(),
             env_isolation: ProcessEnvIsolation::default(),
             background: BackgroundSupervisor::new(),
@@ -50,10 +52,16 @@ impl TokioProcessRunner {
     pub fn new_at_workspace_root(root: impl Into<PathBuf>) -> Self {
         Self {
             cwd_root: Some(root.into()),
+            default_working_dir: None,
             environment_overrides: Vec::new(),
             env_isolation: ProcessEnvIsolation::default(),
             background: BackgroundSupervisor::new(),
         }
+    }
+
+    pub(crate) fn with_default_working_dir(mut self, working_dir: Option<PathBuf>) -> Self {
+        self.default_working_dir = working_dir;
+        self
     }
 
     pub(crate) fn with_background(mut self, background: BackgroundSupervisor) -> Self {
@@ -103,6 +111,7 @@ impl ProcessRunner for TokioProcessRunner {
         context: ProcessRunnerContext,
     ) -> ProcessRunnerFuture<'a> {
         let cwd_root = self.cwd_root.clone();
+        let default_working_dir = self.default_working_dir.clone();
         let environment_overrides = self.environment_overrides.clone();
         let env_isolation = self.env_isolation.clone();
         let background = self.background.clone();
@@ -111,6 +120,7 @@ impl ProcessRunner for TokioProcessRunner {
                 intent,
                 context,
                 cwd_root.as_deref(),
+                default_working_dir.as_deref(),
                 &environment_overrides,
                 &env_isolation,
                 background,
@@ -128,6 +138,7 @@ async fn run_tokio_process(
     intent: ProcessActionIntent,
     context: ProcessRunnerContext,
     cwd_root: Option<&Path>,
+    default_working_dir: Option<&Path>,
     environment_overrides: &[(OsString, OsString)],
     env_isolation: &ProcessEnvIsolation,
     background: BackgroundSupervisor,
@@ -145,13 +156,17 @@ async fn run_tokio_process(
         return Err(ProcessRunnerError::Cancelled);
     }
 
+    let (cwd, wd) = (process_current_dir(cwd_root, &intent), default_working_dir);
+    if let Some(o) = super::environment::check_process_cwd(&intent, &cwd, wd).await? {
+        return Ok(o);
+    }
     let mut command = tokio::process::Command::new(&program);
     #[cfg(windows)]
     let args = prepare_windows_spawn_command(&mut command, &program, args);
     env_isolation.apply_to_tokio_command(&mut command);
     command
         .args(&args)
-        .current_dir(process_current_dir(cwd_root, &intent))
+        .current_dir(&cwd)
         .envs(
             environment_overrides
                 .iter()

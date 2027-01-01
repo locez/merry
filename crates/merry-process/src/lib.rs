@@ -17,6 +17,7 @@ mod confinement;
 mod confinement;
 mod gpg;
 mod host_resources;
+mod login_env;
 mod process_runner;
 
 pub use backend::{
@@ -35,6 +36,7 @@ pub use confinement::BrowserSandboxProfile;
 pub use confinement::{probe_workspace_sandbox, sandbox_helper_main, sandbox_helper_requested};
 pub use gpg::GpgAgentSockets;
 pub use host_resources::{HostPathKind, HostPathMetadata, ssh_known_hosts};
+pub use login_env::probe_login_shell_path;
 
 pub use process_runner::{
     DEFAULT_REMOVED_ENV_PREFIX, ProcessEnvIsolation, ProcessSessionPermissions, TokioProcessRunner,
@@ -501,6 +503,7 @@ pub struct ProcessBackendOptions {
     pub(crate) gpg_agent_sockets: Option<GpgAgentSockets>,
     /// Environment assignments validated and applied by the host backend.
     pub(crate) environment_overrides: Vec<(OsString, OsString)>,
+    pub(crate) login_shell_path: Option<OsString>,
     /// Environment variable isolation policy stripped from every child process.
     pub(crate) env_isolation: ProcessEnvIsolation,
 }
@@ -517,6 +520,7 @@ impl Default for ProcessBackendOptions {
             denied_host_integrations: Vec::new(),
             gpg_agent_sockets: None,
             environment_overrides: Vec::new(),
+            login_shell_path: None,
             env_isolation: ProcessEnvIsolation::default(),
         }
     }
@@ -697,6 +701,13 @@ impl ProcessBackendOptions {
         self
     }
 
+    /// Attaches a probed login-shell `PATH` merged lazily after overrides and isolation.
+    #[must_use]
+    pub fn with_login_shell_path(mut self, path: impl Into<OsString>) -> Self {
+        self.login_shell_path = Some(path.into()).filter(|p| !p.is_empty());
+        self
+    }
+
     /// Replaces the environment-variable isolation policy enforced across
     /// both isolated and host process runners.
     #[must_use]
@@ -751,6 +762,26 @@ impl ProcessBackendOptions {
     #[must_use]
     pub fn environment_overrides(&self) -> &[(OsString, OsString)] {
         &self.environment_overrides
+    }
+
+    /// Returns `environment_overrides` with any probed login-shell `PATH` merged.
+    #[must_use]
+    pub fn effective_environment_overrides(&self) -> Vec<(OsString, OsString)> {
+        let mut out = self.environment_overrides.clone();
+        let k = std::ffi::OsStr::new("PATH");
+        let is_p = |n: &OsString| n == k || (cfg!(windows) && n.eq_ignore_ascii_case("PATH"));
+        if let Some(l) = self.login_shell_path.as_deref()
+            && !out.iter().any(|(n, _)| is_p(n))
+            && !self.env_isolation.matches_name(k)
+        {
+            let cur = std::env::var_os("PATH").unwrap_or_default();
+            let m = crate::login_env::merge_login_path(&cur, l);
+            let ok = crate::process_runner::validate_os_string(&m, "PATH").is_ok();
+            if !m.is_empty() && m != cur && ok {
+                out.push((k.into(), m));
+            }
+        }
+        out
     }
 }
 

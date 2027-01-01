@@ -191,9 +191,10 @@ pub(super) fn apply(launch: &SandboxLaunch) -> Result<(), String> {
     use super::CommandExec;
     use std::process::Command;
 
+    std::env::set_current_dir(&launch.cwd)
+        .map_err(|source| format!("failed to chdir to `{}`: {source}", launch.cwd))?;
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command.args(command_args(launch));
-    command.current_dir(&launch.cwd);
     for (name, value) in &launch.env {
         command.env(name, value);
     }

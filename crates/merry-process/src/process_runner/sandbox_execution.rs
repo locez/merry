@@ -1,10 +1,12 @@
 //! Sandboxed [`ProcessRunner`] execution for [`WorkspaceProcessRunner`].
 
+use super::environment::check_process_cwd as cwd_ok;
 use super::{
     background::BackgroundSupervisor, execution::run_spawned_process_with_stdin,
     permissions::WorkspaceProcessRunner,
 };
 use crate::confinement::{self, SandboxLaunch};
+use crate::gpg::StagedGpgHome;
 use merry_runtime::{
     BackgroundProcessControl, ProcessActionIntent, ProcessRunner, ProcessRunnerContext,
     ProcessRunnerError, ProcessRunnerFuture, ProcessRunnerOutput,
@@ -23,13 +25,23 @@ impl ProcessRunner for WorkspaceProcessRunner {
             }
             let runner = self.clone();
             let plan_intent = intent.clone();
-            let launch = tokio::task::spawn_blocking(move || runner.plan_for(&plan_intent))
+            let mut launch = tokio::task::spawn_blocking(move || runner.plan_for(&plan_intent))
                 .await
                 .map_err(|error| {
                     ProcessRunnerError::infrastructure(format!("sandbox planning failed: {error}"))
                 })??;
-            let background = self.background.clone();
-            run_sandbox_launch(launch, intent, context, background).await
+            let wd = self.default_working_dir.as_deref();
+            if let Some(o) = cwd_ok(&intent, launch.cwd().as_ref(), wd).await? {
+                return Ok(o);
+            }
+            let mut gpg = None;
+            if let Some(spec) = launch.gpg_staging.take() {
+                let s = tokio::task::spawn_blocking(move || StagedGpgHome::create(&spec)).await;
+                let s = s.map_err(|e| ProcessRunnerError::infrastructure(e.to_string()))??;
+                launch.apply_staged_gpg(&s)?;
+                gpg = Some(s);
+            }
+            run_sandbox_launch(launch, gpg, intent, context, self.background.clone()).await
         })
     }
 
@@ -40,6 +52,7 @@ impl ProcessRunner for WorkspaceProcessRunner {
 
 async fn run_sandbox_launch(
     launch: SandboxLaunch,
+    staged_gpg_home: Option<StagedGpgHome>,
     intent: ProcessActionIntent,
     context: ProcessRunnerContext,
     background: BackgroundSupervisor,
@@ -55,8 +68,10 @@ async fn run_sandbox_launch(
     #[cfg(target_os = "macos")]
     if confinement::explicit_helper_program().is_none() {
         let command = confinement::direct_seatbelt_command(&launch);
-        return super::execution::run_spawned_process(
+        return run_spawned_process_with_stdin(
             command,
+            None,
+            staged_gpg_home,
             intent,
             context,
             "/usr/bin/sandbox-exec".to_owned(),
@@ -89,6 +104,7 @@ async fn run_sandbox_launch(
     run_spawned_process_with_stdin(
         command,
         Some(policy_bytes),
+        staged_gpg_home,
         intent,
         context,
         backend_program,

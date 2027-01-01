@@ -7,7 +7,7 @@ pub use merry_process::{
     LocalProcessBackend, PreparedLiveReplace, ProcessBackend, ProcessBackendError,
     ProcessBackendMode, ProcessBackendOptions, ProcessEnvIsolation, ProcessSession,
     SessionGrantClearPolicy, action_process_path, default_development_path_rules,
-    default_development_path_rules_with_env, probe_workspace_sandbox,
+    default_development_path_rules_with_env, probe_login_shell_path, probe_workspace_sandbox,
 };
 pub use merry_runtime::{
     AcceptedLocalWorkspaceProcessAdmission, BackgroundProcessControl, BackgroundProcessFuture,

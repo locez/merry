@@ -223,7 +223,7 @@ pub(crate) fn recovery_guidance(status: ProcessExitStatus) -> Option<&'static st
     }
 }
 
-pub(crate) const SANDBOX_FAILURE_GUIDANCE: &str = "This command ran inside Merry's filesystem/network sandbox, where paths outside the workspace (including ~/...) and outbound network are isolated by default. If the failure was caused by missing access, retry the exact run_process call with the needed permissions (permissions.paths accepts absolute paths and ~/..., and permissions.network enables outbound network).";
+pub(crate) const SANDBOX_FAILURE_GUIDANCE: &str = "This command ran inside Merry's filesystem/network sandbox, where paths outside the workspace (including ~/...), outbound network, and host agents are isolated by default. If the failure was caused by missing access, retry the exact run_process call with the needed permissions (permissions.paths accepts absolute paths and ~/..., permissions.network enables outbound network, and permissions.host_integrations enables gpg-agent, ssh-agent, or dbus).";
 
 pub(crate) fn recovery_guidance_for_output(
     output: &ProcessRunnerOutput,

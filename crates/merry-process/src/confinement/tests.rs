@@ -522,6 +522,47 @@ fn gpg_agent_grants_only_validated_native_socket_never_auxiliary_sockets() {
             resolved_aux.display()
         );
     }
+    let ws = SandboxWorkspace::root(Path::new("/workspace/merry"));
+    let src = PathAccessRuleSource::TrustedGlobalConfig;
+    let deny = [PathAccessRule::new(gpg_home, PathAccess::Deny, src)];
+    let b = prepare_launch(&sample_intent(), ws, &environment, false, &deny, &[], true).unwrap();
+    assert!(b.gpg_staging.is_none() && b.env().iter().all(|(k, _)| k != "GNUPGHOME"));
+    assert!(b.remove_env().iter().any(|k| k == "GNUPGHOME"));
+}
+
+#[test]
+fn explicit_bash_env_override_preserved_and_helper_separates_chdir_exec() {
+    let ov = [("BASH_ENV".into(), "/ws/init.sh".into())];
+    let env = WorkspaceProcessEnvironment::new("/usr/bin", "/home/alice", "/tmp").unwrap();
+    let env = env.with_overrides(ov).unwrap();
+    let ws = SandboxWorkspace::root(Path::new("/workspace/merry"));
+    let l = prepare_launch(&sample_intent(), ws, &env, false, &[], &[], true).unwrap();
+    let has = |(k, v): &(String, String)| k == "BASH_ENV" && v == "/ws/init.sh";
+    assert!(l.env().iter().any(has) && l.remove_env().iter().all(|k| k != "BASH_ENV"));
+    assert!(l.remove_env().iter().any(|k| k == "ENV"));
+    #[cfg(target_os = "linux")]
+    if probe_workspace_sandbox().is_ok() {
+        use std::{io::Write, process::Command, process::Stdio};
+        let (h, tmp) = (helper_program().unwrap(), tempfile::tempdir().unwrap());
+        let env = WorkspaceProcessEnvironment::from_current_process();
+        let env = env.validate_for_workspace(tmp.path()).unwrap();
+        let run = |prog: &str, cwd: Option<&str>| {
+            let (a, p) = (vec![prog.into()], merry_runtime::ProcessEnvPolicy::empty());
+            let i = ProcessActionIntent::new(a, cwd.map(Into::into), p, None, 512, 512).unwrap();
+            let sw = SandboxWorkspace::root(tmp.path());
+            let l = prepare_launch(&i, sw, &env, false, &[], &[], true).unwrap();
+            let mut c = Command::new(&h);
+            c.env(HELPER_ENV, "1")
+                .env(POLICY_ENV, STDIN_POLICY_SENTINEL);
+            c.stdin(Stdio::piped()).stderr(Stdio::piped());
+            let (mut ch, pol) = (c.spawn().unwrap(), encode_policy(&l).unwrap());
+            ch.stdin.take().unwrap().write_all(&pol).unwrap();
+            String::from_utf8_lossy(&ch.wait_with_output().unwrap().stderr).into_owned()
+        };
+        let (e1, e2) = (run("/bin/true", Some("gone")), run("no-bin-xyz", None));
+        assert!(e1.contains("failed to chdir") && !e1.contains("failed to execute"));
+        assert!(e2.contains("failed to execute `no-bin-xyz`") && !e2.contains("chdir"));
+    }
 }
 
 #[test]
@@ -798,6 +839,8 @@ fn read_only_workspace_filters_overlapping_write_grants_and_landlock_parent_sugg
         launch.read_only(),
         workspace.to_str().expect("utf-8 workspace")
     ));
+    assert!(launch.remove_env().iter().any(|n| n == "BASH_ENV"));
+    assert!(launch.remove_env().iter().any(|n| n == "ENV"));
     for forbidden in [&workspace, &git_dir, &root, &private_rw_file] {
         assert!(
             !contains_path(launch.read_write(), forbidden.to_str().expect("utf-8")),

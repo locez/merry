@@ -387,7 +387,7 @@ pub(super) fn attach_live_role_models(
         )
 }
 
-pub(super) fn build_process_backend(
+pub(super) async fn build_process_backend(
     process: &TuiProcessConfig,
     workspace_root: &Path,
     workspace_writable: bool,
@@ -408,8 +408,12 @@ pub(super) fn build_process_backend(
             {
                 return Err(usage_error(error));
             }
+            let base_options = match merry::process::probe_login_shell_path().await {
+                Some(p) => options.as_ref().clone().with_login_shell_path(p),
+                None => options.as_ref().clone(),
+            };
             let effective_options = apply_local_process_options(
-                options.as_ref().clone(),
+                base_options.clone(),
                 workspace_writable,
                 &preferences.permissions,
                 workspace_permissions,
@@ -425,7 +429,7 @@ pub(super) fn build_process_backend(
             let backend = Arc::clone(&live_process_backend) as Arc<dyn ProcessBackend>;
             let controller = LocalProcessController::Direct {
                 live_process_backend,
-                base_options: options.clone(),
+                base_options: Box::new(base_options),
                 active_sandbox: ActiveSandboxSnapshot::from_effective(
                     effective_sandbox,
                     &preferences.permissions,

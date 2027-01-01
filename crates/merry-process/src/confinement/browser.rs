@@ -295,6 +295,7 @@ impl BrowserSandboxProfile {
             approved_private_read_write: strings_from_paths(&approved_private_read_write)?,
             required_paths: Vec::new(),
             allow_browser_mach_rendezvous: true,
+            gpg_staging: None,
         })
     }
 

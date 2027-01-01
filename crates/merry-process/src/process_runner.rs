@@ -29,6 +29,7 @@ pub(crate) use background::{BackgroundSupervisor, prune_exited_vec};
 pub(crate) use capture::SessionLogDir;
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 pub(crate) use environment::process_current_dir;
+pub(crate) use environment::validate_os_string;
 
 #[cfg(test)]
 pub(crate) mod tests;

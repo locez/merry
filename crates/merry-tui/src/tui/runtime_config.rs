@@ -139,7 +139,8 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         workspace_writable,
         preferences,
         &workspace_permissions,
-    )?;
+    )
+    .await?;
     let mcp_tools = McpToolset::discover(config.mcp_servers())
         .await
         .map_err(unexpected)?;

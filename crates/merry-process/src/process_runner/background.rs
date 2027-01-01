@@ -82,6 +82,7 @@ struct RetainedShared {
     stdout: Arc<StreamCapture>,
     stderr: Arc<StreamCapture>,
     state_notify: Arc<Notify>,
+    staged_gpg_home: Mutex<Option<crate::gpg::StagedGpgHome>>,
 }
 
 #[derive(Clone)]
@@ -216,6 +217,7 @@ impl Drop for SupervisorInner {
                 }
                 process.shared.state_notify.notify_waiters();
             }
+            let _ = lock_unpoisoned(&process.shared.staged_gpg_home).take();
         }
     }
 }
@@ -225,6 +227,7 @@ pub(super) struct SpawnedProcess<Stdout, Stderr> {
     pub(super) child: Child,
     #[cfg(windows)]
     pub(super) windows_job: Option<super::windows_job::WindowsProcessJob>,
+    pub(super) staged_gpg_home: Option<crate::gpg::StagedGpgHome>,
     pub(super) stdout: Stdout,
     pub(super) stderr: Stderr,
     pub(super) program_for_error: String,
@@ -247,6 +250,7 @@ where
         mut child,
         #[cfg(windows)]
         windows_job,
+        staged_gpg_home,
         stdout,
         stderr,
         program_for_error,
@@ -395,6 +399,7 @@ where
                 stdout: stdout_capture,
                 stderr: stderr_capture,
                 state_notify,
+                staged_gpg_home: Mutex::new(staged_gpg_home),
             });
             let (stop_tx, stop_rx) = oneshot::channel();
             let waiter = AbortOnDropHandle::new(tokio::spawn(run_background_waiter(
@@ -437,6 +442,7 @@ struct WaiterEofGuard {
 impl Drop for WaiterEofGuard {
     fn drop(&mut self) {
         if self.armed {
+            let _ = lock_unpoisoned(&self.shared.staged_gpg_home).take();
             self.shared.stdout.mark_eof();
             self.shared.stderr.mark_eof();
             self.shared.state_notify.notify_waiters();
@@ -495,6 +501,7 @@ async fn run_background_waiter(
             Life::Killed
         }
     };
+    let _ = lock_unpoisoned(&shared.staged_gpg_home).take();
     shared.stdout.mark_eof();
     shared.stderr.mark_eof();
     {

@@ -72,7 +72,7 @@ pub(crate) fn shell_command_argv(command: &str) -> Vec<String> {
 
     #[cfg(not(windows))]
     {
-        vec!["bash".to_owned(), "-lc".to_owned(), command.to_owned()]
+        vec!["bash".to_owned(), "-c".to_owned(), command.to_owned()]
     }
 }
 

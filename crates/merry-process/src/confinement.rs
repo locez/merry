@@ -23,6 +23,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use crate::gpg::{GpgStagingSpec, StagedGpgHome};
 use crate::process_runner::{WorkspaceProcessEnvironment, process_current_dir};
 use merry_core::host_paths::{paths_overlap, resolve_path_with_existing_ancestor};
 
@@ -88,6 +89,8 @@ pub(crate) struct SandboxLaunch {
     required_paths: Vec<String>,
     #[serde(default)]
     allow_browser_mach_rendezvous: bool,
+    #[serde(skip)]
+    pub(crate) gpg_staging: Option<GpgStagingSpec>,
 }
 
 impl SandboxLaunch {
@@ -95,9 +98,20 @@ impl SandboxLaunch {
         self.network
     }
 
-    #[cfg(test)]
     pub(crate) fn cwd(&self) -> &str {
         &self.cwd
+    }
+
+    pub(crate) fn apply_staged_gpg(&mut self, s: &StagedGpgHome) -> Result<(), ProcessRunnerError> {
+        let home = path_to_string(s.dir.path(), "GNUPGHOME")?;
+        self.env.retain(|(k, _)| k != "GNUPGHOME");
+        self.remove_env.retain(|k| k != "GNUPGHOME");
+        self.env.push(("GNUPGHOME".into(), home));
+        if let Some(d) = &s.runtime_dir {
+            self.read_only
+                .push(path_to_string(&d.join("S.gpg-agent"), "GPG")?);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -221,6 +235,7 @@ pub(crate) fn prepare_launch(
     )?;
 
     let mut remove_env = vec![HELPER_ENV.to_owned(), POLICY_ENV.to_owned()];
+    remove_env.extend(["BASH_ENV".to_owned(), "ENV".to_owned()]);
     for name in environment.env_isolation().resolve_removed_names() {
         if let Some(name) = name.to_str()
             && !name.contains('\0')
@@ -259,7 +274,7 @@ pub(crate) fn prepare_launch(
         }
         env.push((name, value));
     }
-    append_host_integration_env(environment, &mut env, &mut remove_env)?;
+    append_host_integration_env(environment, &mut env, &mut remove_env);
 
     let deny = denied_paths(path_rules);
     let read_only_overrides = product_read_only_paths(path_rules);
@@ -281,6 +296,7 @@ pub(crate) fn prepare_launch(
         approved_private_read_write: strings_from_paths(&approved_private_read_write)?,
         required_paths: strings_from_paths(&required_paths)?,
         allow_browser_mach_rendezvous: false,
+        gpg_staging: gpg_spec(environment, path_rules),
     })
 }
 
@@ -328,8 +344,10 @@ fn apply_and_exec() -> Result<(), String> {
     let launch: SandboxLaunch = serde_json::from_slice(&bytes)
         .map_err(|source| format!("sandbox policy is invalid: {source}"))?;
     apply_confinement(&launch)?;
+    env::set_current_dir(&launch.cwd)
+        .map_err(|source| format!("failed to chdir to `{}`: {source}", launch.cwd))?;
     let mut command = Command::new(&launch.program);
-    command.args(&launch.args).current_dir(&launch.cwd);
+    command.args(&launch.args);
     for (name, value) in &launch.env {
         command.env(name, value);
     }
@@ -803,22 +821,39 @@ fn append_host_integration_env(
     environment: &WorkspaceProcessEnvironment,
     env: &mut Vec<(String, String)>,
     remove_env: &mut Vec<String>,
-) -> Result<(), ProcessRunnerError> {
+) {
     if !environment.integration_enabled(HostIntegration::SshAgent) {
         remove_env.push("SSH_AUTH_SOCK".to_owned());
     }
     if !environment.integration_enabled(HostIntegration::SessionBus) {
         remove_env.push("DBUS_SESSION_BUS_ADDRESS".to_owned());
     }
-    if !environment.integration_enabled(HostIntegration::GpgAgent) {
-        remove_env.push("GNUPGHOME".to_owned());
-    }
+    env.retain(|(k, _)| k != "GNUPGHOME");
+    remove_env.push("GNUPGHOME".to_owned());
     for (name, value) in environment.integration_environment() {
         env.retain(|(existing, _)| existing != &name);
         remove_env.retain(|existing| existing != &name);
         env.push((name, value));
     }
-    Ok(())
+}
+
+fn gpg_spec(e: &WorkspaceProcessEnvironment, r: &[PathAccessRule]) -> Option<GpgStagingSpec> {
+    let f = resolve_path_with_existing_ancestor;
+    let s = e.gpg_client()?;
+    let sock = Some(f(s.agent())).filter(|p| !blocked_by_policy(p, r))?;
+    let live = e.sandbox_socket_paths();
+    live.iter().any(|p| f(p) == sock).then_some(())?;
+    let ok = |p: &PathBuf| !blocked_by_policy(p, r) && p.exists();
+    let kr = |p: PathBuf| Some((p.file_name()?.to_str()?.into(), f(&p)));
+    Some(GpgStagingSpec {
+        tmp_root: f(e.temporary_directory()),
+        agent_socket: sock,
+        keyrings: s.public_keyrings().filter(ok).filter_map(kr).collect(),
+        #[cfg(target_os = "linux")]
+        runtime_gnupg_dir: crate::gpg::linux_runtime_gnupg_dir(|p| blocked_by_policy(p, r)),
+        #[cfg(not(target_os = "linux"))]
+        runtime_gnupg_dir: None,
+    })
 }
 
 fn push_directory(paths: &mut Vec<PathBuf>, path: &Path) {
