@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 /// startup failure stays visible. A process that is still alive is retained.
 const BACKGROUND_SETTLE: Duration = Duration::from_secs(1);
 
-/// How long to collect output after a background command exits.
+/// How long to collect output after a command exits.
 ///
 /// A shell that backgrounds another process can leave a pipe open. Waiting
 /// indefinitely for EOF would block completion or hang background exit state.
@@ -301,6 +301,9 @@ where
         Arc::clone(&state_notify),
     )));
 
+    // Capture PGID before `child.wait()` reaps the process (Unix `child.id()`
+    // becomes `None` once reaped, while surviving grandchildren keep the PGID).
+    let child_pgid = child.id();
     let settled = tokio::select! {
         biased;
         () = context.cancellation_token().cancelled() => Settle::Cancelled,
@@ -327,12 +330,15 @@ where
                     "failed to wait for process executable `{program_for_error}`: {source}"
                 ))
             })?;
-            if explicit_background {
-                collect_exit_output(stdout_task, stderr_task).await?;
-            } else {
-                join_exit_output(stdout_task, stderr_task).await?;
+            let collect_result =
+                collect_exit_output(stdout_task, stderr_task, context.cancellation_token()).await;
+            #[cfg(windows)]
+            if let Some(job) = windows_job.as_ref() {
+                job.terminate();
             }
+            kill_tree(child_pgid);
             detach_live_sink(&live_sink);
+            collect_result?;
             finish_exited(&intent, status, &stdout_capture, &stderr_capture)
         }
         Settle::StillRunning => {
@@ -545,26 +551,6 @@ fn detach_live_sink(slot: &Option<Arc<Mutex<Option<ProcessOutputSink>>>>) {
     }
 }
 
-async fn join_exit_output(
-    stdout_task: AbortOnDropHandle<Result<(), ProcessRunnerError>>,
-    stderr_task: AbortOnDropHandle<Result<(), ProcessRunnerError>>,
-) -> Result<(), ProcessRunnerError> {
-    let stdout_result = stdout_task.await.map_err(|source| {
-        ProcessRunnerError::infrastructure(format!("process stdout reader task failed: {source}"))
-    });
-    match stdout_result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) | Err(error) => {
-            stderr_task.abort_and_wait().await;
-            return Err(error);
-        }
-    }
-    stderr_task.await.map_err(|source| {
-        ProcessRunnerError::infrastructure(format!("process stderr reader task failed: {source}"))
-    })??;
-    Ok(())
-}
-
 enum Settle {
     Cancelled,
     Exited(std::io::Result<std::process::ExitStatus>),
@@ -574,6 +560,7 @@ enum Settle {
 async fn collect_exit_output(
     mut stdout_task: AbortOnDropHandle<Result<(), ProcessRunnerError>>,
     mut stderr_task: AbortOnDropHandle<Result<(), ProcessRunnerError>>,
+    cancel: &CancellationToken,
 ) -> Result<(), ProcessRunnerError> {
     let readers = async {
         (&mut stdout_task).await.map_err(|source| {
@@ -590,6 +577,7 @@ async fn collect_exit_output(
     };
     let result = tokio::select! {
         biased;
+        () = cancel.cancelled() => Err(ProcessRunnerError::Cancelled),
         result = readers => result,
         () = tokio::time::sleep(BACKGROUND_EXIT_OUTPUT_WAIT) => Ok(()),
     };

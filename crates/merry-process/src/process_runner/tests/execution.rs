@@ -1,6 +1,11 @@
 use crate::process_runner::TokioProcessRunner;
 #[cfg(unix)]
-use merry_runtime::{BackgroundReadQuery, BackgroundReadRange, BackgroundReadStream};
+use merry_core::ToolCallId;
+#[cfg(unix)]
+use merry_runtime::{
+    BackgroundReadQuery, BackgroundReadRange, BackgroundReadStream, ProcessOutputSink,
+    ProcessRunnerError,
+};
 use merry_runtime::{
     ProcessActionIntent, ProcessEnvPolicy, ProcessExitStatus, ProcessRunner, ProcessRunnerContext,
 };
@@ -165,8 +170,30 @@ pub(super) async fn wait_until_dead(pid: u32) {
         if tokio::time::Instant::now() >= deadline {
             panic!("process {pid} was still alive");
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+}
+
+#[cfg(unix)]
+fn foreground_sh_intent(script: impl Into<String>) -> ProcessActionIntent {
+    ProcessActionIntent::new(
+        vec!["/bin/sh".to_owned(), "-c".to_owned(), script.into()],
+        None,
+        ProcessEnvPolicy::empty(),
+        None,
+        64 * 1024,
+        4096,
+    )
+    .expect("process intent should be valid")
+}
+
+#[cfg(unix)]
+fn read_pids(path: &std::path::Path) -> Vec<u32> {
+    std::fs::read_to_string(path)
+        .expect("pid file")
+        .split_whitespace()
+        .map(|s| s.parse::<u32>().expect("pid"))
+        .collect()
 }
 
 #[cfg(unix)]
@@ -347,4 +374,116 @@ async fn stop_background_process_kills_the_retained_group() {
             .await
             .is_err()
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn foreground_backgrounded_grandchild_returns_promptly_and_is_reaped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pidfile = dir.path().join("child.pid");
+    let script = format!("sleep 60 & echo $! > '{}'; echo done", pidfile.display());
+    let intent = foreground_sh_intent(script)
+        .with_timeout_secs(Some(5))
+        .expect("valid timeout_secs");
+
+    let started = std::time::Instant::now();
+    let output = TokioProcessRunner::new()
+        .run(intent, ProcessRunnerContext::new(CancellationToken::new()))
+        .await
+        .expect("foreground command with backgrounded grandchild should finish promptly");
+
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(output.status(), ProcessExitStatus::Exited(0));
+    assert_eq!(output.stdout_text(), "done\n");
+    assert!(output.background_process_id().is_none());
+    wait_until_dead(read_pids(&pidfile)[0]).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn foreground_redirected_backgrounded_grandchild_is_reaped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pidfile = dir.path().join("child.pid");
+    let script = format!(
+        "sleep 60 >/dev/null 2>&1 & echo $! > '{}'",
+        pidfile.display()
+    );
+
+    let output = TokioProcessRunner::new()
+        .run(
+            foreground_sh_intent(script),
+            ProcessRunnerContext::new(CancellationToken::new()),
+        )
+        .await
+        .expect("foreground command with redirected grandchild should finish");
+
+    assert_eq!(output.status(), ProcessExitStatus::Exited(0));
+    wait_until_dead(read_pids(&pidfile)[0]).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn foreground_buffered_stdout_flushes_completely_before_return() {
+    let script = "s='0123456789abcdef'; s=\"$s$s$s$s\"; s=\"$s$s$s$s\"; s=\"$s$s$s$s\"; \
+        i=0; while [ $i -lt 48 ]; do printf '%02d:%s\\n' \"$i\" \"$s\"; i=$((i + 1)); done";
+    let chunk = "0123456789abcdef".repeat(64);
+    let expected: String = (0..48).map(|i| format!("{i:02}:{chunk}\n")).collect();
+
+    let output = TokioProcessRunner::new()
+        .run(
+            foreground_sh_intent(script),
+            ProcessRunnerContext::new(CancellationToken::new()),
+        )
+        .await
+        .expect("buffered foreground command should succeed");
+
+    assert_eq!(output.status(), ProcessExitStatus::Exited(0));
+    assert_eq!(output.stdout_text(), expected);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancellation_during_post_exit_drain_kills_group_and_returns_cancelled() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pidfile = dir.path().join("pids");
+    let script = format!(
+        "sleep 60 & printf '%d %d\\n' \"$$\" \"$!\" > '{}'; echo ready",
+        pidfile.display()
+    );
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let sink = ProcessOutputSink::new(ToolCallId::new("call-cancel-drain").expect("call id"), tx);
+    let runner = TokioProcessRunner::new();
+    let task = tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            runner
+                .run(
+                    foreground_sh_intent(script),
+                    ProcessRunnerContext::new(cancel).with_output_sink(sink),
+                )
+                .await
+        }
+    });
+
+    let chunk = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for live output")
+        .expect("live output channel closed");
+    assert!(chunk.delta.contains("ready"));
+    let [shell_pid, child_pid] = read_pids(&pidfile)[..] else {
+        panic!("expected shell and grandchild pids");
+    };
+    // Waiting for `shell_pid` to vanish proves `child.wait()` already reaped
+    // the shell, so cancellation lands strictly inside post-exit drain.
+    wait_until_dead(shell_pid).await;
+    assert!(process_alive(child_pid));
+
+    cancel.cancel();
+    let err = task
+        .await
+        .expect("runner task should not panic")
+        .expect_err("post-exit cancellation should return Cancelled");
+    assert!(matches!(err, ProcessRunnerError::Cancelled), "got {err:?}");
+    wait_until_dead(child_pid).await;
 }
