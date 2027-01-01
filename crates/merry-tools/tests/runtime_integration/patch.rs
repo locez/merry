@@ -198,7 +198,7 @@ async fn opt_in_patch_success_continuation_does_not_leak_internal_evidence() {
     );
     assert_eq!(
         continuation.result().content().as_text(),
-        Some("Applied patch:\nupdated note.txt")
+        Some("Applied patch:\nupdated note.txt (3 -> 3 lines)\n   2 - old\n   2 + new")
     );
     let result = resolved_tool_result(&execution_events);
     let full = runtime
@@ -328,7 +328,7 @@ async fn opt_in_apply_patch_tool_deletes_file_and_reports_the_operation() {
     );
     assert_eq!(
         continuation.result().content().as_text(),
-        Some("Applied patch:\ndeleted dir/gone.txt")
+        Some("Applied patch:\ndeleted dir/gone.txt (2 -> 0 lines)")
     );
     let result = resolved_tool_result(&execution_events);
     let full = runtime

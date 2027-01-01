@@ -5,7 +5,12 @@
 //! between the writer and a reader in another crate. The model receives a
 //! separate operation summary.
 
+use std::fmt::Write as _;
+
 use serde::{Deserialize, Serialize};
+
+/// Shared character budget for the bounded diff snippet in `apply_patch` `model_text`.
+pub(crate) const MAX_PATCH_MODEL_DIFF_CHARS: usize = 3_000;
 
 /// Successful `apply_patch` result with one entry per changed file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,24 +22,84 @@ pub struct WorkspacePatchSuccess {
 
 impl WorkspacePatchSuccess {
     pub(crate) fn model_text(&self, model_paths: &[String]) -> String {
+        let notice = |n: usize| format!("... (+{n} more diff lines omitted)");
         let mut text = "Applied patch:".to_owned();
+        let (mut total_diff, mut reserved) = (0usize, text.chars().count());
+        let mut entries = Vec::with_capacity(self.changes.len());
         for (change, display) in self.changes.iter().zip(model_paths) {
-            let operation = match change.op {
-                WorkspacePatchOperationKind::Add => "added",
-                WorkspacePatchOperationKind::Update => "updated",
-                WorkspacePatchOperationKind::Delete => "deleted",
-                WorkspacePatchOperationKind::Unknown => "changed",
+            let (op, lines) = match change.op {
+                WorkspacePatchOperationKind::Add => ("added", change.lines.as_slice()),
+                WorkspacePatchOperationKind::Update => ("updated", change.lines.as_slice()),
+                WorkspacePatchOperationKind::Delete => ("deleted", [].as_slice()),
+                WorkspacePatchOperationKind::Unknown => ("changed", [].as_slice()),
             };
-            text.push_str(&format!("\n{operation} {display}"));
-            if change.ignored_context_hunks > 0 {
-                text.push_str(&format!(
-                    " (ignored {} context-only hunks)",
-                    change.ignored_context_hunks
-                ));
+            let (b, a, ign) = (
+                change.lines_before,
+                change.lines_after,
+                change.ignored_context_hunks,
+            );
+            let header = if ign > 0 {
+                format!("{op} {display} ({b} -> {a} lines) (ignored {ign} context-only hunks)")
+            } else {
+                format!("{op} {display} ({b} -> {a} lines)")
+            };
+            reserved += 1 + header.chars().count();
+            total_diff += lines
+                .iter()
+                .filter(|l| l.kind != WorkspacePatchSuccessLineKind::Unknown)
+                .count();
+            entries.push((header, lines));
+        }
+        let mut budget = MAX_PATCH_MODEL_DIFF_CHARS.saturating_sub(reserved);
+        let (mut rendered, mut omitted) = (0usize, 0usize);
+        for (header, lines) in entries {
+            let _ = write!(text, "\n{header}");
+            if omitted > 0 {
+                continue;
             }
+            let (mut last_old, mut last_new) = (None, None);
+            for line in lines {
+                let Some(formatted) = format_diff_line(line) else {
+                    continue;
+                };
+                let sep =
+                    line_jumped(last_old, line.old_line) || line_jumped(last_new, line.new_line);
+                let left = total_diff - rendered - 1;
+                let tail = usize::from(left > 0) * (1 + notice(left).chars().count());
+                let cost = usize::from(sep) * 4 + 1 + formatted.chars().count();
+                if cost.saturating_add(tail) > budget {
+                    omitted = total_diff - rendered;
+                    break;
+                }
+                if sep {
+                    text.push_str("\n---");
+                    (last_old, last_new) = (None, None);
+                }
+                (last_old, last_new) = (line.old_line.or(last_old), line.new_line.or(last_new));
+                let _ = write!(text, "\n{formatted}");
+                budget -= cost;
+                rendered += 1;
+            }
+        }
+        if omitted > 0 {
+            let _ = write!(text, "\n{}", notice(omitted));
         }
         text
     }
+}
+
+fn line_jumped(prev: Option<usize>, curr: Option<usize>) -> bool {
+    matches!((prev, curr), (Some(p), Some(c)) if p.checked_add(1) != Some(c))
+}
+
+fn format_diff_line(line: &WorkspacePatchSuccessLine) -> Option<String> {
+    let (marker, num) = match line.kind {
+        WorkspacePatchSuccessLineKind::Context => (" ", line.new_line.or(line.old_line)),
+        WorkspacePatchSuccessLineKind::Remove => (" -", line.old_line.or(line.new_line)),
+        WorkspacePatchSuccessLineKind::Add => (" +", line.new_line.or(line.old_line)),
+        WorkspacePatchSuccessLineKind::Unknown => return None,
+    };
+    Some(format!("{:>4}{marker} {}", num.unwrap_or(0), line.text))
 }
 
 /// One file change inside a successful `apply_patch` result.

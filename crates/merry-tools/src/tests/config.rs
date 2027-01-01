@@ -365,7 +365,10 @@ fn working_dir_model_display_strips_prefix_while_preserving_root_relative_contra
     assert_eq!(json_content(&read)["path"], lib);
     assert!(model(&read).starts_with("src/lib.rs:1-1\n"));
     let patch = patch_outcome(&tools, "src/lib.rs", "N: u32 = 1", "N: u32 = 2");
-    assert_eq!(model(&patch), "Applied patch:\nupdated src/lib.rs");
+    assert_eq!(
+        model(&patch),
+        "Applied patch:\nupdated src/lib.rs (1 -> 1 lines)\n   1 - N: u32 = 1\n   1 + N: u32 = 2"
+    );
     assert_eq!(json_content(&patch)["changes"][0]["path"], lib);
     let ev = patch.execution_evidence();
     assert!(
