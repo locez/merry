@@ -388,3 +388,133 @@ async fn model_catalog_paginates_filters_and_uses_header_auth() {
     assert_eq!(card.max_input_tokens.map(NonZeroU64::get), Some(1_048_576));
     assert!(card.reasoning.as_ref().is_some_and(|r| r.supported));
 }
+
+#[tokio::test]
+async fn gemini_labels_multi_image_user_messages_and_tool_results_without_text_inside_fn_resp_parts()
+ {
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let sh = Arc::clone(&seen);
+    let ok_sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+    let app = Router::new().route(
+        "/v1beta/models/{action}",
+        post(move |b: Bytes| {
+            let sh = Arc::clone(&sh);
+            async move {
+                sh.lock().unwrap().push(serde_json::from_slice(&b).unwrap());
+                ([("content-type", "text/event-stream")], ok_sse)
+            }
+        }),
+    );
+    let p = prov(&spawn(app).await);
+    let img_a = ModelMedia::png("a.png", PNG, 1, 1).unwrap();
+    let img_b = ModelMedia::png("b.png", PNG, 1, 1).unwrap();
+
+    // 1. Raw `from_parts` user message + assistant media replay: user parts get `<image name=...>`,
+    //    `model` role replay does NOT get a prepended label.
+    let raw_user = ModelContent::from_parts(vec![
+        ModelContentPart::Media {
+            media: img_a.clone(),
+        },
+        ModelContentPart::Media {
+            media: img_b.clone(),
+        },
+        ModelContentPart::Text {
+            text: "compare".into(),
+        },
+    ])
+    .unwrap();
+    let asst_media = ModelContent::from_parts(vec![ModelContentPart::Media {
+        media: img_a.clone(),
+    }])
+    .unwrap();
+    let r_raw = ModelRequest::new(
+        mn("gemini-2.5-pro"),
+        vec![msg(Role::User, raw_user), msg(Role::Assistant, asst_media)],
+        vec![],
+        Default::default(),
+    )
+    .unwrap();
+    let _ = all_ev(&p, r_raw).await;
+
+    // 2. `user_with_media` already carries `<image name=...>`: must not duplicate labels.
+    let framed =
+        ModelContent::user_with_media("check", vec![img_a.clone(), img_b.clone()]).unwrap();
+    let _ = all_ev(&p, u_req("gemini-2.5-pro", framed)).await;
+
+    // 3. Tool result with 2 images + tool result without media.
+    let c1 = ModelToolCall::new(
+        ModelToolCallId::new("fc_multi").unwrap(),
+        ToolName::new("shot").unwrap(),
+        ToolArguments::new(Map::new()),
+    );
+    let c2 = ModelToolCall::new(
+        ModelToolCallId::new("fc_text").unwrap(),
+        ToolName::new("stat").unwrap(),
+        ToolArguments::new(Map::new()),
+    );
+    let tr1 = ModelToolResult::succeeded(
+        c1.id().clone(),
+        ModelToolResultContent::text("captured").unwrap(),
+    )
+    .with_media(vec![img_a, img_b]);
+    let tr2 =
+        ModelToolResult::succeeded(c2.id().clone(), ModelToolResultContent::text("ok").unwrap());
+    let r_tool = ModelRequest::new_with_input_and_stable_prefix(
+        mn("gemini-2.5-pro"),
+        vec![
+            Item::Message(msg(Role::User, txt("run"))),
+            Item::ToolCall(c1),
+            Item::ToolCall(c2),
+            Item::ToolResult(tr1),
+            Item::ToolResult(tr2),
+        ],
+        vec![],
+        Default::default(),
+        0,
+    )
+    .unwrap();
+    let _ = all_ev(&p, r_tool).await;
+
+    let cap = seen.lock().unwrap().clone();
+    let raw_parts = cap[0]["contents"][0]["parts"].as_array().unwrap();
+    assert_eq!(raw_parts.len(), 5);
+    assert_eq!(raw_parts[0]["text"], "<image name=a.png>");
+    assert_eq!(raw_parts[1]["inlineData"]["mimeType"], "image/png");
+    assert_eq!(raw_parts[2]["text"], "<image name=b.png>");
+    assert_eq!(raw_parts[3]["inlineData"]["mimeType"], "image/png");
+    assert_eq!(raw_parts[4]["text"], "compare");
+    let asst_parts = cap[0]["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(asst_parts.len(), 1);
+    assert_eq!(asst_parts[0]["inlineData"]["mimeType"], "image/png");
+
+    let framed_parts = cap[1]["contents"][0]["parts"].as_array().unwrap();
+    assert_eq!(
+        framed_parts
+            .iter()
+            .filter(|pt| pt["text"] == "<image name=a.png>")
+            .count(),
+        1
+    );
+    assert_eq!(
+        framed_parts
+            .iter()
+            .filter(|pt| pt["text"] == "<image name=b.png>")
+            .count(),
+        1
+    );
+
+    let tool_user_parts = cap[2]["contents"][2]["parts"].as_array().unwrap();
+    assert_eq!(tool_user_parts.len(), 3);
+    let fr_parts = tool_user_parts[0]["functionResponse"]["parts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(fr_parts.len(), 2);
+    assert!(fr_parts.iter().all(|pt| pt.get("text").is_none()));
+    assert_eq!(fr_parts[0]["inlineData"]["mimeType"], "image/png");
+    assert_eq!(fr_parts[1]["inlineData"]["mimeType"], "image/png");
+    assert_eq!(
+        tool_user_parts[1]["text"],
+        "Attached media for fc_multi: <image name=a.png>, <image name=b.png>"
+    );
+    assert_eq!(tool_user_parts[2]["functionResponse"]["id"], "fc_text");
+}

@@ -264,9 +264,21 @@ fn is_native(m: &StoredMediaRef, caps: &MediaCapabilities) -> bool {
         || (caps.input_modalities.is_empty() && m.summary.kind == MediaKind::Image)
 }
 
-fn media_note(m: &StoredMediaRef, reason: &str) -> String {
+enum MediaDemoteReason<'a> {
+    UnsupportedByModel,
+    OmittedForBudget(&'a str),
+}
+
+fn media_note(m: &StoredMediaRef, reason: MediaDemoteReason<'_>) -> String {
     let desc = crate::session::format_media_descriptor(&m.summary);
-    format!("[media {desc}: {reason}; inspect via artifact_id or read_file]")
+    match reason {
+        MediaDemoteReason::UnsupportedByModel => format!(
+            "[media {desc}: not directly supported by model; do not re-read as binary media — use artifact_id only with a compatible tool or ask the user for a description]"
+        ),
+        MediaDemoteReason::OmittedForBudget(why) => format!(
+            "[media {desc}: omitted from active request ({why}); stored as artifact_id for later inspection]"
+        ),
+    }
 }
 
 /// Default [`MediaProcessor`] delivering natively supported media and auto-demoting unsupported media.
@@ -284,7 +296,7 @@ impl MediaProcessor for DefaultMediaProcessor {
         Box::pin(async move {
             let native = is_native(m, caps);
             let demote = || AdaptedMedia::DemoteToArtifact {
-                note: media_note(m, "not directly supported by model"),
+                note: media_note(m, MediaDemoteReason::UnsupportedByModel),
             };
             let src = match &m.remote_url {
                 Some(url) if native && caps.supports_remote_urls => {
@@ -819,7 +831,7 @@ impl ResolveCtx<'_> {
             let res = if demote_slot {
                 Ok((
                     Vec::new(),
-                    vec![media_note(item, "not directly supported by model")],
+                    vec![media_note(item, MediaDemoteReason::UnsupportedByModel)],
                 ))
             } else {
                 self.resolve_one(item, is_historical).await
@@ -829,8 +841,8 @@ impl ResolveCtx<'_> {
                 Err(Reject::Demote(why)) if is_historical => {
                     (self.inline_b64, self.media_items) = (saved.0, saved.1);
                     self.used_files.truncate(saved.2);
-                    let why = format!("omitted from active request ({why})");
-                    groups.push((Vec::new(), vec![media_note(item, &why)]));
+                    let note = media_note(item, MediaDemoteReason::OmittedForBudget(&why));
+                    groups.push((Vec::new(), vec![note]));
                 }
                 Err(Reject::Demote(msg)) => return Err(merr(msg)),
                 Err(Reject::Err(err)) => return Err(err),
@@ -880,7 +892,7 @@ pub(crate) fn demote_transcript_media(transcript: &[TranscriptItemSnapshot]) -> 
         if !slice.is_empty() {
             let notes = slice
                 .iter()
-                .map(|m| media_note(m, "omitted from active request (media budget)"))
+                .map(|m| media_note(m, MediaDemoteReason::OmittedForBudget("media budget")))
                 .collect();
             resolved.transcript.insert(
                 idx,

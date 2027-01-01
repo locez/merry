@@ -1,6 +1,8 @@
 use crate::{GeminiProviderConfig, GeminiProviderError as Err, e_api, e_proto, e_req, gemini_url};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use merry_core::{MimeType, ToolCallResultStatus, ToolName, media::validate_remote_http_url};
+use merry_core::{
+    MediaKind, MimeType, ToolCallResultStatus, ToolName, media::validate_remote_http_url,
+};
 use merry_llm::{
     FinishDetail, FinishReason, ModelContentPart, ModelEvent, ModelInputItem as Item, ModelMedia,
     ModelMediaSource as Src, ModelMessageRole as Role, ModelOutput, ModelOutputProgress,
@@ -139,8 +141,18 @@ fn render_contents<'a>(
                 } else {
                     "user"
                 };
-                let mut ps = Vec::with_capacity(m.content().parts().len());
-                for p in m.content().parts() {
+                let src = m.content().parts();
+                let mut ps = Vec::with_capacity(src.len());
+                for (i, p) in src.iter().enumerate() {
+                    if let ModelContentPart::Media { media } = p
+                        && role == "user"
+                    {
+                        let tag = media_label_tag(media);
+                        let prev = i.checked_sub(1).and_then(|j| src.get(j));
+                        if !matches!(prev, Some(ModelContentPart::Text { text }) if text == &tag) {
+                            ps.push(Part::Raw(json!({ "text": tag })));
+                        }
+                    }
                     ps.push(match p {
                         ModelContentPart::Text { text } => Part::Raw(json!({ "text": text })),
                         ModelContentPart::Media { media } => render_media(base, media, has_files)?,
@@ -171,8 +183,9 @@ fn render_contents<'a>(
                     },
                     (_, c) => json!({ "output": c.as_str() }),
                 };
-                let mut parts = Vec::with_capacity(r.media().len());
+                let (mut parts, mut labels) = (Vec::with_capacity(r.media().len()), Vec::new());
                 for m in r.media() {
+                    labels.push(media_label_tag(m));
                     parts.push(render_media(base, m, has_files)?);
                 }
                 let resp = FnResp {
@@ -181,7 +194,12 @@ fn render_contents<'a>(
                     response,
                     parts,
                 };
-                ("user", vec![Part::Resp { resp }])
+                let mut cp = vec![Part::Resp { resp }];
+                if !labels.is_empty() {
+                    let text = format!("Attached media for {id}: {}", labels.join(", "));
+                    cp.push(Part::Raw(json!({ "text": text })));
+                }
+                ("user", cp)
             }
         };
         if parts.is_empty() {
@@ -203,6 +221,15 @@ fn render_contents<'a>(
         }
     }
     Ok(out)
+}
+
+fn media_label_tag(m: &ModelMedia) -> String {
+    let t = if m.kind == MediaKind::Image {
+        "image"
+    } else {
+        "media"
+    };
+    format!("<{t} name={}>", m.label)
 }
 
 fn render_media<'a>(base: &str, m: &'a ModelMedia, has_files: &mut bool) -> Result<Part<'a>, Err> {

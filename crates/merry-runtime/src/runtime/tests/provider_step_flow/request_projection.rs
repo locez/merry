@@ -382,3 +382,92 @@ async fn duplicate_tool_call_response_aborts_turn_before_failed_event() {
         events.last().expect("failed event should exist").sequence + 1
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn text_only_model_media_demotion_note_does_not_suggest_read_file() {
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+    let step_with_png = |label: &str, text: &str| {
+        let img = crate::UserMediaInput::png(label, PNG.to_vec(), 1, 1).expect("valid png");
+        crate::StepInput::from_user_messages([
+            crate::UserMessageInput::new(text, vec![img]).expect("valid media message")
+        ])
+        .expect("valid step input")
+    };
+
+    // 1. Text-only model demotes unsupported binary media without suggesting `read_file`.
+    let text_only_caps = merry_llm::ModelCapabilities::new(true, true, false, true, None, None)
+        .expect("valid caps")
+        .with_media(merry_llm::MediaCapabilities {
+            input_modalities: merry_llm::ModelModalities {
+                text: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    let text_only_provider =
+        RecordingModelProvider::with_script_and_capabilities(Vec::new(), text_only_caps);
+    let text_only_runtime = Runtime::builder(session_id("runtime-text-only-media-demote"))
+        .model_provider(Arc::new(text_only_provider.clone()), model_name())
+        .build()
+        .expect("runtime should build");
+    text_only_runtime
+        .step(
+            step_with_png("shot.png", "describe this"),
+            crate::StepContext::default(),
+        )
+        .expect("step starts")
+        .collect::<Vec<_>>()
+        .await;
+    let req = &text_only_provider.recorded_requests()[0];
+    let user_msg = req
+        .messages()
+        .iter()
+        .rfind(|m| m.role() == merry_llm::ModelMessageRole::User)
+        .expect("user message");
+    assert!(!user_msg.content().has_media());
+    let note = user_msg.content().as_text();
+    assert!(note.contains("not directly supported by model"));
+    assert!(note.contains("do not re-read as binary media"));
+    assert!(note.contains("artifact_id"));
+    assert!(!note.contains("read_file"));
+
+    // 2. Historical media omitted for budget uses the budget-specific note without `read_file`.
+    let budget_caps = merry_llm::ModelCapabilities::new(true, true, false, true, None, None)
+        .expect("valid caps")
+        .with_media(merry_llm::MediaCapabilities {
+            input_modalities: merry_llm::ModelModalities {
+                text: true,
+                image: true,
+                ..Default::default()
+            },
+            max_media_items_per_request: Some(1),
+            ..Default::default()
+        });
+    let budget_provider =
+        RecordingModelProvider::with_script_and_capabilities(Vec::new(), budget_caps);
+    let budget_runtime = Runtime::builder(session_id("runtime-budget-media-demote"))
+        .model_provider(Arc::new(budget_provider.clone()), model_name())
+        .build()
+        .expect("runtime should build");
+    for (label, text) in [("old.png", "turn one"), ("new.png", "turn two")] {
+        budget_runtime
+            .step(step_with_png(label, text), crate::StepContext::default())
+            .expect("step starts")
+            .collect::<Vec<_>>()
+            .await;
+    }
+    let second_req = &budget_provider.recorded_requests()[1];
+    let first_user = second_req
+        .messages()
+        .iter()
+        .find(|m| {
+            m.role() == merry_llm::ModelMessageRole::User
+                && m.content().as_text().contains("turn one")
+        })
+        .expect("historical user message");
+    assert!(!first_user.content().has_media());
+    let budget_note = first_user.content().as_text();
+    assert!(budget_note.contains("omitted from active request"));
+    assert!(budget_note.contains("stored as artifact_id"));
+    assert!(!budget_note.contains("read_file"));
+}
