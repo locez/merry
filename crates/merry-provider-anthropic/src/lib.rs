@@ -6,6 +6,8 @@ mod files;
 mod models;
 mod parse;
 mod provider;
+#[cfg(test)]
+mod provider_error_tests;
 mod render;
 mod wire;
 

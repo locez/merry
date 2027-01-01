@@ -378,9 +378,13 @@ fn chat_stream_error(error: ChatStreamError, retry_after: Option<Duration>) -> O
         .error_type
         .as_deref()
         .and_then(bounded_provider_metadata);
-    let kind = openai_error_kind_from_metadata(string_code.as_deref(), error_type.as_deref())
-        .or_else(|| numeric_status.map(classify_http_status_code))
-        .unwrap_or(ProviderErrorKind::Protocol);
+    let kind = openai_error_kind_from_metadata(
+        string_code.as_deref(),
+        error_type.as_deref(),
+        error.message.as_deref(),
+    )
+    .or_else(|| numeric_status.map(classify_http_status_code))
+    .unwrap_or(ProviderErrorKind::Protocol);
 
     let label = string_code
         .or_else(|| numeric_status.map(|code| code.to_string()))

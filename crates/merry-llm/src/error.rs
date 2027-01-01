@@ -10,6 +10,8 @@ pub enum ProviderErrorKind {
     InvalidRequest,
     /// Request payload exceeded the provider's size ceiling (e.g. HTTP 413).
     PayloadTooLarge,
+    /// Request exceeded the model's context window or input token limit (non-retryable).
+    ContextLengthExceeded,
     /// A referenced remote provider file ID was missing or expired (e.g. HTTP 404).
     FileNotFound,
     /// The provider returned a tool call whose arguments cannot be decoded.

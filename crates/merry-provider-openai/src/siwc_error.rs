@@ -77,10 +77,15 @@ pub(crate) fn siwc_static_message(code: Option<&str>) -> Option<&'static str> {
 /// responses as well as SIWC admission `{"detail": "..."}` / `{"detail": {...}}`
 /// payloads.
 pub(crate) fn extract_openai_error_details(body: &[u8]) -> Option<ProviderErrorDetails> {
-    if let Some(details) = extract_json_error_details(body) {
+    if let Some(mut details) = extract_json_error_details(body) {
+        if details.param.is_none()
+            && let Ok(v) = serde_json::from_slice::<Value>(body)
+            && let Some(p) = v.pointer("/error/param").and_then(Value::as_str)
+        {
+            details.param = bounded_provider_metadata(&p.replace('[', ".").replace(']', ""));
+        }
         return Some(details);
     }
-
     let value = serde_json::from_slice::<Value>(body).ok()?;
     let top_code = value
         .get("code")
@@ -136,9 +141,13 @@ pub(crate) fn extract_openai_error_details(body: &[u8]) -> Option<ProviderErrorD
 pub(crate) fn openai_error_kind_from_metadata(
     code: Option<&str>,
     error_type: Option<&str>,
+    message: Option<&str>,
 ) -> Option<ProviderErrorKind> {
     if let Some(kind) = siwc_error_kind(code) {
         return Some(kind);
+    }
+    if is_openai_context_length_exceeded(code, None, message) {
+        return Some(ProviderErrorKind::ContextLengthExceeded);
     }
     for token in [code, error_type].into_iter().flatten() {
         match token {
@@ -183,7 +192,14 @@ pub(crate) fn refine_http_error(
             .and_then(|details| details.error_type.as_deref());
         let refined_kind = siwc_error_kind(code)
             .or_else(|| {
-                let meta = openai_error_kind_from_metadata(code, error_type);
+                let msg = details.as_ref().and_then(|d| d.message.as_deref());
+                let param = details.as_ref().and_then(|d| d.param.as_deref());
+                if (status == 400 || code == Some("context_length_exceeded"))
+                    && is_openai_context_length_exceeded(code, param, msg)
+                {
+                    return Some(ProviderErrorKind::ContextLengthExceeded);
+                }
+                let meta = openai_error_kind_from_metadata(code, error_type, msg);
                 if meta == Some(ProviderErrorKind::PayloadTooLarge) {
                     return meta;
                 }
@@ -287,6 +303,20 @@ pub(crate) fn map_auth_token_error_to_catalog(error: AuthTokenError) -> ModelCat
             &safe_auth_reason("temporary ChatGPT authentication error", &reason),
         ),
     }
+}
+
+fn is_openai_context_length_exceeded(
+    code: Option<&str>,
+    param: Option<&str>,
+    message: Option<&str>,
+) -> bool {
+    code == Some("context_length_exceeded")
+        || (code == Some("string_above_max_length")
+            && param.is_some_and(|p| p.contains("input") || p.contains("messages")))
+        || message.is_some_and(|m| {
+            let l = m.to_ascii_lowercase();
+            l.contains("maximum context length") || l.contains("exceeds the context window")
+        })
 }
 
 fn is_openai_file_not_found(status: u16, d: &ProviderErrorDetails) -> bool {

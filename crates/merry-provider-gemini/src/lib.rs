@@ -615,8 +615,16 @@ pub(crate) async fn map_status_error(
         .iter()
         .any(|s| ml.contains(s));
     let big_m = ml.contains("payload size exceeds") || ml.contains("payload too large");
+    let invalid_arg = details
+        .as_ref()
+        .and_then(|d| d.code.as_deref())
+        .is_none_or(|c| c.eq_ignore_ascii_case("INVALID_ARGUMENT"));
+    let ctx_overflow = invalid_arg
+        && (ml.contains("exceeds the maximum number of tokens")
+            || ml.contains("input token count"));
     let kind = match code {
         413 => Kind::PayloadTooLarge,
+        400 if ctx_overflow => Kind::ContextLengthExceeded,
         400 if big_m => Kind::PayloadTooLarge,
         404 if !key_err && (has_f || (has_files && !ml.contains("model"))) => Kind::FileNotFound,
         403 if !key_err && has_files && has_f => Kind::FileNotFound,

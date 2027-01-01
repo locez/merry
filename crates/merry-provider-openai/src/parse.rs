@@ -290,7 +290,7 @@ impl ResponsesStreamParser {
             ResponsesStreamEvent::Failed { response } => {
                 if let Some(error) = response.error.as_ref() {
                     let code = error.code.as_deref();
-                    let kind = responses_stream_error_kind(code);
+                    let kind = responses_stream_error_kind(code, error.message.as_deref());
                     if kind != ProviderErrorKind::Protocol {
                         let retry_after = extract_responses_frame_retry_after(raw_data);
                         return Err(responses_stream_error(
@@ -304,7 +304,7 @@ impl ResponsesStreamParser {
                 self.parse_terminal_response(response, "failed")
             }
             ResponsesStreamEvent::Error { code, message } => {
-                let kind = responses_stream_error_kind(code.as_deref());
+                let kind = responses_stream_error_kind(code.as_deref(), message.as_deref());
                 let retry_after = extract_responses_frame_retry_after(raw_data);
                 Err(responses_stream_error(
                     code.as_deref(),
@@ -406,8 +406,8 @@ impl ResponsesStreamParser {
 
 /// Maps explicit stream error codes (including SIWC and quota codes) to
 /// provider-neutral categories.
-fn responses_stream_error_kind(code: Option<&str>) -> ProviderErrorKind {
-    openai_error_kind_from_metadata(code, None).unwrap_or(ProviderErrorKind::Protocol)
+fn responses_stream_error_kind(code: Option<&str>, message: Option<&str>) -> ProviderErrorKind {
+    openai_error_kind_from_metadata(code, None, message).unwrap_or(ProviderErrorKind::Protocol)
 }
 
 fn extract_responses_frame_retry_after(raw_data: &str) -> Option<Duration> {

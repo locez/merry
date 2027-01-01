@@ -159,11 +159,13 @@ pub(in crate::runtime) async fn generate_and_install_compaction(
 }
 
 fn can_fallback_to_payload(kind: Option<ProviderErrorKind>, req: &merry_llm::ModelRequest) -> bool {
-    kind == Some(ProviderErrorKind::PayloadTooLarge)
-        || (matches!(
-            kind,
-            Some(ProviderErrorKind::InvalidRequest | ProviderErrorKind::FileNotFound)
-        ) && request_has_media(req))
+    matches!(
+        kind,
+        Some(ProviderErrorKind::PayloadTooLarge | ProviderErrorKind::ContextLengthExceeded)
+    ) || (matches!(
+        kind,
+        Some(ProviderErrorKind::InvalidRequest | ProviderErrorKind::FileNotFound)
+    ) && request_has_media(req))
 }
 
 async fn refit_plan(

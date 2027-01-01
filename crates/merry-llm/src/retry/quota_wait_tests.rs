@@ -426,3 +426,34 @@ async fn long_rate_limit_enters_quota_wait_only_when_enabled() {
         } if *delay == Duration::from_secs(120)
     )));
 }
+
+#[tokio::test(start_paused = true)]
+async fn retry_policy_does_not_transport_retry_context_length_exceeded() {
+    let inner = AttemptScriptProvider::new(vec![
+        vec![Err(ModelError::provider(
+            ProviderErrorKind::ContextLengthExceeded,
+            "prompt is too long",
+        ))],
+        vec![Ok(completed("should never retry"))],
+    ]);
+    let policy = ModelRetryPolicy::coding_agent_default().with_quota_wait_enabled(true);
+    let (items, retry_events) = run_retrying(inner.clone(), policy, CancellationToken::new()).await;
+
+    assert_eq!(
+        inner.attempts_remaining(),
+        1,
+        "must not transport-retry ContextLengthExceeded"
+    );
+    assert!(
+        !retry_events
+            .iter()
+            .any(|e| matches!(e, ModelRetryEvent::RetryScheduled { .. })),
+        "must not schedule retries for ContextLengthExceeded: {retry_events:?}"
+    );
+    assert_eq!(items.len(), 2);
+    assert!(matches!(items[0], Ok(ModelEvent::Started)));
+    assert_eq!(
+        items[1].as_ref().expect_err("must surface overflow").kind(),
+        ProviderErrorKind::ContextLengthExceeded
+    );
+}

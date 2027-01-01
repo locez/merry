@@ -330,6 +330,7 @@ fn is_retryable_provider_error(kind: ProviderErrorKind) -> bool {
     match kind {
         ProviderErrorKind::InvalidRequest
         | ProviderErrorKind::PayloadTooLarge
+        | ProviderErrorKind::ContextLengthExceeded
         | ProviderErrorKind::FileNotFound
         | ProviderErrorKind::InvalidToolCall
         | ProviderErrorKind::Cancelled

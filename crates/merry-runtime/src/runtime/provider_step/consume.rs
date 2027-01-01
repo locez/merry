@@ -345,9 +345,12 @@ pub(super) async fn consume_model_stream(
                     && streamed_media.is_empty()
                     && !saw_reasoning;
                 if no_output
-                    && (error_kind == merry_llm::ProviderErrorKind::PayloadTooLarge
-                        || (allow_file_not_found_retry
-                            && error_kind == merry_llm::ProviderErrorKind::FileNotFound))
+                    && (matches!(
+                        error_kind,
+                        merry_llm::ProviderErrorKind::PayloadTooLarge
+                            | merry_llm::ProviderErrorKind::ContextLengthExceeded
+                    ) || (allow_file_not_found_retry
+                        && error_kind == merry_llm::ProviderErrorKind::FileNotFound))
                 {
                     return Some(error);
                 }

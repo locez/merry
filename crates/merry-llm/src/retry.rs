@@ -185,6 +185,7 @@ impl ModelRetryPolicy {
             }
             ProviderErrorKind::InvalidRequest
             | ProviderErrorKind::PayloadTooLarge
+            | ProviderErrorKind::ContextLengthExceeded
             | ProviderErrorKind::FileNotFound
             | ProviderErrorKind::Cancelled
             | ProviderErrorKind::Authentication

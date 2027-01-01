@@ -164,6 +164,7 @@ fn provider_error_kind_label(kind: ProviderErrorKind) -> &'static str {
     match kind {
         ProviderErrorKind::InvalidRequest => "invalid_request",
         ProviderErrorKind::PayloadTooLarge => "payload_too_large",
+        ProviderErrorKind::ContextLengthExceeded => "context_length_exceeded",
         ProviderErrorKind::FileNotFound => "file_not_found",
         ProviderErrorKind::InvalidToolCall => "invalid_tool_call",
         ProviderErrorKind::Cancelled => "cancelled",

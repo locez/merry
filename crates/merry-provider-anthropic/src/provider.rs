@@ -574,6 +574,12 @@ fn refine_anthropic_http_error_kind(
             .as_deref()
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
+        if status == 400
+            && toks.contains(&Some("invalid_request_error"))
+            && crate::parse::is_anthropic_context_length_message(&msg)
+        {
+            return ProviderErrorKind::ContextLengthExceeded;
+        }
         if toks.contains(&Some("file_not_found"))
             || ((status == 404 || msg.contains("not found") || msg.contains("could not find"))
                 && msg.contains("file"))

@@ -427,6 +427,10 @@ fn unexpected_sse_line(line: &str) -> AnthropicProviderError {
     ))
 }
 
+pub(crate) fn is_anthropic_context_length_message(msg_lower: &str) -> bool {
+    msg_lower.contains("prompt is too long") || msg_lower.contains("too many tokens")
+}
+
 fn classify_anthropic_stream_error(
     error_kind: Option<&str>,
     message: String,
@@ -440,6 +444,11 @@ fn classify_anthropic_stream_error(
         }
         Some("authentication_error" | "permission_error") => ProviderErrorKind::Authentication,
         Some("request_too_large") => ProviderErrorKind::PayloadTooLarge,
+        Some("invalid_request_error")
+            if is_anthropic_context_length_message(&message.to_ascii_lowercase()) =>
+        {
+            ProviderErrorKind::ContextLengthExceeded
+        }
         Some("invalid_request_error" | "not_found_error") => ProviderErrorKind::InvalidRequest,
         _ => ProviderErrorKind::Protocol,
     };

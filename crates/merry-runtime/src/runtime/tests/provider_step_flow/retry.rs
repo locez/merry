@@ -627,3 +627,144 @@ async fn auto_compaction_forwards_quota_wait_retry_events_and_resumes_turn() {
             if text == "third response after compaction"
     )));
 }
+
+#[tokio::test]
+async fn provider_step_runs_emergency_compaction_and_retries_once_on_context_overflow() {
+    use crate::{CitationCompactionPolicy, CompactionConfig, RuntimeModelRole};
+
+    let valid_summary = "## Task State\n- Summarized prior turns after overflow [turn 1].\n\n## Verified Facts\n- Preserved active context [turn 2].";
+    let primary = RecordingModelProvider::with_script(vec![
+        ScriptedModelProviderResponse::SetupError(ModelError::provider(
+            ProviderErrorKind::ContextLengthExceeded,
+            "prompt is too long: exceeded context window",
+        )),
+        ScriptedModelProviderResponse::Stream(vec![Ok(completed_event_with(
+            vec![ModelOutput::text("recovered after emergency compaction")],
+            FinishReason::Stop,
+        ))]),
+    ]);
+    let compactor =
+        RecordingModelProvider::with_script(vec![ScriptedModelProviderResponse::Stream(vec![Ok(
+            completed_event_with(vec![ModelOutput::text(valid_summary)], FinishReason::Stop),
+        )])]);
+    let compaction = CompactionConfig::enabled(
+        CitationCompactionPolicy::new(None, None, 2).expect("valid policy"),
+    );
+    let runtime = Runtime::builder(session_id("runtime-emergency-compaction-retry"))
+        .context_window_tokens(std::num::NonZeroU64::new(64_000).expect("non-zero"))
+        .automatic_compaction(compaction)
+        .model_provider(Arc::new(primary.clone()), model_name())
+        .model_provider_for_role(
+            RuntimeModelRole::ContextCompaction,
+            Arc::new(compactor.clone()),
+            model_name(),
+        )
+        .build()
+        .expect("runtime should build");
+
+    {
+        let mut session = runtime.inner.session.lock().await;
+        for text in [
+            format!("turn one history {}", "alpha ".repeat(1200)),
+            format!("turn two history {}", "beta ".repeat(800)),
+        ] {
+            let turn_id = session.begin_model_turn().expect("turn begins");
+            session
+                .record_user_message_body(turn_id, &text)
+                .expect("user message records");
+            session
+                .close_model_response(turn_id, false)
+                .expect("turn completes");
+        }
+    }
+
+    let events = collect_step(&runtime, "turn 3 prompt", crate::StepContext::default()).await;
+    assert_eq!(
+        primary.recorded_requests().len(),
+        2,
+        "must retry once after compaction"
+    );
+    assert_eq!(
+        compactor.recorded_requests().len(),
+        1,
+        "must run one emergency compaction pass"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.payload, RuntimeJournalPayload::CompactionCompleted { .. }))
+    );
+    assert!(events.iter().any(|e| matches!(
+        &e.payload,
+        RuntimeJournalPayload::AssistantOutputRecorded { text } if text == "recovered after emergency compaction"
+    )));
+    let user_turn3_count = runtime
+        .inner
+        .session
+        .lock()
+        .await
+        .provider_transcript_snapshot()
+        .iter()
+        .filter(|item| matches!(item, crate::session::TranscriptItemSnapshot::UserMessage { text, .. } if text == "turn 3 prompt"))
+        .count();
+    assert_eq!(
+        user_turn3_count, 1,
+        "user message must be recorded exactly once after rollback+reopen"
+    );
+}
+
+#[tokio::test]
+async fn provider_step_rolls_back_user_turn_when_emergency_compaction_cannot_shrink() {
+    use crate::{CitationCompactionPolicy, CompactionConfig};
+
+    let primary = RecordingModelProvider::with_script(vec![
+        ScriptedModelProviderResponse::SetupError(ModelError::provider(
+            ProviderErrorKind::ContextLengthExceeded,
+            "prompt is too long: single turn exceeds window",
+        )),
+        ScriptedModelProviderResponse::Stream(vec![Ok(completed_event_with(
+            vec![ModelOutput::text("must not retry unrecoverable overflow")],
+            FinishReason::Stop,
+        ))]),
+    ]);
+    let runtime = Runtime::builder(session_id("runtime-emergency-compaction-rollback"))
+        .context_window_tokens(std::num::NonZeroU64::new(64_000).expect("non-zero"))
+        .automatic_compaction(CompactionConfig::enabled(
+            CitationCompactionPolicy::default(),
+        ))
+        .model_provider(Arc::new(primary.clone()), model_name())
+        .build()
+        .expect("runtime should build");
+
+    let events = collect_step(
+        &runtime,
+        "huge uncompressible prompt",
+        crate::StepContext::default(),
+    )
+    .await;
+    assert_eq!(
+        primary.recorded_requests().len(),
+        1,
+        "must not retry when nothing can be compacted"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.payload, RuntimeJournalPayload::CompactionStarted)),
+        "must not start compaction when no compressible window exists"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.payload,
+            RuntimeJournalPayload::Failed { diagnostic } if diagnostic.code() == "model_context_length_exceeded"
+        )),
+        "must emit model_context_length_exceeded: {events:?}"
+    );
+    let session = runtime.inner.session.lock().await;
+    assert_eq!(
+        session.user_message_count(),
+        0,
+        "failed turn user message must be rolled back"
+    );
+    assert!(session.provider_transcript_snapshot().is_empty());
+}

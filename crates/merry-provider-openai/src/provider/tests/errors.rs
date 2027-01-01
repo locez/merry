@@ -101,3 +101,81 @@ fn maps_413_request_too_large_and_missing_file_id_errors() {
         assert_eq!(kind, expected, "status={status}");
     }
 }
+
+#[test]
+fn openai_classify_context_length_exceeded() {
+    use crate::{
+        chat_completions::parse::ChatStreamParser,
+        parse::ResponsesStreamParser,
+        siwc_error::{extract_openai_error_details, refine_http_error},
+    };
+
+    for (status, body, expected) in [
+        (
+            400,
+            br#"{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window"}}"#.as_slice(),
+            ProviderErrorKind::ContextLengthExceeded,
+        ),
+        (
+            400,
+            br#"{"error":{"code":"string_above_max_length","param":"input[0].content","message":"string too long"}}"#,
+            ProviderErrorKind::ContextLengthExceeded,
+        ),
+        (
+            400,
+            br#"{"error":{"code":"string_above_max_length","param":"messages.0.content","message":"string too long"}}"#,
+            ProviderErrorKind::ContextLengthExceeded,
+        ),
+        (
+            400,
+            br#"{"error":{"code":"string_above_max_length","param":"tools[0].description","message":"string too long"}}"#,
+            ProviderErrorKind::InvalidRequest,
+        ),
+        (
+            400,
+            br#"{"error":{"type":"invalid_request_error","message":"This model's maximum context length is 128000 tokens"}}"#,
+            ProviderErrorKind::ContextLengthExceeded,
+        ),
+        (
+            400,
+            br#"{"error":{"type":"invalid_request_error","message":"request exceeds the context window of this model"}}"#,
+            ProviderErrorKind::ContextLengthExceeded,
+        ),
+    ] {
+        let details = extract_openai_error_details(body);
+        let (kind, _) = refine_http_error(status, classify_http_status_code(status), details, false);
+        assert_eq!(kind, expected, "body={}", String::from_utf8_lossy(body));
+    }
+
+    for line in [
+        r#"data: {"type":"error","code":"context_length_exceeded","message":"too long"}"#,
+        r#"data: {"type":"response.failed","response":{"status":"failed","error":{"code":"invalid_request_error","message":"This model's maximum context length is 8192 tokens"}}}"#,
+    ] {
+        let mut parser = ResponsesStreamParser::new();
+        let err: merry_llm::ModelError = parser
+            .parse_sse_line(line)
+            .expect_err("responses stream must fail")
+            .into();
+        assert_eq!(
+            err.kind(),
+            ProviderErrorKind::ContextLengthExceeded,
+            "line={line}"
+        );
+    }
+
+    for line in [
+        r#"data: {"error":{"code":"context_length_exceeded","message":"too long"}}"#,
+        r#"data: {"error":{"type":"invalid_request_error","message":"request exceeds the context window"}}"#,
+    ] {
+        let mut parser = ChatStreamParser::new();
+        let err: merry_llm::ModelError = parser
+            .parse_sse_line(line)
+            .expect_err("chat stream must fail")
+            .into();
+        assert_eq!(
+            err.kind(),
+            ProviderErrorKind::ContextLengthExceeded,
+            "line={line}"
+        );
+    }
+}

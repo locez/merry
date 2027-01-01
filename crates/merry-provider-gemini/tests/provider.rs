@@ -725,3 +725,33 @@ async fn cross_provider_replay_ignores_foreign_reasoning_blocks() {
     assert!(contents[1]["parts"][0].get("thoughtSignature").is_none());
     assert_eq!(contents[3]["parts"][0]["thoughtSignature"], "sig_gem_2");
 }
+
+#[tokio::test]
+async fn gemini_classify_context_length_exceeded() {
+    for (body, expected) in [
+        (
+            json!({"error":{"code":400,"status":"INVALID_ARGUMENT","message":"The input token count (1500000) exceeds the maximum number of tokens allowed (1048576)."}}),
+            Kind::ContextLengthExceeded,
+        ),
+        (
+            json!({"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Invalid input token count for model."}}),
+            Kind::ContextLengthExceeded,
+        ),
+        (
+            json!({"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Invalid JSON payload received."}}),
+            Kind::InvalidRequest,
+        ),
+    ] {
+        let payload = body.to_string();
+        let app = Router::new().route(
+            "/v1beta/models/{m}",
+            post(move || {
+                let payload = payload.clone();
+                async move { (StatusCode::BAD_REQUEST, payload) }
+            }),
+        );
+        let base = spawn(app).await;
+        let kind = err_kind(&prov(&base), u_req("gemini-2.5-pro", txt("hi"))).await;
+        assert_eq!(kind, expected, "body={body}");
+    }
+}
