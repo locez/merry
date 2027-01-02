@@ -199,21 +199,50 @@ def run_workspace_tool(
 
 
 @pytest.mark.parametrize(
-    ("content", "limits", "expected_error"),
+    ("content", "limits", "expected_content", "expected_lines", "expected_truncated"),
     [
-        ("界\n", merry.WorkspaceLimits(), None),
-        ("界\n", merry.WorkspaceLimits(max_read_bytes=3), "workspace_file_too_large"),
-        ("界\n", merry.WorkspaceLimits(max_read_bytes=4), None),
-        ("界\n", merry.WorkspaceLimits(max_write_bytes=1, max_patch_bytes=1), None),
-        ("界\r\n", merry.WorkspaceLimits(max_read_bytes=4), "workspace_file_too_large"),
-        ("界\r\n", merry.WorkspaceLimits(max_read_bytes=5), None),
+        ("界\n", merry.WorkspaceLimits(), "界\n", 1, False),
+        (
+            "界\n",
+            merry.WorkspaceLimits(max_read_bytes=2),
+            "... [line truncated; 4 bytes total]\n",
+            1,
+            True,
+        ),
+        (
+            "界\n",
+            merry.WorkspaceLimits(max_read_bytes=3),
+            "界... [line truncated; 4 bytes total]\n",
+            1,
+            True,
+        ),
+        ("界\n", merry.WorkspaceLimits(max_read_bytes=4), "界\n", 1, False),
+        (
+            "界\n",
+            merry.WorkspaceLimits(max_write_bytes=1, max_patch_bytes=1),
+            "界\n",
+            1,
+            False,
+        ),
+        (
+            "界\r\n",
+            merry.WorkspaceLimits(max_read_bytes=4),
+            "界\r... [line truncated; 5 bytes total]\n",
+            1,
+            True,
+        ),
+        ("界\r\n", merry.WorkspaceLimits(max_read_bytes=5), "界\r\n", 1, False),
+        ("one\ntwo\n", merry.WorkspaceLimits(max_read_bytes=5), "one\n", 1, True),
+        ("a\nb\nc\n", merry.WorkspaceLimits(max_read_bytes=4), "a\nb\n", 2, True),
     ],
 )
 def test_read_byte_limits_are_enforced_without_changing_other_limits(
     tmp_path: Path,
     content: str,
     limits: merry.WorkspaceLimits,
-    expected_error: str | None,
+    expected_content: str,
+    expected_lines: int,
+    expected_truncated: bool,
 ) -> None:
     path = tmp_path / "note.txt"
     encoded_content = content.encode("utf-8")
@@ -222,13 +251,12 @@ def test_read_byte_limits_are_enforced_without_changing_other_limits(
         tmp_path, limits, "read_file", ReadArguments(path="note.txt")
     )
 
-    assert_tool_status(finished, expected_error)
-    if expected_error is None:
-        assert finished.output is not None
-        output = ReadOutput.model_validate_json(finished.output.value)
-        assert output.content == content
-        assert output.lines == 1
-        assert not output.truncated
+    assert_tool_status(finished, None)
+    assert finished.output is not None
+    output = ReadOutput.model_validate_json(finished.output.value)
+    assert output.content == expected_content
+    assert output.lines == expected_lines
+    assert output.truncated is expected_truncated
     assert path.read_bytes() == encoded_content
 
 
@@ -289,19 +317,35 @@ def test_patch_limits_are_enforced_before_writes(
     assert path.read_bytes() == expected_content.encode("utf-8")
 
 
-def test_patch_preserves_crlf_file_when_lf_preimage_does_not_match(
-    tmp_path: Path,
-) -> None:
+def test_patch_preserves_crlf_for_pure_crlf_file(tmp_path: Path) -> None:
     path = tmp_path / "note.txt"
     path.write_bytes(b"old\r\n")
     finished = run_workspace_tool(
         tmp_path, merry.WorkspaceLimits(), "apply_patch", PatchArguments(patch=PATCH)
     )
 
+    assert_tool_status(finished, None)
+    assert path.read_bytes() == b"changed\r\n"
+
+
+def test_patch_rejects_mixed_lf_and_crlf_file_without_modifying_bytes(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "note.txt"
+    original = b"old\r\ntail\n"
+    path.write_bytes(original)
+    finished = run_workspace_tool(
+        tmp_path, merry.WorkspaceLimits(), "apply_patch", PatchArguments(patch=PATCH)
+    )
+
     assert_tool_status(finished, "apply_patch_preimage_absent")
     assert finished.result.diagnostic is not None
-    assert "CRLF" in finished.result.diagnostic.message
-    assert path.read_bytes() == b"old\r\n"
+    assert finished.result.diagnostic.message == (
+        "workspace patch preimage was not found; all 1 hunk line(s) match at line 1, "
+        "but the file has mixed LF and CRLF line endings and this tool matches bytes "
+        "exactly; normalize the file's line endings first or edit it without apply_patch"
+    )
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize(
