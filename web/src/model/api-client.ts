@@ -116,7 +116,7 @@ export async function fetchCapabilitiesAndSessions(): Promise<CapabilitiesAndSes
       sessionsError: `Failed to load sessions (${errorMessageFor(error)})`,
     };
   }
-  if (!capResp.ok) {
+  if (capResp.status !== 200) {
     if (capResp.status === 404 || capResp.status === 501) {
       return { capabilities: null, sessions: null, sessionsError: null };
     }
@@ -149,7 +149,7 @@ export async function fetchCapabilitiesAndSessions(): Promise<CapabilitiesAndSes
       sessionsError: `Failed to load sessions (${errorMessageFor(error)})`,
     };
   }
-  if (!sessResp.ok) {
+  if (sessResp.status !== 200) {
     return {
       capabilities,
       sessions: null,
@@ -187,6 +187,42 @@ export function applyCapabilitiesAndSessionsResult(
     sessions: result.sessions ?? [],
     sessionsError: null,
     sessionsLoading: false,
+  };
+}
+
+/** Creates a generation-guarded loader for `/api/v1/capabilities` and `/api/v1/sessions`. */
+export function createCapabilitiesLoader(hooks: {
+  readonly getState: () => ViewState;
+  readonly setState: (next: ViewState) => void;
+  readonly render: () => void;
+  readonly fetchMetadata?: () => Promise<CapabilitiesAndSessionsResult>;
+}): () => Promise<void> {
+  let generation = 0;
+  const load = hooks.fetchMetadata ?? fetchCapabilitiesAndSessions;
+
+  return async (): Promise<void> => {
+    const current = ++generation;
+    hooks.setState({ ...hooks.getState(), sessionsLoading: true });
+    hooks.render();
+    try {
+      const result = await load();
+      if (current !== generation) {
+        return;
+      }
+      hooks.setState(applyCapabilitiesAndSessionsResult(hooks.getState(), result));
+    } catch (error: unknown) {
+      if (current !== generation) {
+        return;
+      }
+      hooks.setState(
+        applyCapabilitiesAndSessionsResult(hooks.getState(), {
+          capabilities: null,
+          sessions: null,
+          sessionsError: `Failed to load sessions (${errorMessageFor(error)})`,
+        }),
+      );
+    }
+    hooks.render();
   };
 }
 

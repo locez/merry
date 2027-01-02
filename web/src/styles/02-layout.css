@@ -782,6 +782,12 @@ kbd {
   gap: var(--space-4);
 }
 
+.session-directory-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
 .session-directory-error {
   margin-top: 0;
 }

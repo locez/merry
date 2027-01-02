@@ -6,15 +6,14 @@ import {
 } from "./model/agent-comms-model.js";
 import { ROOT_AGENT_KEY, flattenAgentTree } from "./model/agent-tree-model.js";
 import {
-  applyCapabilitiesAndSessionsResult,
   applyDocumentTheme,
   buildTrajectoryRoutePath,
+  createCapabilitiesLoader,
   createInitialViewState,
   emptyAgentSessionPatch,
   errorMessageFor,
   exportTrajectoryFile,
   fetchAgentTree,
-  fetchCapabilitiesAndSessions,
   fetchChildSnapshotsBounded,
   fetchFullToolOutputPayload,
   fetchTrajectorySnapshot,
@@ -73,7 +72,6 @@ const initialUrlPatch = parseUrlState(window.location.search, window.location.ha
 let state: ViewState = createInitialViewState(initialRoute, initialUrlPatch, INITIAL_VISIBLE_LIMIT);
 
 let eventSource: EventSource | null = null;
-let capabilitiesGeneration = 0;
 let loadGeneration = 0;
 let treeGeneration = 0;
 let prefetchGeneration = 0;
@@ -108,28 +106,13 @@ async function bootstrap(): Promise<void> {
   }
 }
 
-async function loadCapabilities(): Promise<void> {
-  const generation = ++capabilitiesGeneration;
-  state = { ...state, sessionsLoading: true };
-  render();
-  try {
-    const result = await fetchCapabilitiesAndSessions();
-    if (generation !== capabilitiesGeneration) {
-      return;
-    }
-    state = applyCapabilitiesAndSessionsResult(state, result);
-  } catch (error: unknown) {
-    if (generation !== capabilitiesGeneration) {
-      return;
-    }
-    state = applyCapabilitiesAndSessionsResult(state, {
-      capabilities: null,
-      sessions: null,
-      sessionsError: `Failed to load sessions (${errorMessageFor(error)})`,
-    });
-  }
-  render();
-}
+const loadCapabilities = createCapabilitiesLoader({
+  getState: () => state,
+  setState: (next) => {
+    state = next;
+  },
+  render,
+});
 
 async function loadAgentTree(sessionId: string, options: { readonly prefetch: boolean }): Promise<void> {
   if (!(state.capabilities?.agent_tree ?? false) && (state.activeAgentId ?? null) === null) {

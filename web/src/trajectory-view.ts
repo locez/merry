@@ -43,6 +43,7 @@ import {
   renderLoadingHtml,
   renderModalBodyHtml,
   renderModalFrameHtml,
+  renderSessionDirectoryBodyHtml,
   renderSessionDirectoryHtml,
   renderToastHtml,
 } from "./views/overlays-view.js";
@@ -180,6 +181,11 @@ interface SessionRegions {
   readonly drawerBackdrop: HTMLElement | null;
 }
 
+interface DirectoryRegions {
+  readonly refreshButton: HTMLButtonElement | null;
+  readonly body: HTMLElement;
+}
+
 /**
  * Mounts the persistent application shell once and incrementally patches only
  * dirty regions on subsequent renders, preserving input focus, IME composition,
@@ -215,6 +221,7 @@ export function createTrajectoryView(
   let lastInspectorRecordId: string | null = null;
   let lastInspectorTab: InspectorTab | null = null;
   let regions: SessionRegions | null = null;
+  let directoryRegions: DirectoryRegions | null = null;
   const composingActions = new Set<string>();
   const htmlCache = new Map<string, string>();
 
@@ -229,11 +236,33 @@ export function createTrajectoryView(
     return true;
   }
 
+  function ensureDirectorySurface(state: ViewState): DirectoryRegions {
+    if (currentSurface === "directory" && directoryRegions !== null) {
+      return directoryRegions;
+    }
+    currentSurface = "directory";
+    regions = null;
+    for (const key of SESSION_CACHE_KEYS) {
+      htmlCache.delete(key);
+    }
+    htmlCache.delete("directory-body");
+    const bodyHtml = renderSessionDirectoryBodyHtml(state);
+    surfaceSlot.innerHTML = renderSessionDirectoryHtml(state);
+    directoryRegions = {
+      refreshButton: surfaceSlot.querySelector<HTMLButtonElement>(".overview-header [data-action='refresh']"),
+      body: requireRegion(surfaceSlot, "directory-body"),
+    };
+    htmlCache.set("directory-body", bodyHtml);
+    return directoryRegions;
+  }
+
   function ensureSessionSurface(): SessionRegions {
     if (currentSurface === "session" && regions !== null) {
       return regions;
     }
     currentSurface = "session";
+    directoryRegions = null;
+    htmlCache.delete("directory-body");
     for (const key of SESSION_CACHE_KEYS) {
       htmlCache.delete(key);
     }
@@ -281,14 +310,18 @@ export function createTrajectoryView(
     renderModalRegion(state);
 
     if (state.route === "directory") {
-      currentSurface = "directory";
-      regions = null;
-      patchHtml("surface", surfaceSlot, renderSessionDirectoryHtml(state));
+      const dirSlot = ensureDirectorySurface(state);
+      if (dirSlot.refreshButton !== null) {
+        dirSlot.refreshButton.disabled = Boolean(state.sessionsLoading);
+      }
+      patchHtml("directory-body", dirSlot.body, renderSessionDirectoryBodyHtml(state));
       return;
     }
 
     if (state.snapshot === null) {
       regions = null;
+      directoryRegions = null;
+      htmlCache.delete("directory-body");
       currentSurface = state.connection === "error" && state.errorMessage !== null ? "error" : "loading";
       patchHtml(
         "surface",
