@@ -467,3 +467,124 @@ fn five_line_preview_preserves_folded_stderr_tail_after_short_unfolded_stdout() 
     assert_eq!(&preview_stderr_only.lines[2..], ["t2", "t3", "t4"]);
     assert!(preview_stderr_only.truncated);
 }
+
+#[test]
+fn collapsed_multiline_run_previews_separate_lines_and_strip_controls() {
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let mut projector = TuiProjector::default();
+
+    let ok_output = r#"{"kind":"process_action","status":{"kind":"exited","code":0},"stdout":{"text":"ok\n","bytes":3,"truncated":false},"stderr":{"text":"","bytes":0,"truncated":false}}"#;
+    let cases = [
+        ("call-pwd-find", "pwd\nfind . -maxdepth 2", "."),
+        (
+            "call-git-multi",
+            "git diff --check\ngit diff -- calc.py test_calc.py\ngit status --short",
+            ".",
+        ),
+        (
+            "call-crlf-tabs-ansi",
+            "echo\t\x1b[31mred\x1b[0m\r\n\n  printf   '\x00ok\x07'\x1b]0;title\x07\rls\t-la\n",
+            "crates/merry-tui",
+        ),
+        ("call-controls-only", "\n\t\r\x1b[31m\x00\x07", "."),
+    ];
+
+    for (id, command, cwd) in cases {
+        projector.apply(
+            RuntimeEvent::ToolCallStarted {
+                call: pending_call_with_args(
+                    id,
+                    "run_process",
+                    json!({ "command": command, "cwd": cwd }),
+                ),
+                source: source(),
+            },
+            &mut state,
+        );
+        if id == "call-crlf-tabs-ansi" {
+            let running = render_to_text(&state, 140, 24);
+            assert!(
+                running.contains("echo red ↵ printf 'ok' ↵ ls -la")
+                    && running.contains("in crates/merry-tui"),
+                "{running}"
+            );
+        }
+        projector.apply(
+            RuntimeEvent::ToolCallFinished {
+                result: ToolCallResult::succeeded(ToolCallId::new(id).unwrap()),
+                output: Some(ToolOutput::Json {
+                    json: ok_output.to_owned(),
+                }),
+                source: source(),
+            },
+            &mut state,
+        );
+    }
+
+    // All commands remain collapsed; rendered preview must separate lines cleanly
+    // without concatenating adjacent tokens or leaking control/ANSI sequences.
+    let rendered = render_to_text(&state, 140, 24);
+    assert!(
+        rendered.contains("Run     pwd ↵ find . -maxdepth 2"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("pwdfind"), "{rendered}");
+    assert!(
+        rendered.contains(
+            "Run     git diff --check ↵ git diff -- calc.py test_calc.py ↵ git status --short"
+        ),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("--checkgit"), "{rendered}");
+    assert!(!rendered.contains("test_calc.pygit"), "{rendered}");
+    assert!(
+        rendered.lines().any(|line| {
+            line.contains("Run     echo red ↵ printf 'ok' ↵ ls -la")
+                && line.contains("in crates/merry-tui")
+        }),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Run     run_process"), "{rendered}");
+    assert!(!rendered.contains("[31m"), "{rendered}");
+    assert!(!rendered.contains("title"), "{rendered}");
+    assert!(
+        !rendered
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r')),
+        "{rendered}"
+    );
+
+    // Raw multi-line command remains intact on CommandView::Finished for inspection/copy.
+    let TimelineItem::Command {
+        view: CommandView::Finished { command, .. },
+    } = &state.timeline()[0]
+    else {
+        panic!("expected finished command at index 0");
+    };
+    assert_eq!(command, "pwd\nfind . -maxdepth 2");
+
+    // Collapsed separator `↵` renders muted and restarts command highlighting on the next line.
+    let spans = crate::tui::render::command_spans(&state, "pwd ↵ find . -maxdepth 2");
+    let theme = TuiTheme::default();
+    let sep = spans.iter().find(|span| span.content == "↵").unwrap();
+    assert_eq!(
+        sep.style.fg,
+        theme.color(crate::tui::theme::SemanticColor::Muted)
+    );
+    let find_span = spans.iter().find(|span| span.content == "find").unwrap();
+    assert_eq!(
+        find_span.style.fg,
+        theme.color(crate::tui::theme::SemanticColor::Command)
+    );
+    assert!(
+        find_span
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::BOLD)
+    );
+}
