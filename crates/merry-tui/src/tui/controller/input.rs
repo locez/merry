@@ -44,6 +44,16 @@ pub(crate) fn handle_key_action(action: KeyAction, state: &mut TuiState) -> Cont
                 ControllerEffect::CancelUserShell
             } else if state.discard_comment_draft() {
                 ControllerEffect::None
+            } else if state.is_active_run() || state.is_distilling_handoff() {
+                if state.clear_cancelable_input() {
+                    ControllerEffect::None
+                } else if state.can_interrupt_run() || state.is_distilling_handoff() {
+                    ControllerEffect::Interrupt
+                } else {
+                    state.follow_latest();
+                    state.repeat_stop_feedback();
+                    ControllerEffect::None
+                }
             } else if state.cancel_input_or_mark_quit() {
                 ControllerEffect::Quit
             } else {

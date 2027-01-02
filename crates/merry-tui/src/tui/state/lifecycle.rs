@@ -153,6 +153,7 @@ impl TuiState {
     }
 
     pub(crate) fn begin_handoff_distillation(&mut self) -> u64 {
+        self.pending_empty_input_quit = false;
         self.handoff_distill.generation = self.handoff_distill.generation.wrapping_add(1);
         self.handoff_distill.active = true;
         self.handoff_distill.started_at = Some(Instant::now());
@@ -214,6 +215,7 @@ impl TuiState {
         let was_active = is_active_run_state(self.run_state);
         let is_active = is_active_run_state(state);
         if is_active && !was_active {
+            self.pending_empty_input_quit = false;
             self.stop_feedback = StopFeedbackState::Idle;
             self.unseen_turn_outcome = None;
             self.tips.reset_run(false, false);
@@ -329,6 +331,15 @@ impl TuiState {
 
     pub(crate) fn is_interrupting(&self) -> bool {
         self.run_state == AgentRunState::Interrupting
+    }
+
+    /// Clears non-empty composer input or shell mode without arming quit.
+    pub(crate) fn clear_cancelable_input(&mut self) -> bool {
+        if self.input.text().is_empty() && !self.shell_mode {
+            return false;
+        }
+        self.clear_input();
+        true
     }
 
     pub(crate) fn cancel_input_or_mark_quit(&mut self) -> bool {

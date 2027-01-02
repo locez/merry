@@ -232,11 +232,11 @@ fn status_bar_tiers_themes_exact_hit_rects_and_auto_hide() {
     assert_eq!(tap(&mut st, 120, r.x + 2, r.y), ControllerEffect::None);
     assert_ne!(st.tip_resolved(true).unwrap().0, full);
 
-    // 96 active fits tip with [commands] + [stop]; 60 active auto-hides cleanly.
+    // 96 active fits tip with [commands] + [Esc stop]; 60 active auto-hides cleanly.
     st.set_run_state_at(AgentRunState::RunningModel, now - Duration::from_secs(9));
     let (af, as_) = st.tip_resolved(true).unwrap();
     let s96 = srow(&st, 96);
-    assert!(s96.contains("[commands]") && s96.contains("[stop]"));
+    assert!(s96.contains("[commands]") && s96.contains("[Esc stop]"));
     let has_full = s96.contains(&format!("✦ Tip: {}", plain(&af)));
     assert!(has_full || s96.contains(&format!("✦ Tip: {}", plain(&as_))));
     assert!(!srow(&st, 60).contains("✦ ") && tip_r(&st, 60).is_none());
@@ -256,7 +256,7 @@ fn status_bar_tiers_themes_exact_hit_rects_and_auto_hide() {
     let cs = row(&cbuf, 23);
     let exp = format!("✦ {}", plain(&cshort));
     assert!(cs.contains(&format!("  {exp}")) && !cs.contains("✦ Tip:"));
-    assert!(cs.contains("[commands]") && cs.contains("[perms: net]") && cs.contains("[stop]"));
+    assert!(cs.contains("[commands]") && cs.contains("[perms: net]") && cs.contains("[Esc stop]"));
     let cr = tip_r(&cmp, cw).unwrap();
     let hit: String = (cr.x..cr.right())
         .map(|x| cbuf[(x, cr.y)].symbol())
