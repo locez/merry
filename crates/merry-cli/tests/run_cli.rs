@@ -796,3 +796,95 @@ fn run_rejects_invalid_max_turns_and_output_schema() {
             .contains("--output-schema")
     );
 }
+
+#[test]
+fn run_rejects_unknown_flags_before_invoking_model() {
+    let server = MockChatServer::start(|index, _body| sse_text_stop(index, "should not run"));
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+
+    for flag in ["--totally-invalid-flag-s10", "-z"] {
+        let output = merry_without_openai_env_and_xdg(&temp)
+            .env_remove("CLICOLOR_FORCE")
+            .env_remove("FORCE_COLOR")
+            .env("MERRY_API_KEY", "sk-inline-test")
+            .env("MERRY_BASE_URL", server.base_url())
+            .env("MERRY_PROVIDER_PROTOCOL", "chat_completions")
+            .env("MERRY_MODEL", "mock-model")
+            .args(["run", flag])
+            .stdin(Stdio::null())
+            .output()
+            .expect("merry run should execute");
+
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "unknown flag `{flag}` should exit with code 2"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "unknown flag `{flag}` should not write stdout: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            !output.stderr.contains(&0x1b),
+            "stderr for unknown flag `{flag}` must contain 0 ANSI escape bytes: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8(output.stderr).expect("stderr should be utf-8");
+        assert!(
+            stderr.contains(&format!("unexpected argument '{flag}' found")),
+            "stderr should report unexpected argument `{flag}`: {stderr}"
+        );
+        assert!(
+            stderr.contains("Usage: merry run"),
+            "stderr should include run usage hint: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("-- {flag}")),
+            "stderr should include double-dash tip for `{flag}`: {stderr}"
+        );
+    }
+
+    let requests = server.finish();
+    assert!(
+        requests.is_empty(),
+        "unknown flags must fail fast before invoking the model, got {} requests",
+        requests.len()
+    );
+}
+
+#[test]
+fn run_accepts_literal_hyphen_task_after_double_dash() {
+    let server = MockChatServer::start(|index, _body| sse_text_stop(index, "literal task ok"));
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+
+    let output = merry_without_openai_env_and_xdg(&temp)
+        .env("MERRY_API_KEY", "sk-inline-test")
+        .env("MERRY_BASE_URL", server.base_url())
+        .env("MERRY_PROVIDER_PROTOCOL", "chat_completions")
+        .env("MERRY_MODEL", "mock-model")
+        .args(["--sandbox", "off", "run", "--", "--literal-task"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("merry run with -- should execute");
+
+    let stderr = String::from_utf8(output.stderr).expect("stderr should be utf-8");
+    assert!(
+        output.status.success(),
+        "merry run -- --literal-task should succeed: stderr={stderr}"
+    );
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf-8");
+    assert!(
+        stdout.contains("literal task ok"),
+        "stdout should contain model reply: {stdout}"
+    );
+
+    let requests = server.finish();
+    assert!(!requests.is_empty(), "expected at least 1 model request");
+    assert!(
+        requests
+            .iter()
+            .any(|(_, body)| body.contains("--literal-task")),
+        "model request should receive `--literal-task` as task text: {requests:?}"
+    );
+}
