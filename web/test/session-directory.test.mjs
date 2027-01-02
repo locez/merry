@@ -32,6 +32,39 @@ const SAMPLE_SESSION = {
   finished_at_ms: "2500",
 };
 
+const SAMPLE_DIRECT_SNAPSHOT = {
+  session_id: "sess-direct",
+  revision: "2",
+  latest_sequence: "2",
+  closed: true,
+  prompt: {
+    stable_blocks: [],
+    dynamic_context_count: "0",
+    latest_dynamic_sequence: null,
+  },
+  tool_specs: [],
+  records: [
+    {
+      id: "u-direct-1",
+      lane: "input",
+      kind: "user_input",
+      label: "User input",
+      summary: "Inspect direct session",
+      status: "completed",
+      start_sequence: "1",
+      sequence_order: 0,
+      turn_id: "1",
+      end_sequence: "1",
+      parent_id: null,
+      tool_call_id: null,
+      diagnostic: null,
+      started_at_ms: "1000",
+      finished_at_ms: "1050",
+      details: { type: "message", content: "Inspect direct session" },
+    },
+  ],
+};
+
 function jsonResponse(status, body) {
   return new Response(JSON.stringify(body), {
     status,
@@ -47,6 +80,12 @@ function deferred() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+async function flushMicrotasks(turns = 8) {
+  for (let i = 0; i < turns; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
 }
 
 async function withMockFetch(handler, run) {
@@ -69,12 +108,20 @@ function directoryInitialState() {
 
 /**
  * Lightweight browser DOM harness for verifying real `createTrajectoryView`
- * DOM patching, focus/selection retention, and delegated click/submit events.
- * Detaching any focused node (such as via `innerHTML` replacement) clears
- * `document.activeElement`, matching real browser semantics.
+ * and `dist/index.js` entry wiring, DOM patching, realistic pointer click
+ * focus transfer, disabled-button blur, detach-to-body blur, and form submit.
  */
-async function withDomHarness(run) {
-  const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
+async function withDomHarness(optionsOrRun, maybeRun) {
+  const options = typeof optionsOrRun === "function" ? {} : optionsOrRun;
+  const run = typeof optionsOrRun === "function" ? optionsOrRun : maybeRun;
+  const pathname = options.pathname ?? "/app";
+  const search = options.search ?? "";
+  const hash = options.hash ?? "";
+
+  const VOID_TAGS = new Set([
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
+  ]);
+  const FOCUSABLE_TAGS = new Set(["BUTTON", "INPUT", "SELECT", "TEXTAREA", "A"]);
 
   const decodeEntities = (raw) => raw
     .replace(/&lt;/g, "<")
@@ -112,7 +159,18 @@ async function withDomHarness(run) {
     get isConnected() {
       let cursor = this;
       while (cursor !== null) {
-        if (cursor === this.ownerDocument.root) {
+        if (cursor === this.ownerDocument.documentElement) {
+          return true;
+        }
+        cursor = cursor.parentNode;
+      }
+      return false;
+    }
+
+    contains(other) {
+      let cursor = other ?? null;
+      while (cursor !== null) {
+        if (cursor === this) {
           return true;
         }
         cursor = cursor.parentNode;
@@ -145,8 +203,34 @@ async function withDomHarness(run) {
       this.attributes = new Map(attrs);
       this.listeners = new Map();
       this.hidden = this.attributes.has("hidden");
+      this.scrollTop = 0;
+      this.scrollHeight = 0;
       this.style = {
         setProperty() {},
+      };
+      this.classList = {
+        contains: (name) => this.#classTokens().includes(name),
+        add: (...names) => {
+          const next = new Set(this.#classTokens());
+          for (const name of names) {
+            next.add(name);
+          }
+          this.attributes.set("class", [...next].join(" "));
+        },
+        remove: (...names) => {
+          const next = this.#classTokens().filter((token) => !names.includes(token));
+          this.attributes.set("class", next.join(" "));
+        },
+        toggle: (name, force) => {
+          const has = this.#classTokens().includes(name);
+          const shouldHave = force === undefined ? !has : Boolean(force);
+          if (shouldHave) {
+            this.classList.add(name);
+          } else {
+            this.classList.remove(name);
+          }
+          return shouldHave;
+        },
       };
       this.dataset = new Proxy(
         {},
@@ -162,8 +246,26 @@ async function withDomHarness(run) {
             }
             return undefined;
           },
+          set: (_, prop, value) => {
+            if (typeof prop === "string") {
+              const kebab = prop.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
+              this.attributes.set(`data-${kebab}`, String(value));
+            }
+            return true;
+          },
+          deleteProperty: (_, prop) => {
+            if (typeof prop === "string") {
+              const kebab = prop.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
+              this.attributes.delete(`data-${kebab}`);
+            }
+            return true;
+          },
         },
       );
+    }
+
+    #classTokens() {
+      return (this.attributes.get("class") ?? "").split(/\s+/).filter(Boolean);
     }
 
     get id() {
@@ -190,6 +292,10 @@ async function withDomHarness(run) {
       this.attributes.delete(name);
     }
 
+    getBoundingClientRect() {
+      return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    }
+
     get textContent() {
       return this.childNodes.map((child) => child.textContent).join("");
     }
@@ -209,7 +315,7 @@ async function withDomHarness(run) {
     #clearChildren() {
       const detachSubtree = (node) => {
         if (this.ownerDocument.activeElement === node) {
-          this.ownerDocument.activeElement = null;
+          this.ownerDocument.activeElement = this.ownerDocument.body;
         }
         for (const child of node.childNodes) {
           detachSubtree(child);
@@ -223,7 +329,7 @@ async function withDomHarness(run) {
     }
 
     focus() {
-      if (this.isConnected) {
+      if (this.isConnected && !this.disabled) {
         this.ownerDocument.activeElement = this;
       }
     }
@@ -251,9 +357,13 @@ async function withDomHarness(run) {
       return !event.defaultPrevented;
     }
 
+    /** Simulates a realistic pointer click (transfers focus to enabled focusable controls before click). */
     click() {
       if (this.disabled) {
         return;
+      }
+      if (FOCUSABLE_TAGS.has(this.tagName) || this.hasAttribute("tabindex")) {
+        this.focus();
       }
       this.dispatchEvent(new MiniEvent("click", { bubbles: true, cancelable: true }));
     }
@@ -312,6 +422,11 @@ async function withDomHarness(run) {
       this.selectionStart = start;
       this.selectionEnd = end;
     }
+
+    select() {
+      this.selectionStart = 0;
+      this.selectionEnd = this.value.length;
+    }
   }
 
   class MiniHTMLButtonElement extends MiniHTMLElement {
@@ -328,6 +443,9 @@ async function withDomHarness(run) {
       this._disabled = Boolean(next);
       if (this._disabled) {
         this.attributes.set("disabled", "");
+        if (this.ownerDocument.activeElement === this) {
+          this.ownerDocument.activeElement = this.ownerDocument.body;
+        }
       } else {
         this.attributes.delete("disabled");
       }
@@ -344,6 +462,19 @@ async function withDomHarness(run) {
     constructor(ownerDocument, attrs) {
       super(ownerDocument, "select", attrs);
       this.value = "";
+    }
+  }
+
+  class MiniEventSource {
+    constructor(url) {
+      this.url = url;
+      this.closed = false;
+    }
+
+    addEventListener() {}
+
+    close() {
+      this.closed = true;
     }
   }
 
@@ -468,10 +599,77 @@ async function withDomHarness(run) {
 
   const miniDocument = {
     activeElement: null,
-    root: null,
+    documentElement: null,
+    body: null,
+    querySelector: (selector) => miniDocument.documentElement.querySelector(selector),
   };
+  const docEl = new MiniHTMLElement(miniDocument, "html");
+  const body = new MiniHTMLElement(miniDocument, "body");
   const root = new MiniHTMLElement(miniDocument, "div", new Map([["id", "app"]]));
-  miniDocument.root = root;
+  docEl.appendChild(body);
+  body.appendChild(root);
+  miniDocument.documentElement = docEl;
+  miniDocument.body = body;
+  miniDocument.activeElement = body;
+
+  const storage = new Map();
+  const windowListeners = new Map();
+  const timers = new Set();
+  const locationObj = {
+    origin: "http://127.0.0.1:1225",
+    pathname,
+    search,
+    hash,
+  };
+  const miniWindow = {
+    location: locationObj,
+    innerWidth: 1280,
+    innerHeight: 800,
+    scrollX: 0,
+    scrollY: 0,
+    localStorage: {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (key, value) => {
+        storage.set(key, String(value));
+      },
+    },
+    history: {
+      pushState(_state, _title, url) {
+        const parsed = new URL(String(url), locationObj.origin);
+        locationObj.pathname = parsed.pathname;
+        locationObj.search = parsed.search;
+        locationObj.hash = parsed.hash;
+      },
+      replaceState(_state, _title, url) {
+        const parsed = new URL(String(url), locationObj.origin);
+        locationObj.pathname = parsed.pathname;
+        locationObj.search = parsed.search;
+        locationObj.hash = parsed.hash;
+      },
+    },
+    addEventListener(type, listener) {
+      const bucket = windowListeners.get(type) ?? [];
+      bucket.push(listener);
+      windowListeners.set(type, bucket);
+    },
+    requestAnimationFrame(cb) {
+      cb(0);
+      return 0;
+    },
+    scrollTo() {},
+    setTimeout(fn, delay) {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn();
+      }, delay);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+  };
 
   const savedGlobals = new Map();
   const patchGlobal = (key, value) => {
@@ -479,7 +677,9 @@ async function withDomHarness(run) {
     Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
   };
 
+  patchGlobal("window", miniWindow);
   patchGlobal("document", miniDocument);
+  patchGlobal("Node", MiniNode);
   patchGlobal("Element", MiniElement);
   patchGlobal("HTMLElement", MiniHTMLElement);
   patchGlobal("SVGElement", MiniSVGElement);
@@ -487,10 +687,28 @@ async function withDomHarness(run) {
   patchGlobal("HTMLButtonElement", MiniHTMLButtonElement);
   patchGlobal("HTMLFormElement", MiniHTMLFormElement);
   patchGlobal("HTMLSelectElement", MiniHTMLSelectElement);
+  patchGlobal("EventSource", MiniEventSource);
+
+  const unhandled = [];
+  const onUnhandledRejection = (reason) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandledRejection);
 
   try {
-    return await run({ document: miniDocument, root, MiniEvent });
+    const result = await run({ document: miniDocument, window: miniWindow, root, MiniEvent });
+    await flushMicrotasks(4);
+    assert.deepEqual(
+      unhandled,
+      [],
+      `unexpected unhandled rejection(s): ${unhandled.map((err) => String(err)).join("; ")}`,
+    );
+    return result;
   } finally {
+    process.off("unhandledRejection", onUnhandledRejection);
+    for (const id of timers) {
+      clearTimeout(id);
+    }
     for (const [key, desc] of savedGlobals.entries()) {
       if (desc === undefined) {
         delete globalThis[key];
@@ -500,6 +718,101 @@ async function withDomHarness(run) {
     }
   }
 }
+
+test("index.js boot on /app automatically renders HTTP 500 error banner without TDZ crash and recovers on Retry", async () => {
+  let sessionRequests = 0;
+
+  await withDomHarness({ pathname: "/app" }, async ({ document, root }) => {
+    await withMockFetch(
+      async (url) => {
+        if (url === "/api/v1/capabilities") {
+          return jsonResponse(200, CAPABILITIES_WITH_LIST);
+        }
+        if (url === "/api/v1/sessions") {
+          sessionRequests += 1;
+          if (sessionRequests === 1) {
+            return jsonResponse(500, { code: "internal_error", message: "boom" });
+          }
+          return jsonResponse(200, { sessions: [SAMPLE_SESSION] });
+        }
+        throw new Error(`Unexpected URL: ${String(url)}`);
+      },
+      async () => {
+        await import(`../dist/index.js?boot=directory-500-${Date.now()}`);
+        await flushMicrotasks();
+
+        assert.equal(sessionRequests, 1, "initial bootstrap must fetch /api/v1/sessions automatically");
+        const alertBanner = root.querySelector("[role='alert']");
+        assert.ok(alertBanner !== null, "expected automatic role=alert banner on initial HTTP 500");
+        assert.match(alertBanner.textContent, /Failed to load sessions \(HTTP 500\)/);
+        assert.doesNotMatch(
+          root.querySelector("[data-region='directory-body']")?.textContent ?? "",
+          /No active sessions reported yet/,
+        );
+
+        const retryBtn = alertBanner.querySelector("[data-action='refresh']");
+        assert.ok(retryBtn !== null, "expected Retry button inside error banner");
+        retryBtn.click();
+        await flushMicrotasks();
+
+        assert.equal(sessionRequests, 2);
+        assert.equal(root.querySelector("[role='alert']"), null, "error banner must clear after Retry recovers");
+        assert.match(root.querySelector(".session-card")?.textContent ?? "", /sess-recovered/);
+        assert.equal(
+          document.activeElement,
+          root.querySelector(".overview-header [data-action='refresh']"),
+          "focus must land on live Refresh list control after Retry clears alert",
+        );
+      },
+    );
+  });
+});
+
+test("index.js boot on direct /app/sessions/:id/trajectory completes capabilities and trajectory load with zero unhandled rejections", async () => {
+  const requestedUrls = [];
+
+  await withDomHarness({ pathname: "/app/sessions/sess-direct/trajectory" }, async ({ root }) => {
+    await withMockFetch(
+      async (url) => {
+        requestedUrls.push(String(url));
+        if (url === "/api/v1/capabilities") {
+          return jsonResponse(200, CAPABILITIES_WITH_LIST);
+        }
+        if (url === "/api/v1/sessions") {
+          return jsonResponse(200, { sessions: [SAMPLE_SESSION] });
+        }
+        if (url === "/api/v1/sessions/sess-direct/trajectory") {
+          return jsonResponse(200, SAMPLE_DIRECT_SNAPSHOT);
+        }
+        if (url === "/api/v1/sessions/sess-direct/agents") {
+          return jsonResponse(200, {
+            session_id: "sess-direct",
+            total_agents: 0,
+            active_agents: 0,
+            agents: [],
+          });
+        }
+        throw new Error(`Unexpected URL: ${String(url)}`);
+      },
+      async () => {
+        await import(`../dist/index.js?boot=session-direct-${Date.now()}`);
+        await flushMicrotasks();
+
+        assert.ok(requestedUrls.includes("/api/v1/capabilities"), "must load capabilities");
+        assert.ok(requestedUrls.includes("/api/v1/sessions"), "must load sessions");
+        assert.ok(
+          requestedUrls.includes("/api/v1/sessions/sess-direct/trajectory"),
+          "must load direct trajectory snapshot",
+        );
+        assert.ok(
+          requestedUrls.includes("/api/v1/sessions/sess-direct/agents"),
+          "must load agent tree",
+        );
+        assert.match(root.querySelector("[data-region='ledger-list']")?.textContent ?? "", /Inspect direct session/);
+      },
+    );
+  });
+});
 
 test("HTTP 500 on /api/v1/sessions renders role=alert error banner with Retry and recovers on HTTP 200", async () => {
   let sessionRequests = 0;
@@ -725,10 +1038,9 @@ test("preserves unsupported directory fallback when session_list is false or cap
   );
 });
 
-test("DOM: Refresh/Retry through loading -> HTTP 500 -> Retry -> HTTP 200 preserves manual session input value, focus, selection, and submit", async () => {
+test("DOM: realistic Refresh/Retry clicks preserve manual input state, avoid stranded focus, and never steal active typing focus", async () => {
   await withDomHarness(async ({ document, root, MiniEvent }) => {
-    const firstSessionResp = deferred();
-    const retrySessionResp = deferred();
+    const responses = [deferred(), deferred(), deferred(), deferred()];
     let sessionFetchCount = 0;
 
     await withMockFetch(
@@ -737,8 +1049,9 @@ test("DOM: Refresh/Retry through loading -> HTTP 500 -> Retry -> HTTP 200 preser
           return jsonResponse(200, CAPABILITIES_WITH_LIST);
         }
         if (url === "/api/v1/sessions") {
+          const idx = sessionFetchCount;
           sessionFetchCount += 1;
-          return sessionFetchCount === 1 ? firstSessionResp.promise : retrySessionResp.promise;
+          return responses[idx].promise;
         }
         throw new Error(`Unexpected URL: ${String(url)}`);
       },
@@ -765,61 +1078,91 @@ test("DOM: Refresh/Retry through loading -> HTTP 500 -> Retry -> HTTP 200 preser
         render();
 
         const manualInput = root.querySelector("#merry-open-session-input");
+        const headerRefreshBtn = root.querySelector(".overview-header [data-action='refresh']");
         assert.ok(manualInput !== null, "expected manual session input to mount");
+        assert.ok(headerRefreshBtn !== null, "expected Refresh list button");
+
         manualInput.focus();
         manualInput.value = "sess-manual-42";
         manualInput.setSelectionRange(5, 11);
 
-        const assertManualInputIntact = (phase) => {
+        const assertManualInputValuePreserved = (phase) => {
           assert.equal(root.querySelector("#merry-open-session-input"), manualInput, `${phase}: input node must not be recreated`);
           assert.equal(manualInput.isConnected, true, `${phase}: input must stay connected`);
-          assert.equal(document.activeElement, manualInput, `${phase}: input must retain focus`);
           assert.equal(manualInput.value, "sess-manual-42", `${phase}: typed value must be preserved`);
           assert.equal(manualInput.selectionStart, 5, `${phase}: selectionStart must be preserved`);
           assert.equal(manualInput.selectionEnd, 11, `${phase}: selectionEnd must be preserved`);
         };
 
-        // 1. Start initial load (loading state).
+        // 1. Background initial load -> HTTP 500 while user is actively typing in manual input.
         const initialLoad = loadCapabilities();
-        assertManualInputIntact("during initial loading");
-        const headerRefreshBtn = root.querySelector(".overview-header [data-action='refresh']");
-        assert.equal(headerRefreshBtn?.disabled, true);
+        assertManualInputValuePreserved("during initial loading");
+        assert.equal(document.activeElement, manualInput, "initial loading must not steal typing focus");
+        assert.equal(headerRefreshBtn.disabled, true);
         assert.match(root.querySelector("[data-region='directory-body']")?.textContent ?? "", /Loading sessions\.\.\./);
-        assert.doesNotMatch(root.querySelector("[data-region='directory-body']")?.textContent ?? "", /No active sessions reported yet/);
 
-        // 2. First response fails with HTTP 500.
-        firstSessionResp.resolve(jsonResponse(500, { code: "internal_error", message: "boom" }));
+        responses[0].resolve(jsonResponse(500, { code: "internal_error", message: "boom-1" }));
         await initialLoad;
-        assertManualInputIntact("after HTTP 500 error");
-        assert.equal(headerRefreshBtn?.disabled, false);
+        assertManualInputValuePreserved("after initial HTTP 500");
+        assert.equal(document.activeElement, manualInput, "HTTP 500 settlement must not steal typing focus");
+        assert.equal(headerRefreshBtn.disabled, false);
 
-        const alertBanner = root.querySelector("[role='alert']");
-        assert.ok(alertBanner !== null, "expected role=alert banner on HTTP 500");
-        assert.match(alertBanner.textContent, /Failed to load sessions \(HTTP 500\)/);
-        assert.doesNotMatch(root.querySelector("[data-region='directory-body']")?.textContent ?? "", /No active sessions reported yet/);
-
-        // 3. Click Retry inside the alert banner; while in flight, disabled Retrying button suppresses duplicate clicks.
-        const retryBtn = alertBanner.querySelector("[data-action='refresh']");
-        assert.ok(retryBtn !== null, "expected Retry button inside role=alert banner");
-        assert.equal(retryBtn.textContent, "Retry");
-        retryBtn.click();
+        // 2. Realistic pointer click on Retry -> fails again with HTTP 500 -> focus restores to new Retry button (not stranded on body).
+        const firstRetryBtn = root.querySelector("[role='alert'] [data-action='refresh']");
+        assert.ok(firstRetryBtn !== null, "expected Retry button inside role=alert");
+        firstRetryBtn.click();
         assert.equal(dispatched.filter((a) => a.type === "refresh").length, 1);
-        assertManualInputIntact("while Retry is in flight");
+        assertManualInputValuePreserved("while Retry #1 is in flight");
 
         const retryingBtn = root.querySelector("[role='alert'] [data-action='refresh']");
         assert.equal(retryingBtn?.disabled, true);
         assert.equal(retryingBtn?.textContent, "Retrying...");
         retryingBtn?.click();
-        assert.equal(dispatched.filter((a) => a.type === "refresh").length, 1, "disabled Retrying button must not dispatch duplicate refresh");
+        assert.equal(dispatched.filter((a) => a.type === "refresh").length, 1, "disabled Retrying button must suppress duplicate click");
 
-        // 4. Retry settles with HTTP 200 and clears the error banner without disturbing manual input.
-        retrySessionResp.resolve(jsonResponse(200, { sessions: [SAMPLE_SESSION] }));
+        responses[1].resolve(jsonResponse(500, { code: "internal_error", message: "boom-2" }));
         await pendingLoad;
-        assertManualInputIntact("after HTTP 200 recovery");
+        assertManualInputValuePreserved("after failed Retry #1");
+        const secondRetryBtn = root.querySelector("[role='alert'] [data-action='refresh']");
+        assert.ok(secondRetryBtn !== null && !secondRetryBtn.disabled);
+        assert.equal(
+          document.activeElement,
+          secondRetryBtn,
+          "after Retry fails again, focus must restore to the new enabled Retry button instead of dropping to body",
+        );
+
+        // 3. Realistic pointer click on Retry #2, then user resumes typing in manual input while in-flight -> recovery must NOT steal focus!
+        secondRetryBtn.click();
+        assert.equal(dispatched.filter((a) => a.type === "refresh").length, 2);
+        manualInput.focus();
+        assert.equal(document.activeElement, manualInput);
+
+        responses[2].resolve(jsonResponse(200, { sessions: [SAMPLE_SESSION] }));
+        await pendingLoad;
+        assertManualInputValuePreserved("after HTTP 200 recovery while typing");
+        assert.equal(
+          document.activeElement,
+          manualInput,
+          "recovery must never steal focus when user returned to manual session input",
+        );
         assert.equal(root.querySelector("[role='alert']"), null, "error banner must clear after recovery");
-        assert.ok(root.querySelector(".session-card") !== null, "expected recovered session card");
         assert.match(root.querySelector(".session-card")?.textContent ?? "", /sess-recovered/);
-        assert.equal(headerRefreshBtn?.disabled, false);
+
+        // 4. Realistic pointer click on Refresh list -> temporarily disables button, then restores focus to Refresh list on completion.
+        headerRefreshBtn.click();
+        assert.equal(dispatched.filter((a) => a.type === "refresh").length, 3);
+        assert.equal(headerRefreshBtn.disabled, true);
+        assertManualInputValuePreserved("while Refresh list is in flight");
+
+        responses[3].resolve(jsonResponse(200, { sessions: [SAMPLE_SESSION] }));
+        await pendingLoad;
+        assertManualInputValuePreserved("after Refresh list completes");
+        assert.equal(headerRefreshBtn.disabled, false);
+        assert.equal(
+          document.activeElement,
+          headerRefreshBtn,
+          "focus must restore to Refresh list button after re-enabling instead of remaining blurred on body",
+        );
 
         // 5. Manual session form submission still works with the preserved input value.
         const form = root.querySelector("form[data-action='open-session-form']");

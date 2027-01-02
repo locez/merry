@@ -184,6 +184,7 @@ interface SessionRegions {
 interface DirectoryRegions {
   readonly refreshButton: HTMLButtonElement | null;
   readonly body: HTMLElement;
+  readonly manualInput: HTMLInputElement | null;
 }
 
 /**
@@ -222,6 +223,7 @@ export function createTrajectoryView(
   let lastInspectorTab: InspectorTab | null = null;
   let regions: SessionRegions | null = null;
   let directoryRegions: DirectoryRegions | null = null;
+  let pendingDirectoryFocus: "retry" | "refresh" | null = null;
   const composingActions = new Set<string>();
   const htmlCache = new Map<string, string>();
 
@@ -251,6 +253,7 @@ export function createTrajectoryView(
     directoryRegions = {
       refreshButton: surfaceSlot.querySelector<HTMLButtonElement>(".overview-header [data-action='refresh']"),
       body: requireRegion(surfaceSlot, "directory-body"),
+      manualInput: surfaceSlot.querySelector<HTMLInputElement>("#merry-open-session-input"),
     };
     htmlCache.set("directory-body", bodyHtml);
     return directoryRegions;
@@ -262,6 +265,7 @@ export function createTrajectoryView(
     }
     currentSurface = "session";
     directoryRegions = null;
+    pendingDirectoryFocus = null;
     htmlCache.delete("directory-body");
     for (const key of SESSION_CACHE_KEYS) {
       htmlCache.delete(key);
@@ -311,16 +315,47 @@ export function createTrajectoryView(
 
     if (state.route === "directory") {
       const dirSlot = ensureDirectorySurface(state);
-      if (dirSlot.refreshButton !== null) {
-        dirSlot.refreshButton.disabled = Boolean(state.sessionsLoading);
+      const activeBefore = document.activeElement;
+      const loading = Boolean(state.sessionsLoading);
+      if (loading && activeBefore !== null && activeBefore === dirSlot.refreshButton) {
+        pendingDirectoryFocus = "refresh";
       }
-      patchHtml("directory-body", dirSlot.body, renderSessionDirectoryBodyHtml(state));
+      const nextBodyHtml = renderSessionDirectoryBodyHtml(state);
+      const bodyWillPatch = htmlCache.get("directory-body") !== nextBodyHtml;
+      if (bodyWillPatch && activeBefore instanceof Element && dirSlot.body.contains(activeBefore)) {
+        pendingDirectoryFocus = "retry";
+      }
+      if (dirSlot.refreshButton !== null) {
+        dirSlot.refreshButton.disabled = loading;
+      }
+      patchHtml("directory-body", dirSlot.body, nextBodyHtml);
+      if (!loading && pendingDirectoryFocus !== null) {
+        const activeAfter = document.activeElement;
+        const focusStranded =
+          activeAfter === null
+          || activeAfter === document.body
+          || !(activeAfter instanceof HTMLElement)
+          || !activeAfter.isConnected;
+        if (focusStranded) {
+          const retryCandidate = pendingDirectoryFocus === "retry"
+            ? dirSlot.body.querySelector<HTMLButtonElement>("[role='alert'] [data-action='refresh']")
+            : null;
+          const retryTarget = retryCandidate !== null && !retryCandidate.disabled ? retryCandidate : null;
+          const refreshTarget = dirSlot.refreshButton !== null && !dirSlot.refreshButton.disabled
+            ? dirSlot.refreshButton
+            : null;
+          const fallbackTarget = retryTarget ?? refreshTarget ?? dirSlot.manualInput;
+          fallbackTarget?.focus();
+        }
+        pendingDirectoryFocus = null;
+      }
       return;
     }
 
     if (state.snapshot === null) {
       regions = null;
       directoryRegions = null;
+      pendingDirectoryFocus = null;
       htmlCache.delete("directory-body");
       currentSurface = state.connection === "error" && state.errorMessage !== null ? "error" : "loading";
       patchHtml(

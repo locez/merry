@@ -88,6 +88,13 @@ let pendingInitialScrollId: string | null = initialUrlPatch.selectedRecordId ?? 
 
 const derivedCache = createDerivedTrajectoryCache();
 const view = createTrajectoryView(appRootElement, dispatch);
+const loadCapabilities = createCapabilitiesLoader({
+  getState: () => state,
+  setState: (next) => {
+    state = next;
+  },
+  render,
+});
 
 applyDocumentTheme(state.theme);
 bindGlobalListeners();
@@ -105,14 +112,6 @@ async function bootstrap(): Promise<void> {
     render();
   }
 }
-
-const loadCapabilities = createCapabilitiesLoader({
-  getState: () => state,
-  setState: (next) => {
-    state = next;
-  },
-  render,
-});
 
 async function loadAgentTree(sessionId: string, options: { readonly prefetch: boolean }): Promise<void> {
   if (!(state.capabilities?.agent_tree ?? false) && (state.activeAgentId ?? null) === null) {
