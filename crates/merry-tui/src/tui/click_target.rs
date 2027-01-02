@@ -6,6 +6,7 @@
 use crate::tui::{
     overlay_render::overlay_pointer,
     render::{self, cockpit_rects},
+    settings_permissions::PermissionBadgeSeverity,
     state::TuiState,
 };
 use ratatui::{
@@ -29,6 +30,13 @@ pub(crate) enum StatusAction {
     Stop,
     Comment,
     SendComments,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StatusChip {
+    pub(crate) action: StatusAction,
+    pub(crate) rect: Rect,
+    pub(crate) label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,7 +178,7 @@ pub(crate) fn status_actions(state: &TuiState) -> Vec<StatusAction> {
     if !permission_pending && state.is_commenting() {
         actions.push(StatusAction::Comment);
     }
-    if state.elevated_permission_badge_label().is_some() {
+    if state.permission_status_badge().is_some() {
         actions.push(StatusAction::Permissions);
     }
     if !state.subagents().is_empty() {
@@ -194,11 +202,22 @@ pub(crate) fn status_actions(state: &TuiState) -> Vec<StatusAction> {
     actions
 }
 
-pub(crate) fn status_action_label(state: &TuiState, action: &StatusAction) -> String {
+fn status_action_label(
+    state: &TuiState,
+    action: &StatusAction,
+    compact_permissions: bool,
+) -> String {
     match action {
         StatusAction::Commands => "commands".to_owned(),
         StatusAction::Permissions => state
-            .elevated_permission_badge_label()
+            .permission_status_badge()
+            .map(|badge| {
+                if compact_permissions {
+                    badge.compact_label.unwrap_or(badge.label)
+                } else {
+                    badge.label
+                }
+            })
             .unwrap_or_else(|| "perms".to_owned()),
         StatusAction::Agents => {
             let count = state.subagents().len();
@@ -222,11 +241,11 @@ pub(crate) fn status_action_label(state: &TuiState, action: &StatusAction) -> St
     }
 }
 
-pub(crate) fn status_chips(
+pub(crate) fn status_chips_layout(
     state: &TuiState,
     region: Rect,
     actions: &[StatusAction],
-) -> Vec<(StatusAction, Rect)> {
+) -> Vec<StatusChip> {
     if region.height == 0 || region.width == 0 {
         return Vec::new();
     }
@@ -246,17 +265,29 @@ pub(crate) fn status_chips(
         usable_width
     };
     let mut shown = actions.to_vec();
+    let mut compact_permissions = false;
+    let can_compact_permissions = state
+        .permission_status_badge()
+        .is_some_and(|badge| badge.compact_label.is_some());
     while !shown.is_empty()
-        && chip_row_width(&chip_labels(state, &shown)) > usize::from(chip_budget)
+        && chip_row_width(&chip_labels(state, &shown, compact_permissions))
+            > usize::from(chip_budget)
     {
         let evict_index = shown
             .iter()
             .enumerate()
             .min_by_key(|(idx, action)| (status_action_eviction_rank(**action), *idx))
             .map_or(0, |(idx, _)| idx);
+        if shown[evict_index] == StatusAction::Permissions
+            && can_compact_permissions
+            && !compact_permissions
+        {
+            compact_permissions = true;
+            continue;
+        }
         shown.remove(evict_index);
     }
-    let labels = chip_labels(state, &shown);
+    let labels = chip_labels(state, &shown, compact_permissions);
     let width = chip_row_width(&labels);
     let origin_x = region
         .x
@@ -264,7 +295,23 @@ pub(crate) fn status_chips(
     chip_rects(origin_x, region.y, &labels)
         .into_iter()
         .zip(shown)
-        .map(|(rect, action)| (action, rect))
+        .zip(labels)
+        .map(|((rect, action), label)| StatusChip {
+            action,
+            rect,
+            label,
+        })
+        .collect()
+}
+
+pub(crate) fn status_chips(
+    state: &TuiState,
+    region: Rect,
+    actions: &[StatusAction],
+) -> Vec<(StatusAction, Rect)> {
+    status_chips_layout(state, region, actions)
+        .into_iter()
+        .map(|chip| (chip.action, chip.rect))
         .collect()
 }
 
@@ -329,26 +376,28 @@ fn header_range_rect(region: Rect, range: Option<(u16, u16)>) -> Option<Rect> {
     ))
 }
 
-pub(crate) fn status_chip_line(state: &TuiState, actions: &[StatusAction]) -> Line<'static> {
+pub(crate) fn status_chip_line(state: &TuiState, chips: &[StatusChip]) -> Line<'static> {
     let chip_bg = state.theme().bg_color(SemanticColor::ChipBackground);
+    let ambient_risk = state
+        .permission_status_badge()
+        .is_some_and(|badge| badge.severity == PermissionBadgeSeverity::AmbientRisk);
     let mut spans = Vec::new();
-    for (index, action) in actions.iter().enumerate() {
+    for (index, chip) in chips.iter().enumerate() {
         if index > 0 {
             spans.push(Span::raw("  "));
         }
-        let color = if *action == StatusAction::Permissions {
-            SemanticColor::Warning
-        } else {
-            SemanticColor::Focus
+        let mut style = match chip.action {
+            StatusAction::Permissions if ambient_risk => semantic_style(state, SemanticColor::Risk)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            StatusAction::Permissions => {
+                semantic_style(state, SemanticColor::Warning).add_modifier(Modifier::BOLD)
+            }
+            _ => semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD),
         };
-        let mut style = semantic_style(state, color).add_modifier(Modifier::BOLD);
         if let Some(bg) = chip_bg {
             style = style.bg(bg);
         }
-        spans.push(Span::styled(
-            format!("[{}]", status_action_label(state, action)),
-            style,
-        ));
+        spans.push(Span::styled(format!("[{}]", chip.label), style));
     }
     Line::from(spans)
 }
@@ -378,10 +427,14 @@ pub(crate) fn chip_hit(
         .position(|rect| rect.contains(position))
 }
 
-fn chip_labels(state: &TuiState, actions: &[StatusAction]) -> Vec<String> {
+fn chip_labels(
+    state: &TuiState,
+    actions: &[StatusAction],
+    compact_permissions: bool,
+) -> Vec<String> {
     actions
         .iter()
-        .map(|action| status_action_label(state, action))
+        .map(|action| status_action_label(state, action, compact_permissions))
         .collect()
 }
 

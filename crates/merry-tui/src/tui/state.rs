@@ -393,8 +393,28 @@ impl TuiState {
         self.managed_permission_items().len()
     }
 
-    pub(crate) fn elevated_permission_badge_label(&self) -> Option<String> {
-        crate::tui::settings_permissions::elevated_permission_badge_label(
+    pub(crate) fn effective_sandbox_mode(&self) -> crate::coding::SandboxMode {
+        crate::tui::resolve_effective_sandbox(
+            self.settings_defaults.explicit_cli_flags,
+            &self.preferences,
+            self.settings_defaults.sandbox,
+        )
+    }
+
+    pub(crate) fn effective_permission_mode(&self) -> crate::coding::PermissionMode {
+        crate::tui::resolve_effective_permission_mode(
+            self.settings_defaults.explicit_cli_flags,
+            &self.preferences,
+            self.settings_defaults.permission_mode,
+        )
+    }
+
+    pub(crate) fn permission_status_badge(
+        &self,
+    ) -> Option<crate::tui::settings_permissions::PermissionStatusBadge> {
+        crate::tui::settings_permissions::permission_status_badge(
+            self.effective_sandbox_mode(),
+            self.effective_permission_mode(),
             &self.active_permission_grants,
         )
     }

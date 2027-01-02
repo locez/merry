@@ -15,7 +15,10 @@ use super::{
     state::TuiState,
     theme::SemanticColor,
 };
-use crate::workspace_permissions::WorkspacePathAccess;
+use crate::{
+    coding::{PermissionMode, SandboxMode},
+    workspace_permissions::WorkspacePathAccess,
+};
 use merry::permissions::{
     ActivePermissionGrants, CapabilityPolicy, HostIntegration, PathAccess, ReviewGuidanceDecision,
     ReviewGuidanceId, SessionGrantId, SessionPermissionGrantKind,
@@ -403,12 +406,89 @@ fn format_session_grant(kind: &SessionPermissionGrantKind) -> (String, String) {
     }
 }
 
+/// Visual severity of the permissions status-bar badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PermissionBadgeSeverity {
+    /// Restrained warning for active per-session grants under normal posture.
+    SessionGrants,
+    /// High-contrast ambient risk warning when `sandbox = off` and/or
+    /// `permission_mode = always-approve` is active.
+    AmbientRisk,
+}
+
+/// Resolved permissions/ambient-risk status-bar badge with optional compact
+/// fallback for narrow viewports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PermissionStatusBadge {
+    pub(crate) label: String,
+    pub(crate) compact_label: Option<String>,
+    pub(crate) severity: PermissionBadgeSeverity,
+}
+
+/// Builds the status-bar badge for elevated ambient risk posture (`sandbox = off`
+/// and/or `permission_mode = always-approve`) or active per-session grants.
+///
+/// Returns `None` under safe posture with no active session grants so the status
+/// bar stays clean during normal sandboxed work.
+pub(crate) fn permission_status_badge(
+    sandbox: SandboxMode,
+    permission_mode: PermissionMode,
+    grants: &ActivePermissionGrants,
+) -> Option<PermissionStatusBadge> {
+    let sandbox_off = sandbox == SandboxMode::Off;
+    let always_approve = permission_mode == PermissionMode::AlwaysApprove;
+    let grant_count = grants.grants().len();
+
+    match (sandbox_off, always_approve) {
+        (true, true) => {
+            let label = if grant_count > 0 {
+                format!("SANDBOX OFF · AUTO-APPROVE +{grant_count}")
+            } else {
+                "SANDBOX OFF · AUTO-APPROVE".to_owned()
+            };
+            Some(PermissionStatusBadge {
+                label,
+                compact_label: Some("SANDBOX OFF+AUTO".to_owned()),
+                severity: PermissionBadgeSeverity::AmbientRisk,
+            })
+        }
+        (true, false) => {
+            let label = if grant_count > 0 {
+                format!("SANDBOX OFF +{grant_count}")
+            } else {
+                "SANDBOX OFF".to_owned()
+            };
+            Some(PermissionStatusBadge {
+                label,
+                compact_label: (grant_count > 0).then(|| "SANDBOX OFF".to_owned()),
+                severity: PermissionBadgeSeverity::AmbientRisk,
+            })
+        }
+        (false, true) => {
+            let label = if grant_count > 0 {
+                format!("AUTO-APPROVE +{grant_count}")
+            } else {
+                "AUTO-APPROVE".to_owned()
+            };
+            Some(PermissionStatusBadge {
+                label,
+                compact_label: (grant_count > 0).then(|| "AUTO-APPROVE".to_owned()),
+                severity: PermissionBadgeSeverity::AmbientRisk,
+            })
+        }
+        (false, false) => {
+            elevated_session_grant_badge_label(grants).map(|label| PermissionStatusBadge {
+                label,
+                compact_label: None,
+                severity: PermissionBadgeSeverity::SessionGrants,
+            })
+        }
+    }
+}
+
 /// Formats a restrained status-bar badge label when the active session holds
 /// elevated runtime grants (network, domains, host integrations, or external paths).
-///
-/// Returns `None` when no session grants are active so the status bar stays
-/// clean during normal sandboxed work.
-pub(crate) fn elevated_permission_badge_label(grants: &ActivePermissionGrants) -> Option<String> {
+fn elevated_session_grant_badge_label(grants: &ActivePermissionGrants) -> Option<String> {
     let active = grants.grants();
     if active.is_empty() {
         return None;
