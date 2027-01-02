@@ -588,3 +588,199 @@ fn collapsed_multiline_run_previews_separate_lines_and_strip_controls() {
             .contains(ratatui::style::Modifier::BOLD)
     );
 }
+
+#[test]
+fn multiline_trailing_parenthesized_subshell_is_never_misparsed_as_cwd_metadata() {
+    use crate::tui::{render::render_to_buffer, tests::find_cell_color, theme::SemanticColor};
+
+    let ok_output = r#"{"kind":"process_action","status":{"kind":"exited","code":0},"stdout":{"text":"ok\n","bytes":3,"truncated":false},"stderr":{"text":"","bytes":0,"truncated":false}}"#;
+    let fail_output = r#"{"kind":"process_action","status":{"kind":"exited","code":2},"stdout":{"text":"","bytes":0,"truncated":false},"stderr":{"text":"boom\n","bytes":5,"truncated":false}}"#;
+
+    // 1. Default cwd ("."): `(find .)` on a subsequent line stays command text in
+    //    Running, Finished (success + failure), and Expanded states.
+    for (exit_code, output) in [(0, ok_output), (2, fail_output)] {
+        let mut state = TuiState::new(
+            "/repo".into(),
+            "gpt-test".to_owned(),
+            Keymap::default(),
+            TuiTheme::default(),
+        )
+        .with_successful_command_output(true);
+        let mut projector = TuiProjector::default();
+
+        projector.apply(
+            RuntimeEvent::ToolCallStarted {
+                call: pending_call_with_args(
+                    "call-subshell",
+                    "run_process",
+                    json!({ "command": "pwd\n(find .)", "cwd": "." }),
+                ),
+                source: source(),
+            },
+            &mut state,
+        );
+
+        let running = render_to_text(&state, 120, 24);
+        assert!(running.contains("pwd ↵ (find .)"), "{running}");
+        assert!(!running.contains("in find ."), "{running}");
+
+        let result = if exit_code == 0 {
+            ToolCallResult::succeeded(ToolCallId::new("call-subshell").unwrap())
+        } else {
+            ToolCallResult::failed(
+                ToolCallId::new("call-subshell").unwrap(),
+                ErrorInfo::new("process_action_failed", "exited with code 2").unwrap(),
+            )
+        };
+        projector.apply(
+            RuntimeEvent::ToolCallFinished {
+                result,
+                output: Some(ToolOutput::Json {
+                    json: output.to_owned(),
+                }),
+                source: source(),
+            },
+            &mut state,
+        );
+
+        // Collapsed Finished header
+        let collapsed = render_to_text(&state, 120, 24);
+        assert!(
+            collapsed.contains("Run     pwd ↵ (find .)"),
+            "exit={exit_code}\n{collapsed}"
+        );
+        assert!(
+            !collapsed.contains("in find ."),
+            "exit={exit_code}\n{collapsed}"
+        );
+        if exit_code != 0 {
+            assert!(collapsed.contains("-> 2"), "{collapsed}");
+        }
+
+        // Verify cell colors: `(find` is styled as command (not muted metadata).
+        let buf = render_to_buffer(&state, 120, 24);
+        let theme = TuiTheme::default();
+        assert_eq!(
+            find_cell_color(&buf, "pwd"),
+            theme.color(SemanticColor::Command)
+        );
+        assert_eq!(
+            find_cell_color(&buf, "(find"),
+            theme.color(SemanticColor::Command)
+        );
+
+        // Expanded Finished header
+        state.toggle_command_expanded(0);
+        let expanded = render_to_text(&state, 120, 24);
+        assert!(
+            expanded.contains("Run     pwd ↵ (find .)"),
+            "exit={exit_code}\n{expanded}"
+        );
+        assert!(
+            !expanded.contains("in find ."),
+            "exit={exit_code}\n{expanded}"
+        );
+
+        // Raw command copy payload stays intact.
+        let TimelineItem::Command {
+            view: CommandView::Finished { command, cwd, .. },
+        } = &state.timeline()[0]
+        else {
+            panic!("expected finished command");
+        };
+        assert_eq!(command, "pwd\n(find .)");
+        assert_eq!(cwd, ".");
+    }
+
+    // 2. Explicit non-default cwd ("sub/dir"): both `(find .)` command text and
+    //    `in sub/dir` muted metadata render accurately across Running, Collapsed, Expanded.
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    )
+    .with_successful_command_output(true);
+    let mut projector = TuiProjector::default();
+    projector.apply(
+        RuntimeEvent::ToolCallStarted {
+            call: pending_call_with_args(
+                "call-subshell-cwd",
+                "run_process",
+                json!({ "command": "pwd\n(find .)", "cwd": "sub/dir" }),
+            ),
+            source: source(),
+        },
+        &mut state,
+    );
+    let running_cwd = render_to_text(&state, 120, 24);
+    assert!(
+        running_cwd.contains("pwd ↵ (find .)")
+            && running_cwd.contains("in sub/dir")
+            && !running_cwd.contains("in find ."),
+        "{running_cwd}"
+    );
+    projector.apply(
+        RuntimeEvent::ToolCallFinished {
+            result: ToolCallResult::succeeded(ToolCallId::new("call-subshell-cwd").unwrap()),
+            output: Some(ToolOutput::Json {
+                json: ok_output.to_owned(),
+            }),
+            source: source(),
+        },
+        &mut state,
+    );
+
+    for expand in [false, true] {
+        if expand {
+            state.toggle_command_expanded(0);
+        }
+        let text = render_to_text(&state, 120, 24);
+        assert!(
+            text.lines().any(|line| {
+                line.contains("Run     pwd ↵ (find .)") && line.contains("in sub/dir")
+            }),
+            "expand={expand}\n{text}"
+        );
+        assert!(!text.contains("in find ."), "expand={expand}\n{text}");
+        let buf = render_to_buffer(&state, 120, 24);
+        let theme = TuiTheme::default();
+        assert_eq!(
+            find_cell_color(&buf, "(find"),
+            theme.color(SemanticColor::Command)
+        );
+        assert_eq!(
+            find_cell_color(&buf, "in sub/dir"),
+            theme.color(SemanticColor::Muted)
+        );
+    }
+
+    // 3. Literal `" -> "` inside a command is not misparsed as a failure status.
+    projector.apply(
+        RuntimeEvent::ToolCallStarted {
+            call: pending_call_with_args(
+                "call-arrow",
+                "run_process",
+                json!({ "command": "echo 'a -> b'\n(find .)", "cwd": "." }),
+            ),
+            source: source(),
+        },
+        &mut state,
+    );
+    projector.apply(
+        RuntimeEvent::ToolCallFinished {
+            result: ToolCallResult::succeeded(ToolCallId::new("call-arrow").unwrap()),
+            output: Some(ToolOutput::Json {
+                json: ok_output.to_owned(),
+            }),
+            source: source(),
+        },
+        &mut state,
+    );
+    let arrow_text = render_to_text(&state, 120, 24);
+    assert!(
+        arrow_text.contains("Run     echo 'a -> b' ↵ (find .)"),
+        "{arrow_text}"
+    );
+    assert!(!arrow_text.contains("in find ."), "{arrow_text}");
+}

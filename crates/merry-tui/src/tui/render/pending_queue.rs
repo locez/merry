@@ -313,7 +313,7 @@ fn render_item_row(
 
     let (prefix, pre_st, body, meta, chip_lbl, chip_st) = match item {
         DockRow::Shell(c) => {
-            let cmd = c.command.replace('\n', " ↵ ");
+            let cmd = crate::text::single_line_command_preview(&c.command);
             let out_lbl = match c.line_count() {
                 0 => "no output".to_owned(),
                 n => plural(n, "line"),

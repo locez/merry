@@ -491,7 +491,7 @@ impl TuiState {
         self.running_user_shell = Some(id);
         self.push_timeline_item(TimelineItem::Command {
             view: CommandView::Running {
-                detail: command.to_owned(),
+                detail: crate::text::single_line_command_preview(command),
                 started_at: tokio::time::Instant::now(),
                 live_preview: LiveCommandOutput::default(),
                 expanded: true,
@@ -572,7 +572,7 @@ impl TuiState {
         }
         let finished = TimelineItem::Command {
             view: CommandView::Finished {
-                detail: capture.command.clone(),
+                detail: crate::text::single_line_command_preview(&capture.command),
                 exit_code: capture.exit_code.map(i64::from),
                 failure: capture.cancelled.then_some(CommandFailure::Cancelled),
                 preview: ToolOutputPreview {

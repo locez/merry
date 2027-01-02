@@ -174,12 +174,24 @@ pub(super) fn command_title_line(
     detail: &str,
     region_width: u16,
 ) -> EditorialLine {
-    command_title_line_with_meta(
+    let (command, cwd_meta, legacy_status) = parse_legacy_command_detail(detail);
+    let status = legacy_status.map(|text| {
+        let color = if text.contains("cancelled") {
+            SemanticColor::Warning
+        } else {
+            SemanticColor::Error
+        };
+        Span::styled(
+            text.to_owned(),
+            semantic_style(state, color).add_modifier(Modifier::BOLD),
+        )
+    });
+    build_command_title_line(
         state,
-        "Run",
-        SemanticColor::ToolKeyword,
-        detail,
-        None,
+        ("Run", SemanticColor::ToolKeyword),
+        command,
+        cwd_meta.as_deref(),
+        status,
         None,
         region_width,
     )
@@ -194,25 +206,32 @@ pub(super) fn command_title_line_with_meta(
     elapsed: Option<std::time::Duration>,
     region_width: u16,
 ) -> EditorialLine {
-    let (command, cwd_meta, legacy_status) = parse_command_detail(detail);
+    let (command, cwd_meta) = split_structured_command_detail(detail);
+    build_command_title_line(
+        state,
+        (verb, verb_color),
+        command,
+        cwd_meta,
+        status,
+        elapsed,
+        region_width,
+    )
+}
+
+fn build_command_title_line(
+    state: &TuiState,
+    (verb, verb_color): (&str, SemanticColor),
+    command: &str,
+    cwd_meta: Option<&str>,
+    status: Option<Span<'static>>,
+    elapsed: Option<std::time::Duration>,
+    region_width: u16,
+) -> EditorialLine {
     let mut meta_spans: Vec<_> = cwd_meta
-        .map(|cwd| Span::styled(cwd, semantic_style(state, SemanticColor::Muted)))
+        .map(|cwd| Span::styled(cwd.to_owned(), semantic_style(state, SemanticColor::Muted)))
         .into_iter()
         .collect();
-    let status_span = status.or_else(|| {
-        legacy_status.map(|text| {
-            let color = if text.contains("cancelled") {
-                SemanticColor::Warning
-            } else {
-                SemanticColor::Error
-            };
-            Span::styled(
-                text.to_owned(),
-                semantic_style(state, color).add_modifier(Modifier::BOLD),
-            )
-        })
-    });
-    if let Some(span) = status_span {
+    if let Some(span) = status {
         push_meta_sep(state, &mut meta_spans);
         meta_spans.push(span);
     }
@@ -227,18 +246,34 @@ pub(super) fn command_title_line_with_meta(
     )
 }
 
-fn parse_command_detail(detail: &str) -> (&str, Option<String>, Option<&str>) {
+/// Splits explicit `"  in <cwd>"` metadata from a structured `CommandView` detail
+/// without misinterpreting trailing parenthesized subshells or `" -> "` inside the command.
+fn split_structured_command_detail(detail: &str) -> (&str, Option<&str>) {
+    if let Some((head, tail)) = detail.split_once("  ") {
+        let meta = tail.trim();
+        if !head.is_empty() && meta.starts_with("in ") {
+            return (head, Some(meta));
+        }
+    }
+    match split_double_space_meta(detail) {
+        (cmd, Some(meta)) if meta.starts_with("in ") => (cmd, Some(meta)),
+        _ => (detail, None),
+    }
+}
+
+fn parse_legacy_command_detail(detail: &str) -> (&str, Option<String>, Option<&str>) {
     let (body, status) = detail
         .rsplit_once(" -> ")
         .map_or((detail, None), |(head, _)| {
             (head, Some(&detail[head.len() + 1..]))
         });
-    if let (cmd, Some(meta)) = split_double_space_meta(body)
-        && meta.starts_with("in ")
-    {
+    if let (cmd, Some(meta)) = split_structured_command_detail(body) {
         return (cmd, Some(meta.to_owned()), status);
     }
-    if let Some((cmd, raw_cwd)) = body.strip_suffix(')').and_then(|s| s.rsplit_once(" (")) {
+    if let Some((cmd, raw_cwd)) = body.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
+        && !cmd.is_empty()
+        && !cmd.ends_with('↵')
+    {
         let cwd = raw_cwd.trim();
         let cwd_meta = (!cwd.is_empty() && cwd != ".").then(|| format!("in {cwd}"));
         return (cmd, cwd_meta, status);
