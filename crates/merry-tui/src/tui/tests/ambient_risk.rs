@@ -30,7 +30,48 @@ use ratatui::{
     layout::{Position, Size},
     style::{Color, Modifier},
 };
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::Notify;
+
+#[derive(Clone, Default)]
+struct VirtualCapture {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    flushed: Arc<Notify>,
+}
+
+impl VirtualCapture {
+    fn sink(&self) -> crate::tui::virtual_terminal::VirtualOutputSink {
+        let bytes = Arc::clone(&self.bytes);
+        let flushed = Arc::clone(&self.flushed);
+        crate::tui::virtual_terminal::VirtualOutputSink::from_callback(move |chunk| {
+            bytes.lock().expect("lock").extend_from_slice(&chunk);
+            flushed.notify_one();
+        })
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes.lock().expect("lock")).into_owned()
+    }
+
+    async fn wait_for(&self, needle: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let notified = self.flushed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.text().contains(needle) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {needle:?}; got: {:?}", self.text()));
+    }
+}
 
 fn select_setting(state: &mut TuiState, item: SettingItem) {
     if let Some(Overlay::Settings(settings)) = state.overlay_mut() {
@@ -51,6 +92,19 @@ fn find_in_status(buffer: &Buffer, needle: &str) -> Position {
     });
     let x = u16::try_from(row[..byte_index].chars().count()).expect("col");
     Position::new(x, y)
+}
+
+async fn save_and_close(
+    mut session: crate::tui::runtime::TuiRuntimeSession,
+) -> crate::tui::session_list::TuiSessionMetadata {
+    session.control.close().await.expect("close session");
+    session
+        .stream
+        .wait_until_closed()
+        .await
+        .expect("wait session stream closed");
+    session.save_on_exit().await.expect("save session");
+    session.metadata.clone()
 }
 
 fn state_with(defaults: TuiSettingsDefaults, theme: TuiTheme) -> TuiState {
@@ -414,7 +468,9 @@ async fn ambient_risk_badge_tracks_live_runtime_across_config_reload_apply_and_r
         "config reload must not fabricate a false-risk badge: {after_risky_reload}"
     );
 
-    // 6. Reopening a session hydrates badge from the reopened session's true active posture.
+    // 6. Resuming a saved session hydrates badge from the resumed session's true active posture.
+    let saved_meta = save_and_close(session).await;
+
     let reopened_cfg = build_config(
         TuiProcessConfig::local(SandboxMode::Off),
         PermissionMode::AlwaysApprove,
@@ -422,12 +478,13 @@ async fn ambient_risk_badge_tracks_live_runtime_across_config_reload_apply_and_r
     let reopened = start_tui_runtime_session_with_config(
         &reopened_cfg,
         store,
-        SessionPickerSelection::New,
+        SessionPickerSelection::Resume(saved_meta),
         &initial_prefs,
     )
     .await
     .ok()
-    .expect("reopen session");
+    .expect("resume session");
+    assert!(reopened.resumed);
     let mut reopened_state = TuiState::new(
         workspace.path().to_path_buf(),
         reopened.model_label.clone(),
@@ -447,6 +504,156 @@ async fn ambient_risk_badge_tracks_live_runtime_across_config_reload_apply_and_r
         reopened.active_permission_mode(),
     );
     assert!(render_to_text(&reopened_state, 100, 24).contains("[SANDBOX OFF · AUTO-APPROVE]"));
+    let _ = save_and_close(reopened).await;
+}
+
+#[tokio::test]
+async fn resumed_custom_host_runner_reports_sandbox_off_despite_persisted_workspace_preference() {
+    use crate::{
+        testing::{ScriptedProvider, model_name},
+        tui::{
+            LaunchMode,
+            config::{
+                TuiConfig, TuiProcessConfig, TuiProviderConfig, settings_defaults_from_tui_config,
+            },
+            preferences::TuiPreferencesStore,
+            run_with_config,
+            runtime::start_tui_runtime_session_with_config,
+            session_list::TuiSessionStore,
+            session_picker::SessionPickerSelection,
+            terminal::TerminalSession,
+            virtual_terminal::VirtualTerminalConfig,
+        },
+    };
+    use merry::process::{
+        ProcessActionIntent, ProcessExitStatus, ProcessRunner, ProcessRunnerContext,
+        ProcessRunnerError, ProcessRunnerFuture, ProcessRunnerOutput,
+    };
+
+    struct CustomHostRunner;
+
+    impl ProcessRunner for CustomHostRunner {
+        fn run<'a>(
+            &'a self,
+            intent: ProcessActionIntent,
+            _context: ProcessRunnerContext,
+        ) -> ProcessRunnerFuture<'a> {
+            Box::pin(async move {
+                ProcessRunnerOutput::new(
+                    &intent,
+                    ProcessExitStatus::Exited(0),
+                    String::new(),
+                    false,
+                    String::new(),
+                    false,
+                )
+                .map_err(|error| ProcessRunnerError::infrastructure(error.to_string()))
+            })
+        }
+    }
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let state_dir = tempfile::tempdir().expect("state");
+    let store = TuiSessionStore::new(state_dir.path().join("sessions"));
+    let prefs_store = TuiPreferencesStore::new(state_dir.path().join("tui-preferences.toml"));
+
+    // 1. Persist `permissions.sandbox = Workspace` in the state directory.
+    let mut persisted_prefs = TuiPreferences::default();
+    persisted_prefs.permissions.sandbox = Some(SandboxMode::Workspace);
+    prefs_store
+        .save(&persisted_prefs)
+        .await
+        .expect("save persisted Workspace preference");
+    let loaded_prefs = prefs_store.load().await.expect("load persisted prefs");
+    assert_eq!(
+        loaded_prefs.permissions.sandbox,
+        Some(SandboxMode::Workspace)
+    );
+
+    // 2. Create and save an existing session in the store.
+    let custom_cfg = || {
+        TuiConfig::new(
+            workspace.path(),
+            state_dir.path(),
+            TuiProviderConfig::from_provider(
+                Arc::new(ScriptedProvider::new(Vec::new())),
+                model_name(),
+            ),
+        )
+        .with_process(TuiProcessConfig::from_runner(Arc::new(CustomHostRunner)))
+        .with_permission_mode(PermissionMode::Ask)
+    };
+    let initial_cfg = custom_cfg();
+    let seed = start_tui_runtime_session_with_config(
+        &initial_cfg,
+        store.clone(),
+        SessionPickerSelection::New,
+        &loaded_prefs,
+    )
+    .await
+    .ok()
+    .expect("start seed session");
+    let saved_meta = save_and_close(seed).await;
+    let saved_id = saved_meta.session_id.clone();
+
+    // 3. Resume the saved session with `TuiProcessConfig::from_runner` (`accept_host()`):
+    //    no local Workspace sandbox is enforced, so `active_sandbox_mode()` and badge report `SANDBOX OFF`.
+    let resume_cfg = custom_cfg();
+    let resumed = start_tui_runtime_session_with_config(
+        &resume_cfg,
+        store,
+        SessionPickerSelection::Resume(saved_meta),
+        &loaded_prefs,
+    )
+    .await
+    .ok()
+    .expect("resume saved session with custom host runner");
+    assert!(resumed.resumed);
+    assert_eq!(resumed.metadata.session_id, saved_id);
+    assert_eq!(resumed.active_sandbox_mode(), SandboxMode::Off);
+    assert_eq!(resumed.active_permission_mode(), PermissionMode::Ask);
+
+    let mut state = TuiState::new(
+        workspace.path().to_path_buf(),
+        resumed.model_label.clone(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    state.configure_preferences(
+        loaded_prefs.clone(),
+        settings_defaults_from_tui_config(&resume_cfg),
+    );
+    state.sync_active_permission_posture(
+        resumed.active_sandbox_mode(),
+        resumed.active_permission_mode(),
+    );
+    let rendered = render_to_text(&state, 100, 24);
+    assert!(rendered.contains("[SANDBOX OFF]"), "{rendered}");
+    assert!(!rendered.contains("AUTO-APPROVE"), "{rendered}");
+    let _ = save_and_close(resumed).await;
+
+    // 4. Resume the same saved session end-to-end through `run_with_config` + `LaunchMode::ResumeSession`
+    //    on a virtual terminal and verify the live screen renders `[SANDBOX OFF]`.
+    let vt_cfg = custom_cfg().with_launch_mode(LaunchMode::ResumeSession(saved_id));
+    let capture = VirtualCapture::default();
+    let (mut terminal, handle) =
+        TerminalSession::enter_virtual(VirtualTerminalConfig::new(80, 24), capture.sink())
+            .expect("enter virtual terminal");
+    let run_task = tokio::spawn(async move { run_with_config(&mut terminal, vt_cfg).await });
+    capture
+        .wait_for("\x1b]7501;state=idle:app=merry\x1b\\")
+        .await;
+    capture.wait_for("[SANDBOX OFF]").await;
+    let vt_text = capture.text();
+    assert!(vt_text.contains("[commands]"), "{vt_text}");
+    assert!(!vt_text.contains("AUTO-APPROVE"), "{vt_text}");
+
+    handle.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), run_task)
+        .await
+        .expect("TUI shutdown must not hang")
+        .expect("join")
+        .expect("TUI clean exit");
 }
 
 #[tokio::test(start_paused = true)]
@@ -632,48 +839,9 @@ async fn virtual_terminal_renders_ambient_risk_badge_on_live_startup() {
             config::{TuiConfig, TuiProcessConfig, TuiProviderConfig},
             run_with_config,
             terminal::TerminalSession,
-            virtual_terminal::{VirtualOutputSink, VirtualTerminalConfig},
+            virtual_terminal::VirtualTerminalConfig,
         },
     };
-    use std::sync::{Arc, Mutex};
-    use tokio::sync::Notify;
-
-    #[derive(Clone, Default)]
-    struct Capture {
-        bytes: Arc<Mutex<Vec<u8>>>,
-        flushed: Arc<Notify>,
-    }
-
-    impl Capture {
-        fn sink(&self) -> VirtualOutputSink {
-            let bytes = Arc::clone(&self.bytes);
-            let flushed = Arc::clone(&self.flushed);
-            VirtualOutputSink::from_callback(move |chunk| {
-                bytes.lock().expect("lock").extend_from_slice(&chunk);
-                flushed.notify_one();
-            })
-        }
-
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.bytes.lock().expect("lock")).into_owned()
-        }
-
-        async fn wait_for(&self, needle: &str) {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let notified = self.flushed.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if self.text().contains(needle) {
-                        return;
-                    }
-                    notified.await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for {needle:?}; got: {:?}", self.text()));
-        }
-    }
 
     for (cols, rows) in [(60, 20), (80, 24)] {
         let workspace = tempfile::tempdir().expect("workspace");
@@ -689,7 +857,7 @@ async fn virtual_terminal_renders_ambient_risk_badge_on_live_startup() {
         .with_process(TuiProcessConfig::local(SandboxMode::Off))
         .with_permission_mode(PermissionMode::AlwaysApprove);
 
-        let capture = Capture::default();
+        let capture = VirtualCapture::default();
         let (mut terminal, handle) =
             TerminalSession::enter_virtual(VirtualTerminalConfig::new(cols, rows), capture.sink())
                 .expect("enter virtual terminal");
