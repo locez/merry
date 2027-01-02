@@ -381,7 +381,7 @@ async fn refresh_subagents_clears_stale_live_stream_on_switch_and_none_inspect_a
 /// Minimal ANSI/CSI 2D terminal cell grid parser for verifying real rendered
 /// virtual-VT frames and deriving exact 0-based `(x, y)` click coordinates for
 /// SGR mouse injection (`\x1b[<0;col;rowM`).
-struct VirtualScreen {
+pub(super) struct VirtualScreen {
     width: usize,
     height: usize,
     cells: Vec<Vec<char>>,
@@ -390,7 +390,7 @@ struct VirtualScreen {
 }
 
 impl VirtualScreen {
-    fn new(width: usize, height: usize) -> Self {
+    pub(super) fn new(width: usize, height: usize) -> Self {
         Self {
             width,
             height,
@@ -400,7 +400,7 @@ impl VirtualScreen {
         }
     }
 
-    fn feed(&mut self, bytes: &[u8]) {
+    pub(super) fn feed(&mut self, bytes: &[u8]) {
         let text = String::from_utf8_lossy(bytes);
         let chars: Vec<char> = text.chars().collect();
         let mut i = 0;
@@ -521,7 +521,7 @@ impl VirtualScreen {
         }
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         self.cells
             .iter()
             .map(|row| row.iter().filter(|&&c| c != '\0').collect::<String>())
@@ -554,7 +554,7 @@ fn sgr_click(x: u16, y: u16) -> Vec<u8> {
     format!("\x1b[<0;{};{}M\x1b[<0;{};{}m", x + 1, y + 1, x + 1, y + 1).into_bytes()
 }
 
-async fn wait_vt_predicate(
+pub(super) async fn wait_vt_predicate(
     screen: &Arc<Mutex<VirtualScreen>>,
     flushed: &Arc<Notify>,
     description: &str,

@@ -333,13 +333,23 @@ impl TuiState {
         self.run_state == AgentRunState::Interrupting
     }
 
-    /// Clears non-empty composer input or shell mode without arming quit.
+    /// Clears non-empty composer input or shell mode without arming quit,
+    /// preserving composer undo/redo history to match idle `Ctrl+C` clearing.
     pub(crate) fn clear_cancelable_input(&mut self) -> bool {
-        if self.input.text().is_empty() && !self.shell_mode {
-            return false;
+        if !self.input.text().is_empty() {
+            self.input.replace_text(String::new());
+            self.shell_mode = false;
+            self.completion_menu = None;
+            self.pending_empty_input_quit = false;
+            return true;
         }
-        self.clear_input();
-        true
+        if self.shell_mode {
+            self.shell_mode = false;
+            self.completion_menu = None;
+            self.pending_empty_input_quit = false;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn cancel_input_or_mark_quit(&mut self) -> bool {

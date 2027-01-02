@@ -14,7 +14,7 @@ use crate::tui::{
     preferences::TuiPreferences,
     state::{PendingDockItemId, PendingEditCommit, TuiState},
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 pub(super) const TIMELINE_SCROLL_STEP: usize = 5;
 
@@ -507,6 +507,9 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
     }
 
     if let Some(action) = state.keymap().action_for(key.into()) {
+        if action == KeyAction::CancelInputOrQuit && key.kind != KeyEventKind::Press {
+            return ControllerEffect::None;
+        }
         return handle_key_action(action, state);
     }
     state.handle_input_key(key);
@@ -580,7 +583,7 @@ fn handle_minimized_permission_key(key: KeyEvent, state: &mut TuiState) -> Contr
 
     match resolve_command_action(state, key) {
         Some(KeyAction::CancelInputOrQuit) => {
-            if state.arm_or_confirm_quit_preserving_input() {
+            if key.kind == KeyEventKind::Press && state.arm_or_confirm_quit_preserving_input() {
                 ControllerEffect::Quit
             } else {
                 ControllerEffect::None
