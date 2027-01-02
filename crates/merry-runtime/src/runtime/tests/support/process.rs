@@ -105,6 +105,29 @@ impl ToolExecutor for ProcessProposingToolExecutor {
 }
 
 #[derive(Clone)]
+pub(in crate::runtime::tests) struct RepeatingSuccessProcessRunner;
+
+impl ProcessRunner for RepeatingSuccessProcessRunner {
+    fn run<'a>(
+        &'a self,
+        intent: ProcessActionIntent,
+        _context: ProcessRunnerContext,
+    ) -> ProcessRunnerFuture<'a> {
+        Box::pin(async move {
+            ProcessRunnerOutput::new(
+                &intent,
+                ProcessExitStatus::Exited(0),
+                "ok\n".to_owned(),
+                false,
+                String::new(),
+                false,
+            )
+            .map_err(|source| ProcessRunnerError::infrastructure(source.to_string()))
+        })
+    }
+}
+
+#[derive(Clone)]
 pub(in crate::runtime::tests) struct FakeProcessRunner {
     pub(in crate::runtime::tests) calls: Arc<AtomicUsize>,
     pub(in crate::runtime::tests) observed_intents: Arc<StdMutex<Vec<ProcessActionIntent>>>,

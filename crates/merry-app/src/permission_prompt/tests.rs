@@ -67,15 +67,26 @@ fn view_builds_dynamic_titles_human_labels_sandbox_badges_and_safe_defaults() {
         net_view.options[net_view.default_option_index()].action,
         PermissionOptionAction::AllowOnce
     );
-    assert!(
-        !net_view
-            .note_placeholder(PermissionOptionAction::AllowOnce)
-            .contains("AI reviewer")
+    for action in [
+        PermissionOptionAction::AllowOnce,
+        PermissionOptionAction::AllowSession,
+    ] {
+        assert_eq!(
+            net_view.note_placeholder(action),
+            "(optional) note for the agent"
+        );
+    }
+    assert_eq!(
+        net_view.note_placeholder(PermissionOptionAction::AllowWorkspace),
+        "(optional) note for the agent; also saved as a workspace note"
+    );
+    assert_eq!(
+        net_view.note_placeholder(PermissionOptionAction::Deny),
+        "(optional) tell the agent why or what to do instead"
     );
     assert!(
-        net_view
-            .note_placeholder(PermissionOptionAction::Deny)
-            .contains("tell the agent")
+        headless_choice_prompt(&net_view).contains("'1 allow docs'"),
+        "Ask mode headless prompt should also advertise allow notes"
     );
 
     // 2. Host integration + AI hold -> high risk, defaults to Deny, title reflects integration.
@@ -110,10 +121,18 @@ fn view_builds_dynamic_titles_human_labels_sandbox_badges_and_safe_defaults() {
         ssh_view.options[ssh_view.default_option_index()].action,
         PermissionOptionAction::Deny
     );
-    assert!(
-        ssh_view
-            .note_placeholder(PermissionOptionAction::AllowOnce)
-            .contains("AI reviewer")
+    for action in [
+        PermissionOptionAction::AllowOnce,
+        PermissionOptionAction::AllowSession,
+    ] {
+        assert_eq!(
+            ssh_view.note_placeholder(action),
+            "(optional) note for the agent & AI reviewer in this session"
+        );
+    }
+    assert_eq!(
+        ssh_view.note_placeholder(PermissionOptionAction::AllowWorkspace),
+        "(optional) note for the agent; also saved as a workspace AI reviewer note"
     );
     let lines = permission_review_lines_for_view(&ssh_view).join("\n");
     assert!(lines.contains("+ Host integration: ssh-agent"), "{lines}");

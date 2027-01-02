@@ -1,6 +1,6 @@
 use crate::{
     ProcessActionIntent, ProcessOutputEnvelope, ProcessPermissionProfileId, ProcessRunnerOutput,
-    permission::PermissionAdmissionReview,
+    permission::{PermissionAdmissionReview, attach_approval_user_notes, host_approval_user_note},
     process::{
         OUTPUT_RECOVERY_GUIDANCE, TRUNCATION_GUIDANCE, recovery_guidance_for_output,
         render_process_model_text, shell_process_input,
@@ -22,7 +22,7 @@ pub(super) fn result_content(
     permission_review: Option<&PermissionAdmissionReview>,
     sandboxed: bool,
 ) -> ToolResultContent {
-    ToolResultContent::from(full_output(
+    let mut content = ToolResultContent::from(full_output(
         intent,
         output,
         permission_profile_id,
@@ -31,7 +31,12 @@ pub(super) fn result_content(
     ))
     .with_model(ToolOutput::text(render_process_model_text(
         output, sandboxed,
-    )))
+    )));
+    attach_approval_user_notes(
+        &mut content,
+        permission_review.and_then(host_approval_user_note),
+    );
+    content
 }
 
 #[cfg(test)]

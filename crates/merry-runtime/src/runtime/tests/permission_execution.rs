@@ -20,13 +20,14 @@ use crate::{
             model_provider::{RecordingModelProvider, ScriptedModelProviderResponse},
             process::{
                 FakeProcessRunner, RecordingPermissionedProcessRunnerFactory,
-                StaticPermissionAdmissionSource,
+                RepeatingSuccessProcessRunner, StaticPermissionAdmissionSource,
             },
             tool_helpers::{
                 denied_action_content, event_kind_names_for_tool_execution,
-                invalid_permission_pending_tool_call, path_permission_pending_tool_call,
-                record_prior_failed_tool_result, register_permission_pending_tool_with_builder,
-                resolved_artifact_json, resolved_tool_result,
+                invalid_permission_pending_tool_call, model_tool_preview,
+                path_permission_pending_tool_call, record_prior_failed_tool_result,
+                register_permission_pending_tool_with_builder, resolved_artifact_json,
+                resolved_tool_result,
             },
         },
     },
@@ -543,26 +544,6 @@ async fn permission_review_injects_custom_rules_and_prior_host_decisions() {
         ))]),
     ]);
     let host_admission = StaticPermissionAdmissionSource::approving();
-    struct RepeatingSuccessRunner;
-    impl crate::ProcessRunner for RepeatingSuccessRunner {
-        fn run<'a>(
-            &'a self,
-            intent: crate::ProcessActionIntent,
-            _context: crate::ProcessRunnerContext,
-        ) -> crate::ProcessRunnerFuture<'a> {
-            Box::pin(async move {
-                crate::ProcessRunnerOutput::new(
-                    &intent,
-                    crate::ProcessExitStatus::Exited(0),
-                    "ok\n".to_owned(),
-                    false,
-                    String::new(),
-                    false,
-                )
-                .map_err(|source| crate::ProcessRunnerError::infrastructure(source.to_string()))
-            })
-        }
-    }
     let custom_rules = crate::PermissionReviewRules::new(
         vec!["Internal mirror: https://mirror.example.test".to_owned()],
         vec!["Running cargo test with network against internal mirror".to_owned()],
@@ -584,7 +565,7 @@ async fn permission_review_injects_custom_rules_and_prior_host_decisions() {
                     Arc::new(review_provider.clone()),
                     named_model("fake/approval-review"),
                 )
-                .allow_permissioned_process_actions(Arc::new(RepeatingSuccessRunner))
+                .allow_permissioned_process_actions(Arc::new(RepeatingSuccessProcessRunner))
                 .build()
         },
     )
@@ -663,7 +644,7 @@ async fn permission_review_injects_custom_rules_and_prior_host_decisions() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn allow_and_deny_user_notes_route_to_review_guidance_and_working_model_respectively() {
+async fn allow_and_deny_user_notes_route_to_working_model_and_review_guidance() {
     use crate::permission::{ChannelPermissionAdmissionSource, PermissionReviewMode};
 
     let review_provider = RecordingModelProvider::with_script(vec![
@@ -685,27 +666,6 @@ async fn allow_and_deny_user_notes_route_to_review_guidance_and_working_model_re
     ]);
     let (host_source, mut host_rx) = ChannelPermissionAdmissionSource::channel(4);
 
-    struct RepeatingSuccessRunner;
-    impl crate::ProcessRunner for RepeatingSuccessRunner {
-        fn run<'a>(
-            &'a self,
-            intent: crate::ProcessActionIntent,
-            _context: crate::ProcessRunnerContext,
-        ) -> crate::ProcessRunnerFuture<'a> {
-            Box::pin(async move {
-                crate::ProcessRunnerOutput::new(
-                    &intent,
-                    crate::ProcessExitStatus::Exited(0),
-                    "ok\n".to_owned(),
-                    false,
-                    String::new(),
-                    false,
-                )
-                .map_err(|source| crate::ProcessRunnerError::infrastructure(source.to_string()))
-            })
-        }
-    }
-
     let (runtime, first_pending) = register_permission_pending_tool_with_builder(
         "runtime-permission-user-notes",
         "call-note-allow",
@@ -718,7 +678,7 @@ async fn allow_and_deny_user_notes_route_to_review_guidance_and_working_model_re
                     Arc::new(review_provider.clone()),
                     named_model("fake/approval-review"),
                 )
-                .allow_permissioned_process_actions(Arc::new(RepeatingSuccessRunner))
+                .allow_permissioned_process_actions(Arc::new(RepeatingSuccessProcessRunner))
                 .build()
         },
     )
@@ -741,7 +701,8 @@ async fn allow_and_deny_user_notes_route_to_review_guidance_and_working_model_re
         .expect("deny with note");
     });
 
-    // 1. Allow + note -> succeeds, and the working model output is NOT polluted by the AI reviewer note.
+    // 1. Allow + note -> succeeds: full artifact stays clean while working model output
+    //    carries the approval note and permission review context avoids duplicating it in tool text.
     let first_events = runtime
         .execute_tool_call(first_pending.id(), ToolExecutionContext::default())
         .await
@@ -759,8 +720,32 @@ async fn allow_and_deny_user_notes_route_to_review_guidance_and_working_model_re
         !first_output
             .as_str()
             .contains("Allow docs.rs fetches during this session"),
-        "Allow + note must teach AI reviewer without polluting working model output: {}",
+        "Allow + note must keep full tool output artifact clean: {}",
         first_output.as_str()
+    );
+    let first_model = model_tool_preview(&runtime, first_pending.id()).await;
+    assert!(
+        first_model
+            .contains("\n\nUser note on approval: Allow docs.rs fetches during this session"),
+        "working model tool output must carry Allow + note: {first_model}"
+    );
+    assert!(
+        runtime
+            .inner
+            .session
+            .lock()
+            .await
+            .provider_transcript_snapshot()
+            .iter()
+            .any(|item| matches!(
+                item,
+                crate::session::TranscriptItemSnapshot::ToolResult { call_id, output, .. }
+                    if call_id == first_pending.id()
+                        && output.as_str().contains(
+                            "\n\nUser note on approval: Allow docs.rs fetches during this session"
+                        )
+            )),
+        "provider transcript must deliver the approval note to the working model"
     );
 
     // 2. Deny + note -> working model receives the user note inside the denial tool result.
@@ -845,4 +830,11 @@ async fn allow_and_deny_user_notes_route_to_review_guidance_and_working_model_re
     assert!(third_harness.contains(">>> HARNESS USER REVIEW GUIDANCE START"));
     assert!(third_harness.contains("Allow docs.rs fetches during this session"));
     assert!(third_harness.contains("Do not push yet; run unit tests locally first"));
+    assert!(
+        !recorded[2].messages()[2]
+            .content()
+            .as_text()
+            .contains("User note on approval:"),
+        "approval notes must not echo inside untrusted tool entries of RECENT RUNTIME CONTEXT"
+    );
 }

@@ -132,15 +132,14 @@ impl TuiRuntimeSession {
                     .await
                 {
                     Ok(updated) => match self.reload_workspace_permissions(updated).await {
-                        Ok(true) => request.approve_with_scope_and_note(
-                            ApprovalScope::Once,
+                        Ok(reloaded) => request.approve_with_scope_and_note(
+                            if reloaded {
+                                ApprovalScope::Once
+                            } else {
+                                ApprovalScope::Session
+                            },
                             "Approved and saved for this workspace by the Merry permission review UI.",
-                            None,
-                        ),
-                        Ok(false) => request.approve_with_scope_and_note(
-                            ApprovalScope::Session,
-                            "Approved and saved for this workspace by the Merry permission review UI.",
-                            None,
+                            note,
                         ),
                         Err(error) => {
                             warning = Some(format!(

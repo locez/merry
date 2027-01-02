@@ -8,7 +8,7 @@ use crate::{
     permission::{
         HostFallbackReason, ModelBackedPermissionAdmissionSource, PermissionAdmissionContext,
         PermissionAdmissionResult, PermissionAdmissionReview, PermissionAdmissionSource,
-        PermissionRequest, PermissionedAction, permission_blocked_outcome,
+        PermissionRequest, PermissionedAction, host_approval_user_note, permission_blocked_outcome,
         permission_denied_outcome, permission_invalid_arguments_outcome,
         permission_request_from_call, permission_request_from_process_call,
         permission_review_error_outcome, probe_environment_metadata,
@@ -442,6 +442,7 @@ pub(super) enum ToolPermissionReviewOutcome {
         fingerprint: String,
         once_grants: Vec<PathAccessRule>,
         once_domains: Vec<String>,
+        user_note: Option<String>,
     },
     /// Denied or failed; the pending tool call was durably resolved.
     Resolved(Vec<RuntimeJournalEvent>),
@@ -603,6 +604,7 @@ pub(super) async fn review_tool_permission_requirement(
         fingerprint,
         once_grants,
         once_domains,
+        user_note: host_approval_user_note(decision.review()).map(str::to_owned),
     })
 }
 

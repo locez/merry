@@ -1,6 +1,7 @@
 use crate::{
     ActionExecutionEvidence, ActionProposal, RuntimeError, ToolOutput,
     action_policy::{ActionPolicyDecision, is_low_risk_apply_patch_proposal},
+    permission::attach_approval_user_notes,
     runtime::{
         DIAGNOSTIC_TOOL_ACTION_POLICY_DENIED, DIAGNOSTIC_TOOL_NOT_REGISTERED, RuntimeInner,
         TOOL_ACTION_POLICY_DENIED_MESSAGE,
@@ -168,6 +169,7 @@ pub(super) async fn execute_tool_call_with_active_permit(
         .as_ref()
         .is_some_and(crate::ToolAdmission::denies_trusted_external);
     let mut context = context.with_plan_mode_read_only(plan_mode_active);
+    let mut approval_notes = Vec::new();
     let proposal = if requires_action_preflight(
         registered_tool.action_kind(),
         registered_tool.proposals_enabled(),
@@ -211,8 +213,10 @@ pub(super) async fn execute_tool_call_with_active_permit(
                 ToolPermissionReviewOutcome::Approved {
                     once_grants,
                     once_domains,
+                    user_note,
                     ..
                 } => {
+                    approval_notes.extend(user_note);
                     context = context
                         .with_approved_path_grants(once_grants)
                         .with_approved_network_domains(once_domains);
@@ -250,7 +254,7 @@ pub(super) async fn execute_tool_call_with_active_permit(
             }
             Ok(ToolActionPreflight::NoProposal) => None,
             Ok(ToolActionPreflight::Outcome(outcome)) => {
-                let (status, content, diagnostic, execution_evidence) = outcome.into_parts();
+                let (status, mut content, diagnostic, execution_evidence) = outcome.into_parts();
                 if status != ToolCallResultStatus::Failed {
                     return Err(RuntimeError::Core {
                         source: CoreError::InvalidToolCallResult {
@@ -259,6 +263,7 @@ pub(super) async fn execute_tool_call_with_active_permit(
                     });
                 }
                 debug_assert!(execution_evidence.is_none());
+                attach_approval_user_notes(&mut content, &approval_notes);
                 let events = {
                     let mut session = inner.session.lock().await;
                     if context.cancellation_token().is_cancelled() {
@@ -426,7 +431,9 @@ pub(super) async fn execute_tool_call_with_active_permit(
                 fingerprint,
                 once_grants,
                 once_domains,
+                user_note,
             } => {
+                approval_notes.extend(user_note);
                 approved_fingerprints.insert(fingerprint);
                 execution_context = execution_context
                     .with_approved_path_grants(once_grants)
@@ -505,6 +512,7 @@ pub(super) async fn execute_tool_call_with_active_permit(
         Vec::new()
     };
     let mut content = content;
+    attach_approval_user_notes(&mut content, &approval_notes);
     crate::media::ingest_tool_result_media(inner, &mut content).await?;
     let events = if let Some(proposal) = allowed_proposal {
         if status == ToolCallResultStatus::Succeeded && execution_evidence.is_none() {

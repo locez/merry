@@ -202,9 +202,15 @@ impl PermissionGovernanceState {
         {
             return;
         }
-        self.governance
-            .review_guidance()
-            .record_decision(request, decision);
+        let already_in_workspace_notes = decision.is_approved()
+            && decision
+                .user_note()
+                .is_some_and(|note| self.governance.workspace_review_notes().contains(note));
+        if !already_in_workspace_notes {
+            self.governance
+                .review_guidance()
+                .record_decision(request, decision);
+        }
         let mut decisions = self.recorded_decisions.write().await;
         if decisions.len() >= MAX_RECORDED_PERMISSION_DECISIONS {
             decisions.pop_front();

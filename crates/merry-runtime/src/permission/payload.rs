@@ -3,9 +3,47 @@ use super::{
     PermissionAdmissionError, PermissionAdmissionReview, PermissionAdmissionReviewSource,
     PermissionRequest,
 };
-use crate::ToolExecutionOutcome;
-use merry_core::{ErrorInfo, PendingToolCall};
+use crate::{ToolExecutionOutcome, tool::ToolResultContent};
+use merry_core::{ErrorInfo, PendingToolCall, ToolOutput};
 use serde_json::{Value, json};
+
+pub(crate) fn host_approval_user_note(review: &PermissionAdmissionReview) -> Option<&str> {
+    (review.source() == PermissionAdmissionReviewSource::Host)
+        .then(|| review.user_note())
+        .flatten()
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+}
+
+pub(crate) fn attach_approval_user_notes(
+    content: &mut ToolResultContent,
+    notes: impl IntoIterator<Item = impl AsRef<str>>,
+) {
+    let mut distinct: Vec<String> = Vec::new();
+    for note in notes {
+        let trimmed = note.as_ref().trim();
+        if !trimmed.is_empty() && !distinct.iter().any(|existing| existing == trimmed) {
+            distinct.push(trimmed.to_owned());
+        }
+    }
+    if distinct.is_empty() {
+        return;
+    }
+    let base = content.model().unwrap_or_else(|| content.full()).as_str();
+    let mut rendered = String::with_capacity(base.len() + 32 * distinct.len());
+    if !base.is_empty() {
+        rendered.push_str(base);
+        rendered.push_str(if base.ends_with('\n') { "\n" } else { "\n\n" });
+    }
+    for (index, note) in distinct.iter().enumerate() {
+        if index > 0 {
+            rendered.push('\n');
+        }
+        rendered.push_str("User note on approval: ");
+        rendered.push_str(note);
+    }
+    content.set_model(ToolOutput::text(rendered));
+}
 
 pub(crate) fn permission_denied_outcome(
     pending: &PendingToolCall,
@@ -186,4 +224,69 @@ pub(crate) fn permission_invalid_arguments_outcome(
         ErrorInfo::new("permission_request_invalid_arguments", &message)
             .expect("static diagnostic is valid"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::permission::{
+        PermissionReviewRisk, PermissionUserAuthorization, WorkspaceReviewNotes,
+    };
+
+    #[test]
+    fn approval_note_helpers_filter_deduplicate_and_preserve_full() {
+        let mk_review = |source, note: &str| {
+            PermissionAdmissionReview::new(
+                source,
+                PermissionReviewRisk::Low,
+                PermissionUserAuthorization::High,
+                "ok",
+            )
+            .with_user_note(Some(note.to_owned()))
+        };
+        assert_eq!(
+            host_approval_user_note(&mk_review(
+                PermissionAdmissionReviewSource::Host,
+                "  read only  "
+            )),
+            Some("read only")
+        );
+        for (source, note) in [
+            (PermissionAdmissionReviewSource::Host, "   "),
+            (PermissionAdmissionReviewSource::Model, "must not leak"),
+            (
+                PermissionAdmissionReviewSource::ExistingGrant,
+                "must not leak",
+            ),
+        ] {
+            assert_eq!(host_approval_user_note(&mk_review(source, note)), None);
+        }
+
+        let mut json_content = ToolResultContent::from(ToolOutput::json(r#"{"ok":true}"#));
+        attach_approval_user_notes(&mut json_content, ["", "   "]);
+        assert_eq!(json_content.model(), None);
+
+        attach_approval_user_notes(&mut json_content, [" first ", "first", "", "second"]);
+        assert_eq!(json_content.full(), &ToolOutput::json(r#"{"ok":true}"#));
+        assert_eq!(
+            json_content.model(),
+            Some(&ToolOutput::text(
+                "{\"ok\":true}\n\nUser note on approval: first\nUser note on approval: second"
+            ))
+        );
+
+        let mut proc_content = ToolResultContent::from(ToolOutput::json(r#"{"ok":true}"#))
+            .with_model(ToolOutput::text("exit 0\nstdout:\nok\n"));
+        attach_approval_user_notes(&mut proc_content, ["keep fast"]);
+        assert_eq!(
+            proc_content.model(),
+            Some(&ToolOutput::text(
+                "exit 0\nstdout:\nok\n\nUser note on approval: keep fast"
+            ))
+        );
+
+        let ws_notes = WorkspaceReviewNotes::from_notes(vec!["  Allow docs  ".to_owned()]);
+        assert!(ws_notes.contains("Allow docs") && ws_notes.contains("  Allow docs \n"));
+        assert!(!ws_notes.contains("   ") && !ws_notes.contains("Other"));
+    }
 }

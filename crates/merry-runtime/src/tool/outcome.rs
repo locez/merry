@@ -58,6 +58,10 @@ impl ToolResultContent {
         self.model = None;
     }
 
+    pub(crate) fn set_model(&mut self, model: ToolOutput) {
+        self.model = Some(Box::new(model));
+    }
+
     pub(crate) fn set_ingested_media(&mut self, media: Vec<StoredMediaRef>) {
         self.media.clear();
         self.ingested_media = media;

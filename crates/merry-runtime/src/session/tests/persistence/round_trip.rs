@@ -290,7 +290,8 @@ async fn subsequent_journal_commits_only_append_deltas_and_strip_process_admissi
     session
         .submit_tool_result(
             ToolCallResult::succeeded(call.id().clone()),
-            crate::tool::ToolResultContent::from(full_process).with_model(model_process.clone()),
+            crate::tool::ToolResultContent::from(full_process.clone())
+                .with_model(model_process.clone()),
         )
         .expect("process result records");
     session.save_to(&store).await.expect("second commit saves");
@@ -367,6 +368,41 @@ async fn subsequent_journal_commits_only_append_deltas_and_strip_process_admissi
         "derivable process model_output must not be duplicated in journal.jsonl"
     );
 
+    // Commit 3: a process result carrying an approval note retains `model_output` across replay
+    // while keeping `full` clean (unlike the plain derivable call in commit 2 above).
+    let turn3 = session.begin_model_turn().expect("turn 3 begins");
+    session
+        .record_user_message_body(turn3, "turn three input")
+        .expect("turn 3 user");
+    let noted_call = pending_tool_call("call-proc-approval-note");
+    session
+        .record_tool_call_pending(turn3, noted_call.clone())
+        .expect("noted call records");
+    session
+        .close_model_response(turn3, true)
+        .expect("turn 3 awaits tool");
+    let mut noted_content =
+        crate::tool::ToolResultContent::from(full_process).with_model(model_process.clone());
+    crate::permission::attach_approval_user_notes(&mut noted_content, ["Use offline cache"]);
+    session
+        .submit_tool_result(
+            ToolCallResult::succeeded(noted_call.id().clone()),
+            noted_content,
+        )
+        .expect("noted process result records");
+    session.save_to(&store).await.expect("third commit saves");
+
+    let third_bytes = store
+        .read_journal_bytes(&session_id())
+        .await
+        .expect("journal reads");
+    let third_text = String::from_utf8(third_bytes).expect("utf8");
+    let third_line = third_text.lines().nth(3).expect("third commit line");
+    assert!(
+        third_line.contains("\"model_output\""),
+        "process model_output carrying an approval note must be retained in journal.jsonl"
+    );
+
     let loaded = SessionState::load_from(&store, &session_id())
         .await
         .expect("journal reloads cleanly");
@@ -375,6 +411,21 @@ async fn subsequent_journal_commits_only_append_deltas_and_strip_process_admissi
             .read_model_tool_preview(call.id(), 4096)
             .map(|preview| preview.content().to_owned()),
         Some(model_process.as_str().to_owned())
+    );
+    assert!(
+        !loaded
+            .read_tool_output(noted_call.id())
+            .expect("noted full output reloads")
+            .as_str()
+            .contains("User note on approval:")
+    );
+    assert_eq!(
+        loaded
+            .read_model_tool_preview(noted_call.id(), 4096)
+            .map(|preview| preview.content().to_owned()),
+        Some(
+            "exit 0\nstdout:\nclean output\n\nUser note on approval: Use offline cache".to_owned()
+        )
     );
 }
 

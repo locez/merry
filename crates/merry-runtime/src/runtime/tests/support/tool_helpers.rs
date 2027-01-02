@@ -152,6 +152,21 @@ pub(in crate::runtime::tests) async fn resolved_artifact_json(
         .unwrap_or_else(|error| panic!("{label} tool output should parse as JSON: {error}"))
 }
 
+pub(in crate::runtime::tests) async fn model_tool_preview(
+    runtime: &Runtime,
+    call_id: &ToolCallId,
+) -> String {
+    runtime
+        .inner
+        .session
+        .lock()
+        .await
+        .read_model_tool_preview(call_id, 4096)
+        .expect("model tool preview should exist")
+        .content()
+        .to_owned()
+}
+
 pub(in crate::runtime::tests) async fn register_policy_pending_tool(
     session: &str,
     tool_name: &str,

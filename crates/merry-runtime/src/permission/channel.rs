@@ -93,7 +93,7 @@ impl PermissionReviewRequest {
     }
 
     /// Resolves this request as an approval with an explicit lifetime scope and
-    /// an optional human guidance note for the AI reviewer.
+    /// an optional human note to guide the working model and AI reviewer.
     pub fn approve_with_scope_and_note(
         self,
         scope: ApprovalScope,

@@ -28,7 +28,7 @@ impl PermissionAdmissionDecision {
         Self::approved_with_scope_and_note(scope, rationale, None)
     }
 
-    /// Creates a host approval decision with an explicit scope and optional user guidance note.
+    /// Creates a host approval decision with an explicit scope and optional user note to guide the working model and AI reviewer.
     #[must_use]
     pub fn approved_with_scope_and_note(
         scope: ApprovalScope,

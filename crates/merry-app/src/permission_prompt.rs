@@ -423,18 +423,18 @@ impl PermissionReviewView {
             PermissionOptionAction::Deny => "(optional) tell the agent why or what to do instead",
             PermissionOptionAction::AllowWorkspace => {
                 if self.ai_reviewer_active {
-                    "(optional) also save as a workspace AI reviewer note"
+                    "(optional) note for the agent; also saved as a workspace AI reviewer note"
                 } else {
-                    "(optional) also save as a workspace note"
+                    "(optional) note for the agent; also saved as a workspace note"
                 }
             }
             PermissionOptionAction::AllowOnce | PermissionOptionAction::AllowSession => {
                 if self.is_session_handoff {
                     "(optional) add a note for the new session"
                 } else if self.ai_reviewer_active {
-                    "(optional) add guidance for the AI reviewer in this session"
+                    "(optional) note for the agent & AI reviewer in this session"
                 } else {
-                    "(optional) add a note"
+                    "(optional) note for the agent"
                 }
             }
         }
@@ -803,12 +803,10 @@ pub fn headless_choice_prompt(view: &PermissionReviewView) -> String {
             }
         })
         .collect();
-    let note_hint = if view.ai_reviewer_active {
-        "optional note after choice, e.g. '1 allow docs' or 'n use local cache'"
-    } else {
-        "optional note after choice, e.g. 'n use local cache'"
-    };
-    format!("Choice [{}] ({note_hint}): ", choices.join("/"))
+    format!(
+        "Choice [{}] (optional note after choice, e.g. '1 allow docs' or 'n use local cache'): ",
+        choices.join("/")
+    )
 }
 
 fn format_permission_actor(actor: &PermissionActor) -> Option<String> {

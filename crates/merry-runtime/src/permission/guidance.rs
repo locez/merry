@@ -390,6 +390,19 @@ impl WorkspaceReviewNotes {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
+
+    /// Returns whether the active workspace review notes contain `note` after trimming.
+    #[must_use]
+    pub(crate) fn contains(&self, note: &str) -> bool {
+        let trimmed = note.trim();
+        !trimmed.is_empty()
+            && self
+                .notes
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|existing| existing == trimmed)
+    }
 }
 
 fn normalize_workspace_review_notes(notes: Vec<String>) -> Vec<String> {

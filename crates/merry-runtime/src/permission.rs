@@ -59,7 +59,8 @@ pub use input::{
 };
 pub use live_governance::LivePermissionGovernance;
 pub(crate) use payload::{
-    permission_blocked_outcome, permission_denied_outcome, permission_invalid_arguments_outcome,
+    attach_approval_user_notes, host_approval_user_note, permission_blocked_outcome,
+    permission_denied_outcome, permission_invalid_arguments_outcome,
     permission_review_error_outcome,
 };
 pub(crate) use request_json::permission_request_fingerprint_json;

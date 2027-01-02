@@ -199,7 +199,7 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
     assert!(rendered.contains("2. Allow for session"), "{rendered}");
     assert!(rendered.contains("3. Deny"), "{rendered}");
     assert!(
-        rendered.contains("guidance for the AI reviewer"),
+        rendered.contains("note for the agent & AI reviewer"),
         "{rendered}"
     );
 
@@ -272,6 +272,10 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
     assert!(
         rendered_ask.contains("[Sandbox: off (unrestricted)]"),
         "{rendered_ask}"
+    );
+    assert!(
+        rendered_ask.contains("(optional) note for the agent"),
+        "Ask mode Allow placeholder should indicate the note goes to the agent:\n{rendered_ask}"
     );
     assert!(
         !rendered_ask.contains("AI reviewer"),

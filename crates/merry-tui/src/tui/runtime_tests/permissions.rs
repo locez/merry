@@ -115,7 +115,8 @@ async fn allow_workspace_persists_to_state_dir_with_0600_hot_reloads_and_deletes
     )
     .await;
 
-    // Settled decision uses Once (no duplicate session grant) and clears note from session guidance.
+    // Settled decision uses Once (no duplicate session grant), preserves `review.user_note()`
+    // for the working model, and hot-reloads `saved.review_notes` immediately.
     match submit_and_resolve_permission_review(
         &mut session,
         "call-ws-persist",
@@ -131,7 +132,7 @@ async fn allow_workspace_persists_to_state_dir_with_0600_hot_reloads_and_deletes
     {
         PermissionAdmissionDecision::Approved(review) => {
             assert_eq!(review.approval_scope(), ApprovalScope::Once);
-            assert_eq!(review.user_note(), None);
+            assert_eq!(review.user_note(), Some("Allow docs lookup for this repo"));
         }
         other => panic!("expected approval, got {other:?}"),
     }
