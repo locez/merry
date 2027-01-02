@@ -114,6 +114,7 @@ pub(crate) struct TuiRuntimeSession {
     configured_sandbox_mode: SandboxMode,
     configured_permission_mode: PermissionMode,
     configured_auto_fallback: AutoFallback,
+    active_permission_mode: PermissionMode,
     provider_source: TuiProviderSource,
     local_process: Option<LocalProcessController>,
     user_shell_process_config: TuiProcessConfig,
@@ -362,15 +363,24 @@ impl TuiRuntimeSession {
         self.session.handle()
     }
 
-    pub(crate) fn is_workspace_read_only_sandbox(&self) -> bool {
-        let sandbox_mode = match self.local_process.as_ref() {
+    pub(crate) const fn active_sandbox_mode(&self) -> SandboxMode {
+        match self.local_process.as_ref() {
             Some(
                 LocalProcessController::CliConfig { active_sandbox, .. }
                 | LocalProcessController::Direct { active_sandbox, .. },
             ) => active_sandbox.sandbox_mode,
-            None => return false,
-        };
-        sandbox_mode == SandboxMode::Workspace && !self.workspace_writable
+            // Non-local backends (`Custom` / `Disabled`) bypass Merry's local
+            // workspace sandbox even when persisted preferences request `Workspace`.
+            None => SandboxMode::Off,
+        }
+    }
+
+    pub(crate) const fn active_permission_mode(&self) -> PermissionMode {
+        self.active_permission_mode
+    }
+
+    pub(crate) const fn is_workspace_read_only_sandbox(&self) -> bool {
+        matches!(self.active_sandbox_mode(), SandboxMode::Workspace) && !self.workspace_writable
     }
 
     pub(crate) fn active_permission_grants(&self) -> merry::permissions::ActivePermissionGrants {

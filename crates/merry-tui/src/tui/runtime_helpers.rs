@@ -270,6 +270,7 @@ pub(super) async fn open_tui_runtime_session(
         configured_sandbox_mode,
         configured_permission_mode,
         configured_auto_fallback,
+        active_permission_mode: effective_permission_mode,
         provider_source,
         local_process,
         user_shell_process_config,

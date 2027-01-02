@@ -196,6 +196,7 @@ async fn test_tui_runtime_session(
         configured_sandbox_mode: sandbox_mode,
         configured_permission_mode: PermissionMode::AlwaysApprove,
         configured_auto_fallback: AutoFallback::Deny,
+        active_permission_mode: PermissionMode::AlwaysApprove,
         provider_source: TuiProviderSource::CliConfig(Box::new(
             MerryConfig::load_optional_from_text(
                 Some(""),

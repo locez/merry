@@ -746,6 +746,10 @@ pub(in crate::tui) async fn apply_preferences_and_sync_model(
     let result = session.apply_preferences(preferences).await;
     state.set_model(session.model_identity());
     state.set_active_model_card(session.active_model_card().await);
+    state.sync_active_permission_posture(
+        session.active_sandbox_mode(),
+        session.active_permission_mode(),
+    );
     result
 }
 

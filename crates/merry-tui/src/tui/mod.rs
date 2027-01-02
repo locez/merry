@@ -291,9 +291,14 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
         .config()
         .cloned()
         .or_else(|| merry_config.cloned());
-    let mut settings_defaults = TuiSettingsDefaults::from_config(active_config.as_ref())
-        .map_err(crate::cli_error::unexpected)?
-        .with_explicit_cli_flags(flag_overrides);
+    let mut settings_defaults = settings_defaults_for_desktop(
+        active_config.as_ref(),
+        sandbox_mode,
+        permission_mode,
+        auto_fallback,
+        flag_overrides,
+    )
+    .map_err(crate::cli_error::unexpected)?;
     let mut preferences = preferences_store
         .load()
         .await
@@ -352,9 +357,14 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
         };
         preferences = configured;
         active_config = provider_management.config().cloned();
-        settings_defaults = TuiSettingsDefaults::from_config(active_config.as_ref())
-            .map_err(crate::cli_error::unexpected)?
-            .with_explicit_cli_flags(flag_overrides);
+        settings_defaults = settings_defaults_for_desktop(
+            active_config.as_ref(),
+            sandbox_mode,
+            permission_mode,
+            auto_fallback,
+            flag_overrides,
+        )
+        .map_err(crate::cli_error::unexpected)?;
     }
     let input_history_store = InputHistoryStore::for_workspace(paths.data_dir(), &workspace_root);
     run_session_loop(
@@ -657,10 +667,14 @@ async fn run_session_loop(
                 .config()
                 .cloned()
                 .or_else(|| desktop.merry_config.cloned());
-            ctx.settings_defaults =
-                TuiSettingsDefaults::from_config(desktop.active_config.as_ref())
-                    .map_err(unexpected)?
-                    .with_explicit_cli_flags(desktop.flag_overrides);
+            ctx.settings_defaults = settings_defaults_for_desktop(
+                desktop.active_config.as_ref(),
+                desktop.sandbox_mode,
+                desktop.permission_mode,
+                desktop.auto_fallback,
+                desktop.flag_overrides,
+            )
+            .map_err(unexpected)?;
         }
         ctx.preferences = ctx.preferences_store.load().await.map_err(unexpected)?;
         current_picker_theme = resolve_picker_theme(
@@ -713,6 +727,29 @@ async fn pick_session_idle(
     session_picker::pick_session(terminal, store, workspace_root, theme, options).await
 }
 
+fn settings_defaults_for_desktop(
+    active_config: Option<&MerryConfig>,
+    sandbox_mode: SandboxMode,
+    permission_mode: PermissionMode,
+    auto_fallback: AutoFallback,
+    flag_overrides: TuiFlagOverrides,
+) -> Result<TuiSettingsDefaults, crate::config::ConfigError> {
+    let mut defaults =
+        TuiSettingsDefaults::from_config(active_config)?.with_explicit_cli_flags(flag_overrides);
+    if active_config.is_none() {
+        if flag_overrides.sandbox.is_none() {
+            defaults.sandbox = sandbox_mode;
+        }
+        if flag_overrides.permission_mode.is_none() {
+            defaults.permission_mode = permission_mode;
+        }
+        if flag_overrides.auto_fallback.is_none() {
+            defaults.auto_fallback = auto_fallback;
+        }
+    }
+    Ok(defaults)
+}
+
 fn resolve_picker_theme(
     preferences: &TuiPreferences,
     settings_defaults: &TuiSettingsDefaults,
@@ -763,6 +800,10 @@ async fn hydrate_tui_state(
     state.set_model(session.model_identity());
     state.set_completion_skills(session.skills.clone());
     state.configure_preferences(ctx.preferences.clone(), ctx.settings_defaults.clone());
+    state.sync_active_permission_posture(
+        session.active_sandbox_mode(),
+        session.active_permission_mode(),
+    );
     let plan_snapshot = session.plan_session_snapshot().await;
     let plan_docs = session.plan_documents().await;
     state.plan_mut().hydrate(plan_snapshot, plan_docs);

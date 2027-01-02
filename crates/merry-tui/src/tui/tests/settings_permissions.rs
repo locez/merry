@@ -224,6 +224,14 @@ fn permissions_slash_command_lists_active_and_saved_grants_supports_revocation_a
         Keymap::default(),
         TuiTheme::default(),
     );
+    state.configure_preferences(
+        TuiPreferences::default(),
+        TuiSettingsDefaults {
+            sandbox: SandboxMode::Workspace,
+            permission_mode: PermissionMode::Ask,
+            ..TuiSettingsDefaults::default()
+        },
+    );
     let size = Size::new(112, 34);
 
     // 1. With no active grants, the restrained status-bar badge is absent.
@@ -397,6 +405,14 @@ fn session_domain_grants_render_in_permissions_workbench_and_status_badge() {
         "gpt-5".to_owned(),
         Keymap::default(),
         TuiTheme::default(),
+    );
+    state.configure_preferences(
+        TuiPreferences::default(),
+        TuiSettingsDefaults {
+            sandbox: SandboxMode::Workspace,
+            permission_mode: PermissionMode::Ask,
+            ..TuiSettingsDefaults::default()
+        },
     );
     let size = Size::new(112, 34);
     let domain_id = SessionGrantId::from_u64(42);

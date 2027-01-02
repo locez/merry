@@ -122,6 +122,10 @@ fn cjk_truncation_path_left_and_wrapping_never_overflow_display_width() {
 #[test]
 fn status_bar_chip_eviction_protects_left_status_and_essential_controls() {
     let mut state = state_with_theme(TuiTheme::default());
+    state.sync_active_permission_posture(
+        crate::coding::SandboxMode::Workspace,
+        crate::coding::PermissionMode::Ask,
+    );
     state.set_run_state(merry::events::AgentRunState::RunningModel);
     state.push_timeline_item(TimelineItem::User {
         text: "hello".to_owned(),

@@ -350,6 +350,14 @@ fn streamlined_status_chips_show_only_active_controls_and_review_plan_when_await
     use merry::events::{PlanDocument, PlanDocumentStatus as S, PlanDocumentSummary, PlanId};
 
     let (mut st, sz) = (state(), Size::new(100, 24));
+    st.configure_preferences(
+        crate::tui::preferences::TuiPreferences::default(),
+        crate::tui::preferences::TuiSettingsDefaults {
+            sandbox: crate::coding::SandboxMode::Workspace,
+            permission_mode: crate::coding::PermissionMode::Ask,
+            ..crate::tui::preferences::TuiSettingsDefaults::default()
+        },
+    );
     assert_eq!(status_actions(&st), [A::Commands]);
     st.set_run_state(AgentRunState::RunningModel);
     assert_eq!(status_actions(&st), [A::Commands, A::Stop]);

@@ -38,6 +38,14 @@ fn seeded(seed: u64, preset: ThemePreset, transparent: bool) -> TuiState {
     let mut st = TuiState::new("/h/merry".into(), "m".into(), Keymap::default(), th)
         .with_home_dir(Some("/h".into()))
         .with_animations(false);
+    st.configure_preferences(
+        TuiPreferences::default(),
+        TuiSettingsDefaults {
+            sandbox: crate::coding::SandboxMode::Workspace,
+            permission_mode: crate::coding::PermissionMode::Auto,
+            ..TuiSettingsDefaults::default()
+        },
+    );
     *st.tips_mut() = TipSessionState::new_seeded(seed);
     st.ensure_welcome_tip();
     st

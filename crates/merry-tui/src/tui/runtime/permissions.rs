@@ -1,9 +1,6 @@
 //! FIFO permission review queue, read-only queue previews, full-queue pruning, and resolution.
 
-use super::{
-    LocalProcessController, PermissionResolutionOutcome, TuiRuntimeSession,
-    helpers::permission_review_view,
-};
+use super::{PermissionResolutionOutcome, TuiRuntimeSession, helpers::permission_review_view};
 use crate::cli_error::{CliError, unexpected};
 use crate::coding::PermissionMode;
 use crate::permission_prompt::{
@@ -14,28 +11,12 @@ use merry::permissions::{ApprovalScope, PermissionReviewRequest, PermissionRevie
 
 impl TuiRuntimeSession {
     pub(crate) fn permission_review_presentation(&self) -> PermissionReviewPresentation {
-        let sandbox_mode = match self.local_process.as_ref() {
-            Some(
-                LocalProcessController::CliConfig { active_sandbox, .. }
-                | LocalProcessController::Direct { active_sandbox, .. },
-            ) => active_sandbox.sandbox_mode,
-            None => crate::tui::resolve_effective_sandbox(
-                self.flag_overrides,
-                &self.last_applied_preferences,
-                self.configured_sandbox_mode,
-            ),
-        };
-        let effective_permission_mode = crate::tui::resolve_effective_permission_mode(
-            self.flag_overrides,
-            &self.last_applied_preferences,
-            self.configured_permission_mode,
-        );
         PermissionReviewPresentation::new(
             Some(PermissionSandboxSummary::from_mode(
-                sandbox_mode,
+                self.active_sandbox_mode(),
                 self.workspace_writable,
             )),
-            matches!(effective_permission_mode, PermissionMode::Auto),
+            matches!(self.active_permission_mode(), PermissionMode::Auto),
         )
         .with_workspace_persistence(self.local_process.is_some())
     }
