@@ -2,12 +2,14 @@
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Probes the host login shell's `PATH` once per process (`None` in tests/non-Unix/failure).
 pub async fn probe_login_shell_path() -> Option<OsString> {
     #[cfg(any(test, not(unix)))]
-    return None;
+    {
+        None
+    }
     #[cfg(all(unix, not(test)))]
     {
         static CACHED: tokio::sync::OnceCell<Option<OsString>> = tokio::sync::OnceCell::const_new();
@@ -34,7 +36,7 @@ mod unix {
     use super::*;
     use crate::ProcessEnvIsolation as Iso;
     use rustix::process::{Pid, Signal, kill_process_group};
-    use std::{process::Stdio, time::Duration};
+    use std::{path::Path, process::Stdio, time::Duration};
     use tokio::io::AsyncReadExt;
 
     pub(super) const CMD: &str = "command printf '__MERRY_PATH_S__%s__MERRY_PATH_E__' \"${PATH-}\"";
@@ -114,7 +116,10 @@ mod tests {
         assert_eq!(probe_login_shell_path().await, None);
         #[cfg(unix)]
         {
-            use std::time::{Duration, Instant};
+            use std::{
+                path::Path,
+                time::{Duration, Instant},
+            };
             let sel = |s| unix::select_shell(Some(OsStr::new(s)));
             let bad = ["/usr/bin/fish", "/sbin/nologin", "bash", ""];
             assert_eq!(sel("/bin/zsh"), Some("/bin/zsh".into()));
