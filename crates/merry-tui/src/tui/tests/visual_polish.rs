@@ -138,7 +138,7 @@ fn status_bar_chip_eviction_protects_left_status_and_essential_controls() {
     let shown_actions: Vec<StatusAction> = shown.iter().map(|(a, _)| *a).collect();
     assert!(
         shown_actions.contains(&StatusAction::Stop),
-        "essential [stop] must survive narrowing: {shown_actions:?}"
+        "essential [Esc stop] must survive narrowing: {shown_actions:?}"
     );
     assert!(
         shown_actions.contains(&StatusAction::Commands),

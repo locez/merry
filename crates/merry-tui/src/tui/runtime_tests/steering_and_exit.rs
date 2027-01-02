@@ -164,3 +164,215 @@ async fn tui_submit_message_steers_at_next_boundary_and_save_on_exit_closes_traj
         "save_on_exit must close the underlying agent and trajectory"
     );
 }
+
+#[tokio::test]
+async fn virtual_terminal_streaming_shows_esc_stop_and_single_ctrl_c_cancels_without_exiting() {
+    use super::subagent_fractal::{VirtualScreen, wait_vt_predicate};
+    use crate::{
+        coding::{AutoFallback, PermissionMode},
+        config::TuiUiConfig,
+        testing::model_name,
+        tui::{
+            LaunchMode, run_with_config,
+            terminal::TerminalSession,
+            virtual_terminal::{VirtualOutputSink, VirtualTerminalConfig},
+        },
+    };
+    use futures_util::stream::{self, StreamExt};
+    use merry::{
+        events::ProviderName,
+        providers::{
+            ModelCapabilities, ModelEventStream, ModelProviderFuture, ModelRequest,
+            ModelRetryPolicy, ModelStreamContext,
+        },
+    };
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct StreamingThenNextTurnProvider {
+        name: ProviderName,
+        capabilities: ModelCapabilities,
+        streaming_turns: AtomicUsize,
+        next_turns: AtomicUsize,
+    }
+
+    impl ModelProvider for StreamingThenNextTurnProvider {
+        fn name(&self) -> &ProviderName {
+            &self.name
+        }
+
+        fn capabilities(&self) -> &ModelCapabilities {
+            &self.capabilities
+        }
+
+        fn stream_model<'a>(
+            &'a self,
+            request: ModelRequest,
+            _context: ModelStreamContext,
+        ) -> ModelProviderFuture<'a, Result<ModelEventStream, ModelError>> {
+            let has_msg = |needle: &str| {
+                request
+                    .messages()
+                    .iter()
+                    .any(|msg| msg.content().as_text().contains(needle))
+            };
+            let is_coding_turn = has_msg("<merry_coding_policy>");
+            let is_next_turn = is_coding_turn && has_msg("next turn after stop");
+            let is_streaming_turn =
+                is_coding_turn && !is_next_turn && has_msg("start streaming turn");
+            if is_streaming_turn {
+                self.streaming_turns.fetch_add(1, Ordering::SeqCst);
+            } else if is_next_turn {
+                self.next_turns.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                if is_streaming_turn {
+                    let head = stream::iter(vec![
+                        Ok(ModelEvent::Started),
+                        Ok(ModelEvent::OutputTextDelta {
+                            delta: "streaming partial response ".to_owned(),
+                        }),
+                    ]);
+                    Ok(Box::pin(head.chain(stream::pending())) as ModelEventStream)
+                } else if is_next_turn {
+                    Ok(Box::pin(stream::iter(text_completed_step(
+                        "recovered next turn reply",
+                    ))) as ModelEventStream)
+                } else {
+                    Ok(Box::pin(stream::iter(text_completed_step("session-topic")))
+                        as ModelEventStream)
+                }
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace_root = temp.path().join("workspace");
+    let state_dir = temp.path().join("state");
+    let memory_dir = temp.path().join("memory");
+    std::fs::create_dir_all(&workspace_root).expect("workspace dir");
+
+    let provider = Arc::new(StreamingThenNextTurnProvider {
+        name: ProviderName::new("streaming-stop-provider").expect("provider name"),
+        capabilities: ModelCapabilities::new(true, true, false, true, None, None)
+            .expect("capabilities"),
+        streaming_turns: AtomicUsize::new(0),
+        next_turns: AtomicUsize::new(0),
+    });
+    let provider_cfg = TuiProviderConfig::from_provider(
+        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        model_name(),
+    )
+    .with_alias("streamstop")
+    .expect("alias")
+    .with_retry_policy(ModelRetryPolicy::default());
+    let config = TuiConfig::new(&workspace_root, &state_dir, provider_cfg)
+        .with_memory_dir(&memory_dir)
+        .with_workspace_writable(true)
+        .with_mcp_servers(Vec::new())
+        .with_ui(TuiUiConfig::default())
+        .with_launch_mode(LaunchMode::New)
+        .with_permission_mode(PermissionMode::AlwaysApprove)
+        .with_auto_fallback(AutoFallback::Deny)
+        .with_skip_workspace_trust(true);
+
+    let screen = Arc::new(Mutex::new(VirtualScreen::new(80, 24)));
+    let raw_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let flushed = Arc::new(Notify::new());
+    let screen_cb = Arc::clone(&screen);
+    let raw_cb = Arc::clone(&raw_bytes);
+    let flushed_cb = Arc::clone(&flushed);
+    let sink = VirtualOutputSink::from_callback(move |chunk| {
+        raw_cb.lock().expect("raw lock").extend_from_slice(&chunk);
+        screen_cb.lock().expect("screen lock").feed(&chunk);
+        flushed_cb.notify_waiters();
+    });
+
+    let (mut terminal, handle) =
+        TerminalSession::enter_virtual(VirtualTerminalConfig::new(80, 24), sink)
+            .expect("enter virtual terminal");
+    let run_task = tokio::spawn(async move {
+        let result = run_with_config(&mut terminal, config).await;
+        drop(terminal);
+        result
+    });
+
+    // Wait for initial idle render, then submit Turn 1 which streams indefinitely.
+    wait_vt_predicate(&screen, &flushed, "initial idle screen", |s| {
+        s.text().contains("Ready") && s.text().contains("[commands]")
+    })
+    .await;
+    handle
+        .send_input(b"start streaming turn\r".to_vec())
+        .expect("submit turn 1");
+
+    // Verify active streaming renders the partial reply, Responding…, and [Esc stop] on 80x24.
+    wait_vt_predicate(
+        &screen,
+        &flushed,
+        "active streaming screen with Responding… and [Esc stop]",
+        |s| {
+            let text = s.text();
+            text.contains("streaming partial response")
+                && text.contains("Responding…")
+                && text.contains("[Esc stop]")
+        },
+    )
+    .await;
+
+    // Send a single raw Ctrl+C plus a Kitty Ctrl+C Repeat sequence; Turn 1 must cancel
+    // cooperatively and return to Ready without exiting the TUI.
+    handle
+        .send_input(b"\x03\x1b[99;5:2u".to_vec())
+        .expect("send ctrl+c and repeat");
+
+    wait_vt_predicate(
+        &screen,
+        &flushed,
+        "cooperative stop feedback and return to Ready",
+        |s| {
+            let text = s.text();
+            text.contains("⊘ Stopped") && text.contains("Ready") && !text.contains("[Esc stop]")
+        },
+    )
+    .await;
+
+    // Trailing Ctrl+C Repeat events arriving after returning to idle must not arm or confirm quit.
+    handle
+        .send_input(b"\x1b[99;5:2u\x1b[99;5:2u".to_vec())
+        .expect("send post-idle repeats");
+    assert!(
+        !run_task.is_finished(),
+        "single Ctrl+C during streaming must not exit the TUI"
+    );
+
+    // Send Turn 2 to prove the TUI stayed alive and ready for the next turn.
+    handle
+        .send_input(b"next turn after stop\r".to_vec())
+        .expect("submit turn 2");
+    wait_vt_predicate(
+        &screen,
+        &flushed,
+        "next turn completed after cooperative stop",
+        |s| {
+            let text = s.text();
+            text.contains("recovered next turn reply") && text.contains("Ready")
+        },
+    )
+    .await;
+    assert_eq!(provider.streaming_turns.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.next_turns.load(Ordering::SeqCst), 1);
+
+    handle.shutdown();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run_task)
+        .await
+        .expect("TUI shutdown must not hang")
+        .expect("TUI task join")
+        .expect("TUI clean exit");
+
+    let raw = String::from_utf8_lossy(&raw_bytes.lock().expect("raw lock")).into_owned();
+    assert!(raw.contains("\x1b]7501;state=working:app=merry\x1b\\"));
+    assert!(raw.contains("\x1b]7501;state=done:app=merry\x1b\\"));
+}

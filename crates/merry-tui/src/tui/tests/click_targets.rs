@@ -138,7 +138,7 @@ fn stop_and_follow_chips_use_the_same_actions_as_the_keyboard() {
     let buffer = draw(&mut state, size);
 
     assert_eq!(
-        click(&mut state, size, point(&buffer, "[stop]")),
+        click(&mut state, size, point(&buffer, "[Esc stop]")),
         ControllerEffect::Interrupt
     );
 
@@ -387,4 +387,54 @@ fn streamlined_status_chips_show_only_active_controls_and_review_plan_when_await
         ControllerEffect::None
     );
     assert!(!st.is_commenting());
+}
+
+#[test]
+fn streaming_footer_surfaces_esc_stop_shortcut_and_click_target_across_viewports() {
+    let mut state = state();
+    state.set_run_state(AgentRunState::RunningModel);
+    state.push_timeline_item(TimelineItem::Assistant {
+        text: "streaming partial reply".to_owned(),
+    });
+
+    for size in [Size::new(80, 24), Size::new(120, 36), Size::new(160, 40)] {
+        let buffer = draw(&mut state, size);
+        let status_row = rendered_buffer_text(&buffer)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            status_row.contains("Responding…") && status_row.contains("[Esc stop]"),
+            "expected streaming status and [Esc stop] at {}x{}, got: {status_row}",
+            size.width,
+            size.height
+        );
+        assert_eq!(
+            click(&mut state, size, point(&buffer, "[Esc stop]")),
+            ControllerEffect::Interrupt,
+            "clicking [Esc stop] at {}x{} should interrupt",
+            size.width,
+            size.height
+        );
+    }
+
+    // Custom interrupt binding updates the chip label and click target consistently.
+    let mut custom = TuiState::new(
+        "/repo".into(),
+        "click-model".to_owned(),
+        Keymap::from_config(&crate::config::TuiKeymapToml {
+            interrupt: Some("ctrl+c".to_owned()),
+            ..crate::config::TuiKeymapToml::default()
+        })
+        .unwrap(),
+        TuiTheme::default(),
+    );
+    custom.set_run_state(AgentRunState::RunningModel);
+    let size = Size::new(80, 24);
+    let buffer = draw(&mut custom, size);
+    assert_eq!(
+        click(&mut custom, size, point(&buffer, "[Ctrl+C stop]")),
+        ControllerEffect::Interrupt
+    );
 }

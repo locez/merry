@@ -8,7 +8,7 @@ use crate::tui::{
     tests::{draft_image, text_submission},
     theme::TuiTheme,
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use merry::events::AgentRunState;
 
 #[test]
@@ -295,6 +295,194 @@ fn controller_respects_configured_ctrl_c_interrupt_binding() {
     );
 
     assert_eq!(effect, ControllerEffect::Interrupt);
+}
+
+#[test]
+fn controller_ctrl_c_interrupts_active_streaming_without_quitting_tui() {
+    use crate::tui::controller::project_local_effect;
+
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+    // A stale idle quit-arm is cleared as soon as an active run starts.
+    assert_eq!(handle_key_event(ctrl_c, &mut state), ControllerEffect::None);
+    assert!(state.is_quit_armed());
+
+    state.set_run_state(AgentRunState::RunningModel);
+    state.push_timeline_item(TimelineItem::Assistant {
+        text: "partial stream".to_owned(),
+    });
+    assert!(!state.is_quit_armed());
+
+    // Single Ctrl+C on empty composer cooperatively interrupts the active turn.
+    let first = handle_key_event(ctrl_c, &mut state);
+    assert_eq!(first, ControllerEffect::Interrupt);
+    assert!(!state.is_quit_armed());
+    project_local_effect(&first, &mut state);
+    assert!(state.is_interrupting());
+
+    // A second Ctrl+C while stopping reinforces stop feedback instead of exiting the TUI.
+    assert_eq!(handle_key_event(ctrl_c, &mut state), ControllerEffect::None);
+    assert!(!state.is_quit_armed());
+    assert!(matches!(
+        state.timeline().last(),
+        Some(TimelineItem::Muted { title, detail })
+            if title == "⊘ Stopping…" && detail == "waiting for current step"
+    ));
+
+    // Once the run returns to idle, double Ctrl+C resumes normal quit confirmation.
+    state.set_run_state(AgentRunState::WaitingForInput);
+    assert_eq!(handle_key_event(ctrl_c, &mut state), ControllerEffect::None);
+    assert!(state.is_quit_armed());
+    assert_eq!(handle_key_event(ctrl_c, &mut state), ControllerEffect::Quit);
+
+    // Esc still interrupts an active turn directly and repeats feedback while stopping.
+    state.set_run_state(AgentRunState::RunningTool);
+    let esc_stop = handle_key_event(esc, &mut state);
+    assert_eq!(esc_stop, ControllerEffect::Interrupt);
+    project_local_effect(&esc_stop, &mut state);
+    assert!(state.is_interrupting());
+    assert_eq!(handle_key_event(esc, &mut state), ControllerEffect::None);
+}
+
+#[test]
+fn controller_ctrl_c_clears_draft_before_interrupting_active_run_and_cancels_handoff() {
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+    state.set_run_state(AgentRunState::RunningModel);
+    state.insert_input_str("queued follow-up");
+
+    // First Ctrl+C clears non-empty draft without arming quit or interrupting the active turn.
+    assert_eq!(handle_key_event(ctrl_c, &mut state), ControllerEffect::None);
+    assert_eq!(state.input_text(), "");
+    assert!(!state.is_quit_armed());
+
+    // Second Ctrl+C on empty composer interrupts the active run cleanly.
+    assert_eq!(
+        handle_key_event(ctrl_c, &mut state),
+        ControllerEffect::Interrupt
+    );
+    assert!(!state.is_quit_armed());
+
+    // Single Ctrl+C during handoff distillation with empty composer also cancels cleanly.
+    state.set_run_state(AgentRunState::WaitingForInput);
+    let _ = state.begin_handoff_distillation();
+    assert_eq!(
+        handle_key_event(ctrl_c, &mut state),
+        ControllerEffect::Interrupt
+    );
+    assert!(!state.is_quit_armed());
+}
+
+#[test]
+fn controller_ctrl_c_clearing_streaming_draft_preserves_undo_redo_history() {
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let ctrl_z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+
+    state.set_run_state(AgentRunState::RunningModel);
+    // Build multiple undo checkpoints before clearing the draft during streaming.
+    state.insert_input_str("first");
+    state.insert_input_str(" second");
+    state.insert_input_str(" third");
+    assert_eq!(state.input_text(), "first second third");
+
+    assert_eq!(handle_key_event(ctrl_c, &mut state), ControllerEffect::None);
+    assert_eq!(state.input_text(), "");
+    assert!(!state.is_quit_armed());
+
+    // Ctrl+Z recovers prior undo checkpoints instead of finding wiped undo history.
+    assert_eq!(handle_key_event(ctrl_z, &mut state), ControllerEffect::None);
+    assert_eq!(state.input_text(), "first second");
+    assert_eq!(handle_key_event(ctrl_z, &mut state), ControllerEffect::None);
+    assert_eq!(state.input_text(), "first");
+
+    // Redo steps back forward cleanly.
+    assert_eq!(handle_key_event(ctrl_y, &mut state), ControllerEffect::None);
+    assert_eq!(state.input_text(), "first second");
+}
+
+#[test]
+fn controller_ctrl_c_key_repeat_across_interrupt_boundary_never_quits() {
+    use crate::tui::controller::project_local_effect;
+
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let ctrl_c_press = KeyEvent::new_with_kind(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+    );
+    let ctrl_c_repeat = KeyEvent::new_with_kind(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Repeat,
+    );
+
+    state.set_run_state(AgentRunState::RunningModel);
+
+    // Initial fresh Press interrupts the active run.
+    let first = handle_key_event(ctrl_c_press, &mut state);
+    assert_eq!(first, ControllerEffect::Interrupt);
+    project_local_effect(&first, &mut state);
+    assert!(state.is_interrupting());
+
+    // Held Ctrl+C repeats while Interrupting never arm quit.
+    assert_eq!(
+        handle_key_event(ctrl_c_repeat, &mut state),
+        ControllerEffect::None
+    );
+    assert!(!state.is_quit_armed());
+
+    // Runtime transitions back to WaitingForInput while key repeats are still arriving:
+    // repeats must neither arm nor confirm quit.
+    state.set_run_state(AgentRunState::WaitingForInput);
+    for _ in 0..3 {
+        assert_eq!(
+            handle_key_event(ctrl_c_repeat, &mut state),
+            ControllerEffect::None
+        );
+        assert!(!state.is_quit_armed());
+    }
+
+    // A deliberate fresh idle Press arms quit, held Repeat still cannot confirm quit,
+    // and only a second fresh Press exits.
+    assert_eq!(
+        handle_key_event(ctrl_c_press, &mut state),
+        ControllerEffect::None
+    );
+    assert!(state.is_quit_armed());
+    assert_eq!(
+        handle_key_event(ctrl_c_repeat, &mut state),
+        ControllerEffect::None
+    );
+    assert!(state.is_quit_armed());
+    assert_eq!(
+        handle_key_event(ctrl_c_press, &mut state),
+        ControllerEffect::Quit
+    );
 }
 
 #[test]

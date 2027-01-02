@@ -4,6 +4,7 @@
 //! click lands on the control the current state would draw.
 
 use crate::tui::{
+    keymap::KeyAction,
     overlay_render::overlay_pointer,
     render::{self, cockpit_rects},
     state::TuiState,
@@ -216,7 +217,10 @@ pub(crate) fn status_action_label(state: &TuiState, action: &StatusAction) -> St
         },
         StatusAction::Plan => "Review Plan".to_owned(),
         StatusAction::Follow => "follow".to_owned(),
-        StatusAction::Stop => "stop".to_owned(),
+        StatusAction::Stop => match state.keymap().binding_label_for(KeyAction::Interrupt) {
+            Some(binding) => format!("{binding} stop"),
+            None => "stop".to_owned(),
+        },
         StatusAction::Comment => "commenting".to_owned(),
         StatusAction::SendComments => "send".to_owned(),
     }
@@ -269,7 +273,7 @@ pub(crate) fn status_chips(
 }
 
 /// Lower rank is evicted first when the status bar narrows, keeping essential
-/// `[stop]` and `[commands]` controls visible ahead of secondary chips.
+/// `[Esc stop]` and `[commands]` controls visible ahead of secondary chips.
 fn status_action_eviction_rank(action: StatusAction) -> u8 {
     match action {
         StatusAction::Comment => 0,

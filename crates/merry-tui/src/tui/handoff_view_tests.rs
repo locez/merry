@@ -114,9 +114,9 @@ fn handoff_slash_command_active_run_guard_generation_guard_and_preview_controls(
     let distilling_render = render_to_text(&idle, 100, 20);
     assert!(
         distilling_render.contains("Distilling handoff…")
-            && distilling_render.contains("[stop]")
+            && distilling_render.contains("[Esc stop]")
             && distilling_render.contains("Handoff distilling session… (Esc to cancel)"),
-        "distilling state should animate in status bar with [stop]:\n{distilling_render}"
+        "distilling state should animate in status bar with [Esc stop]:\n{distilling_render}"
     );
     idle.insert_input_str("racing message");
     assert_eq!(
