@@ -121,7 +121,6 @@ pub(crate) struct Args {
 
     #[arg(
         required_unless_present = "attach",
-        allow_hyphen_values = true,
         value_name = "TASK",
         help = "Task text, or `-` to read the task from stdin (optional when --attach is provided)"
     )]

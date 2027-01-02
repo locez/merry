@@ -227,6 +227,74 @@ fn parses_run_attach_without_task() {
 }
 
 #[test]
+fn run_rejects_unknown_flags() {
+    for argv in [
+        &["merry", "run", "--totally-invalid-flag-s10"][..],
+        &["merry", "run", "-z"][..],
+        &["merry", "run", "--events-jsonl", "--unknown-flag", "task"][..],
+        &[
+            "merry",
+            "run",
+            "--attach",
+            "a.png",
+            "--totally-invalid-flag-s10",
+        ][..],
+    ] {
+        let error = Cli::try_parse_from(argv)
+            .expect_err(&format!("unknown flag in {argv:?} should be rejected"));
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::UnknownArgument,
+            "argv={argv:?}, error={error}"
+        );
+    }
+}
+
+#[test]
+fn run_accepts_hyphen_prefixed_task_after_double_dash() {
+    let long = Cli::try_parse_from(["merry", "run", "--", "--literal-prompt"])
+        .expect("run -- --literal-prompt should parse");
+    match long.command.expect("command should be present") {
+        CliCommand::Run(args) => {
+            assert_eq!(args.task.as_deref(), Some("--literal-prompt"));
+        }
+        _ => panic!("expected run command"),
+    }
+
+    let short = Cli::try_parse_from(["merry", "run", "--events-jsonl", "--", "-something"])
+        .expect("run --events-jsonl -- -something should parse");
+    match short.command.expect("command should be present") {
+        CliCommand::Run(args) => {
+            assert!(args.events_jsonl);
+            assert_eq!(args.task.as_deref(), Some("-something"));
+        }
+        _ => panic!("expected run command"),
+    }
+}
+
+#[test]
+fn run_still_accepts_stdin_dash_without_double_dash() {
+    let plain = Cli::try_parse_from(["merry", "run", "-"]).expect("run - should parse");
+    match plain.command.expect("command should be present") {
+        CliCommand::Run(args) => {
+            assert_eq!(args.task.as_deref(), Some("-"));
+            assert!(!args.events_jsonl);
+        }
+        _ => panic!("expected run command"),
+    }
+
+    let with_flag = Cli::try_parse_from(["merry", "run", "--events-jsonl", "-"])
+        .expect("run --events-jsonl - should parse");
+    match with_flag.command.expect("command should be present") {
+        CliCommand::Run(args) => {
+            assert_eq!(args.task.as_deref(), Some("-"));
+            assert!(args.events_jsonl);
+        }
+        _ => panic!("expected run command"),
+    }
+}
+
+#[test]
 fn parses_cmd_request_defaults() {
     let cli = Cli::try_parse_from(["merry", "cmd", "find all TypeScript tests"])
         .expect("cmd args should parse");
