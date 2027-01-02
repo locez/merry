@@ -380,3 +380,177 @@ fn working_dir_model_display_strips_prefix_while_preserving_root_relative_contra
     assert_eq!(json_content(&abs_ro)["path"], "crates/foo/SKILL.md");
     assert!(model(&abs_ro).starts_with("crates/foo/SKILL.md:1-1\n"));
 }
+
+#[cfg(unix)]
+#[test]
+fn uncanonicalized_workspace_alias_strips_root_for_resource_fallback_without_weakening_guards() {
+    let base = TempWorkspace::new("ws-alias-base");
+    let real_parent = base.path().join("real_parent");
+    let real_ws = real_parent.join("ws");
+    let alias_parent = base.path().join("alias_parent");
+    let alias_ws = base.path().join("alias_ws");
+    let outside = base.path().join("outside");
+    let ro = base.path().join("ro");
+    let alias_ro = base.path().join("other").join("alias_ro");
+
+    fs::create_dir_all(real_ws.join("crates/foo/src")).expect("ws dirs");
+    fs::create_dir_all(&outside).expect("outside dir");
+    fs::create_dir_all(ro.join("crates/foo")).expect("ro crates/foo");
+    fs::create_dir_all(ro.join("my-skill")).expect("ro my-skill");
+    fs::create_dir_all(alias_ro.parent().expect("alias_ro parent")).expect("alias_ro parent");
+
+    fs::write(real_ws.join("crates/foo/src/lib.rs"), "pub fn ok() {}\n").expect("ws lib.rs");
+    fs::write(real_ws.join("secret.txt"), "top-secret\n").expect("ws secret");
+    fs::write(outside.join("secret.txt"), "outside-secret\n").expect("outside secret");
+    fs::write(ro.join("crates/foo/SKILL.md"), "# Rooted\n").expect("ro rooted skill");
+    fs::write(ro.join("my-skill/SKILL.md"), "# Skill\n").expect("ro skill");
+
+    symlink(&real_parent, &alias_parent).expect("parent alias symlink");
+    symlink(&real_ws, &alias_ws).expect("direct ws alias symlink");
+    symlink(&outside, real_ws.join("escape_link")).expect("workspace escape symlink");
+    symlink(&ro, &alias_ro).expect("ro alias symlink");
+
+    let cfg = WorkspaceToolsConfig::new(real_ws.clone())
+        .with_default_working_dir(Some(PathBuf::from("crates/foo")))
+        .with_readonly_resource_roots(vec![ro.clone()])
+        .with_forbidden_paths(vec![PathBuf::from("secret.txt")]);
+    let tools = WorkspaceTools::new(cfg).expect("tools");
+    let model = |o: &ToolExecutionOutcome| o.model_content().expect("m").as_str().to_owned();
+
+    // Both a symlinked ancestor directory (analogous to macOS /var -> /private/var
+    // and Windows 8.3 short parent paths like RUNNER~1) and a direct symlink alias
+    // to the workspace root must strip workspace_root even when the leaf is missing
+    // under the workspace and falls back to readonly_resource_roots.
+    for aliased_root in [alias_parent.join("ws"), alias_ws.clone()] {
+        let abs_ro = read_outcome(
+            &tools,
+            aliased_root.join("crates/foo/SKILL.md").to_str().unwrap(),
+        );
+        assert_eq!(
+            abs_ro.status(),
+            ToolCallResultStatus::Succeeded,
+            "{abs_ro:?}"
+        );
+        assert_eq!(json_content(&abs_ro)["path"], "crates/foo/SKILL.md");
+        assert_eq!(json_content(&abs_ro)["content"], "# Rooted\n");
+        assert!(model(&abs_ro).starts_with("crates/foo/SKILL.md:1-1\n"));
+
+        let abs_ws = read_outcome(
+            &tools,
+            aliased_root.join("crates/foo/src/lib.rs").to_str().unwrap(),
+        );
+        assert_eq!(
+            abs_ws.status(),
+            ToolCallResultStatus::Succeeded,
+            "{abs_ws:?}"
+        );
+        assert_eq!(json_content(&abs_ws)["path"], "crates/foo/src/lib.rs");
+        assert!(model(&abs_ws).starts_with("src/lib.rs:1-1\n"));
+
+        // Ancestor canonicalization must stop at workspace_root so symlinks
+        // inside the workspace remain denied instead of escaping.
+        let escape = read_outcome(
+            &tools,
+            aliased_root
+                .join("escape_link/secret.txt")
+                .to_str()
+                .unwrap(),
+        );
+        assert_eq!(escape.status(), ToolCallResultStatus::Failed);
+        assert_eq!(escape.diagnostic().expect("diag").code(), ERROR_PATH_DENIED);
+
+        // Root-relative forbidden_paths must still apply through the alias.
+        let forbidden = read_outcome(&tools, aliased_root.join("secret.txt").to_str().unwrap());
+        assert_eq!(forbidden.status(), ToolCallResultStatus::Failed);
+        assert_eq!(
+            forbidden.diagnostic().expect("diag").code(),
+            ERROR_PATH_DENIED
+        );
+
+        // Naming the aliased workspace root itself must remain rejected.
+        let root_itself = read_outcome(&tools, aliased_root.to_str().unwrap());
+        assert_eq!(root_itself.status(), ToolCallResultStatus::Failed);
+        assert_eq!(
+            root_itself.diagnostic().expect("diag").code(),
+            ERROR_PATH_DENIED
+        );
+        assert!(
+            json_content(&root_itself)["error"]["message"]
+                .as_str()
+                .expect("message")
+                .contains("not the root itself")
+        );
+
+        // Climbing above the aliased workspace root via `..` must not be
+        // misclassified as workspace-relative or penetrate readonly_resource_roots.
+        let escaped_dotdot = aliased_root.join("../outside/secret.txt");
+        let validated = validate_workspace_path_argument(
+            escaped_dotdot.to_str().unwrap(),
+            &tools.state.root,
+            tools.state.default_working_dir.as_deref(),
+        )
+        .expect("lexically normalized outside path validates");
+        assert_eq!(validated.relative_spelling(), None);
+    }
+
+    // Readonly resource roots addressed through an uncanonicalized alias outside
+    // their canonical ancestor tree must also resolve cleanly.
+    let aliased_skill = read_outcome(&tools, alias_ro.join("my-skill/SKILL.md").to_str().unwrap());
+    assert_eq!(
+        aliased_skill.status(),
+        ToolCallResultStatus::Succeeded,
+        "{aliased_skill:?}"
+    );
+    assert_eq!(json_content(&aliased_skill)["content"], "# Skill\n");
+}
+
+#[test]
+fn windows_prefix_matching_normalizes_verbatim_and_case_without_cross_drive_aliasing() {
+    use crate::path::windows_prefixes_eq;
+
+    for (lhs, rhs) in [
+        (r"\\?\C:", "c:"),
+        (r"\\?\c:", "C:"),
+        (r"\\?\UNC\Server\Share", r"\\server\share"),
+        (r"\\?\unc\SERVER\Share", r"\\server\SHARE"),
+    ] {
+        assert!(windows_prefixes_eq(lhs, rhs), "{lhs} should match {rhs}");
+    }
+    for (lhs, rhs) in [
+        (r"\\?\C:", "D:"),
+        (r"\\?\UNC\server\a", r"\\server\b"),
+        (r"\\?\Volume{abc}", "C:"),
+    ] {
+        assert!(!windows_prefixes_eq(lhs, rhs), "{lhs} must not match {rhs}");
+    }
+
+    let temp = TempWorkspace::new("abs-dotdot-norm");
+    let root = fs::canonicalize(temp.path()).expect("canonical root");
+    let in_ws = validate_workspace_path_argument(
+        temp.path()
+            .join("sub/../crates/foo/SKILL.md")
+            .to_str()
+            .expect("utf8"),
+        &root,
+        None,
+    )
+    .expect("in-workspace dotdot validates");
+    assert_eq!(in_ws.relative_spelling(), Some("crates/foo/SKILL.md"));
+
+    let escaped = validate_workspace_path_argument(
+        temp.path()
+            .join("../outside/file.txt")
+            .to_str()
+            .expect("utf8"),
+        &root,
+        None,
+    )
+    .expect("outside dotdot validates");
+    assert_eq!(escaped.relative_spelling(), None);
+    #[cfg(windows)]
+    assert!(
+        !escaped.display.contains('/'),
+        "anchored Windows display path must not mix separators: {}",
+        escaped.display
+    );
+}

@@ -1,8 +1,8 @@
 //! Validation and lexical normalization of a tool path argument.
 //!
-//! Validation never touches the filesystem. It decides what the caller named, in
-//! which form to report it, and whether the form is usable at all, so the same
-//! argument always normalizes to the same path.
+//! Validation stays lexical on the common path; when an absolute argument misses
+//! `workspace_root` lexically, existing ancestor prefixes are canonicalized up
+//! to `workspace_root` without following symlinks inside the workspace.
 
 use std::{
     borrow::Cow,
@@ -143,18 +143,6 @@ pub(crate) fn validate_workspace_path_argument(
             default_working_dir.map_or_else(Vec::new, <[String]>::to_vec),
         )
     };
-    // Failure text reports the argument in the same form the success path
-    // reports: workspace-relative for a rooted argument, and the normalized
-    // absolute path for an absolute argument, which the caller already named.
-    let reported = |text: &str| -> String {
-        match anchored.as_ref() {
-            Some(anchor) => anchor
-                .join(text)
-                .to_str()
-                .map_or_else(|| text.to_owned(), str::to_owned),
-            None => text.to_owned(),
-        }
-    };
     let mut in_wd = !requested.is_absolute() && default_working_dir.is_some_and(|d| !d.is_empty());
     for component in Path::new(relative_text.as_ref()).components() {
         match component {
@@ -195,12 +183,18 @@ pub(crate) fn validate_workspace_path_argument(
         }
     }
 
-    // The reported form keeps the anchor of an absolute argument, so a caller
-    // that named `/a/b` sees `/a/b` again instead of a bare `a/b`.
-    let display = if components.is_empty() && anchored.is_none() {
-        ".".to_owned()
-    } else {
-        reported(&components.join("/"))
+    // Keep the filesystem anchor and native separators for outside absolute paths.
+    let display = match anchored.as_ref() {
+        Some(anchor) => components
+            .iter()
+            .fold(anchor.clone(), |mut path, part| {
+                path.push(part);
+                path
+            })
+            .to_str()
+            .map_or_else(|| components.join("/"), str::to_owned),
+        None if components.is_empty() => ".".to_owned(),
+        None => components.join("/"),
     };
     let (model_display, duplicate_working_dir_prefix) = match default_working_dir {
         Some(d) if !d.is_empty() && anchored.is_none() && components.starts_with(d) => {
@@ -222,31 +216,71 @@ pub(crate) fn validate_workspace_path_argument(
     })
 }
 
-/// Converts an absolute argument inside a workspace root into a relative path.
-///
-/// Returns `None` when the argument is outside the root. Verbatim `\\?\`
-/// prefixes on Windows are simplified before comparison, and Windows component
-/// comparison is ASCII case-insensitive so `c:\Repo\src\lib.rs` matches a
-/// canonical `\\?\C:\Repo` root.
+/// Strips `root` from `path`, normalizing Windows verbatim (`\\?\`) prefixes
+/// and matching Windows path components ASCII case-insensitively.
+pub(crate) fn strip_path_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
+    if let Ok(stripped) = path.strip_prefix(root) {
+        return Some(stripped.to_path_buf());
+    }
+    let path = merry_core::host_paths::simplify_verbatim_path(path);
+    let root = merry_core::host_paths::simplify_verbatim_path(root);
+    if let Ok(stripped) = path.strip_prefix(&root) {
+        return Some(stripped.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        strip_prefix_case_insensitive(&path, &root)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Returns whether `lhs` and `rhs` name the same normalized path.
+pub(super) fn same_normalized_path(lhs: &Path, rhs: &Path) -> bool {
+    strip_path_prefix(lhs, rhs).is_some_and(|rest| rest.as_os_str().is_empty())
+}
+
+/// Walks existing prefixes of an absolute `path` from root downward and returns
+/// the first `(matched, tail)` whose canonicalized prefix matches `match_root`,
+/// stopping at the matched root so symlinks below it are never followed.
+pub(super) fn match_canonical_ancestor_prefix<T>(
+    path: &Path,
+    mut match_root: impl FnMut(&Path) -> Option<T>,
+) -> Option<(T, PathBuf)> {
+    let mut prefix = PathBuf::new();
+    let mut iter = path.components();
+    while let Some(comp) = iter.next() {
+        prefix.push(comp);
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(&prefix) else {
+            return None;
+        };
+        if let Some(matched) = match_root(&canon) {
+            return Some((matched, iter.as_path().to_path_buf()));
+        }
+    }
+    None
+}
+
+/// Converts an absolute argument inside a workspace root into a relative path,
+/// falling back to canonicalizing existing ancestor prefixes up to
+/// `workspace_root` for Windows 8.3 short paths and symlinked root aliases.
 fn strip_workspace_root(
     requested: &Path,
     workspace_root: &Path,
 ) -> Result<Option<String>, PathValidationError> {
-    let requested = merry_core::host_paths::simplify_verbatim_path(requested);
-    let workspace_root = merry_core::host_paths::simplify_verbatim_path(workspace_root);
-
-    let stripped = if let Ok(stripped) = requested.strip_prefix(&workspace_root) {
-        Some(stripped.to_path_buf())
-    } else {
-        #[cfg(windows)]
-        {
-            strip_prefix_case_insensitive(&requested, &workspace_root)
-        }
-        #[cfg(not(windows))]
-        {
-            None
-        }
-    };
+    let normalized = merry_core::host_paths::normalize_path_lexically(requested);
+    let stripped = strip_path_prefix(&normalized, workspace_root).or_else(|| {
+        let canonical_root = std::fs::canonicalize(workspace_root).ok()?;
+        match_canonical_ancestor_prefix(&normalized, |canon| {
+            same_normalized_path(canon, &canonical_root).then_some(())
+        })
+        .map(|((), tail)| tail)
+    });
 
     let Some(stripped) = stripped else {
         return Ok(None);
@@ -279,7 +313,7 @@ fn strip_prefix_case_insensitive(path: &Path, root: &Path) -> Option<PathBuf> {
                 .as_os_str()
                 .to_str()
                 .zip(b.as_os_str().to_str())
-                .is_some_and(|(lhs, rhs)| lhs.eq_ignore_ascii_case(rhs)),
+                .is_some_and(|(lhs, rhs)| windows_prefixes_eq(lhs, rhs)),
             (Component::Normal(a), Component::Normal(b)) => a
                 .to_str()
                 .zip(b.to_str())
@@ -295,6 +329,19 @@ fn strip_prefix_case_insensitive(path: &Path, root: &Path) -> Option<PathBuf> {
         remainder.push(component.as_os_str());
     }
     Some(remainder)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_prefixes_eq(lhs: &str, rhs: &str) -> bool {
+    fn norm(p: &str) -> Cow<'_, str> {
+        match p.split_at_checked(8) {
+            Some((h, rest)) if h.eq_ignore_ascii_case(r"\\?\UNC\") => {
+                Cow::Owned(format!(r"\\{rest}"))
+            }
+            _ => Cow::Borrowed(p.strip_prefix(r"\\?\").unwrap_or(p)),
+        }
+    }
+    norm(lhs).eq_ignore_ascii_case(&norm(rhs))
 }
 
 /// Splits an absolute path into its filesystem anchor and the text below it.

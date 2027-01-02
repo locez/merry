@@ -22,7 +22,9 @@ use crate::{
     state::WorkspaceToolState,
 };
 
-use super::validate::ValidatedToolPath;
+use super::validate::{
+    ValidatedToolPath, match_canonical_ancestor_prefix, same_normalized_path, strip_path_prefix,
+};
 
 /// Canonical filesystem path resolved for `read_file`, plus an optional
 /// workspace-relative scope spelling when a skill symlink resolves back inside
@@ -132,52 +134,24 @@ pub(crate) fn resolve_readonly_resource_absolute(
                 .map(|(lex, canon)| (lex.as_path(), canon.as_path())),
         )
         .filter_map(|(prefix, canon)| {
-            abs_path
-                .strip_prefix(prefix)
-                .ok()
-                .map(|tail| (prefix.components().count(), canon, tail.to_path_buf()))
+            strip_path_prefix(abs_path, prefix)
+                .map(|tail| (prefix.components().count(), canon, tail))
         })
         .max_by_key(|(depth, _, _)| *depth)
         .map(|(_, canon, tail)| (canon, tail));
-    let Some((anchor, tail)) =
-        lexical_match.or_else(|| find_canonical_resource_anchor(state, abs_path))
-    else {
+    let Some((anchor, tail)) = lexical_match.or_else(|| {
+        match_canonical_ancestor_prefix(abs_path, |canon| {
+            state
+                .readonly_resource_roots
+                .iter()
+                .chain(&state.readonly_resource_symlink_targets)
+                .find(|anchor| same_normalized_path(canon, anchor))
+                .map(PathBuf::as_path)
+        })
+    }) else {
         return Ok(None);
     };
     walk_readonly_resource_path(state, anchor, &tail).map(Some)
-}
-
-fn find_canonical_resource_anchor<'a>(
-    state: &'a WorkspaceToolState,
-    abs_path: &Path,
-) -> Option<(&'a Path, PathBuf)> {
-    let mut prefix = PathBuf::new();
-    let mut iter = abs_path.components();
-    while let Some(comp) = iter.next() {
-        prefix.push(comp);
-        if !matches!(comp, Component::Normal(_)) {
-            continue;
-        }
-        let Ok(canon) = fs::canonicalize(&prefix) else {
-            return None;
-        };
-        let mut anchors = state
-            .readonly_resource_roots
-            .iter()
-            .chain(&state.readonly_resource_symlink_targets);
-        if let Some(anchor) = anchors.find(|anchor| anchor.as_path() == canon.as_path()) {
-            return Some((anchor.as_path(), iter.as_path().to_path_buf()));
-        }
-        let could_match_deeper = state
-            .readonly_resource_roots
-            .iter()
-            .chain(&state.readonly_resource_symlink_targets)
-            .any(|anchor| anchor.starts_with(&canon));
-        if !could_match_deeper {
-            return None;
-        }
-    }
-    None
 }
 
 fn canonicalize_optional(path: &Path) -> Result<Option<PathBuf>, DomainError> {
@@ -256,7 +230,7 @@ fn authorize_skill_canonical_target(
             "path is denied by Merry security policy",
         ));
     }
-    if let Ok(rel) = canonical.strip_prefix(&state.root) {
+    if let Some(rel) = strip_path_prefix(&canonical, &state.root) {
         let rel_str = rel
             .to_str()
             .ok_or_else(|| DomainError::new(ERROR_PATH_DENIED, "workspace path must be UTF-8"))?;

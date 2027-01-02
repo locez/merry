@@ -349,7 +349,12 @@ fn resolve_read_path(
 
     let resource_relative = if state.default_working_dir.is_some() {
         match crate::path::validate_workspace_path_argument(raw_path, &state.root, None) {
-            Ok(candidate) if !candidate.components.iter().any(|c| c == "..") => candidate,
+            Ok(candidate)
+                if candidate.relative_spelling().is_some()
+                    && !candidate.components.iter().any(|c| c == "..") =>
+            {
+                candidate
+            }
             Ok(_) | Err(_) => return Ok(None),
         }
     } else if !relative.components.iter().any(|c| c == "..") {

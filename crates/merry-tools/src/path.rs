@@ -9,7 +9,9 @@
 //! decide which paths exist and which of them are writable. Every spelling is
 //! accepted, including dot-prefixed components.
 //!
-//! `validate` owns what a caller named and never touches the filesystem.
+//! `validate` owns what a caller named, canonicalizing only existing ancestor
+//! prefixes up to `workspace_root` when an absolute path uses an uncanonicalized
+//! alias (such as a Windows 8.3 short path or symlinked workspace root).
 //! `open` owns resolution against the roots and every file open, which on Unix
 //! passes `O_NOFOLLOW` so a symlink swapped into the leaf path between
 //! validation and open cannot redirect the operation. This is not an OS sandbox
@@ -25,4 +27,6 @@ pub(crate) use open::{
     open_file_for_read, resolve_existing_path, resolve_new_file_path,
     resolve_readonly_resource_absolute, resolve_readonly_resource_relative,
 };
-pub(crate) use validate::{ValidatedToolPath, validate_workspace_path_argument};
+#[cfg(test)]
+pub(crate) use validate::windows_prefixes_eq;
+pub(crate) use validate::{ValidatedToolPath, strip_path_prefix, validate_workspace_path_argument};

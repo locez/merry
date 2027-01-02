@@ -237,7 +237,7 @@ impl WorkspaceToolState {
         self.readonly_resource_roots
             .iter()
             .chain(self.readonly_resource_symlink_targets.iter())
-            .any(|root| resolved.starts_with(root))
+            .any(|root| crate::path::strip_path_prefix(resolved, root).is_some())
     }
 
     /// Returns whether this tool state is wired to a runtime permission review
