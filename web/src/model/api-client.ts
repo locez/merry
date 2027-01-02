@@ -98,22 +98,96 @@ export function buildAgentTreeApiUrl(sessionId: string): string {
   return `/api/v1/sessions/${encodeURIComponent(sessionId)}/agents`;
 }
 
-/** Fetches optional `/api/v1/capabilities` and `/api/v1/sessions` metadata. */
-export async function fetchCapabilitiesAndSessions(): Promise<{
+export interface CapabilitiesAndSessionsResult {
   readonly capabilities: Capabilities | null;
   readonly sessions: readonly SessionSummary[] | null;
-}> {
-  const capResp = await fetch("/api/v1/capabilities", { headers: { Accept: "application/json" } });
+  readonly sessionsError: string | null;
+}
+
+/** Fetches optional `/api/v1/capabilities` and `/api/v1/sessions` metadata. */
+export async function fetchCapabilitiesAndSessions(): Promise<CapabilitiesAndSessionsResult> {
+  let capResp: Response;
+  try {
+    capResp = await fetch("/api/v1/capabilities", { headers: { Accept: "application/json" } });
+  } catch (error: unknown) {
+    return {
+      capabilities: null,
+      sessions: null,
+      sessionsError: `Failed to load sessions (${errorMessageFor(error)})`,
+    };
+  }
   if (!capResp.ok) {
-    return { capabilities: null, sessions: null };
+    if (capResp.status === 404 || capResp.status === 501) {
+      return { capabilities: null, sessions: null, sessionsError: null };
+    }
+    return {
+      capabilities: null,
+      sessions: null,
+      sessionsError: `Failed to load sessions (HTTP ${capResp.status})`,
+    };
   }
-  const capabilities = decodeCapabilities(await capResp.json());
+  let capabilities: Capabilities;
+  try {
+    capabilities = decodeCapabilities(await capResp.json());
+  } catch (error: unknown) {
+    return {
+      capabilities: null,
+      sessions: null,
+      sessionsError: `Failed to load sessions (${errorMessageFor(error)})`,
+    };
+  }
   if (!capabilities.session_list) {
-    return { capabilities, sessions: null };
+    return { capabilities, sessions: null, sessionsError: null };
   }
-  const sessResp = await fetch("/api/v1/sessions", { headers: { Accept: "application/json" } });
-  const sessions = sessResp.ok ? decodeSessionList(await sessResp.json()) : null;
-  return { capabilities, sessions };
+  let sessResp: Response;
+  try {
+    sessResp = await fetch("/api/v1/sessions", { headers: { Accept: "application/json" } });
+  } catch (error: unknown) {
+    return {
+      capabilities,
+      sessions: null,
+      sessionsError: `Failed to load sessions (${errorMessageFor(error)})`,
+    };
+  }
+  if (!sessResp.ok) {
+    return {
+      capabilities,
+      sessions: null,
+      sessionsError: `Failed to load sessions (HTTP ${sessResp.status})`,
+    };
+  }
+  try {
+    const sessions = decodeSessionList(await sessResp.json());
+    return { capabilities, sessions, sessionsError: null };
+  } catch (error: unknown) {
+    return {
+      capabilities,
+      sessions: null,
+      sessionsError: `Failed to load sessions (${errorMessageFor(error)})`,
+    };
+  }
+}
+
+/** Applies a `/api/v1/capabilities` and `/api/v1/sessions` fetch outcome to `ViewState`. */
+export function applyCapabilitiesAndSessionsResult(
+  state: ViewState,
+  result: CapabilitiesAndSessionsResult,
+): ViewState {
+  if (result.sessionsError !== null) {
+    return {
+      ...state,
+      ...(result.capabilities !== null ? { capabilities: result.capabilities } : {}),
+      sessionsError: result.sessionsError,
+      sessionsLoading: false,
+    };
+  }
+  return {
+    ...state,
+    capabilities: result.capabilities,
+    sessions: result.sessions ?? [],
+    sessionsError: null,
+    sessionsLoading: false,
+  };
 }
 
 /** Fetches and strictly decodes the multi-level subagent tree for a session. */
@@ -268,7 +342,8 @@ export function sanitizeFilename(raw: string): string {
 }
 
 export function errorMessageFor(error: unknown): string {
-  return error instanceof Error ? error.message : "The local Web service returned an unknown error";
+  const message = error instanceof Error ? error.message.trim() : "";
+  return message.length > 0 ? message : "The local Web service returned an unknown error";
 }
 
 export function isResyncErrorPayload(value: unknown): boolean {
@@ -291,6 +366,8 @@ export function createInitialViewState(
     sessionId: route.sessionId,
     snapshot: null,
     sessions: [],
+    sessionsError: null,
+    sessionsLoading: false,
     capabilities: null,
     selectedRecordId: urlPatch.selectedRecordId ?? null,
     connection: "connecting",
