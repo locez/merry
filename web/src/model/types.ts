@@ -173,6 +173,8 @@ export interface ViewState {
   readonly sessionId: string | null;
   readonly snapshot: TrajectorySnapshot | null;
   readonly sessions: readonly SessionSummary[];
+  readonly sessionsError?: string | null;
+  readonly sessionsLoading?: boolean;
   readonly capabilities: Capabilities | null;
   readonly selectedRecordId: string | null;
   readonly connection: ConnectionState;

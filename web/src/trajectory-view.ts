@@ -43,6 +43,7 @@ import {
   renderLoadingHtml,
   renderModalBodyHtml,
   renderModalFrameHtml,
+  renderSessionDirectoryBodyHtml,
   renderSessionDirectoryHtml,
   renderToastHtml,
 } from "./views/overlays-view.js";
@@ -180,6 +181,12 @@ interface SessionRegions {
   readonly drawerBackdrop: HTMLElement | null;
 }
 
+interface DirectoryRegions {
+  readonly refreshButton: HTMLButtonElement | null;
+  readonly body: HTMLElement;
+  readonly manualInput: HTMLInputElement | null;
+}
+
 /**
  * Mounts the persistent application shell once and incrementally patches only
  * dirty regions on subsequent renders, preserving input focus, IME composition,
@@ -215,6 +222,8 @@ export function createTrajectoryView(
   let lastInspectorRecordId: string | null = null;
   let lastInspectorTab: InspectorTab | null = null;
   let regions: SessionRegions | null = null;
+  let directoryRegions: DirectoryRegions | null = null;
+  let pendingDirectoryFocus: "retry" | "refresh" | null = null;
   const composingActions = new Set<string>();
   const htmlCache = new Map<string, string>();
 
@@ -229,11 +238,35 @@ export function createTrajectoryView(
     return true;
   }
 
+  function ensureDirectorySurface(state: ViewState): DirectoryRegions {
+    if (currentSurface === "directory" && directoryRegions !== null) {
+      return directoryRegions;
+    }
+    currentSurface = "directory";
+    regions = null;
+    for (const key of SESSION_CACHE_KEYS) {
+      htmlCache.delete(key);
+    }
+    htmlCache.delete("directory-body");
+    const bodyHtml = renderSessionDirectoryBodyHtml(state);
+    surfaceSlot.innerHTML = renderSessionDirectoryHtml(state);
+    directoryRegions = {
+      refreshButton: surfaceSlot.querySelector<HTMLButtonElement>(".overview-header [data-action='refresh']"),
+      body: requireRegion(surfaceSlot, "directory-body"),
+      manualInput: surfaceSlot.querySelector<HTMLInputElement>("#merry-open-session-input"),
+    };
+    htmlCache.set("directory-body", bodyHtml);
+    return directoryRegions;
+  }
+
   function ensureSessionSurface(): SessionRegions {
     if (currentSurface === "session" && regions !== null) {
       return regions;
     }
     currentSurface = "session";
+    directoryRegions = null;
+    pendingDirectoryFocus = null;
+    htmlCache.delete("directory-body");
     for (const key of SESSION_CACHE_KEYS) {
       htmlCache.delete(key);
     }
@@ -281,14 +314,49 @@ export function createTrajectoryView(
     renderModalRegion(state);
 
     if (state.route === "directory") {
-      currentSurface = "directory";
-      regions = null;
-      patchHtml("surface", surfaceSlot, renderSessionDirectoryHtml(state));
+      const dirSlot = ensureDirectorySurface(state);
+      const activeBefore = document.activeElement;
+      const loading = Boolean(state.sessionsLoading);
+      if (loading && activeBefore !== null && activeBefore === dirSlot.refreshButton) {
+        pendingDirectoryFocus = "refresh";
+      }
+      const nextBodyHtml = renderSessionDirectoryBodyHtml(state);
+      const bodyWillPatch = htmlCache.get("directory-body") !== nextBodyHtml;
+      if (bodyWillPatch && activeBefore instanceof Element && dirSlot.body.contains(activeBefore)) {
+        pendingDirectoryFocus = "retry";
+      }
+      if (dirSlot.refreshButton !== null) {
+        dirSlot.refreshButton.disabled = loading;
+      }
+      patchHtml("directory-body", dirSlot.body, nextBodyHtml);
+      if (!loading && pendingDirectoryFocus !== null) {
+        const activeAfter = document.activeElement;
+        const focusStranded =
+          activeAfter === null
+          || activeAfter === document.body
+          || !(activeAfter instanceof HTMLElement)
+          || !activeAfter.isConnected;
+        if (focusStranded) {
+          const retryCandidate = pendingDirectoryFocus === "retry"
+            ? dirSlot.body.querySelector<HTMLButtonElement>("[role='alert'] [data-action='refresh']")
+            : null;
+          const retryTarget = retryCandidate !== null && !retryCandidate.disabled ? retryCandidate : null;
+          const refreshTarget = dirSlot.refreshButton !== null && !dirSlot.refreshButton.disabled
+            ? dirSlot.refreshButton
+            : null;
+          const fallbackTarget = retryTarget ?? refreshTarget ?? dirSlot.manualInput;
+          fallbackTarget?.focus();
+        }
+        pendingDirectoryFocus = null;
+      }
       return;
     }
 
     if (state.snapshot === null) {
       regions = null;
+      directoryRegions = null;
+      pendingDirectoryFocus = null;
+      htmlCache.delete("directory-body");
       currentSurface = state.connection === "error" && state.errorMessage !== null ? "error" : "loading";
       patchHtml(
         "surface",

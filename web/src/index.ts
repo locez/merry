@@ -8,12 +8,12 @@ import { ROOT_AGENT_KEY, flattenAgentTree } from "./model/agent-tree-model.js";
 import {
   applyDocumentTheme,
   buildTrajectoryRoutePath,
+  createCapabilitiesLoader,
   createInitialViewState,
   emptyAgentSessionPatch,
   errorMessageFor,
   exportTrajectoryFile,
   fetchAgentTree,
-  fetchCapabilitiesAndSessions,
   fetchChildSnapshotsBounded,
   fetchFullToolOutputPayload,
   fetchTrajectorySnapshot,
@@ -88,6 +88,13 @@ let pendingInitialScrollId: string | null = initialUrlPatch.selectedRecordId ?? 
 
 const derivedCache = createDerivedTrajectoryCache();
 const view = createTrajectoryView(appRootElement, dispatch);
+const loadCapabilities = createCapabilitiesLoader({
+  getState: () => state,
+  setState: (next) => {
+    state = next;
+  },
+  render,
+});
 
 applyDocumentTheme(state.theme);
 bindGlobalListeners();
@@ -104,18 +111,6 @@ async function bootstrap(): Promise<void> {
   } else {
     render();
   }
-}
-
-async function loadCapabilities(): Promise<void> {
-  try {
-    const { capabilities, sessions } = await fetchCapabilitiesAndSessions();
-    if (capabilities !== null) {
-      state = { ...state, capabilities, ...(sessions !== null ? { sessions } : {}) };
-    }
-  } catch {
-    // Capabilities and session directory are optional progressive enhancements.
-  }
-  render();
 }
 
 async function loadAgentTree(sessionId: string, options: { readonly prefetch: boolean }): Promise<void> {

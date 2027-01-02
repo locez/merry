@@ -94,10 +94,41 @@ function renderShortcutsBodyHtml(): string {
     </div>`;
 }
 
-/** Renders the `/app` session directory landing view with live/closed session cards and a manual launcher. */
-export function renderSessionDirectoryHtml(state: ViewState): string {
+/** Renders the dynamic status/cards region inside the `/app` session directory without replacing its manual launcher form. */
+export function renderSessionDirectoryBodyHtml(state: ViewState): string {
   const sessions = state.sessions;
   const listSupported = state.capabilities?.session_list ?? false;
+  const sessionsError = state.sessionsError ?? null;
+  const hasError = sessionsError !== null && sessionsError.length > 0;
+  const sessionsLoading = state.sessionsLoading ?? false;
+
+  return `
+    ${hasError
+      ? `<div class="reconnect-banner session-directory-error" role="alert">
+          <span>${escapeHtml(sessionsError)}</span>
+          <button class="btn btn-primary" type="button" data-action="refresh"${sessionsLoading ? " disabled" : ""}>${sessionsLoading ? "Retrying..." : "Retry"}</button>
+        </div>`
+      : ""}
+    ${sessions.length > 0
+      ? `<div class="session-directory-grid">${sessions.map(renderSessionCard).join("")}</div>`
+      : hasError
+        ? ""
+        : sessionsLoading
+          ? `<div class="empty-state" aria-busy="true">
+              <strong>Loading sessions...</strong>
+              <p>Checking the local Merry Web service for available sessions.</p>
+            </div>`
+          : `<div class="empty-state">
+              <strong>${listSupported ? "No active sessions reported yet" : "Open a trajectory session"}</strong>
+              <p>${listSupported
+                ? "Start a Merry session or enter a session ID below to inspect its trajectory."
+                : "This backend instance does not expose a session directory. Enter a session ID below or open the link printed by Merry."}</p>
+            </div>`}`;
+}
+
+/** Renders the `/app` session directory landing view with live/closed session cards and a manual launcher. */
+export function renderSessionDirectoryHtml(state: ViewState): string {
+  const sessionsLoading = state.sessionsLoading ?? false;
 
   return `
     <section class="session-directory" id="ledger-main" aria-label="Session directory">
@@ -106,16 +137,11 @@ export function renderSessionDirectoryHtml(state: ViewState): string {
           <p class="eyebrow">LOCAL OBSERVABILITY</p>
           <h2>Sessions</h2>
         </div>
-        <button class="btn" type="button" data-action="refresh">Refresh list</button>
+        <button class="btn" type="button" data-action="refresh"${sessionsLoading ? " disabled" : ""}>Refresh list</button>
       </div>
-      ${sessions.length > 0
-        ? `<div class="session-directory-grid">${sessions.map(renderSessionCard).join("")}</div>`
-        : `<div class="empty-state">
-            <strong>${listSupported ? "No active sessions reported yet" : "Open a trajectory session"}</strong>
-            <p>${listSupported
-              ? "Start a Merry session or enter a session ID below to inspect its trajectory."
-              : "This backend instance does not expose a session directory. Enter a session ID below or open the link printed by Merry."}</p>
-          </div>`}
+      <div class="session-directory-body" data-region="directory-body">
+        ${renderSessionDirectoryBodyHtml(state)}
+      </div>
       <form class="summary-strip" data-action="open-session-form">
         <label class="eyebrow" for="merry-open-session-input">Open session by ID</label>
         <div class="search-box">
