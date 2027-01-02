@@ -399,3 +399,139 @@ fn focused_dock_shell_selected_shows_view_hint_with_optional_send() {
         "{paused}"
     );
 }
+
+#[test]
+fn multiline_tab_ansi_user_shell_previews_match_across_timeline_dock_and_citation_chips() {
+    use crate::tui::state::{CommandView, TimelineItem};
+
+    let raw_cmd = "echo\t\x1b[31mone\x1b[0m\r\nprintf\t'two'\x07";
+    let expected = "echo one ↵ printf 'two'";
+    let mut s = test_state();
+    let id = next_user_shell_id();
+
+    // 1. Running timeline card + stored CommandView::Running detail
+    s.start_user_shell(id, raw_cmd);
+    let running_text = render_to_text(&s, 120, 24);
+    assert!(
+        running_text.contains(&format!("! {expected}")),
+        "{running_text}"
+    );
+    assert!(!running_text.contains("[31m"), "{running_text}");
+    let TimelineItem::Command {
+        view: CommandView::Running { detail, .. },
+    } = &s.timeline()[0]
+    else {
+        panic!("expected running user shell command");
+    };
+    assert_eq!(detail, expected);
+
+    // 2. Finished timeline card + Pending Queue Dock + stored CommandView::Finished
+    s.finish_user_shell(
+        id,
+        Ok(LocalShellCapture {
+            id,
+            command: raw_cmd.into(),
+            cwd: ".".into(),
+            exit_code: Some(0),
+            cancelled: false,
+            elapsed_ms: 15,
+            stdout: "one\ntwo\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            log_path: None,
+        }),
+    );
+
+    let finished_text = render_to_text(&s, 120, 24);
+    let occurrences = finished_text.matches(&format!("! {expected}")).count();
+    assert!(
+        occurrences >= 2,
+        "expected consistent '! {expected}' on both timeline card and pending dock, got {occurrences}:\n{finished_text}"
+    );
+    assert!(!finished_text.contains("[31m"), "{finished_text}");
+    assert!(
+        !finished_text
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r')),
+        "{finished_text}"
+    );
+
+    let TimelineItem::Command {
+        view: CommandView::Finished {
+            detail, command, ..
+        },
+    } = &s.timeline()[0]
+    else {
+        panic!("expected finished user shell command");
+    };
+    assert_eq!(detail, expected);
+    assert_eq!(command, raw_cmd);
+
+    // Narrow dock truncates cleanly without leaking ANSI escapes.
+    let narrow_dock = render_to_text(&s, 42, 24);
+    assert!(!narrow_dock.contains("[31m"), "{narrow_dock}");
+
+    // 3. Citation chip label uses unified preview, truncates long commands, and
+    //    preserves raw command in model submission XML.
+    let cap = s.find_user_shell_capture(id).expect("capture present");
+    assert_eq!(cap.short_label(), format!("[! {expected}]"));
+    assert!(s.unstage_user_shell(id) && s.insert_shell_quote(id));
+    assert!(
+        s.input_text().contains(&format!("[! {expected}]")),
+        "{}",
+        s.input_text()
+    );
+    s.insert_input_str("inspect");
+    let submission = s
+        .take_input_for_submit()
+        .expect("quoted shell chip should submit");
+    assert!(
+        submission.text.contains(&cap.render_model_context()),
+        "{:?}",
+        submission.text
+    );
+    assert!(
+        submission.text.contains("inspect")
+            && submission.text.contains("<user_shell_output command=\"")
+            && submission.text.contains("one\ntwo")
+            && !submission.text.contains(" ↵ "),
+        "raw command context must not be rewritten with preview separator: {:?}",
+        submission.text
+    );
+    assert!(
+        submission.history_text.contains("inspect")
+            && !submission.history_text.contains("one\ntwo"),
+        "{:?}",
+        submission.history_text
+    );
+
+    // Long multi-line + ANSI command truncates short_label cleanly to SHORT_LABEL_MAX.
+    let long_id = next_user_shell_id();
+    let long_raw = "git\tdiff\t--check\r\ngit\t\x1b[32mstatus\x1b[0m\t--short\nfind . -maxdepth 2";
+    s.start_user_shell(long_id, long_raw);
+    s.finish_user_shell(
+        long_id,
+        Ok(LocalShellCapture {
+            id: long_id,
+            command: long_raw.into(),
+            cwd: ".".into(),
+            exit_code: Some(0),
+            cancelled: false,
+            elapsed_ms: 10,
+            stdout: "ok\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            log_path: None,
+        }),
+    );
+    let long_cap = s.find_user_shell_capture(long_id).expect("long capture");
+    let long_label = long_cap.short_label();
+    assert!(
+        long_label.starts_with("[! git diff --check ↵ ") && long_label.ends_with("…]"),
+        "{long_label}"
+    );
+    assert_eq!(long_label.chars().count(), 28, "{long_label}");
+    assert!(!long_label.contains("[32m"), "{long_label}");
+}

@@ -56,7 +56,10 @@ pub(super) fn user_shell_command_lines(
             let dt = started_at.elapsed();
             let spin = Span::styled(format!("{} ", motion::spinner_glyph(dt)), bold(C::Focus));
             let mut s = vec![Span::raw("  "), spin, bang];
-            s.extend(command_spans(state, &collapse_cmd(detail)));
+            s.extend(command_spans(
+                state,
+                &crate::text::single_line_command_preview(detail),
+            ));
             if dt >= Duration::from_millis(100) {
                 let ms = u64::try_from(dt.as_millis()).unwrap_or(u64::MAX);
                 s.push(Span::styled(
@@ -167,10 +170,6 @@ pub(super) fn user_shell_card_hit(
     None
 }
 
-fn collapse_cmd(cmd: &str) -> String {
-    crate::text::normalize_line_endings(cmd).replace('\n', " ↵ ")
-}
-
 fn finished_header(
     state: &TuiState,
     c: &LocalShellCapture,
@@ -197,7 +196,7 @@ fn finished_header(
     let meta_w = span_width(&meta);
     let mut spans = vec![Span::raw("  "), bang];
     let pre_w = span_width(&spans);
-    let cmd = command_spans(state, &collapse_cmd(&c.command));
+    let cmd = command_spans(state, &crate::text::single_line_command_preview(&c.command));
     let show_meta = pre_w + 6 + meta_w <= left_max;
     let cmd_max = left_max.saturating_sub(pre_w + if show_meta { meta_w + 2 } else { 0 });
     if span_width(&cmd) <= cmd_max {

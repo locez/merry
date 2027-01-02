@@ -24,6 +24,22 @@ pub(crate) fn command_spans(state: &TuiState, command: &str) -> Vec<Span<'static
             continue;
         }
 
+        if first == '↵'
+            && rest['↵'.len_utf8()..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+        {
+            let end = '↵'.len_utf8();
+            spans.push(Span::styled(
+                rest[..end].to_owned(),
+                semantic_style(state, SemanticColor::Muted),
+            ));
+            expects_command = true;
+            offset += end;
+            continue;
+        }
+
         if let Some(end) = shell_operator_len(rest) {
             spans.push(Span::styled(
                 rest[..end].to_owned(),

@@ -116,11 +116,7 @@ impl LocalShellCapture {
 
     /// Concise inline composer chip label such as `"[! cargo test]"` (capped to 28 chars).
     pub(crate) fn short_label(&self) -> String {
-        let norm = self
-            .command
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let norm = crate::text::single_line_command_preview(&self.command);
         const MAX: usize = SHORT_LABEL_MAX - 4;
         if norm.is_empty() {
             "[! shell]".into()

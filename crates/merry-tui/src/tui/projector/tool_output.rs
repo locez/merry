@@ -137,12 +137,7 @@ fn tool_display_spec(name: &str, arguments: &serde_json::Map<String, Value>) -> 
             let cmd = arguments
                 .get("command")
                 .and_then(Value::as_str)
-                .map(|c| {
-                    crate::text::without_control_chars(c)
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
+                .map(crate::text::single_line_command_preview)
                 .filter(|cmd| !cmd.is_empty())
                 .unwrap_or_else(|| name.to_owned());
             let meta = clean_arg_str(arguments, "cwd")
