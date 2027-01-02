@@ -25,8 +25,9 @@ uv build
 
 The package exposes the native extension as `merry._merry`. Application code
 should use the typed `merry` package and its focused submodules (`merry.config`,
-`merry.errors`, `merry.events`, `merry.hooks`, `merry.session_store`,
-`merry.tools`) instead of constructing native objects directly.
+`merry.errors`, `merry.events`, `merry.hooks`, `merry.media`,
+`merry.session_store`, `merry.tools`) instead of constructing native objects
+directly.
 
 ## Examples
 
@@ -91,16 +92,26 @@ Passing a plain string to `system_prompt="..."` is shorthand for
 default to `None`, inheriting Rust defaults; set only the bounds you want to
 override.
 
-Anthropic Messages uses the same constructor:
+Anthropic Messages and Google Gemini use the same constructor:
 
 ```python
-agent = merry.Agent(
+anthropic_agent = merry.Agent(
     session_id="anthropic-session",
     provider=merry.Anthropic(
         api_key="...",
         model="claude-sonnet-4-5",
         context_window_tokens=200_000,
         speed=merry.AnthropicSpeed.FAST,
+    ),
+)
+
+gemini_agent = merry.Agent(
+    session_id="gemini-session",
+    provider=merry.Gemini(
+        api_key="...",
+        model="gemini-2.5-pro",
+        thinking_budget=4096,
+        files_api_enabled=True,
     ),
 )
 ```
@@ -111,8 +122,9 @@ The Rust runtime resolves the effective context window in deterministic order:
 
 1. **Session-level explicit override** (`Agent(..., context_window_tokens=...)` or
    `await session.update_settings(context_window_tokens=...)`) -> `"explicit_config"`
-2. **Provider capability** (`OpenAICompatible(..., context_window_tokens=...)` or
-   `Anthropic(..., context_window_tokens=...)`) -> `"provider_capabilities"`
+2. **Provider capability** (`OpenAICompatible(..., context_window_tokens=...)`,
+   `Anthropic(..., context_window_tokens=...)`, or
+   `Gemini(..., context_window_tokens=...)`) -> `"provider_capabilities"`
 3. **Bundled catalog** (conservative built-in windows for common official models) -> `"bundled_catalog"`
 4. **Fallback** (`272_000` tokens when no metadata is supplied) -> `"fallback"`
 
@@ -315,6 +327,35 @@ assert result.status is merry.RunStatus.COMPLETED
 
 Leaving the `async with` block cancels any unfinished run and awaits durable
 Rust shutdown cleanly.
+
+## Multimodal Media (`merry.media`)
+
+Attach images, PDFs, audio, or video lazily via `MediaInput` (`from_path`,
+`from_bytes`, `from_url`, `from_ref`) on `agent.run(...)`, `agent.stream(...)`,
+`session.send(...)`, `steer(...)`, `queue(...)`, or tool responses
+(`ToolOutput(..., media=[...])`). Use `agent.media` to ingest, list, read, or
+export durable session media artifacts:
+
+```python
+from pathlib import Path
+import merry
+
+async with merry.Agent(
+    session_id="media-demo",
+    provider=merry.Gemini(api_key="...", model="gemini-2.5-pro"),
+) as agent:
+    summary = await agent.media.ingest(merry.MediaInput.from_path(Path("spec.pdf")))
+    result = await agent.run(
+        "Summarize the attached diagram and PDF.",
+        attachments=[
+            merry.MediaInput.from_path(Path("diagram.png")),
+            merry.MediaRef(summary.artifact_id, summary)
+            if summary.artifact_id
+            else merry.MediaInput.from_path(Path("spec.pdf")),
+        ],
+    )
+    stored = await agent.media.list()
+```
 
 ## Unified Long-Lived Sessions (`AgentRun`)
 

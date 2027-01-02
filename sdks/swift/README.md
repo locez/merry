@@ -116,11 +116,34 @@ try await session.close()
 try await consumer.value
 ```
 
-### Provider Extensions & ChatGPT Plan Auth
+### Multimodal Media (`MediaAttachment` & `agent.media`)
 
-Providers support per-provider tier/speed (`OpenAIServiceTier`, `AnthropicSpeed`), explicit proxy routing (`ProxyPolicy`), custom `headers` / `extraBody`, and Sign in with ChatGPT (`.chatGPTPlan` with a `BearerTokenProvider` closure):
+Pass images, PDFs, audio, or video via `attachments` on `agent.run(...)`, `agent.stream(...)`, or `AgentRun` (`send`, `steer`, `queue`), or return them from tools with `ToolOutput.text(..., media: [...])`. Manage session-scoped artifacts through `agent.media`:
 
 ```swift
+let pdf = try await agent.media.ingest(.file(pdfURL))
+let result = try await agent.run(
+    "Summarize the attached diagram and specification.",
+    attachments: [
+        .file(diagramURL),
+        pdf.artifactRef.map { .artifact($0) } ?? .file(pdfURL),
+    ]
+)
+let stored = await agent.media.list()
+```
+
+### Providers, Extensions & ChatGPT Plan Auth
+
+Supports `.openAI` / `.openAICompatible`, `.anthropic`, `.gemini`, and Sign in with ChatGPT (`.chatGPTPlan` with a `BearerTokenProvider` closure), along with per-provider options (`OpenAIServiceTier`, `AnthropicSpeed`, `thinkingBudget`, `filesAPIEnabled`), explicit `ProxyPolicy`, and custom `headers` / `extraBody`:
+
+```swift
+let geminiProvider: Provider = .gemini(
+    apiKey: geminiKey,
+    model: "gemini-2.5-pro",
+    thinkingBudget: 4096,
+    filesAPIEnabled: true
+)
+
 let result = try await Agent.withSession(
     sessionID: "chatgpt-plan-demo",
     provider: .chatGPTPlan(

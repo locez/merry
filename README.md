@@ -8,28 +8,28 @@
 
 <br />
 
-[![CI](https://img.shields.io/github/actions/workflow/status/locez/merry/reliability-gate.yml?branch=main&style=flat-square&label=CI)](https://github.com/locez/merry/actions/workflows/reliability-gate.yml)
-[![Python CI](https://img.shields.io/github/actions/workflow/status/locez/merry/python-sdk.yml?branch=main&style=flat-square&label=Python%20CI)](https://github.com/locez/merry/actions/workflows/python-sdk.yml)
-[![Swift CI](https://img.shields.io/github/actions/workflow/status/locez/merry/swift-xcframework.yml?branch=main&style=flat-square&label=Swift%20CI)](https://github.com/locez/merry/actions/workflows/swift-xcframework.yml)
 [![Release](https://img.shields.io/github/v/release/locez/merry?style=flat-square&label=release)](https://github.com/locez/merry/releases)
 [![crates.io merry-cli](https://img.shields.io/crates/v/merry-cli?style=flat-square&label=merry-cli)](https://crates.io/crates/merry-cli)
 [![crates.io merry](https://img.shields.io/crates/v/merry?style=flat-square&label=merry)](https://crates.io/crates/merry)
 [![PyPI merry-agent](https://img.shields.io/pypi/v/merry-agent?style=flat-square&label=merry-agent)](https://pypi.org/project/merry-agent/)
 [![docs.rs](https://img.shields.io/docsrs/merry?style=flat-square)](https://docs.rs/merry)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square)](LICENSE-MIT)
+<br />
+[![CI](https://img.shields.io/github/actions/workflow/status/locez/merry/reliability-gate.yml?branch=main&style=flat-square&label=CI)](https://github.com/locez/merry/actions/workflows/reliability-gate.yml)
+[![Python CI](https://img.shields.io/github/actions/workflow/status/locez/merry/python-sdk.yml?branch=main&style=flat-square&label=Python%20CI)](https://github.com/locez/merry/actions/workflows/python-sdk.yml)
+[![Swift CI](https://img.shields.io/github/actions/workflow/status/locez/merry/swift-xcframework.yml?branch=main&style=flat-square&label=Swift%20CI)](https://github.com/locez/merry/actions/workflows/swift-xcframework.yml)
 
 <p>
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 <p>
-  <a href="#highlights">Highlights</a> ·
-  <a href="#memory-footprint">Memory</a> ·
-  <a href="#architecture">Architecture</a> ·
+  <a href="#why-merry">Why Merry</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#interactive-tui--workflows">TUI &amp; Workflows</a> ·
+  <a href="#interactive-tui">TUI</a> ·
   <a href="#security--sandbox">Sandbox</a> ·
-  <a href="#headless--ci-automation">CI</a> ·
+  <a href="#performance--architecture">Performance</a> ·
+  <a href="#automation--ci">CI</a> ·
   <a href="#sdks">SDKs</a>
 </p>
 
@@ -39,38 +39,158 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
 
 > *"Honestly, there isn't much of a why. I just wanted an agent of my own — it sounded fun, so I built one."*
 
-What started as a personal terminal agent grew into a **runtime-first Rust architecture**: one core owns sessions, context compilation, prompt caching, tool admission, OS sandboxing, permissions, and lifecycle — driving the interactive TUI, headless CI CLI, local Web trajectory viewer, and native **Rust**, **Python**, and **Swift 6** SDKs without duplicating policy.
+**Merry** is a terminal coding agent written in Rust. One standalone binary (~27 MiB idle RAM) handles interactive terminal sessions, CI scripts, a local Web trace viewer, and native **Rust**, **Python**, and **Swift 6** SDKs — working with **OpenAI**, **Anthropic**, **Google Gemini**, and **ChatGPT** logins.
 
 ---
 
-## Highlights
+## Why Merry
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🎀 A TUI Built for Flow, Not Just Chat</h3>
-      Built for people who live in the terminal: press <code>!</code> for instant shell commands attached to your next turn, edit queued prompts mid-run, comment inline on the timeline (<code>Alt+C</code>), think first in <strong>Plan Mode</strong> (<code>Alt+P</code>), or <code>/handoff</code> cleanly before context rots — with 8 themes and a built-in Web trajectory viewer (<code>Alt+G</code>).
-    </td>
-    <td width="50%" valign="top">
-      <h3>🛡️ Autonomy Without YOLO</h3>
-      Stop choosing between endless approval prompts and <code>--dangerously-skip-permissions</code>. Linux <strong>Landlock + seccomp</strong> and macOS <strong>Seatbelt</strong> confine every command (network off, API keys unreachable), while Bash AST checks and a fast AI reviewer only interrupt you when something is actually risky.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🌸 Fractal Subagents &amp; <code>/swarm</code></h3>
-      Kick off multi-slice work with <code>/swarm</code> (or <code>/orchestrate</code>) — subagents recursively spawn their own <code>explore</code>, <code>coder</code>, <code>review</code>, or custom children with independent models and deterministic receipts, and you can drill straight into any live branch in <code>/tasks</code>. Backed by pure-Rust multimodal <code>read_file</code>, a sandboxed browser, <code>SKILL.md</code>, and HTTP MCP.
-    </td>
-    <td width="50%" valign="top">
-      <h3>⚡ 26.8 MiB Rust Core — CLI, CI &amp; Native SDKs</h3>
-      One static binary with no Node runtime or background daemon (<a href="#memory-footprint">benchmarks</a>). Bring OpenAI, Anthropic, or your ChatGPT login — the exact same runtime drives the interactive TUI, zero-disk CI runs, and native <strong>Rust</strong>, <strong>Python</strong>, and <strong>Swift 6</strong> SDKs.
-    </td>
-  </tr>
-</table>
+- **⚡ One 26.8 MiB binary, plus native SDKs**
+  No Node.js runtime and no background daemon. The terminal app, CI runs, and native Rust, Python, and Swift 6 SDKs all share the exact same Rust core — and the Swift SDK even includes a virtual-terminal `TuiSession` to embed the full Merry TUI inside native iOS, macOS, and visionOS apps.
+
+- **🛡️ Real OS sandbox on by default + AI permission review**
+  Stop choosing between clicking "Allow" fifty times and `--dangerously-skip-permissions`. Linux **Landlock + seccomp** and macOS **Seatbelt** sandbox every command by default (network off, API keys unreachable). Bash AST checks and a lightweight AI reviewer auto-approve safe actions and only interrupt you when something is genuinely risky — notes you add when approving go straight to the model, and you can toggle sandbox or network access live in `/permissions`.
+
+- **🌸 Multi-level subagents (`/swarm`) + local Web trace viewer (`Alt+G`)**
+  Subagents can spawn their own child subagents (`explore`, `coder`, `review`, or custom roles) with separate models and write scopes. Jump into any running subagent live from `/tasks`, or hit `Alt+G` to inspect full prompts, diffs, subagent trees, and agent-to-agent messages in your browser — completely local, no external server.
+
+- **🎀 Comfortable for long coding sessions**
+  Sketch a plan first in **Plan Mode** (`Alt+P`), then use `/handoff` to carry key conclusions into a fresh session instead of dragging a huge, muddy thread. Highlight any output on the timeline to attach inline review notes (`Alt+C`), and steer or edit queued messages while the agent is still working.
+
+- **🖼️ Native multimodal, switch models anytime**
+  Move freely between **OpenAI**, **Anthropic**, **Google Gemini**, and **ChatGPT** (`chatgpt-plan`). Paste or drag-and-drop images, PDFs, audio, and video straight into the terminal — with built-in Rust PDF rendering, provider Files APIs, model-generated media support, a sandboxed browser, `SKILL.md`, and HTTP MCP.
 
 ---
 
-## Memory Footprint
+## Quick Start
+
+Supports **Linux** (5.13+ for Landlock), **macOS** (Seatbelt), and **Windows** (host mode with PowerShell).
+
+### Install
+
+**Prebuilt binaries** *(recommended — no Rust or Node.js required; includes the `Alt+G` Web viewer)*:
+
+```bash
+# Linux (static musl, x86_64 / arm64) & macOS (Apple Silicon / Intel)
+curl -fsSL https://github.com/locez/merry/releases/latest/download/install.sh | sh
+```
+
+```powershell
+# Windows (x86_64)
+irm https://github.com/locez/merry/releases/latest/download/install.ps1 | iex
+```
+
+**Other options**:
+
+```bash
+cargo binstall merry-cli                        # prebuilt via cargo-binstall
+cargo install --locked merry-cli --features web # build from crates.io (Rust 1.95+, no Node.js needed)
+nix run github:locez/merry                      # Nix flake (Home Manager module included)
+```
+
+<details>
+<summary>Build from git <code>main</code> (with or without Web viewer)</summary>
+
+```bash
+cargo install --locked --git https://github.com/locez/merry merry-cli
+
+# Or include the local Web viewer (requires Node.js 22+):
+git clone https://github.com/locez/merry.git && cd merry
+(cd web && npm ci && npm run build)
+cargo install --locked --path crates/merry-cli --features web
+```
+
+</details>
+
+### Run
+
+Start `merry` inside any repository. First launch walks you through provider setup, and you can change providers, models, themes, permissions, or keymaps anytime in `Alt+X → Settings`:
+
+```bash
+merry                                   # interactive TUI
+merry resume                            # browse and resume past sessions
+merry run "fix the failing tests"       # single-shot CLI run (great for scripts & CI)
+merry cmd "find the largest Rust files" # generate a command plan without running it
+merry auth login chatgpt                # sign in with ChatGPT (`chatgpt-plan`)
+merry mcp add context7 https://...      # manage HTTP MCP servers
+merry update                            # self-update prebuilt binary
+```
+
+- **Optional config file**: Copy [`examples/config.toml`](examples/config.toml) to `~/.config/merry/config.toml` (Linux/macOS) or `%APPDATA%\merry\config.toml` (Windows).
+- **Global rules & credentials**: Put cross-repo instructions in `~/.config/merry/AGENTS.md` (or `[global].instructions`). API keys stay isolated outside `config.toml` in `$XDG_DATA_HOME/merry/providers/providers.toml`.
+
+---
+
+## Interactive TUI
+
+Streaming Markdown and syntax-highlighted diffs, clickable copy buttons, lazy-loaded scrollback, and **8 built-in themes** (`Sakura`, `Tokyo Night`, `Catppuccin Mocha`, `Nord`, `Paper Light`, `Everforest`, `Starlight Ink`, `Terminal`) with live transparency.
+
+Press `Alt+G` anytime to open the built-in local **Web viewer** for full prompts, diffs, subagent trees, and inter-agent messages.
+
+### Shortcuts
+
+Customize bindings in `[tui.keymap]` (`alt+` and `option+` both work). On macOS, enable **"Use Option as Meta Key"** in your terminal if you use a non-ABC layout or dead-key chords such as `Option+U`.
+
+| Linux / Windows | macOS | Action |
+| --- | --- | --- |
+| `Alt+X` | `Option+X` | Command palette & Settings |
+| `Alt+P` | `Option+P` | Toggle Plan Mode / view saved plans |
+| `Alt+C` | `Option+C` | Quote timeline lines and add inline review comments |
+| `Alt+T` | `Option+T` | Inspect full captured command output |
+| `Alt+G` | `Option+G` | Open local Web viewer (`--features web`) |
+| `Alt+U` / `Alt+R` | `Option+U` / `Option+R` | Jump to previous user message / latest reply |
+| `Alt+Up` | `Option+Up` | Edit, reorder, or clear queued messages |
+| `Ctrl+V` / drag-drop | `Ctrl+V` / `⌘+V` / drag-drop | Attach images, PDFs, audio, or video |
+| `!` *(at prompt start)* | `!` *(at prompt start)* | Run a quick local shell command (`Tab` completes paths) and attach output |
+| `Esc` | `Esc` | Interrupt the active turn |
+
+<details>
+<summary>Built-in slash commands (<code>/plan</code>, <code>/handoff</code>, <code>/swarm</code>, <code>/code-review</code>, <code>/tasks</code>, <code>/permissions</code>, …)</summary>
+
+<br />
+
+| Command | Aliases | Purpose |
+| --- | --- | --- |
+| `/plan [prompt]` · `/plans` | — | Toggle read-only Plan Mode, or review saved plans and Approve & Handoff |
+| `/handoff [focus]` | — | Carry key conclusions into a clean fresh session |
+| `/expand [idea]` | `/prompt-expand` | Turn a rough idea into a repo-grounded prompt |
+| `/orchestrate [goal]` | `/swarm` | Coordinate multi-agent coding and review slices |
+| `/code-review [scope]` | `/review` | Multi-angle code review |
+| `/security-review [scope]` | `/sec-review` | High-confidence security audit |
+| `/tasks` | — | Watch background command logs and jump into running subagents |
+| `/permissions` | `/perms` | Inspect or toggle live session grants and workspace permissions |
+| `/skills` | `/skill` | Browse and insert on-demand `SKILL.md` skills (`$skill-name`) |
+| `/compact [focus]` | — | Compact conversation history into a checkpoint |
+| `/resume` · `/rename <title>` · `/new` | `/clear` | Switch sessions, rename, or start fresh |
+| `/model` · `/reasoning` · `/tier` | `/effort`, `/thinking`, `/service-tier` | Switch model, reasoning effort, or service tier / fast mode |
+| `/providers` · `/settings` · `/tips` | `/provider`, `/config` | Manage providers, open Settings, or toggle TUI tips |
+| `/copy` · `/save` · `/status` · `/web` | — | Copy latest reply, save checkpoint, check status, open Web viewer |
+
+</details>
+
+---
+
+## Security & Sandbox
+
+Shell commands run confined by default, while Merry's own model and MCP connections stay on the host:
+
+| Platform | Default Mode | Isolation | Network & Process Cleanup |
+| --- | --- | --- | --- |
+| **Linux** (5.13+) | `--sandbox workspace` | **Landlock** allowlist + **seccomp** | Outbound network blocked until approved |
+| **macOS** | `--sandbox workspace` | **Seatbelt** workspace allowlist | Outbound network blocked; private dirs denied |
+| **Windows** | `--sandbox off` (host mode) | Permission review & workspace policy | PowerShell + **Job Object** process-tree cleanup |
+
+- **Smart permissions** — Defaults to `--permission-mode auto` (Bash AST checks + lightweight AI reviewer; also supports `ask`, `always-approve`, and `deny`). Notes you enter when approving are forwarded to the model, and `sandbox`, `network`, `ssh_agent`, `gpg_agent`, and `dbus` toggle live in `/permissions`.
+- **Isolated credentials** — Provider keys live outside your workspace and sandbox; child processes never inherit `MERRY_*` environment variables.
+- **SSRF & worktree safety** — Built-in `web_fetch`, sandboxed browser tools, and MCP block cloud metadata / private-network SSRF and isolate untrusted external output; linked `git worktree` checkouts work out of the box.
+
+See [SANDBOX.md](SANDBOX.md) for the full threat model, allowed paths, and workspace trust rules.
+
+---
+
+## Performance & Architecture
+
+### Memory Footprint
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/memory-dark.svg" />
@@ -99,9 +219,7 @@ What started as a personal terminal agent grew into a **runtime-first Rust archi
 
 </details>
 
----
-
-## Architecture
+### Architecture
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
@@ -109,171 +227,33 @@ What started as a personal terminal agent grew into a **runtime-first Rust archi
   <img alt="Merry runtime-first architecture diagram" src="assets/architecture-dark.svg" width="100%" />
 </picture>
 
-- **Structured state over raw transcripts** — Sessions, task ledgers, tool artifacts, and compacted archives live in durable Rust contracts rather than an unbounded prompt buffer.
-- **Prompt-cache-first by design** — Request prefixes and tool definitions remain frozen across a session (never mutating tool catalogs for phase, role, or permission changes), placing dynamic state strictly after the cacheable prefix.
-- **Zero duplicated policy** — TUI, headless CI, and Rust / Python / Swift bindings all execute through the exact same sandbox, permission admission, retry, and compaction engine. See [AGENTS.md](AGENTS.md) for the full crate boundary map.
+- **Local session persistence** — History, task progress, attachments, and compacted archives are saved locally so you can stop and `merry resume` anytime.
+- **Prompt-cache friendly** — System instructions and tool definitions stay stable throughout a session so provider caches hit more often, cutting latency and token cost.
+- **Recovery on long runs** — Automatically continues when output hits token limits, compacts and retries on context overflow, breaks out of repeated-error loops, and preserves native thinking/reasoning state across OpenAI, Anthropic, and Gemini (see [AGENTS.md](AGENTS.md)).
 
 ---
 
-## Quick Start
+## Automation & CI
 
-Supported on **Linux** (5.13+ for Landlock), **macOS** (Seatbelt), and **Windows** (host mode with PowerShell 7 / Windows PowerShell).
-
-### 1. Install
-
-**Prebuilt binaries** *(recommended — no Rust or Node.js required; includes the `Alt+G` Web trajectory viewer)*:
+`merry run` and `merry cmd` run on the same engine. Pass `--no-preferences` in CI to ignore local TUI settings, and configure models directly via environment variables without writing any config file:
 
 ```bash
-# Linux (static musl, x86_64 / arm64) & macOS (Apple Silicon / Intel)
-curl -fsSL https://github.com/locez/merry/releases/latest/download/install.sh | sh
-```
-
-```powershell
-# Windows (x86_64)
-irm https://github.com/locez/merry/releases/latest/download/install.ps1 | iex
-```
-
-You can also download archives directly from [GitHub Releases](https://github.com/locez/merry/releases) or install via `cargo binstall merry-cli`.
-
-**From crates.io** *(requires Rust 1.95+)*:
-
-```bash
-cargo install --locked merry-cli
-# or with the embedded local Web trajectory viewer (Alt+G), no Node.js required:
-cargo install --locked merry-cli --features web
-```
-
-**Nix & Home Manager**:
-
-```bash
-nix run github:locez/merry
-# or add `inputs.merry.homeManagerModules.default` in your Home Manager flake
-```
-
-<details>
-<summary>Optional: build from git <code>main</code> (with or without Web viewer)</summary>
-
-```bash
-cargo install --locked --git https://github.com/locez/merry merry-cli
-```
-
-To build the local Web trajectory viewer from source, compile `web/dist/` first (requires Node.js / npm):
-
-```bash
-git clone https://github.com/locez/merry.git && cd merry
-(cd web && npm ci && npm run build)
-cargo install --locked --path crates/merry-cli --features web
-```
-
-</details>
-
-### 2. Run
-
-Launch `merry` inside any repository. On first launch, the TUI walks you through provider setup — and you can tweak providers, models, themes, permissions, or keymaps anytime via `Alt+X → Settings`:
-
-```bash
-merry                                   # interactive TUI
-merry resume                            # open the responsive session workbench
-merry run "fix the failing tests"       # headless coding run (inherits TUI settings)
-merry cmd "find the largest Rust files" # generate a command plan without executing
-merry auth login chatgpt                # sign in with ChatGPT (`chatgpt-plan`)
-merry mcp add context7 https://...      # register, list, or remove HTTP MCP servers
-merry update                            # check for and install prebuilt CLI updates
-merry completions fish                  # shell completions (bash, zsh, fish, powershell, elvish)
-```
-
-For file-based configuration (global instructions, subagent roles, MCP servers, skills, themes, header items, and keymaps), copy [`examples/config.toml`](examples/config.toml) to `~/.config/merry/config.toml` (Linux/macOS) or `%APPDATA%\merry\config.toml` (Windows). User-trusted global instructions can live in `~/.config/merry/AGENTS.md` or `[global].instructions` (or `programs.merry.instructions` in Home Manager) and are injected into the cacheable stable prefix across workspaces. Provider credentials stay isolated outside `config.toml` in `$XDG_DATA_HOME/merry/providers/providers.toml`.
-
----
-
-## Interactive TUI & Workflows
-
-Merry's `ratatui` interface is built for long coding sessions: streaming Markdown & syntax-highlighted diffs, clickable reply/code copy buttons, lazy-loaded archive scrollback, and **8 built-in themes** (`Sakura`, `Tokyo Night`, `Catppuccin Mocha`, `Nord`, `Paper Light`, `Everforest`, `Starlight Ink`, `Terminal`) with live transparency and per-slot color overrides.
-
-### Keyboard Shortcuts
-
-Customize bindings in `[tui.keymap]` (both `alt+` and `option+` are accepted). On macOS, `Option` chords work out of the box on the standard ABC layout; enable **"Use Option as Meta Key"** in your terminal for non-ABC layouts or dead-key chords such as `Option+U`.
-
-| Linux / Windows | macOS | Action |
-| --- | --- | --- |
-| `Alt+X` | `Option+X` | Command palette & Settings (models, providers, themes, transparency) |
-| `Alt+P` | `Option+P` | Toggle Plan Mode / view saved plans |
-| `Alt+C` | `Option+C` | Quote timeline text and attach inline review comments |
-| `Alt+T` | `Option+T` | Inspect full captured output of executed commands |
-| `Alt+G` | `Option+G` | Open local Web trajectory viewer (`--features web`) |
-| `Alt+U` / `Alt+R` | `Option+U` / `Option+R` | Jump to previous user input / latest assistant response |
-| `Alt+Up` | `Option+Up` | Focus the pending-send dock (edit, reorder, or clear queued prompts &amp; `!` shell outputs) |
-| `!` *(at prompt start)* | `!` *(at prompt start)* | Run a local quick shell command (with `Tab` path completion) and attach output to the next turn |
-| `Ctrl+V` | `Ctrl+V` / `⌘+V` | Paste image from clipboard |
-| `Esc` | `Esc` | Interrupt active turn |
-
-<details>
-<summary>Built-in slash commands (<code>/plan</code>, <code>/handoff</code>, <code>/swarm</code>, <code>/code-review</code>, <code>/permissions</code>, <code>/tasks</code>, …)</summary>
-
-<br />
-
-| Command | Aliases | Purpose |
-| --- | --- | --- |
-| `/plan [prompt]` | — | Toggle read-only Plan Mode or start planning a task |
-| `/plans` | — | Open the Plan Review & History view (including Approve & Handoff) |
-| `/handoff [focus]` | — | Distill the current session and continue cleanly in a fresh session |
-| `/expand [idea or task]` | `/prompt-expand` | Compile a rough idea into a grounded executable prompt |
-| `/orchestrate [task or goal]` | `/swarm` | Coordinate fractal multi-agent coding & paired review slices as Tech Lead |
-| `/code-review [scope]` | `/review` | Multi-angle skeptical code review (uncommitted diff or target scope) |
-| `/security-review [scope]` | `/sec-review` | High-confidence security audit with false-positive filtering |
-| `/permissions` | `/perms` | Inspect and revoke live session grants and saved workspace permissions |
-| `/tasks` | — | Monitor background processes (with spooled logs) and fractal subagent trees live |
-| `/skills` | `/skill` | Browse and insert on-demand `SKILL.md` skills (`$skill-name`) |
-| `/compact [focus]` | — | Compact conversation history into a checkpoint |
-| `/resume` · `/rename <title>` · `/new` | `/clear` | Switch sessions, rename current topic, or start fresh |
-| `/copy` · `/save` · `/status` · `/web` | — | Copy latest reply, save checkpoint, inspect status, open Web viewer |
-| `/model` · `/reasoning [effort]` · `/tier [tier]` | `/effort`, `/thinking`, `/service-tier` | Switch model, reasoning effort, or provider service tier / fast mode |
-| `/providers` · `/settings` | `/provider`, `/config` | Manage providers or open Settings |
-
-</details>
-
----
-
-## Security & Sandbox
-
-Every process action is confined by default while Merry's own model and MCP connections remain on the host:
-
-| Platform | Default Mode | Process & Filesystem Isolation | Network & Process Control |
-| --- | --- | --- | --- |
-| **Linux** (5.13+) | `--sandbox workspace` | **Landlock** allowlist (ABI V6 socket/signal scoping on 6.12+) + **seccomp** | Outbound network blocked unless approved (`io_uring` & raw sockets denied) |
-| **macOS** | `--sandbox workspace` | **Seatbelt** (`/usr/bin/sandbox-exec`) with matching workspace allowlist | Outbound network blocked unless approved; private dirs stay denied |
-| **Windows** | `--sandbox off` (host mode) | Permission review + `WorkspaceAccessPolicy`; `--sandbox workspace` fails closed | PowerShell (`pwsh` / `powershell.exe` / `MERRY_SHELL`) + **Job Object** tree cleanup |
-
-- **Three-state capabilities** — `network`, `ssh_agent`, `gpg_agent`, and `dbus` each support `deny`, `ask` (default), or `allow`, and can be toggled live in `/permissions` or Settings without restarting.
-- **Layered permission review** — Defaults to `--permission-mode auto` (fast AI approval reviewer first, `--auto-fallback ask|deny`), with `ask`, `always-approve`, and `deny` modes, Tree-sitter Bash AST destructive-command detection, and `Once` vs `Session` grants.
-- **Credential isolation** — Provider keys live in `$XDG_DATA_HOME/merry/providers/` (excluded from sandbox & in-process file tools). `merry-process` strips all `MERRY_*` variables from every child process and denies reads of `MERRY_API_KEY_FILE`.
-- **Hard SSRF &amp; prompt-injection defenses** — Built-in `web_fetch` and sandboxed browser tools unconditionally block cloud metadata, link-local, `file://`, and loopback DNS rebinding, while untrusted external tool outputs (web, browser, MCP) are fenced with per-call UUID nonces. Verified linked git worktrees automatically receive sandbox access to their parent `common_dir`.
-
-Read [SANDBOX.md](SANDBOX.md) for the complete threat model, path baseline, workspace trust rules, and host socket integrations.
-
----
-
-## Headless & CI Automation
-
-`merry run` and `merry cmd` execute on the exact same coding runtime, managed providers, and settings hierarchy (`defaults < config.toml < tui-preferences.toml < MERRY_* env < CLI flags`). Pass `--no-preferences` in CI for deterministic runs independent of local TUI preferences.
-
-```bash
-# Zero-disk-config CI run using MERRY_* environment variables
+# Run in CI with environment variables only — no config file needed
 MERRY_BASE_URL="https://api.openai.com/v1" \
 MERRY_API_KEY="sk-..." \
 MERRY_MODEL="gpt-5.4" \
 merry run --no-preferences --events-jsonl --max-turns 20 -C /path/to/repo "Fix the failing unit tests"
 
-# Enforce structured JSON output and override provider/model from CLI
-merry run --provider anthropic --model claude-sonnet-4-5 --output-schema ./schema.json "Summarize changes"
+# Enforce structured JSON output with any configured provider (openai, anthropic, gemini, …)
+merry run --provider gemini --model gemini-2.5-pro --output-schema ./schema.json "Summarize changes"
 ```
 
 <details>
-<summary>Supported <code>MERRY_*</code> provider environment variables</summary>
+<summary>Supported <code>MERRY_*</code> environment variables</summary>
 
-- **Common overrides**: `MERRY_MODEL`, `MERRY_REASONING_EFFORT`, `MERRY_SERVICE_TIER`, `MERRY_CONTEXT_WINDOW_TOKENS`
-- **Named mode** *(selects a configured provider alias; mutually exclusive with inline vars)*: `MERRY_PROVIDER`
-- **Inline mode** *(standalone ephemeral provider with zero files on disk)*: `MERRY_API_KEY` or `MERRY_API_KEY_FILE`, `MERRY_BASE_URL`, `MERRY_PROVIDER_TYPE` (`openai-compatible` | `anthropic`), `MERRY_PROVIDER_PROTOCOL` (`responses` | `chat_completions`), `MERRY_ANTHROPIC_API_VERSION`, `MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS`
+- **Overrides**: `MERRY_MODEL`, `MERRY_REASONING_EFFORT`, `MERRY_SERVICE_TIER`, `MERRY_CONTEXT_WINDOW_TOKENS`
+- **Select a configured provider** *(mutually exclusive with env-only vars)*: `MERRY_PROVIDER`
+- **Env-only provider** *(no config file needed)*: `MERRY_API_KEY` (or `MERRY_API_KEY_FILE`, plus `GEMINI_API_KEY` fallback when `MERRY_PROVIDER_TYPE=gemini`), `MERRY_BASE_URL`, `MERRY_PROVIDER_TYPE` (`openai-compatible` | `anthropic` | `gemini`), `MERRY_PROVIDER_PROTOCOL` (`responses` | `chat_completions`), `MERRY_ANTHROPIC_API_VERSION`, `MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS`
 
 </details>
 
@@ -281,20 +261,23 @@ merry run --provider anthropic --model claude-sonnet-4-5 --output-schema ./schem
 
 ## SDKs
 
-Build custom agents, automation pipelines, or native apps on top of the exact same Rust runtime.
+Build custom agents, automation pipelines, or native apps on top of the exact same Rust core — with OpenAI, Anthropic, and Google Gemini support plus multimodal attachments across every binding.
 
-### Rust ([`merry`](https://crates.io/crates/merry))
+| SDK | Install | Highlights | Guide |
+| --- | --- | --- | --- |
+| **Rust** ([`merry`](https://crates.io/crates/merry)) | `cargo add merry --features anthropic,gemini` | `#[merry::tool]` macro, streaming & long-lived sessions, multimodal attachments, lifecycle hooks, custom session stores | [docs.rs/merry](https://docs.rs/merry) |
+| **Python** ([`merry-agent`](https://pypi.org/project/merry-agent/)) | `pip install merry-agent` *(sdist, Rust 1.95+)* | Async-first, `@merry.tool` with Pydantic schemas, multimodal attachments, lifecycle hooks, custom async session stores | [`sdks/python/README.md`](sdks/python/README.md) |
+| **Swift 6** ([`Merry`](sdks/swift/README.md)) | SwiftPM / Apple XCFramework | iOS 17+ / macOS 14+ / visionOS 1+, `@Schemable` macros, multimodal attachments, embeddable virtual-terminal `TuiSession` | [`sdks/swift/README.md`](sdks/swift/README.md) |
 
-```bash
-cargo add merry --features anthropic
-```
+<details>
+<summary><strong>Rust quick example</strong></summary>
 
 ```rust
-use merry::{AgentBuilder, SessionId, providers::anthropic};
+use merry::{AgentBuilder, SessionId, providers::gemini};
 
-let provider = anthropic()
-    .api_key("sk-ant-...")?
-    .model_name("claude-sonnet-4-5")?
+let provider = gemini()
+    .api_key("...")?
+    .model_name("gemini-2.5-pro")?
     .build()?;
 
 let agent = AgentBuilder::new(SessionId::new("example")?)
@@ -305,13 +288,12 @@ let result = agent.run("Inspect the repository and summarize key modules.").awai
 agent.close().await?;
 ```
 
-Declare typed async tools with `#[merry::tool]`, run unified long-lived sessions with `agent.start_session()` (`steer`, `queue`, live settings &amp; compaction), inject turn-scoped `EphemeralTurnContext`, choose structured output modes (`StructuredOutputConfig`), plug in custom persistence via `SessionStore` (`FileSessionStore`, `InMemorySessionStore`, or custom backends with `open()`), and intercept turns via `HookRegistry`. See [docs.rs/merry](https://docs.rs/merry) and [`crates/merry/src/lib.rs`](crates/merry/src/lib.rs).
+Supports `#[merry::tool]`, long-lived sessions (`start_session` with `steer`/`queue`), multimodal `TaskInput` & `agent.media`, `StructuredOutputConfig`, `EphemeralTurnContext`, `HookRegistry`, and pluggable `SessionStore`. See [`crates/merry/src/lib.rs`](crates/merry/src/lib.rs).
 
-### Python ([`merry-agent`](https://pypi.org/project/merry-agent/))
+</details>
 
-```bash
-pip install merry-agent   # imports as `merry` (currently sdist; requires Rust 1.95+)
-```
+<details>
+<summary><strong>Python quick example</strong></summary>
 
 ```python
 from typing import Annotated
@@ -331,23 +313,23 @@ async def lookup_order(
 async with merry.Agent(
     session_id="example",
     provider=merry.Anthropic(api_key="sk-ant-...", model="claude-sonnet-4-5"),
-    system_prompt="You are a concise assistant.",
     tools=[lookup_order],
 ) as agent:
     async with agent.stream("Check order A123.", auto_tools=True) as run:
-        async for message in run:
-            if isinstance(message, merry.Event) and isinstance(
-                message.payload, events.AssistantMessageDeltaPayload
+        async for msg in run:
+            if isinstance(msg, merry.Event) and isinstance(
+                msg.payload, events.AssistantMessageDeltaPayload
             ):
-                print(message.payload.delta, end="")
+                print(msg.payload.delta, end="")
         result = await run.result()
 ```
 
-Supports `async with Agent(...)` / `Agent.resume(...)`, `@merry.tool`, pluggable `SessionStore` persistence (`FileSessionStore`, `InMemorySessionStore`, or custom async `SessionStore` protocols via `open()`), context compaction, lifecycle hooks (`merry.Hooks`), `EphemeralContext`, `StructuredOutputOptions`, and unified `AgentRun` sessions via `agent.stream(...)` and `agent.start_session()` (`send`, `steer`, `queue`, `update_settings`, `compact`). See [`sdks/python/README.md`](sdks/python/README.md) and [`sdks/python/CAPABILITY_MATRIX.md`](sdks/python/CAPABILITY_MATRIX.md).
+Supports `OpenAICompatible`, `Anthropic`, and `Gemini` providers, `MediaInput` attachments & `agent.media`, `Agent.resume(...)`, `merry.Hooks`, `StructuredOutputOptions`, and custom async `SessionStore`. See [`sdks/python/README.md`](sdks/python/README.md) and [`CAPABILITY_MATRIX.md`](sdks/python/CAPABILITY_MATRIX.md).
 
-### Swift 6 ([`sdks/swift`](sdks/swift/README.md))
+</details>
 
-Idiomatic Swift 6 package wrapping Merry's UniFFI bindings (`crates/merry-uniffi`) for **iOS 17+**, **Mac Catalyst 17+**, **macOS 14+**, and **visionOS 1+**, with reproducible Apple XCFramework packaging:
+<details>
+<summary><strong>Swift 6 quick example</strong></summary>
 
 ```swift
 import Merry
@@ -375,7 +357,9 @@ let result = try await Agent.withSession(
 }
 ```
 
-Supports unified `AgentRun` handles across `agent.stream(...)` and `agent.startSession()` (`send`, `steer`, `queue`, `updateSettings`, `compact`), `StructuredOutputOptions`, `EphemeralContext`, `.chatGPTPlan` auth (`BearerTokenProvider`), and **`TuiSession`** to embed Merry's full interactive `ratatui` interface inside native SwiftUI/UIKit/AppKit terminal views over a virtual VT/ANSI byte stream (`AsyncStream<Data>`), with optional host-delegated `ProcessRunner` execution. See [`sdks/swift/README.md`](sdks/swift/README.md).
+Supports `.openAI`, `.anthropic`, `.gemini`, and `.chatGPTPlan` providers, multimodal `MediaAttachment` & `agent.media`, unified `AgentRun` sessions, and **`TuiSession`** to embed Merry's full interactive TUI in SwiftUI/UIKit/AppKit apps. See [`sdks/swift/README.md`](sdks/swift/README.md).
+
+</details>
 
 ---
 
@@ -383,14 +367,13 @@ Supports unified `AgentRun` handles across `agent.stream(...)` and `agent.startS
 
 | Document | Contents |
 | --- | --- |
-| [`examples/config.toml`](examples/config.toml) | Annotated configuration reference (sandbox, permissions, compaction, subagents, MCP, themes, keymaps) |
-| [SANDBOX.md](SANDBOX.md) | OS sandbox isolation (Landlock/seccomp, Seatbelt, Windows host mode) and permission model |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Personal project philosophy, issue-first workflow, UI visual-proof requirements, and review standards |
-| [AGENTS.md](AGENTS.md) | Workspace architecture, crate layer boundaries, runtime/cache contracts, and contributor gates |
-| [`sdks/python/README.md`](sdks/python/README.md) | Python SDK guide, examples, and [capability matrix](sdks/python/CAPABILITY_MATRIX.md) |
-| [`sdks/swift/README.md`](sdks/swift/README.md) | Swift 6 SDK guide, virtual-terminal `TuiSession`, and Apple XCFramework packaging |
+| [`examples/config.toml`](examples/config.toml) | Annotated configuration reference (providers, sandbox, permissions, subagents, MCP, themes, keymaps) |
+| [SANDBOX.md](SANDBOX.md) | OS sandbox threat model, allowed paths, and permission rules |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Project philosophy, issue-first workflow, and review standards |
+| [AGENTS.md](AGENTS.md) | Codebase layout, crate boundaries, and local test commands |
+| [`sdks/python/README.md`](sdks/python/README.md) · [`sdks/swift/README.md`](sdks/swift/README.md) | Python and Swift 6 SDK guides |
 
-Run local verification checks from the repository root:
+Run local verification from the repository root *(on a clean checkout, build Web assets first with `(cd web && npm ci && npm run build)`)*:
 
 ```bash
 cargo fmt --all --check
@@ -399,12 +382,10 @@ cargo build --locked -p merry-process --bin merry-sandbox-helper
 cargo test --locked --workspace --features merry-cli/web
 ```
 
-<sub>Note: `--all-features` and `merry-cli/web` embed `web/dist/` — run <code>(cd web &amp;&amp; npm ci &amp;&amp; npm run build)</code> first on a clean checkout.</sub>
-
 ---
 
 ## License
 
-Dual-licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT), at your option.
+Dual-licensed under either [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT), at your option.
 
 Unless explicitly stated otherwise, any contribution intentionally submitted for inclusion in Merry, as defined in the Apache-2.0 license, is dual-licensed as above without additional terms or conditions.

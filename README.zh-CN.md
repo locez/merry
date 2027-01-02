@@ -8,28 +8,28 @@
 
 <br />
 
-[![CI](https://img.shields.io/github/actions/workflow/status/locez/merry/reliability-gate.yml?branch=main&style=flat-square&label=CI)](https://github.com/locez/merry/actions/workflows/reliability-gate.yml)
-[![Python CI](https://img.shields.io/github/actions/workflow/status/locez/merry/python-sdk.yml?branch=main&style=flat-square&label=Python%20CI)](https://github.com/locez/merry/actions/workflows/python-sdk.yml)
-[![Swift CI](https://img.shields.io/github/actions/workflow/status/locez/merry/swift-xcframework.yml?branch=main&style=flat-square&label=Swift%20CI)](https://github.com/locez/merry/actions/workflows/swift-xcframework.yml)
 [![Release](https://img.shields.io/github/v/release/locez/merry?style=flat-square&label=release)](https://github.com/locez/merry/releases)
 [![crates.io merry-cli](https://img.shields.io/crates/v/merry-cli?style=flat-square&label=merry-cli)](https://crates.io/crates/merry-cli)
 [![crates.io merry](https://img.shields.io/crates/v/merry?style=flat-square&label=merry)](https://crates.io/crates/merry)
 [![PyPI merry-agent](https://img.shields.io/pypi/v/merry-agent?style=flat-square&label=merry-agent)](https://pypi.org/project/merry-agent/)
 [![docs.rs](https://img.shields.io/docsrs/merry?style=flat-square)](https://docs.rs/merry)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square)](LICENSE-MIT)
+<br />
+[![CI](https://img.shields.io/github/actions/workflow/status/locez/merry/reliability-gate.yml?branch=main&style=flat-square&label=CI)](https://github.com/locez/merry/actions/workflows/reliability-gate.yml)
+[![Python CI](https://img.shields.io/github/actions/workflow/status/locez/merry/python-sdk.yml?branch=main&style=flat-square&label=Python%20CI)](https://github.com/locez/merry/actions/workflows/python-sdk.yml)
+[![Swift CI](https://img.shields.io/github/actions/workflow/status/locez/merry/swift-xcframework.yml?branch=main&style=flat-square&label=Swift%20CI)](https://github.com/locez/merry/actions/workflows/swift-xcframework.yml)
 
 <p>
   <a href="README.md">English</a> · <strong>简体中文</strong>
 </p>
 
 <p>
-  <a href="#核心亮点">核心亮点</a> ·
-  <a href="#内存占用">内存占用</a> ·
-  <a href="#架构设计">架构设计</a> ·
+  <a href="#为什么用-merry">亮点</a> ·
   <a href="#快速开始">快速开始</a> ·
-  <a href="#交互式-tui-与工作流">TUI 与工作流</a> ·
-  <a href="#安全与沙箱">安全与沙箱</a> ·
-  <a href="#无头与-ci-自动化">CI 自动化</a> ·
+  <a href="#交互式-tui">TUI</a> ·
+  <a href="#安全与沙箱">沙箱</a> ·
+  <a href="#性能与架构">性能与架构</a> ·
+  <a href="#命令行与-ci">CI</a> ·
   <a href="#sdk">SDK</a>
 </p>
 
@@ -39,38 +39,158 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
 
 > *「说实话，并没有什么特别宏大的理由。只是想拥有一个属于自己的 Agent——听起来很有趣，于是就写了。」*
 
-最初只是写给自己玩的终端 Agent，如今演进成了一套**以运行时为核心（Runtime-First）的 Rust 引擎**：由同一个核心统一负责会话、上下文编译、Prompt Cache 复用、工具准入、操作系统级沙箱、权限审查与生命周期，同时驱动交互式 TUI、无头 CI CLI、本地 Web 轨迹查看器，以及原生 **Rust**、**Python** 和 **Swift 6** SDK，零重复策略。
+**Merry** 是一个用 Rust 写的终端编程 Agent。只有一个可执行文件，闲置内存不到 27 MiB——平时在终端里用、放进 CI 里跑、按快捷键在本地浏览器查执行记录，或者用 Rust / Python / Swift 6 SDK 集成到自己的程序里，用的都是同一套内核。支持 **OpenAI**、**Anthropic**、**Google Gemini** 和 **ChatGPT** 账号登录。
 
 ---
 
-## 核心亮点
+## 为什么用 Merry
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🎀 为编码心流而生的终端界面</h3>
-      不只是套壳聊天框：行首敲 <code>!</code> 顺手跑本地命令并带入下轮上下文、运行中随时改待发队列、时间线选中即评注（<code>Alt+C</code>）、先在 <strong>Plan 模式</strong>（<code>Alt+P</code>）想清楚再动手、长会话一键 <code>/handoff</code> 干净交接——自带 8 套主题与本地 Web 轨迹查看器（<code>Alt+G</code>）。
-    </td>
-    <td width="50%" valign="top">
-      <h3>🛡️ 敢放手，但不必「裸奔」</h3>
-      告别在「无限点确认」和 <code>--dangerously-skip-permissions</code> 之间二选一。Linux <strong>Landlock + seccomp</strong> 与 macOS <strong>Seatbelt</strong> 默认沙箱隔离（默认断网、密钥物理不可见），配合 Bash AST 与轻量 AI 审查，只在真正高危时打断你。
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🌸 分形子代理与 <code>/swarm</code></h3>
-      一句 <code>/swarm</code>（或 <code>/orchestrate</code>）即可拉起多层协同：子代理能按需递归派生 <code>explore</code> / <code>coder</code> / <code>review</code> 或自定义子代理、独立配模型并带确定性执行回执，在 <code>/tasks</code> 里随时下钻接管任意实时节点；原生内置纯 Rust 多模态文件读取、沙箱浏览器、<code>SKILL.md</code> 与 HTTP MCP。
-    </td>
-    <td width="50%" valign="top">
-      <h3>⚡ 26.8 MiB 原生内核，通吃全端与 SDK</h3>
-      单一静态 Rust 二进制，无 Node 运行时与后台守护进程（<a href="#内存占用">横向对比</a>）。接入 OpenAI、Anthropic 或 ChatGPT 账号，同一套内核同时驱动交互式 TUI、零磁盘 CI，以及原生 <strong>Rust</strong>、<strong>Python</strong> 与 <strong>Swift 6</strong> SDK。
-    </td>
-  </tr>
-</table>
+- **⚡ 26.8 MiB 单个可执行文件，自带全套 SDK**
+  不依赖 Node.js，也不在后台起常驻服务。命令行终端、CI 脚本，以及 Rust / Python / Swift 6 SDK 共用同一套 Rust 代码；Swift SDK 还提供虚拟终端 `TuiSession`，可以把完整的终端界面直接嵌进原生 iOS、macOS 和 visionOS 应用里。
+
+- **🛡️ 默认开系统级沙箱 + AI 辅助审批**
+  不用再在「狂点确认」和 `--dangerously-skip-permissions` 之间二选一。Linux 用 **Landlock + seccomp**、macOS 用 **Seatbelt** 默认把每条命令关在沙箱里（默认断网、拿不到 API 密钥）。配合 Bash 语法分析与一个轻量 AI 审查自动放行安全操作，只在真正有风险时弹窗问你；审批时写的备注会直接传给模型，沙箱和联网权限也能在 `/permissions` 里随时开关。
+
+- **🌸 多层子代理（`/swarm`）+ 本地浏览器查全过程（`Alt+G`）**
+  大任务里子代理可以继续派发下一级子代理（`explore`、`coder`、`review` 或自定义角色），各自用不同模型、互不干扰可写目录。在 `/tasks` 里能随时切进任意正在跑的子代理看实时进展；按 `Alt+G` 直接在本地浏览器看完整 Prompt、Diff、子代理层级和代理间消息，不依赖任何外部服务。
+
+- **🎀 长对话也能顺手用下去**
+  复杂需求先开 **Plan 模式**（`Alt+P`）把方案对齐，再用 `/handoff` 把关键结论带进新会话，不用拖着越聊越糊的旧对话硬撑。看到哪段输出不对劲，直接在时间线上划选加批注（`Alt+C`），跑着的时候也能随时插话或改排队消息。
+
+- **🖼️ 原生多模态，模型随便换**
+  **OpenAI**、**Anthropic**、**Google Gemini** 和 **ChatGPT** 账号（`chatgpt-plan`）随时切换。终端里直接粘贴或拖入图片、PDF、音频、视频就能发给模型，内置纯 Rust PDF 解析、各家 Files API、沙箱浏览器、`SKILL.md` 技能和 HTTP MCP，也支持保存模型生成的图片等文件。
 
 ---
 
-## 内存占用
+## 快速开始
+
+支持 **Linux**（5.13+ 启用 Landlock）、**macOS**（Seatbelt）与 **Windows**（PowerShell 主机模式）。
+
+### 安装
+
+**预编译二进制** *（推荐 —— 无需 Rust 或 Node.js，内置 `Alt+G` Web 查看器）*：
+
+```bash
+# Linux (静态 musl, x86_64 / arm64) & macOS (Apple Silicon / Intel)
+curl -fsSL https://github.com/locez/merry/releases/latest/download/install.sh | sh
+```
+
+```powershell
+# Windows (x86_64)
+irm https://github.com/locez/merry/releases/latest/download/install.ps1 | iex
+```
+
+**其他安装方式**：
+
+```bash
+cargo binstall merry-cli                        # 通过 cargo-binstall 安装预编译包
+cargo install --locked merry-cli --features web # 从 crates.io 编译（Rust 1.95+，无需 Node.js）
+nix run github:locez/merry                      # Nix flake（内置 Home Manager 模块）
+```
+
+<details>
+<summary>从 git <code>main</code> 分支源码构建（含 Web 查看器）</summary>
+
+```bash
+cargo install --locked --git https://github.com/locez/merry merry-cli
+
+# 如需内置本地 Web 查看器（需要 Node.js 22+）：
+git clone https://github.com/locez/merry.git && cd merry
+(cd web && npm ci && npm run build)
+cargo install --locked --path crates/merry-cli --features web
+```
+
+</details>
+
+### 启动
+
+在任意项目目录直接运行 `merry`。首次启动会引导完成模型配置，之后随时按 `Alt+X → Settings` 切换提供商、模型、主题、权限或快捷键：
+
+```bash
+merry                                   # 启动交互式 TUI
+merry resume                            # 浏览并继续历史会话
+merry run "修复失败的单元测试"           # 命令行单次运行（适合脚本和 CI）
+merry cmd "查找体积最大的 Rust 文件"     # 只生成命令方案，不自动执行
+merry auth login chatgpt                # 登录 ChatGPT（`chatgpt-plan`）
+merry mcp add context7 https://...      # 管理 HTTP MCP 服务
+merry update                            # 检查并更新预编译二进制
+```
+
+- **可选配置文件**：复制 [`examples/config.toml`](examples/config.toml) 到 `~/.config/merry/config.toml`（Linux/macOS）或 `%APPDATA%\merry\config.toml`（Windows）。
+- **全局规则与密钥隔离**：跨项目通用指令可写入 `~/.config/merry/AGENTS.md`（或 `[global].instructions`）；API 密钥单独存放在 `$XDG_DATA_HOME/merry/providers/providers.toml`，不会混进 `config.toml`。
+
+---
+
+## 交互式 TUI
+
+支持流式 Markdown 与语法高亮 Diff、一键复制按钮、向上滚动懒加载历史归档，内置 **8 套主题**（`Sakura`、`Tokyo Night`、`Catppuccin Mocha`、`Nord`、`Paper Light`、`Everforest`、`Starlight Ink`、`Terminal`）并支持实时透明背景。
+
+随时按 `Alt+G` 打开内置本地 **Web 查看器**，查看完整 Prompt、代码 Diff、多级子代理树与代理间消息。
+
+### 常用快捷键
+
+可在 `[tui.keymap]` 自定义按键（`alt+` 与 `option+` 等价）。在 macOS 上如果使用非 ABC 键盘布局或 `Option+U` 等死键组合，请在终端中开启 **「Use Option as Meta Key」**。
+
+| Linux / Windows | macOS | 功能 |
+| --- | --- | --- |
+| `Alt+X` | `Option+X` | 命令面板与设置 |
+| `Alt+P` | `Option+P` | 切换 Plan 模式 / 查看已保存计划 |
+| `Alt+C` | `Option+C` | 引用时间线内容并添加行内批注 |
+| `Alt+T` | `Option+T` | 查看已执行命令的完整输出 |
+| `Alt+G` | `Option+G` | 打开本地 Web 查看器（需 `--features web`） |
+| `Alt+U` / `Alt+R` | `Option+U` / `Option+R` | 跳到上一条用户输入 / 最新一条回复 |
+| `Alt+Up` | `Option+Up` | 编辑、重排或清空排队消息 |
+| `Ctrl+V` / 拖拽文件 | `Ctrl+V` / `⌘+V` / 拖拽 | 粘贴或拖入图片、PDF、音频、视频附件 |
+| `!` *（行首输入）* | `!` *（行首输入）* | 顺手跑一条本地 Shell 命令（`Tab` 补全路径）并把结果带入下轮 |
+| `Esc` | `Esc` | 中断当前轮次 |
+
+<details>
+<summary>内置斜杠命令（<code>/plan</code>、<code>/handoff</code>、<code>/swarm</code>、<code>/code-review</code>、<code>/tasks</code>、<code>/permissions</code> 等）</summary>
+
+<br />
+
+| 命令 | 别名 | 说明 |
+| --- | --- | --- |
+| `/plan [prompt]` · `/plans` | — | 切换只读 Plan 模式，或查看计划历史并一键 Approve & Handoff |
+| `/handoff [focus]` | — | 提炼当前会话结论，干净切入新会话继续 |
+| `/expand [idea]` | `/prompt-expand` | 把粗略想法整理成贴合代码库上下文的可执行提示词 |
+| `/orchestrate [goal]` | `/swarm` | 拆分并协调多代理并行编码与评审 |
+| `/code-review [scope]` | `/review` | 多视角代码审查 |
+| `/security-review [scope]` | `/sec-review` | 高置信度安全审计 |
+| `/tasks` | — | 查看后台命令日志，并切进去看正在运行的子代理 |
+| `/permissions` | `/perms` | 查看或开关当前会话授权与工作区权限 |
+| `/skills` | `/skill` | 浏览并插入按需加载的 `SKILL.md` 技能（`$skill-name`） |
+| `/compact [focus]` | — | 手动压缩对话历史 |
+| `/resume` · `/rename <title>` · `/new` | `/clear` | 切换历史会话、重命名或新建会话 |
+| `/model` · `/reasoning` · `/tier` | `/effort`, `/thinking`, `/service-tier` | 切换模型、推理深度或服务档位 / fast 模式 |
+| `/providers` · `/settings` · `/tips` | `/provider`, `/config` | 管理提供商、打开设置或开关提示条 |
+| `/copy` · `/save` · `/status` · `/web` | — | 复制最新回复、保存检查点、查看状态、打开 Web 查看器 |
+
+</details>
+
+---
+
+## 安全与沙箱
+
+所有 Shell 命令默认运行在沙箱内，Merry 自身的模型请求与 MCP 连接保持在宿主机侧：
+
+| 平台 | 默认模式 | 隔离机制 | 网络与进程清理 |
+| --- | --- | --- | --- |
+| **Linux** (5.13+) | `--sandbox workspace` | **Landlock** 路径白名单 + **seccomp** | 未经批准默认禁止出网 |
+| **macOS** | `--sandbox workspace` | **Seatbelt** 工作区白名单 | 未经批准默认禁止出网，私有目录不可见 |
+| **Windows** | `--sandbox off`（主机模式） | 权限审查与工作区策略 | PowerShell + **Job Object** 进程树回收 |
+
+- **智能审批** — 默认 `--permission-mode auto`（Bash 语法风险识别 + 轻量 AI 审查，也支持 `ask` / `always-approve` / `deny`）。审批时填写的备注会直接传给模型，`sandbox`、`network`、`ssh_agent`、`gpg_agent`、`dbus` 均可在 `/permissions` 实时开关，无需重启。
+- **密钥隔离** — API 密钥独立存在工作区与沙箱之外，子进程自动剥离所有 `MERRY_*` 环境变量。
+- **防 SSRF 与原生兼容 worktree** — 内置网页抓取、沙箱浏览器与 MCP 会拦截内网和云元数据地址，并隔离外部不可信内容；`git worktree` 仓库开箱即用。
+
+完整威胁模型、默认路径白名单与信任规则详见 [SANDBOX.md](SANDBOX.md)。
+
+---
+
+## 性能与架构
+
+### 内存占用
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/memory-dark.svg" />
@@ -99,9 +219,7 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
 
 </details>
 
----
-
-## 架构设计
+### 架构设计
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
@@ -109,171 +227,33 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
   <img alt="Merry 运行时优先架构图" src="assets/architecture-dark.svg" width="100%" />
 </picture>
 
-- **结构化状态而非裸聊天记录** — 会话、任务账本、工具产物与压缩归档均作为持久化 Rust 契约落盘，而非无限膨胀的提示词缓冲区。
-- **原生面向 Prompt Cache 复用** — 请求前缀与工具定义在会话周期内保持冻结稳定（不会因阶段、角色或权限变化动态增删或重排工具），动态状态始终位于可缓存前缀之后。
-- **零重复策略** — 交互式 TUI、无头 CI 与 Rust / Python / Swift 绑定全部共用同一套沙箱、权限准入、重试与上下文压缩引擎。完整 crate 边界详见 [AGENTS.md](AGENTS.md)。
+- **本地保存会话** — 对话记录、任务进度、附件和历史压缩归档都保存在本地，随时中断、随时 `merry resume` 续上。
+- **Prompt Cache 友好** — 会话中保持系统提示与工具列表稳定不变，尽量命中厂商缓存，长对话更省 Token 也更快。
+- **长任务不容易跑崩** — 输出被截断时自动续写、快超上下文上限时自动压缩重试、连续报错时自动跳出死循环，并原生保留 OpenAI、Anthropic、Gemini 各自的思考过程（详见 [AGENTS.md](AGENTS.md)）。
 
 ---
 
-## 快速开始
+## 命令行与 CI
 
-支持 **Linux**（5.13+ 启用 Landlock）、**macOS**（Seatbelt）与 **Windows**（主机模式，使用 PowerShell 7 / Windows PowerShell）。
-
-### 1. 安装
-
-**预编译二进制** *（推荐 —— 无需 Rust 或 Node.js，内置 `Alt+G` Web 轨迹查看器）*：
+`merry run` 与 `merry cmd` 共用同一套引擎。在 CI 中加上 `--no-preferences` 可忽略本机 TUI 偏好，也可以只靠环境变量指定模型，不需要提前写配置文件：
 
 ```bash
-# Linux (静态 musl, x86_64 / arm64) & macOS (Apple Silicon / Intel)
-curl -fsSL https://github.com/locez/merry/releases/latest/download/install.sh | sh
-```
-
-```powershell
-# Windows (x86_64)
-irm https://github.com/locez/merry/releases/latest/download/install.ps1 | iex
-```
-
-也可以直接前往 [GitHub Releases](https://github.com/locez/merry/releases) 下载压缩包，或通过 `cargo binstall merry-cli` 安装。
-
-**从 crates.io 安装** *（需要 Rust 1.95+）*：
-
-```bash
-cargo install --locked merry-cli
-# 或启用内置本地 Web 轨迹查看器（Alt+G），同样无需 Node.js：
-cargo install --locked merry-cli --features web
-```
-
-**Nix 与 Home Manager**：
-
-```bash
-nix run github:locez/merry
-# 或在 Home Manager flake 中引入 `inputs.merry.homeManagerModules.default`
-```
-
-<details>
-<summary>可选：从 git <code>main</code> 分支或源码构建（含 Web 查看器）</summary>
-
-```bash
-cargo install --locked --git https://github.com/locez/merry merry-cli
-```
-
-从源码构建包含本地 Web 轨迹查看器的版本时，需先构建 `web/dist/`（需要 Node.js / npm）：
-
-```bash
-git clone https://github.com/locez/merry.git && cd merry
-(cd web && npm ci && npm run build)
-cargo install --locked --path crates/merry-cli --features web
-```
-
-</details>
-
-### 2. 启动
-
-在任意项目目录直接运行 `merry`。首次启动时 TUI 会引导完成模型提供商配置，之后随时可通过 `Alt+X → Settings` 调整提供商、模型、主题、权限或快捷键：
-
-```bash
-merry                                   # 启动交互式 TUI
-merry resume                            # 打开响应式历史会话工作台
-merry run "修复失败的单元测试"           # 无头执行编程任务（默认继承 TUI 设置）
-merry cmd "查找体积最大的 Rust 文件"     # 仅生成命令计划而不自动执行
-merry auth login chatgpt                # 登录 ChatGPT（`chatgpt-plan`）
-merry mcp add context7 https://...      # 注册、查看或移除 HTTP MCP 服务
-merry update                            # 检查并安装预编译 CLI 更新
-merry completions fish                  # 输出 Shell 补全脚本（bash, zsh, fish, powershell, elvish）
-```
-
-如需使用文件配置（全局指令、子代理角色、MCP 服务、技能目录、主题、顶栏项与快捷键），可将 [`examples/config.toml`](examples/config.toml) 复制到 `~/.config/merry/config.toml`（Linux/macOS）或 `%APPDATA%\merry\config.toml`（Windows）。用户信任的全局指令可放在 `~/.config/merry/AGENTS.md` 或 `[global].instructions`（Home Manager 中为 `programs.merry.instructions`），会自动注入跨工作区的可缓存稳定前缀。模型凭据不会写入 `config.toml`，而是独立隔离保存在 `$XDG_DATA_HOME/merry/providers/providers.toml` 中。
-
----
-
-## 交互式 TUI 与工作流
-
-Merry 的 `ratatui` 界面专为长时间编码会话打造：流式 Markdown 与语法高亮 Diff、可点击的回复/代码复制按钮、向上滚动懒加载压缩归档，以及 **8 套内置主题**（`Sakura`、`Tokyo Night`、`Catppuccin Mocha`、`Nord`、`Paper Light`、`Everforest`、`Starlight Ink`、`Terminal`），支持实时切换透明背景与逐槽位自定义配色。
-
-### 快捷键
-
-可在 `[tui.keymap]` 中自定义绑定（配置同时接受 `alt+` 与 `option+`）。在 macOS 标准 ABC 键盘布局下 `Option` 组合键开箱即用；若使用非 ABC 布局或 `Option+U` 等死键组合，请在终端中开启 **「Use Option as Meta Key」**。
-
-| Linux / Windows | macOS | 功能 |
-| --- | --- | --- |
-| `Alt+X` | `Option+X` | 命令面板与设置（模型、提供商、主题、透明背景） |
-| `Alt+P` | `Option+P` | 切换 Plan 模式 / 审阅计划历史 |
-| `Alt+C` | `Option+C` | 引用时间线文本并附加行内评审批注 |
-| `Alt+T` | `Option+T` | 查看已执行命令的完整捕获输出 |
-| `Alt+G` | `Option+G` | 打开本地 Web 轨迹查看器（需 `--features web`） |
-| `Alt+U` / `Alt+R` | `Option+U` / `Option+R` | 跳转到上一条用户输入 / 最新一条助手回复 |
-| `Alt+Up` | `Option+Up` | 聚焦待发队列坞（在主输入框编辑、管理待发提示或 `!` 命令输出） |
-| `!` *（行首输入）* | `!` *（行首输入）* | 本地快速执行 Shell 命令（支持 `Tab` 路径补全），并将结果附加到下轮对话 |
-| `Ctrl+V` | `Ctrl+V` / `⌘+V` | 粘贴剪贴板图片 |
-| `Esc` | `Esc` | 中断当前轮次 |
-
-<details>
-<summary>内置斜杠命令（<code>/plan</code>、<code>/handoff</code>、<code>/swarm</code>、<code>/code-review</code>、<code>/permissions</code>、<code>/tasks</code> 等）</summary>
-
-<br />
-
-| 命令 | 别名 | 说明 |
-| --- | --- | --- |
-| `/plan [prompt]` | — | 切换只读 Plan 模式，或直接为指定任务开始规划 |
-| `/plans` | — | 打开计划审阅与历史视图（支持批准并 Handoff 到新会话） |
-| `/handoff [focus]` | — | 提炼当前会话并在干净的新会话中无缝衔接 |
-| `/expand [idea or task]` | `/prompt-expand` | 将粗略想法编译为贴合上下文的可执行提示词 |
-| `/orchestrate [task or goal]` | `/swarm` | 以 Tech Lead 模式编排分形子代理并行切片与结对评审 |
-| `/code-review [scope]` | `/review` | 多视角批判性代码审查（默认审查未提交变更或指定范围） |
-| `/security-review [scope]` | `/sec-review` | 高置信度安全审计（带误报过滤） |
-| `/permissions` | `/perms` | 查看与撤销当前会话临时授权及已保存的工作区权限 |
-| `/tasks` | — | 实时监控后台进程（含落盘日志读取）与分形子代理树状下钻 |
-| `/skills` | `/skill` | 浏览并插入按需加载的 `SKILL.md` 技能（`$skill-name`） |
-| `/compact [focus]` | — | 手动将对话历史压缩为检查点 |
-| `/resume` · `/rename <title>` · `/new` | `/clear` | 切换历史会话、重命名当前主题或新建会话 |
-| `/copy` · `/save` · `/status` · `/web` | — | 复制最新回复、保存检查点、查看状态、打开 Web 查看器 |
-| `/model` · `/reasoning [effort]` · `/tier [tier]` | `/effort`, `/thinking`, `/service-tier` | 切换模型、推理深度或服务档位 / fast 模式 |
-| `/providers` · `/settings` | `/provider`, `/config` | 管理提供商或打开设置 |
-
-</details>
-
----
-
-## 安全与沙箱
-
-所有命令操作默认运行在沙箱约束之下，而 Merry 自身的模型请求与 MCP 连接保持在宿主机侧：
-
-| 平台 | 默认模式 | 进程与文件系统隔离 | 网络与进程树控制 |
-| --- | --- | --- | --- |
-| **Linux** (5.13+) | `--sandbox workspace` | **Landlock** 白名单（6.12+ 启用 ABI V6 socket/信号隔离）+ **seccomp** | 未经批准默认拒绝出网（同时禁止 `io_uring` 与原始 socket） |
-| **macOS** | `--sandbox workspace` | **Seatbelt**（`/usr/bin/sandbox-exec`）同口径工作区白名单 | 未经批准默认拒绝出网，私有目录保持拒绝访问 |
-| **Windows** | `--sandbox off`（主机模式） | 权限审查 + `WorkspaceAccessPolicy`；显式 `--sandbox workspace` 以 fail-closed 拒绝 | PowerShell（`pwsh` / `powershell.exe` / `MERRY_SHELL`）+ **Job Object** 进程树清理 |
-
-- **三态能力策略** — `network`、`ssh_agent`、`gpg_agent` 与 `dbus` 统一支持 `deny`、`ask`（默认）或 `allow`，可在 `/permissions` 或设置中实时切换，无需重启。
-- **分层权限审查** — 默认启用 `--permission-mode auto`（轻量 AI 审查模型先行判定，可配 `--auto-fallback ask|deny`），亦支持 `ask`、`always-approve` 与 `deny`，结合 Tree-sitter Bash AST 危险命令识别及 `Once` / `Session` 粒度授权。
-- **凭据隔离** — 提供商密钥独立存于 `$XDG_DATA_HOME/merry/providers/`（对沙箱与内置文件工具均不可见）；`merry-process` 会自动从所有子进程环境中剥离 `MERRY_*` 变量，并将 `MERRY_API_KEY_FILE` 加入禁止读取路径。
-- **强 SSRF 与提示注入防护** — 内置 `web_fetch` 与沙箱化浏览器工具无条件拦截云元数据地址、链路本地地址、`file://` 及回环 DNS 重绑定；外部不可信工具输出（网页、浏览器、MCP）均通过单次调用 UUID nonce 隔离封装。经校验的 linked git worktree 还会自动获得其父仓库 `common_dir` 的沙箱访问授权。
-
-完整威胁模型、默认路径基线、工作区信任机制与宿主机 socket 集成详见 [SANDBOX.md](SANDBOX.md)。
-
----
-
-## 无头与 CI 自动化
-
-`merry run` 与 `merry cmd` 共用同一套编程运行时、托管提供商与配置优先级（`defaults < config.toml < tui-preferences.toml < MERRY_* 环境变量 < CLI 参数`）。在 CI 中可传入 `--no-preferences` 忽略本机 TUI 偏好，确保执行结果可复现。
-
-```bash
-# 零磁盘配置，直接通过 MERRY_* 环境变量在 CI 中运行
+# 只用环境变量直接在 CI 中运行，无需配置文件
 MERRY_BASE_URL="https://api.openai.com/v1" \
 MERRY_API_KEY="sk-..." \
 MERRY_MODEL="gpt-5.4" \
 merry run --no-preferences --events-jsonl --max-turns 20 -C /path/to/repo "修复失败的单元测试"
 
-# 强制结构化 JSON 输出，并通过 CLI 覆盖提供商与模型
-merry run --provider anthropic --model claude-sonnet-4-5 --output-schema ./schema.json "生成本次变更摘要"
+# 强制结构化 JSON 输出，按需切换已配置提供商（openai / anthropic / gemini 等）
+merry run --provider gemini --model gemini-2.5-pro --output-schema ./schema.json "生成本次变更摘要"
 ```
 
 <details>
-<summary>支持的 <code>MERRY_*</code> 提供商环境变量</summary>
+<summary>支持的 <code>MERRY_*</code> 环境变量</summary>
 
-- **通用覆盖**：`MERRY_MODEL`、`MERRY_REASONING_EFFORT`、`MERRY_SERVICE_TIER`、`MERRY_CONTEXT_WINDOW_TOKENS`
-- **Named 模式** *（选择已配置的 provider alias，与 Inline 变量互斥）*：`MERRY_PROVIDER`
-- **Inline 模式** *（零磁盘配置构造临时提供商）*：`MERRY_API_KEY` 或 `MERRY_API_KEY_FILE`、`MERRY_BASE_URL`、`MERRY_PROVIDER_TYPE`（`openai-compatible` | `anthropic`）、`MERRY_PROVIDER_PROTOCOL`（`responses` | `chat_completions`）、`MERRY_ANTHROPIC_API_VERSION`、`MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS`
+- **常用覆盖**：`MERRY_MODEL`、`MERRY_REASONING_EFFORT`、`MERRY_SERVICE_TIER`、`MERRY_CONTEXT_WINDOW_TOKENS`
+- **选择已配置提供商** *（与环境变量直连互斥）*：`MERRY_PROVIDER`
+- **只用环境变量配置** *（无需配置文件）*：`MERRY_API_KEY`（或 `MERRY_API_KEY_FILE`；当 `MERRY_PROVIDER_TYPE=gemini` 时也支持回退读取 `GEMINI_API_KEY`）、`MERRY_BASE_URL`、`MERRY_PROVIDER_TYPE`（`openai-compatible` | `anthropic` | `gemini`）、`MERRY_PROVIDER_PROTOCOL`（`responses` | `chat_completions`）、`MERRY_ANTHROPIC_API_VERSION`、`MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS`
 
 </details>
 
@@ -281,20 +261,23 @@ merry run --provider anthropic --model claude-sonnet-4-5 --output-schema ./schem
 
 ## SDK
 
-在同一套 Rust 运行时之上构建自定义 Agent、自动化流水线或原生客户端应用。
+在同一套 Rust 核心上构建自定义 Agent、自动化流水线或原生应用，全端支持 OpenAI、Anthropic、Google Gemini 与多模态附件：
 
-### Rust（[`merry`](https://crates.io/crates/merry)）
+| SDK | 安装 | 核心特性 | 文档 |
+| --- | --- | --- | --- |
+| **Rust**（[`merry`](https://crates.io/crates/merry)） | `cargo add merry --features anthropic,gemini` | `#[merry::tool]` 宏、流式与长会话、多模态附件、生命周期钩子、自定义持久化存储 | [docs.rs/merry](https://docs.rs/merry) |
+| **Python**（[`merry-agent`](https://pypi.org/project/merry-agent/)） | `pip install merry-agent` *（sdist，需 Rust 1.95+）* | 原生异步、`@merry.tool` 与 Pydantic Schema、多模态附件、钩子与异步存储扩展 | [`sdks/python/README.md`](sdks/python/README.md) |
+| **Swift 6**（[`Merry`](sdks/swift/README.md)） | SwiftPM / Apple XCFramework | iOS 17+ / macOS 14+ / visionOS 1+、`@Schemable` 宏、多模态附件、可嵌入虚拟终端 `TuiSession` | [`sdks/swift/README.md`](sdks/swift/README.md) |
 
-```bash
-cargo add merry --features anthropic
-```
+<details>
+<summary><strong>Rust 快速示例</strong></summary>
 
 ```rust
-use merry::{AgentBuilder, SessionId, providers::anthropic};
+use merry::{AgentBuilder, SessionId, providers::gemini};
 
-let provider = anthropic()
-    .api_key("sk-ant-...")?
-    .model_name("claude-sonnet-4-5")?
+let provider = gemini()
+    .api_key("...")?
+    .model_name("gemini-2.5-pro")?
     .build()?;
 
 let agent = AgentBuilder::new(SessionId::new("example")?)
@@ -305,13 +288,12 @@ let result = agent.run("Inspect the repository and summarize key modules.").awai
 agent.close().await?;
 ```
 
-支持使用 `#[merry::tool]` 声明强类型异步工具、通过 `agent.start_session()` 运行统一长会话（`steer`、`queue`、热更新设置与手动压缩）、注入轮次级 `EphemeralTurnContext`、配置结构化输出模式（`StructuredOutputConfig`）、通过 `SessionStore` 协议接入自定义持久化（`FileSessionStore`、`InMemorySessionStore` 或自定义后端 + `open()`），以及借助 `HookRegistry` 拦截模型或工具轮次。详见 [docs.rs/merry](https://docs.rs/merry) 与 [`crates/merry/src/lib.rs`](crates/merry/src/lib.rs)。
+支持 `#[merry::tool]`、长会话（`start_session` + `steer`/`queue`）、多模态 `TaskInput` 与 `agent.media`、`StructuredOutputConfig`、`EphemeralTurnContext`、`HookRegistry` 及可插拔 `SessionStore`。详见 [`crates/merry/src/lib.rs`](crates/merry/src/lib.rs)。
 
-### Python（[`merry-agent`](https://pypi.org/project/merry-agent/)）
+</details>
 
-```bash
-pip install merry-agent   # 导入名仍为 `merry`（当前为 sdist，需要 Rust 1.95+）
-```
+<details>
+<summary><strong>Python 快速示例</strong></summary>
 
 ```python
 from typing import Annotated
@@ -331,23 +313,23 @@ async def lookup_order(
 async with merry.Agent(
     session_id="example",
     provider=merry.Anthropic(api_key="sk-ant-...", model="claude-sonnet-4-5"),
-    system_prompt="You are a concise assistant.",
     tools=[lookup_order],
 ) as agent:
     async with agent.stream("Check order A123.", auto_tools=True) as run:
-        async for message in run:
-            if isinstance(message, merry.Event) and isinstance(
-                message.payload, events.AssistantMessageDeltaPayload
+        async for msg in run:
+            if isinstance(msg, merry.Event) and isinstance(
+                msg.payload, events.AssistantMessageDeltaPayload
             ):
-                print(message.payload.delta, end="")
+                print(msg.payload.delta, end="")
         result = await run.result()
 ```
 
-支持 `async with Agent(...)` / `Agent.resume(...)`、`@merry.tool` 装饰器、可插拔 `SessionStore` 持久化（`FileSessionStore`、`InMemorySessionStore` 或自定义异步 `SessionStore` 协议与 `open()`）、上下文压缩配置、生命周期钩子（`merry.Hooks`）、`EphemeralContext`、`StructuredOutputOptions`，以及通过 `agent.stream(...)` 和 `agent.start_session()` 统一返回的 `AgentRun` 长会话控制（`send`、`steer`、`queue`、`update_settings`、`compact`）。详见 [`sdks/python/README.md`](sdks/python/README.md) 与 [`sdks/python/CAPABILITY_MATRIX.md`](sdks/python/CAPABILITY_MATRIX.md)。
+支持 `OpenAICompatible`、`Anthropic` 与 `Gemini` 提供商、`MediaInput` 附件与 `agent.media`、`Agent.resume(...)`、`merry.Hooks`、`StructuredOutputOptions` 及自定义异步 `SessionStore`。详见 [`sdks/python/README.md`](sdks/python/README.md) 与 [`CAPABILITY_MATRIX.md`](sdks/python/CAPABILITY_MATRIX.md)。
 
-### Swift 6（[`sdks/swift`](sdks/swift/README.md)）
+</details>
 
-基于 UniFFI（`crates/merry-uniffi`）封装的原生 Swift 6 包，面向 **iOS 17+**、**Mac Catalyst 17+**、**macOS 14+** 与 **visionOS 1+**，并提供可复现的 Apple XCFramework 打包流水线：
+<details>
+<summary><strong>Swift 6 快速示例</strong></summary>
 
 ```swift
 import Merry
@@ -375,7 +357,9 @@ let result = try await Agent.withSession(
 }
 ```
 
-支持跨 `agent.stream(...)` 与 `agent.startSession()` 统一的 `AgentRun` 句柄（`send`、`steer`、`queue`、`updateSettings`、`compact`）、`StructuredOutputOptions`、`EphemeralContext`、`.chatGPTPlan` 鉴权（`BearerTokenProvider`），同时提供 **`TuiSession`**，可将 Merry 完整的交互式 `ratatui` 终端界面通过虚拟 VT/ANSI 字节流（`AsyncStream<Data>`）直接嵌入原生 SwiftUI / UIKit / AppKit 终端视图，并可选接入宿主侧 `ProcessRunner` 执行回调。详见 [`sdks/swift/README.md`](sdks/swift/README.md)。
+支持 `.openAI`、`.anthropic`、`.gemini` 与 `.chatGPTPlan` 提供商、多模态 `MediaAttachment` 与 `agent.media`、统一 `AgentRun` 会话，以及将完整 `ratatui` 界面嵌入原生 SwiftUI/UIKit/AppKit 应用的 **`TuiSession`**。详见 [`sdks/swift/README.md`](sdks/swift/README.md)。
+
+</details>
 
 ---
 
@@ -383,14 +367,13 @@ let result = try await Agent.withSession(
 
 | 文档 | 内容 |
 | --- | --- |
-| [`examples/config.toml`](examples/config.toml) | 带完整注释的配置参考（沙箱、权限、压缩、子代理、MCP、主题与快捷键） |
-| [SANDBOX.md](SANDBOX.md) | 操作系统沙箱隔离（Landlock/seccomp、Seatbelt、Windows 主机模式）与权限模型 |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | 个人项目理念、先开 Issue 讨论、UI 实拍截图要求与评审规范 |
-| [AGENTS.md](AGENTS.md) | 工作区架构、crate 分层边界、运行时/缓存契约与贡献门禁 |
-| [`sdks/python/README.md`](sdks/python/README.md) | Python SDK 使用指南、示例与[能力矩阵](sdks/python/CAPABILITY_MATRIX.md) |
-| [`sdks/swift/README.md`](sdks/swift/README.md) | Swift 6 SDK 指南、虚拟终端 `TuiSession` 与 Apple XCFramework 构建 |
+| [`examples/config.toml`](examples/config.toml) | 带完整注释的配置参考（提供商、沙箱、权限、子代理、MCP、主题与快捷键） |
+| [SANDBOX.md](SANDBOX.md) | 操作系统沙箱威胁模型、路径白名单与权限规则 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 个人项目理念、先开 Issue 讨论与评审标准 |
+| [AGENTS.md](AGENTS.md) | 代码结构、模块边界与本地测试命令 |
+| [`sdks/python/README.md`](sdks/python/README.md) · [`sdks/swift/README.md`](sdks/swift/README.md) | Python 与 Swift 6 SDK 使用指南 |
 
-在仓库根目录运行本地验证门禁：
+在仓库根目录运行本地验证 *（全新克隆请先运行 `(cd web && npm ci && npm run build)` 构建 Web 资源）*：
 
 ```bash
 cargo fmt --all --check
@@ -398,8 +381,6 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo build --locked -p merry-process --bin merry-sandbox-helper
 cargo test --locked --workspace --features merry-cli/web
 ```
-
-<sub>提示：`--all-features` 与 `merry-cli/web` 会嵌入 `web/dist/`，全新克隆的仓库请先执行 <code>(cd web &amp;&amp; npm ci &amp;&amp; npm run build)</code>。</sub>
 
 ---
 
