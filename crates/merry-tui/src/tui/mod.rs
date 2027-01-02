@@ -800,6 +800,10 @@ async fn hydrate_tui_state(
     state.set_model(session.model_identity());
     state.set_completion_skills(session.skills.clone());
     state.configure_preferences(ctx.preferences.clone(), ctx.settings_defaults.clone());
+    state.sync_active_permission_posture(
+        session.active_sandbox_mode(),
+        session.active_permission_mode(),
+    );
     let plan_snapshot = session.plan_session_snapshot().await;
     let plan_docs = session.plan_documents().await;
     state.plan_mut().hydrate(plan_snapshot, plan_docs);

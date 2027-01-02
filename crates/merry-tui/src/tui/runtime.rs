@@ -114,6 +114,7 @@ pub(crate) struct TuiRuntimeSession {
     configured_sandbox_mode: SandboxMode,
     configured_permission_mode: PermissionMode,
     configured_auto_fallback: AutoFallback,
+    active_permission_mode: PermissionMode,
     provider_source: TuiProviderSource,
     local_process: Option<LocalProcessController>,
     user_shell_process_config: TuiProcessConfig,
@@ -360,6 +361,24 @@ impl TuiRuntimeSession {
 
     pub(crate) fn handle(&self) -> CodingSessionHandle {
         self.session.handle()
+    }
+
+    pub(crate) fn active_sandbox_mode(&self) -> SandboxMode {
+        match self.local_process.as_ref() {
+            Some(
+                LocalProcessController::CliConfig { active_sandbox, .. }
+                | LocalProcessController::Direct { active_sandbox, .. },
+            ) => active_sandbox.sandbox_mode,
+            None => crate::tui::resolve_effective_sandbox(
+                self.flag_overrides,
+                &self.last_applied_preferences,
+                self.configured_sandbox_mode,
+            ),
+        }
+    }
+
+    pub(crate) const fn active_permission_mode(&self) -> PermissionMode {
+        self.active_permission_mode
     }
 
     pub(crate) fn is_workspace_read_only_sandbox(&self) -> bool {

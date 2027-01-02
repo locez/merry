@@ -237,6 +237,7 @@ mod event_projection;
 
 mod input_controls;
 
+mod ambient_risk;
 mod layout;
 mod link_and_table_rendering;
 

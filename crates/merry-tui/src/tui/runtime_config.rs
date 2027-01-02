@@ -575,14 +575,19 @@ impl TuiRuntimeSession {
             }
         };
 
+        let effective_permission_mode = crate::tui::resolve_effective_permission_mode(
+            self.flag_overrides,
+            preferences,
+            self.configured_permission_mode,
+        );
         self.control
             .update_settings(update)
             .await
             .map_err(unexpected)?;
-        // `update_settings` is the runtime apply point for the model and
-        // provider. Record the applied model identity before the
-        // process-execution commit so a commit failure cannot leave the session
-        // on the previous model.
+        // `update_settings` is the runtime apply point for the model, provider,
+        // and permission review mode. Record those before the process-execution
+        // commit so a commit failure cannot drift UI posture from the runtime.
+        self.active_permission_mode = effective_permission_mode;
         self.record_applied_model_identity(
             resolved.provider.as_ref(),
             &resolved.provider_alias,

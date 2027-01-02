@@ -1,7 +1,7 @@
 //! Coordinates focused renderers over the single TUI state snapshot.
 
 use crate::tui::{
-    click_target::{StatusChip, status_actions, status_chip_line, status_chips_layout},
+    click_target::{StatusChip, status_chip_line, visible_status_chips},
     layout::{BottomPaneHeights, TimelineRects, ViewportProfile, cockpit_layout},
     motion::{self, MotionClock},
     overlay_render,
@@ -284,25 +284,42 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
     let bg_style = status_background_style(state);
     frame.render_widget(Block::default().style(bg_style), region);
 
+    let chips = visible_status_chips(state, region);
+    let (chip_start, limit) = status_chip_bounds(&chips, region);
+    let text_width = u16::try_from(limit).unwrap_or(0).min(region.width);
+
     let left_pad = if region.width >= 40 { " " } else { "" };
     if let Some(feedback) = state.clipboard_feedback() {
-        let color = if feedback.failed {
-            SemanticColor::Error
-        } else {
-            SemanticColor::Focus
-        };
-        let text = format!("{left_pad}{}", feedback.message);
-        frame.render_widget(
-            Paragraph::new(truncate_columns(&text, usize::from(region.width)))
-                .style(semantic_style(state, color).patch(bg_style)),
-            region,
-        );
+        if text_width > 0 {
+            let color = if feedback.failed {
+                SemanticColor::Error
+            } else {
+                SemanticColor::Focus
+            };
+            let text = format!("{left_pad}{}", feedback.message);
+            frame.render_widget(
+                Paragraph::new(truncate_columns(&text, usize::from(text_width)))
+                    .style(semantic_style(state, color).patch(bg_style)),
+                Rect {
+                    width: text_width,
+                    ..region
+                },
+            );
+        }
+        if let Some(first) = chips.first() {
+            frame.render_widget(
+                Paragraph::new(status_chip_line(state, &chips)).style(bg_style),
+                Rect::new(
+                    first.rect.x,
+                    region.y,
+                    region.right().saturating_sub(first.rect.x),
+                    1,
+                ),
+            );
+        }
         return;
     }
 
-    let chips = status_chips_layout(state, region, &status_actions(state));
-    let (chip_start, limit) = status_chip_bounds(&chips, region);
-    let text_width = u16::try_from(limit).unwrap_or(0).min(region.width);
     if text_width > 0 {
         let mut left = build_status_left_spans(state, region.width, bg_style, Instant::now());
         let left_used: usize = left.iter().map(Span::width).sum();
@@ -347,8 +364,7 @@ fn status_chip_bounds(chips: &[StatusChip], r: Rect) -> (usize, usize) {
 }
 
 fn status_metrics(state: &TuiState, r: Rect, bg: Style, now: Instant) -> (usize, usize, usize) {
-    let (start, limit) =
-        status_chip_bounds(&status_chips_layout(state, r, &status_actions(state)), r);
+    let (start, limit) = status_chip_bounds(&visible_status_chips(state, r), r);
     let left = build_status_left_spans(state, r.width, bg, now)
         .iter()
         .map(Span::width)

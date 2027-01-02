@@ -158,6 +158,8 @@ pub(crate) struct TuiState {
     permission_dock: Option<crate::tui::permission_dock::PermissionDockState>,
     preferences: TuiPreferences,
     settings_defaults: TuiSettingsDefaults,
+    active_sandbox_mode: crate::coding::SandboxMode,
+    active_permission_mode: crate::coding::PermissionMode,
     active_permission_grants: merry::permissions::ActivePermissionGrants,
     saved_workspace_permissions: crate::workspace_permissions::WorkspacePermissions,
     workspace_read_only_sandbox: bool,
@@ -284,6 +286,8 @@ impl TuiState {
             permission_dock: None,
             preferences: TuiPreferences::default(),
             settings_defaults: TuiSettingsDefaults::default(),
+            active_sandbox_mode: crate::coding::SandboxMode::default(),
+            active_permission_mode: crate::coding::PermissionMode::default(),
             active_permission_grants: merry::permissions::ActivePermissionGrants::default(),
             saved_workspace_permissions:
                 crate::workspace_permissions::WorkspacePermissions::default(),
@@ -393,28 +397,21 @@ impl TuiState {
         self.managed_permission_items().len()
     }
 
-    pub(crate) fn effective_sandbox_mode(&self) -> crate::coding::SandboxMode {
-        crate::tui::resolve_effective_sandbox(
-            self.settings_defaults.explicit_cli_flags,
-            &self.preferences,
-            self.settings_defaults.sandbox,
-        )
-    }
-
-    pub(crate) fn effective_permission_mode(&self) -> crate::coding::PermissionMode {
-        crate::tui::resolve_effective_permission_mode(
-            self.settings_defaults.explicit_cli_flags,
-            &self.preferences,
-            self.settings_defaults.permission_mode,
-        )
+    pub(crate) fn sync_active_permission_posture(
+        &mut self,
+        sandbox_mode: crate::coding::SandboxMode,
+        permission_mode: crate::coding::PermissionMode,
+    ) {
+        self.active_sandbox_mode = sandbox_mode;
+        self.active_permission_mode = permission_mode;
     }
 
     pub(crate) fn permission_status_badge(
         &self,
     ) -> Option<crate::tui::settings_permissions::PermissionStatusBadge> {
         crate::tui::settings_permissions::permission_status_badge(
-            self.effective_sandbox_mode(),
-            self.effective_permission_mode(),
+            self.active_sandbox_mode,
+            self.active_permission_mode,
             &self.active_permission_grants,
         )
     }

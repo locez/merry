@@ -199,6 +199,10 @@ pub(crate) async fn run_controller(
     let run_result: Result<ControllerExit, CliError> = async {
         state.update_subagent_activity(&session.subagent_activity.borrow().clone());
         state.sync_background_processes(session.handle().background_processes());
+        state.sync_active_permission_posture(
+            session.active_sandbox_mode(),
+            session.active_permission_mode(),
+        );
         state.sync_active_permission_grants(session.active_permission_grants());
         state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
         state.set_workspace_read_only_sandbox(session.is_workspace_read_only_sandbox());

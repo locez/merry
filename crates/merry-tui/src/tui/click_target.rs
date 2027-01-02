@@ -202,7 +202,12 @@ pub(crate) fn status_actions(state: &TuiState) -> Vec<StatusAction> {
     actions
 }
 
-fn status_action_label(
+#[cfg(test)]
+pub(crate) fn status_action_label(state: &TuiState, action: &StatusAction) -> String {
+    status_action_label_with_compact(state, action, false)
+}
+
+fn status_action_label_with_compact(
     state: &TuiState,
     action: &StatusAction,
     compact_permissions: bool,
@@ -241,11 +246,45 @@ fn status_action_label(
     }
 }
 
+fn has_ambient_risk(state: &TuiState) -> bool {
+    state
+        .permission_status_badge()
+        .is_some_and(|badge| badge.severity == PermissionBadgeSeverity::AmbientRisk)
+}
+
+/// Returns the status-bar chips currently rendered for `state`, preserving an
+/// active ambient-risk badge while transient clipboard/toast feedback occupies
+/// the left side of the status bar.
+pub(crate) fn visible_status_chips(state: &TuiState, region: Rect) -> Vec<StatusChip> {
+    if state.clipboard_feedback().is_some() {
+        return if has_ambient_risk(state) {
+            status_chips_layout(state, region, &[StatusAction::Permissions])
+        } else {
+            Vec::new()
+        };
+    }
+    status_chips_layout(state, region, &status_actions(state))
+}
+
 pub(crate) fn status_chips_layout(
     state: &TuiState,
     region: Rect,
     actions: &[StatusAction],
 ) -> Vec<StatusChip> {
+    layout_status_chips(state, region, actions, |action, compact| {
+        status_action_label_with_compact(state, action, compact)
+    })
+}
+
+fn layout_status_chips<F>(
+    state: &TuiState,
+    region: Rect,
+    actions: &[StatusAction],
+    label_for: F,
+) -> Vec<StatusChip>
+where
+    F: Fn(&StatusAction, bool) -> String,
+{
     if region.height == 0 || region.width == 0 {
         return Vec::new();
     }
@@ -264,30 +303,39 @@ pub(crate) fn status_chips_layout(
     } else {
         usable_width
     };
+    let ambient_risk = has_ambient_risk(state);
     let mut shown = actions.to_vec();
     let mut compact_permissions = false;
     let can_compact_permissions = state
         .permission_status_badge()
         .is_some_and(|badge| badge.compact_label.is_some());
+    let labels_for = |shown: &[StatusAction], compact: bool| -> Vec<String> {
+        shown
+            .iter()
+            .map(|action| label_for(action, compact))
+            .collect()
+    };
     while !shown.is_empty()
-        && chip_row_width(&chip_labels(state, &shown, compact_permissions))
-            > usize::from(chip_budget)
+        && chip_row_width(&labels_for(&shown, compact_permissions)) > usize::from(chip_budget)
     {
         let evict_index = shown
             .iter()
             .enumerate()
-            .min_by_key(|(idx, action)| (status_action_eviction_rank(**action), *idx))
+            .min_by_key(|(idx, action)| (status_action_eviction_rank(**action, ambient_risk), *idx))
             .map_or(0, |(idx, _)| idx);
-        if shown[evict_index] == StatusAction::Permissions
-            && can_compact_permissions
+        let evict_rank = status_action_eviction_rank(shown[evict_index], ambient_risk);
+        if can_compact_permissions
             && !compact_permissions
+            && shown.contains(&StatusAction::Permissions)
+            && (shown[evict_index] == StatusAction::Permissions
+                || evict_rank >= status_action_eviction_rank(StatusAction::Commands, ambient_risk))
         {
             compact_permissions = true;
             continue;
         }
         shown.remove(evict_index);
     }
-    let labels = chip_labels(state, &shown, compact_permissions);
+    let labels = labels_for(&shown, compact_permissions);
     let width = chip_row_width(&labels);
     let origin_x = region
         .x
@@ -304,6 +352,7 @@ pub(crate) fn status_chips_layout(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn status_chips(
     state: &TuiState,
     region: Rect,
@@ -316,8 +365,9 @@ pub(crate) fn status_chips(
 }
 
 /// Lower rank is evicted first when the status bar narrows, keeping essential
-/// `[stop]` and `[commands]` controls visible ahead of secondary chips.
-fn status_action_eviction_rank(action: StatusAction) -> u8 {
+/// `[stop]`, active ambient-risk badges, and `[commands]` visible ahead of
+/// secondary chips.
+fn status_action_eviction_rank(action: StatusAction, ambient_risk: bool) -> u8 {
     match action {
         StatusAction::Comment => 0,
         StatusAction::PlanMode => 1,
@@ -325,9 +375,10 @@ fn status_action_eviction_rank(action: StatusAction) -> u8 {
         StatusAction::Follow => 3,
         StatusAction::SendComments => 4,
         StatusAction::Plan => 5,
-        StatusAction::Permissions => 6,
+        StatusAction::Permissions if !ambient_risk => 6,
         StatusAction::Commands => 7,
-        StatusAction::Stop => 8,
+        StatusAction::Permissions => 8,
+        StatusAction::Stop => 9,
     }
 }
 
@@ -336,13 +387,10 @@ pub(crate) fn status_action_at(
     region: Rect,
     position: Position,
 ) -> Option<StatusAction> {
-    if state.clipboard_feedback().is_some() {
-        return None;
-    }
-    status_chips(state, region, &status_actions(state))
+    visible_status_chips(state, region)
         .into_iter()
-        .find(|(_, rect)| rect.contains(position))
-        .map(|(action, _)| action)
+        .find(|chip| chip.rect.contains(position))
+        .map(|chip| chip.action)
 }
 
 pub(crate) fn header_model_rect(region: Rect, state: &TuiState) -> Option<Rect> {
@@ -378,9 +426,7 @@ fn header_range_rect(region: Rect, range: Option<(u16, u16)>) -> Option<Rect> {
 
 pub(crate) fn status_chip_line(state: &TuiState, chips: &[StatusChip]) -> Line<'static> {
     let chip_bg = state.theme().bg_color(SemanticColor::ChipBackground);
-    let ambient_risk = state
-        .permission_status_badge()
-        .is_some_and(|badge| badge.severity == PermissionBadgeSeverity::AmbientRisk);
+    let ambient_risk = has_ambient_risk(state);
     let mut spans = Vec::new();
     for (index, chip) in chips.iter().enumerate() {
         if index > 0 {
@@ -427,17 +473,6 @@ pub(crate) fn chip_hit(
         .position(|rect| rect.contains(position))
 }
 
-fn chip_labels(
-    state: &TuiState,
-    actions: &[StatusAction],
-    compact_permissions: bool,
-) -> Vec<String> {
-    actions
-        .iter()
-        .map(|action| status_action_label(state, action, compact_permissions))
-        .collect()
-}
-
 fn chip_rects(origin_x: u16, y: u16, labels: &[impl AsRef<str>]) -> Vec<Rect> {
     let mut x = origin_x;
     let mut rects = Vec::with_capacity(labels.len());
@@ -473,4 +508,113 @@ fn completion_index(state: &TuiState, region: Rect, position: Position) -> Optio
     let row = usize::from(position.y.saturating_sub(region.y));
     let (start, end) = menu.visible_window(usize::from(region.height));
     (row < usize::from(region.height) && start + row < end).then_some(start + row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        coding::{PermissionMode, SandboxMode},
+        tui::{
+            config::TuiFlagOverrides,
+            keymap::Keymap,
+            preferences::{TuiPreferences, TuiSettingsDefaults},
+            theme::TuiTheme,
+        },
+    };
+    use merry::{
+        events::AgentRunState,
+        permissions::{
+            ActivePermissionGrants, HostIntegration, PathAccess, SessionGrantId,
+            SessionPermissionGrant, SessionPermissionGrantKind,
+        },
+    };
+    use std::path::PathBuf;
+
+    #[test]
+    fn narrow_60x20_prioritizes_ambient_risk_and_long_stop_over_commands() {
+        let mut state = TuiState::new(
+            "/repo".into(),
+            "gpt-5".to_owned(),
+            Keymap::default(),
+            TuiTheme::default(),
+        );
+        state.configure_preferences(
+            TuiPreferences::default(),
+            TuiSettingsDefaults {
+                sandbox: SandboxMode::Workspace,
+                permission_mode: PermissionMode::Ask,
+                ..TuiSettingsDefaults::default()
+            }
+            .with_explicit_cli_flags(TuiFlagOverrides {
+                sandbox: Some(SandboxMode::Off),
+                permission_mode: Some(PermissionMode::AlwaysApprove),
+                auto_fallback: None,
+            }),
+        );
+        state.set_run_state(AgentRunState::RunningModel);
+
+        // Simulate a longer stop chip label (e.g. `[Ctrl+C stop]`, 13 cols):
+        // `[commands]` (10) + 2 + `[SANDBOX OFF+AUTO]` (18) + 2 + `[Ctrl+C stop]` (13) = 45 > 42.
+        let region = Rect::new(0, 19, 60, 1);
+        let actions = status_actions(&state);
+        let chips = layout_status_chips(&state, region, &actions, |action, compact| match action {
+            StatusAction::Stop => "Ctrl+C stop".to_owned(),
+            other => status_action_label_with_compact(&state, other, compact),
+        });
+        let shown: Vec<StatusAction> = chips.iter().map(|c| c.action).collect();
+        assert_eq!(shown, [StatusAction::Permissions, StatusAction::Stop]);
+        assert_eq!(chips[0].label, "SANDBOX OFF+AUTO");
+        assert_eq!(chips[1].label, "Ctrl+C stop");
+        assert!(chips[0].rect.x >= 17, "left status must keep >= 16 cols");
+        assert!(chips[0].rect.right() < chips[1].rect.x);
+        assert!(chips[1].rect.right() <= region.right());
+
+        // Normal session-grant badge (non-ambient risk) still evicts before `[commands]`.
+        let mut grants_state = TuiState::new(
+            "/repo".into(),
+            "gpt-5".to_owned(),
+            Keymap::default(),
+            TuiTheme::default(),
+        );
+        grants_state.configure_preferences(
+            TuiPreferences::default(),
+            TuiSettingsDefaults {
+                sandbox: SandboxMode::Workspace,
+                permission_mode: PermissionMode::Ask,
+                ..TuiSettingsDefaults::default()
+            },
+        );
+        grants_state.sync_active_permission_grants(ActivePermissionGrants::new(
+            vec![
+                SessionPermissionGrant::new(
+                    SessionGrantId::from_u64(1),
+                    SessionPermissionGrantKind::Network,
+                ),
+                SessionPermissionGrant::new(
+                    SessionGrantId::from_u64(2),
+                    SessionPermissionGrantKind::HostIntegration(HostIntegration::SshAgent),
+                ),
+                SessionPermissionGrant::new(
+                    SessionGrantId::from_u64(3),
+                    SessionPermissionGrantKind::Path {
+                        path: PathBuf::from("/opt/docs"),
+                        access: PathAccess::ReadOnly,
+                    },
+                ),
+            ],
+            Vec::new(),
+        ));
+        grants_state.set_run_state(AgentRunState::RunningModel);
+        let grant_actions = status_actions(&grants_state);
+        let grant_chips =
+            layout_status_chips(&grants_state, region, &grant_actions, |action, compact| {
+                match action {
+                    StatusAction::Stop => "Ctrl+C stop".to_owned(),
+                    other => status_action_label_with_compact(&grants_state, other, compact),
+                }
+            });
+        let grant_shown: Vec<StatusAction> = grant_chips.iter().map(|c| c.action).collect();
+        assert_eq!(grant_shown, [StatusAction::Commands, StatusAction::Stop]);
+    }
 }

@@ -67,6 +67,18 @@ impl TuiState {
     ) {
         self.preferences = preferences;
         self.settings_defaults = defaults;
+        self.sync_active_permission_posture(
+            crate::tui::resolve_effective_sandbox(
+                self.settings_defaults.explicit_cli_flags,
+                &self.preferences,
+                self.settings_defaults.sandbox,
+            ),
+            crate::tui::resolve_effective_permission_mode(
+                self.settings_defaults.explicit_cli_flags,
+                &self.preferences,
+                self.settings_defaults.permission_mode,
+            ),
+        );
         self.sync_active_ui_preferences();
     }
 
